@@ -18,6 +18,8 @@ public struct ManagedPlaywrightLocator: Sendable {
     public let root: URL
     /// Checks the user's Chrome when `install.json` records that the user chose it. Never used otherwise.
     public let chrome: any InstalledChromeChecking
+    /// The last full check that passed, shared by copies of this locator.
+    private let verified = VerifiedChrome()
 
     public init(root: URL, chrome: any InstalledChromeChecking = InstalledChromeChecker()) {
         self.root = root; self.chrome = chrome
@@ -37,6 +39,9 @@ public struct ManagedPlaywrightLocator: Sendable {
               let m = try? JSONDecoder().decode(Manifest.self, from: data), let choice = m.systemChrome else { return nil }
         return .systemChrome(version: chrome.displayVersion(appPath: choice.appPath))
     }
+
+    /// Drops the last pass, so the next `locate()` runs the full check (a child about to be started afresh).
+    public func forgetChromeCheck() { verified.forget() }
 
     public func locate() -> Result<ManagedLaunchSpec, PlaywrightTransportError> {
         let fm = FileManager.default
@@ -61,11 +66,22 @@ public struct ManagedPlaywrightLocator: Sendable {
               let cli = inside("pkg/node_modules/@playwright/mcp/cli.js", executable: false) else { return invalid }
         let chromium: String
         if let choice = m.systemChrome {
-            // The user's own Chrome, chosen with consent. It is checked again here, on every start: a Chrome that
-            // was replaced, downgraded below the floor or lost its signature stops being used until it passes.
-            switch chrome.check(appPath: choice.appPath) {
-            case .success(let c): chromium = c.executablePath
-            case .failure(let problem): return .failure(.init(errorClass: problem.errorClass))
+            // The user's own Chrome, chosen with consent. The full check runs when the managed child is started and
+            // again whenever the bundle or program identity changed since the last pass; in between only that identity
+            // is compared (#169). A failure is never remembered as a pass.
+            let identity = ChromeIdentity.read(appPath: choice.appPath)
+            if let identity, let ok = verified.passed(appPath: choice.appPath, identity: identity) {
+                chromium = ok
+            } else {
+                switch chrome.check(appPath: choice.appPath) {
+                case .success(let c):
+                    // The identity read before the check: a change during it shows as a change on the next call.
+                    if let identity { verified.record(appPath: choice.appPath, identity: identity, executable: c.executablePath) }
+                    chromium = c.executablePath
+                case .failure(let problem):
+                    verified.forget()
+                    return .failure(.init(errorClass: problem.errorClass))
+                }
             }
         } else {
             guard let c = inside(m.chromiumExecutable, executable: true) else { return invalid }
@@ -98,6 +114,19 @@ public struct ManagedPlaywrightLocator: Sendable {
         if headless { args.append("--headless") }
         return ManagedLaunchSpec(executable: node, arguments: args, environment: env, workingDirectory: workingDirectory)
     }
+}
+
+/// The identity and program path of the last installed Chrome that passed the full check.
+private final class VerifiedChrome: @unchecked Sendable {
+    private let lock = NSLock()
+    private var last: (appPath: String, identity: ChromeIdentity, executable: String)?
+    func passed(appPath: String, identity: ChromeIdentity) -> String? {
+        lock.withLock { last.flatMap { $0.appPath == appPath && $0.identity == identity ? $0.executable : nil } }
+    }
+    func record(appPath: String, identity: ChromeIdentity, executable: String) {
+        lock.withLock { last = (appPath, identity, executable) }
+    }
+    func forget() { lock.withLock { last = nil } }
 }
 
 /// A running child, as the transport sees it.

@@ -66,6 +66,7 @@ public actor PlaywrightBackend: BrowserBackend {
 
     /// Stops the managed child, if one was started. Call on app quit.
     public func shutdown() async {
+        managed?.locator.forgetChromeCheck()   // the next child is checked in full
         health = nil; toolCache = nil   // a restarted child is judged afresh, never by the old one's cached status
         await managedTransport?.transport.shutdown(); managedTransport = nil
     }

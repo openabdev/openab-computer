@@ -5,7 +5,8 @@ import Darwin
 /// The "use my installed Google Chrome" route (ADR Q3 and Q5, R7.3). Everything here only reads: the app never
 /// copies, moves, edits or deletes the Chrome bundle, never touches its profile and never sets or removes
 /// `com.apple.quarantine`. The version of this Chrome is not pinned and no digest of it is checked; what is
-/// checked is that it is Google's own signed build, in an Applications folder, on every start.
+/// checked is that it is Google's own signed build, in an Applications folder, in full when the managed child starts
+/// and by `ChromeIdentity` on every later call (#169).
 public struct InstalledChrome: Equatable, Sendable {
     public let appPath: String
     public let executablePath: String
@@ -76,6 +77,28 @@ public struct SecurityFrameworkChromeVerifier: ChromeSignatureVerifying {
     }
 }
 
+/// The cheap per-call identity of an installed Chrome: device, inode and mtime (seconds and nanoseconds) of the app
+/// bundle directory and of its main executable. It catches a replaced bundle or program. A directory's mtime does not
+/// change when a file deeper inside is replaced, so an edit inside nested frameworks is not seen until the next start.
+public struct ChromeIdentity: Equatable, Sendable {
+    struct Node: Equatable, Sendable { let dev: Int64; let ino: UInt64; let sec: Int; let nsec: Int }
+    let bundle: Node
+    let executable: Node
+
+    /// nil when either path cannot be read; a nil identity never matches, so the full check runs.
+    public static func read(appPath: String) -> ChromeIdentity? {
+        let exec = appPath + "/Contents/MacOS/\(InstalledChromePolicy.executableName)"
+        guard let b = node(appPath), let e = node(exec) else { return nil }
+        return ChromeIdentity(bundle: b, executable: e)
+    }
+
+    private static func node(_ path: String) -> Node? {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return nil }
+        return Node(dev: Int64(st.st_dev), ino: UInt64(st.st_ino), sec: Int(st.st_mtimespec.tv_sec), nsec: Int(st.st_mtimespec.tv_nsec))
+    }
+}
+
 public protocol InstalledChromeChecking: Sendable {
     /// Cheap: a `Google Chrome.app` exists in an allowed folder. No signature check; used to decide whether to offer.
     func isInstalled() -> Bool
@@ -100,7 +123,8 @@ public final class InstalledChromeChecker: InstalledChromeChecking, @unchecked S
          URL(fileURLWithPath: home, isDirectory: true).appendingPathComponent("Applications", isDirectory: true)]
     }
 
-    /// Every check runs the full signature validation: the result is never reused.
+    /// Every `check` runs the full signature validation: this type never reuses a result. The per-start rule (full
+    /// check once, then `ChromeIdentity` per call) is kept by `ManagedPlaywrightLocator`.
     public init(directories: [URL] = InstalledChromeChecker.defaultDirectories(),
                 verifier: any ChromeSignatureVerifying = SecurityFrameworkChromeVerifier(),
                 minimumMajor: Int = InstalledChromePolicy.minimumMajor) {

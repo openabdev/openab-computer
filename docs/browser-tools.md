@@ -108,8 +108,12 @@ Cancel leaves the page as it was.
   Developer ID Application certificate with team `EQHXZ8M8AV`, checked with the Security framework,
   nested code included), and version 120 or newer. A failed check stops the browser tools and the menu
   says why (`chrome_missing`, `chrome_not_google`, `chrome_invalid_signature`, `chrome_too_old`,
-  `chrome_unreadable`); they work again once Chrome passes. The check runs in full each time the managed
-  child is started, and a Chrome update is picked up then; it is never skipped.
+  `chrome_unreadable`); they work again once Chrome passes. The full check (about a second) runs when the
+  managed child is started, and a Chrome update is picked up then. On every later browser call the app
+  only compares the identity (device, inode and modification time) of the Chrome bundle folder and its
+  main program with the last passing check, and runs the full check again when either changed. A
+  folder's modification time does not change when a file deep inside is replaced, so an edit inside
+  Chrome's nested frameworks is not seen until the managed child is next started (the app stops and restarts it when it is set up again or a check fails; a child the app restarts by itself after a crash reuses the last passing check while the identity is unchanged).
 - The choice is stored in `install.json`, so it survives a restart. The menu then shows
   **Browser: your installed Google Chrome <version> (not pinned, no digest checked)**, and `sys_info`
   shows `chrome: system <version>` for the backend. **Use the downloaded Chromium instead…** downloads

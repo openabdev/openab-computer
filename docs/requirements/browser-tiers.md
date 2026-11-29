@@ -503,10 +503,15 @@ Applies from the next release after 0.12.0. Decided answers: Q3 and Q5 of the AD
   program headlessly, and `install.json` gets a `systemChrome` setting (path, version at consent,
   time) and no Chromium revision or digest. The marker, ownership and compare-and-swap rules of R7.7
   do not change.
-- R7.3.1.5 **Every start.** `locate()` runs the same check again before the child is launched
-  (every time, with the full signature validation, no result is reused), so a Chrome update is picked
-  up when the managed child next starts, and a Chrome that is missing, replaced, unsigned or older than
-  the floor stops the browser tools with the classes `chrome_missing`, `chrome_not_google`, `chrome_invalid_signature`, `chrome_too_old` or
+- R7.3.1.5 **Every start.** `locate()` runs the same check again when the managed child is started
+  (with the full signature validation), so a Chrome update is picked up when the managed child next
+  starts. On every later call `locate()` compares only the identity (device, inode and mtime in
+  nanoseconds) of the app bundle folder and of `Contents/MacOS/Google Chrome` with the last passing
+  full check, and runs the full check again before the call proceeds when either differs. A failed
+  check is never remembered as a pass. Known limit: a folder's mtime does not change when a file deep
+  inside is replaced, so the identity check catches a replaced bundle or main program but not an edit
+  inside nested frameworks until the next child start, where the full check covers it. The pass is dropped when the backend is shut down or a check fails; a child that the transport restarts by itself after a crash reuses it while the identity is unchanged. A Chrome that
+  is missing, replaced, unsigned or older than the floor stops the browser tools with the classes `chrome_missing`, `chrome_not_google`, `chrome_invalid_signature`, `chrome_too_old` or
   `chrome_unreadable`. There is no fall back to using it unchecked. The check happens just before the
   launch, so a swap between the check and the program start cannot be excluded.
 - R7.3.1.6 **Launch vector.** The child gets `--browser chromium --executable-path <Chrome program>`
