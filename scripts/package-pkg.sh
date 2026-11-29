@@ -47,7 +47,13 @@ chmod 755 "$SCRIPTS/install-prebuilt.sh" "$SCRIPTS/postinstall"
 # its source and fails. Pin the payload path — install-prebuilt performs the
 # intentional per-user copy after dropping root.
 /usr/bin/pkgbuild --analyze --root "$PAYLOAD" "$COMPONENTS" >/dev/null
-/usr/libexec/PlistBuddy -c 'Set :0:BundleIsRelocatable false' "$COMPONENTS"
+if /usr/libexec/PlistBuddy -c 'Print :0:BundleIsRelocatable' "$COMPONENTS" >/dev/null 2>&1; then
+  /usr/libexec/PlistBuddy -c 'Set :0:BundleIsRelocatable false' "$COMPONENTS"
+else
+  # Some macOS releases omit the key from --analyze. Without it the component may
+  # stay relocatable; the package test still checks PackageInfo for <relocate>.
+  echo "WARNING: pkgbuild --analyze on macOS $(/usr/bin/sw_vers -productVersion) emitted no BundleIsRelocatable; relocatable setting was not applied" >&2
+fi
 
 ARGS=(
   --root "$PAYLOAD"
