@@ -31,6 +31,7 @@ Several carry the pre-0.12 names (`oab-instance-mcp`) because they are dated rec
 | [Requirement: Browser tiers](requirements/browser-tiers.md) | Tool-to-tier table, wizard states, install flows, tests | Accepted, partly built |
 | [ADR: Linux managed Playwright tier](adr/linux-browser-tier.md) | Managed browser on Linux | Accepted; L0 to L4 implemented (L5 release and L6 supervisor pending) |
 | [Requirement: Linux browser tier](requirements/linux-browser-tier.md) | Requirements, cutover runbook, PR split | Accepted; L0 to L4 implemented |
+| [ADR: Desktop floor slot](adr/desktop-floor.md) | Explicit `floor_acquire` / `floor_release` transactions for mouse, keyboard and focus tools (#184) | Proposed, not implemented |
 | [ADR: Sandbox adapter](adr/sandbox-adapter.md) | Disposable sandboxes for an agent's toolchain, so a bot does not hold raw host access | Proposed |
 | [Requirement: Bearer-token authn](requirements/authn.md) | Shared bearer token as defence in depth | Dated record (2026-09-23) |
 | [Requirement: OpenAB Connect closed loop](requirements/connect-closed-loop.md) | An agent operates the Mac while a human watches | Dated record, not scheduled |
