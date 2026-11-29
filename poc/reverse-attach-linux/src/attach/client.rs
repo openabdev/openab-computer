@@ -65,6 +65,26 @@ fn redact(text: &str, credential: &str) -> String {
     }
 }
 
+/// Fixed hint for a non-2xx mint status. Runtime bytes are never copied into the error: a
+/// runtime can echo the credential in an encoded form (base64, entities, escapes, a partial
+/// echo) that no redaction list can cover.
+fn mint_error_hint(status: u16) -> &'static str {
+    match status {
+        401 | 403 => "the runtime refused the admin credential",
+        404 => "the runtime has no such session or endpoint; check the runtime address and session",
+        400 => "the runtime rejected the request; check the session id and the requested lifetime",
+        429 => "the runtime is rate-limiting admin requests; wait and try again",
+        413 => {
+            "the admin credential is longer than the runtime accepts (1024 bytes); check the configured credential"
+        }
+        503 => "the runtime is busy verifying other admin requests; try again",
+        501 => {
+            "the runtime's tools-attach plane is disabled; set [pty].tools_listen or PTY_TOOLS_LISTEN on the runtime"
+        }
+        _ => "the runtime refused the request",
+    }
+}
+
 /// Decodes `%XX` escapes, or returns None when an escape is not two hex digits.
 fn percent_decode(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
@@ -246,16 +266,7 @@ fn mint_inner(
         ));
     }
     if !(200..=299).contains(&status) {
-        // The body is never returned: a runtime can echo the credential in an escaped form
-        // (JSON \\uXXXX, percent-encoding) that a literal redaction does not see.
-        let hint = match status {
-            401 | 403 => "the runtime refused the admin credential",
-            404 => {
-                "the runtime has no such session or endpoint; check the runtime address and session"
-            }
-            _ => "the runtime refused the request",
-        };
-        return Err(format!("mint HTTP {status}: {hint}"));
+        return Err(format!("mint HTTP {status}: {}", mint_error_hint(status)));
     }
 
     let v: Value = serde_json::from_str(resp_body.trim())

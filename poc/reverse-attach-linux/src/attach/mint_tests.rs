@@ -13,7 +13,7 @@ use std::time::Duration;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose, SanType};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
-use super::{mint_with, MintTrust};
+use super::{mint_error_hint, mint_with, MintTrust};
 
 const CRED: &str = "adm-9f3c-SECRET-credential";
 
@@ -457,7 +457,7 @@ fn a_json_escaped_credential_is_refused_as_secret_and_not_echoed_in_errors() {
         60,
     )
     .unwrap_err();
-    assert_eq!(err, "mint HTTP 400: the runtime refused the request");
+    assert_eq!(err, format!("mint HTTP 400: {}", mint_error_hint(400)));
     assert!(!err.contains(&esc), "{err}");
 }
 
@@ -614,4 +614,80 @@ fn a_malformed_or_smuggling_percent_escape_in_the_runtime_is_refused() {
         assert!(err.contains("no user info, query or fragment"), "{err}");
     }
     assert!(server.requests().is_empty());
+}
+
+fn non_2xx_error(status: &str, body: Vec<u8>) -> String {
+    let p = pki();
+    let status = status.to_string();
+    let server = fake(Some(&p), move |_| http(&status, "", &body));
+    mint_with(
+        &trust_for(&p),
+        &format!("wss://127.0.0.1:{}", server.port),
+        "s",
+        CRED,
+        60,
+    )
+    .unwrap_err()
+}
+
+#[test]
+fn hints_are_fixed_per_status() {
+    assert_eq!(
+        mint_error_hint(401),
+        "the runtime refused the admin credential"
+    );
+    assert_eq!(mint_error_hint(403), mint_error_hint(401));
+    assert_eq!(
+        mint_error_hint(404),
+        "the runtime has no such session or endpoint; check the runtime address and session"
+    );
+    assert_eq!(
+        mint_error_hint(400),
+        "the runtime rejected the request; check the session id and the requested lifetime"
+    );
+    assert_eq!(
+        mint_error_hint(413),
+        "the admin credential is longer than the runtime accepts (1024 bytes); check the configured credential"
+    );
+    assert_eq!(
+        mint_error_hint(429),
+        "the runtime is rate-limiting admin requests; wait and try again"
+    );
+    assert_eq!(
+        mint_error_hint(503),
+        "the runtime is busy verifying other admin requests; try again"
+    );
+    assert_eq!(
+        mint_error_hint(501),
+        "the runtime's tools-attach plane is disabled; set [pty].tools_listen or PTY_TOOLS_LISTEN on the runtime"
+    );
+    assert_eq!(mint_error_hint(500), "the runtime refused the request");
+    assert_eq!(mint_error_hint(418), mint_error_hint(500));
+}
+
+#[test]
+fn a_non_2xx_body_never_reaches_the_error() {
+    // Unpadded base64 of the credential, written out by hand.
+    let b64: String = {
+        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for ch in CRED.as_bytes().chunks(3) {
+            let n = (ch[0] as u32) << 16
+                | (*ch.get(1).unwrap_or(&0) as u32) << 8
+                | *ch.get(2).unwrap_or(&0) as u32;
+            for i in 0..=ch.len() {
+                out.push(A[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            }
+        }
+        out
+    };
+    let entities: String = CRED.bytes().map(|b| format!("&#{b};")).collect();
+    // One body carrying the credential in plain, base64 and HTML-entity form, one TLS server.
+    let body = format!("plain {CRED} base64 {b64} entities {entities}");
+    let err = non_2xx_error("401 Unauthorized", body.into_bytes());
+    assert_eq!(
+        err, "mint HTTP 401: the runtime refused the admin credential",
+        "{err}"
+    );
+    assert_no_credential(&err);
 }

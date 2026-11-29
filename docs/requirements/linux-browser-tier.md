@@ -51,7 +51,11 @@
 ### R3. Install, update, remove
 
 - R3.1 Install writes to a staging directory, runs a headless health check on a throwaway profile,
-  then commits by rename. A failed dependency preflight deletes staging on exit.
+  then commits by rename. A failed dependency preflight deletes staging on exit. The throwaway
+  profile lives in a separate `hc/` child of staging that carries its own marker. It is removed with
+  the other throwaways (`npm-cache`, `home`, `tmp`, `dl`) before the commit rename, and a failed run
+  removes the whole staging directory. A leftover `<manifest id>/` that is not the installed version
+  is removed only when it carries `.oab-owned`; otherwise the run stops with `commit_collision`.
 - R3.2 Update is prompted, never silent. It installs the new version beside the old one and keeps
   the old one if the health check fails. The previous version is cleaned up later through
   `pending-cleanup.json`.
@@ -231,11 +235,14 @@ output directory.
 The installer never deletes these. A person does, from the list that `browser status` prints with
 sizes. Each command is documented in `docs/linux-setup.md` and marked if it needs root.
 
-1. Disable and delete the old unit files. Remove the drop-in only by the content rule in
-   `docs/linux-cutover.md` step 5.2, which keeps any file that differs from the dedicated shape. Then run
-   `daemon-reload`.
+1. Disable and delete the old unit files. Step 5.2 already removed the `MCP_UPSTREAM` line or the
+   drop-in, by the content rule in `docs/linux-cutover.md` step 5.2, which keeps any file that differs
+   from the dedicated shape; the step 1 backup keeps the original. Then run `daemon-reload`.
 2. Delete the legacy directories. The old profile holds cookies, so check it first.
 3. Delete the old AppArmor profile (root) and the stale `pw-config.json`.
+4. Optionally delete the dated backup directory from step 1 (it holds the pre-cutover unit, drop-in
+   and `oab-computer.prev`). It is the rollback source, so keep it until you no longer want to roll
+   back (`docs/linux-cutover.md` lists it among the things the installer never deletes).
 
 ### 2.4 Rollback
 
