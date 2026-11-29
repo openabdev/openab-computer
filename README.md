@@ -1,10 +1,12 @@
-# OpenAB Computer (`oab-instance-mcp`)
+# OpenAB Computer (`oab-computer`)
 
 > **Renaming in progress.** This product is moving from `instance-mcp` to **OpenAB Computer**
 > (repository `openabdev/openab-computer`, tracked in
-> [#63](https://github.com/openabdev/openab-computer/issues/63)). The executable, bundle id and
-> paths keep their current names (`oab-instance-mcp` / `dev.openab.instance-mcp`) and will not
-> change in this rename. Commands in this README use those names.
+> [#63](https://github.com/openabdev/openab-computer/issues/63)). The command and app are now
+> `oab-computer` (`oab-computer.app`, as shipped in v0.12.0). Commands in this README use that
+> name. The bundle id is still `dev.openab.instance-mcp` in this branch's build scripts; the
+> v0.12.0 release ships `dev.openab.computer`. Older builds and paths keep the `oab-instance-mcp`
+> name.
 
 The "hands and feet" half of [openabdev/openab#1544](https://github.com/openabdev/openab/issues/1544):
 a thin daemon that lives in a Mac's logged-in desktop session and exposes the machine to a
@@ -73,7 +75,7 @@ Design notes: [`docs/requirements/connect-closed-loop.md`](docs/requirements/con
 
 ## Quick start
 
-**macOS** — download `oab-instance-mcp-VERSION-universal.pkg` from
+**macOS** — download `oab-computer-VERSION-universal.pkg` from
 [Releases](https://github.com/openabdev/openab-computer/releases), double-click, and follow the
 permissions wizard ([details](#download-and-install)). Then point a caller at it:
 
@@ -324,7 +326,7 @@ Verified 2026-09-26 end to end on macmini against the openab-pty runtime (PR #38
 
 Tagged releases publish a universal, Developer-ID-signed and Apple-notarized installer:
 
-1. Download `oab-instance-mcp-VERSION-universal.pkg` from
+1. Download `oab-computer-VERSION-universal.pkg` from
    [GitHub Releases](https://github.com/openabdev/openab-computer/releases).
 2. Sign into Tailscale and keep a desktop user logged in.
 3. Double-click the package. It auto-detects your Tailscale login/name, preserves or creates the

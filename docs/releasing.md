@@ -10,8 +10,8 @@ A `vMAJOR.MINOR.PATCH` tag publishes:
 
 | Artifact | Use |
 |---|---|
-| `oab-instance-mcp-VERSION-universal.pkg` | Recommended. Double-click; installs/configures the app for the logged-in desktop user |
-| `oab-instance-mcp-VERSION-universal.app.zip` | Pre-signed app, no package receipt. Contains `Contents/Resources/install-prebuilt.sh` for manual installation |
+| `oab-computer-VERSION-universal.pkg` | Recommended. Double-click; installs/configures the app for the logged-in desktop user |
+| `oab-computer-VERSION-universal.app.zip` | Pre-signed app, no package receipt. Contains `Contents/Resources/install-prebuilt.sh` for manual installation |
 | `SHA256SUMS` | SHA-256 of both artifacts |
 
 The installer:
@@ -101,8 +101,8 @@ deleted in an `always()` cleanup step.
 
    ```sh
    scripts/verify-release.sh \
-     oab-instance-mcp-0.8.4-universal.app.zip \
-     oab-instance-mcp-0.8.4-universal.pkg
+     oab-computer-0.8.4-universal.app.zip \
+     oab-computer-0.8.4-universal.pkg
    shasum -a 256 -c SHA256SUMS
    ```
 
