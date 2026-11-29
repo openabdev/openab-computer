@@ -42,7 +42,7 @@ LOG_DIR="$HOME_DIR/Library/Logs/oab-instance-mcp"
 UID_=$(id -u)
 
 case "$SOURCE" in *.app) ;; *) echo "installer: source must be an .app bundle" >&2; exit 64 ;; esac
-[ -x "$SOURCE/Contents/MacOS/oab-instance-mcp" ] || {
+[ -x "$SOURCE/Contents/MacOS/oab-computer" ] || {
   echo "installer: app has no executable: $SOURCE" >&2; exit 66
 }
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$SOURCE/Contents/Info.plist" 2>/dev/null)" = "$BUNDLE_ID" ] || {
@@ -183,7 +183,7 @@ PB=/usr/libexec/PlistBuddy
 "$PB" -c "Add :Label string $LABEL" "$PLIST"
 "$PB" -c 'Add :ProgramArguments array' "$PLIST"
 ARGS=(
-  "$APP/Contents/MacOS/oab-instance-mcp"
+  "$APP/Contents/MacOS/oab-computer"
   --port "$PORT"
   --allow-login "$LOGIN"
   --token-file "$TOKEN_FILE"

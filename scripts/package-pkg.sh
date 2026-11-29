@@ -68,7 +68,7 @@ rm -f "$OUT"
 /usr/bin/pkgbuild "${ARGS[@]}" "$OUT"
 
 /usr/sbin/pkgutil --payload-files "$OUT" | /usr/bin/grep -q \
-  '^\./Library/Application Support/OpenAB/instance-mcp/oab-instance-mcp.app/Contents/MacOS/oab-instance-mcp$'
+  '^\./Library/Application Support/OpenAB/instance-mcp/oab-instance-mcp.app/Contents/MacOS/oab-computer$'
 if [ -n "${PKG_SIGN_IDENTITY:-}" ]; then
   /usr/sbin/pkgutil --check-signature "$OUT" | /usr/bin/grep -q 'Developer ID Installer'
 fi

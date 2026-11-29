@@ -49,8 +49,8 @@ TMP=$(mktemp -d "$PARENT/.${NAME}.assemble.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
 APP="$TMP/$NAME"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-/usr/bin/ditto "$BIN" "$APP/Contents/MacOS/oab-instance-mcp"
-chmod 755 "$APP/Contents/MacOS/oab-instance-mcp"
+/usr/bin/ditto "$BIN" "$APP/Contents/MacOS/oab-computer"
+chmod 755 "$APP/Contents/MacOS/oab-computer"
 # Makes the advanced .app.zip artifact self-contained: after unzipping, run
 #   app/Contents/Resources/install-prebuilt.sh app
 # The signed/notarized .pkg remains the normal one-click install path.
@@ -58,8 +58,9 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 cp "$SCRIPT_DIR/install-prebuilt.sh" "$APP/Contents/Resources/install-prebuilt.sh"
 chmod 755 "$APP/Contents/Resources/install-prebuilt.sh"
 
-# User-visible name. The bundle id, executable and .app file name stay
-# oab-instance-mcp (TCC grants and installed paths depend on them, see #63).
+# User-visible name. The bundle id and .app file name stay oab-instance-mcp
+# (TCC grants and installed paths depend on them). The executable is oab-computer
+# (#63), so it can match the name the app ships under.
 # macOS shows a name other than the file name only when the bundle localizes
 # it AND the file name equals the base CFBundleDisplayName, so the base names
 # stay oab-instance-mcp and en.lproj carries "OpenAB Computer".
@@ -79,7 +80,7 @@ cat >"$APP/Contents/Info.plist" <<EOF
   <key>CFBundleDisplayName</key><string>oab-instance-mcp</string>
   <key>LSHasLocalizedDisplayName</key><true/>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
-  <key>CFBundleExecutable</key><string>oab-instance-mcp</string>
+  <key>CFBundleExecutable</key><string>oab-computer</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
