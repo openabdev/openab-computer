@@ -113,8 +113,12 @@ Cancel leaves the page as it was.
   a crash. A Chrome update is picked up then. Between launches a browser call compares only an identity
   of the Chrome bundle folder, its main program, `Contents/Info.plist` and
   `Contents/_CodeSignature/CodeResources` (device, inode, size, mode, modification time and change time)
-  with the last check made at a launch, and runs the full check again when it differs. A call that starts
-  no child never records a pass. An edit deep inside Chrome's nested frameworks that leaves those files
+  with the last check made at a launch, and runs the full check again when it differs. The check of the call
+  that immediately precedes a launch is taken over, so the first launch costs one full check. A call that
+  starts no child never makes a pass reusable, so until a launch has succeeded each such call (a status
+  refresh, the check at app start) runs the full check, about a second. A launch that fails to spawn or
+  to initialize leaves no pass. If the bundle changes during the launch check, the check runs once more;
+  if it changes again the launch is refused (`chrome_changed_during_check`) and the next call retries. An edit deep inside Chrome's nested frameworks that leaves those files
   and their change time untouched is not seen by that comparison; the full check at the next child launch
   catches it.
 - The choice is stored in `install.json`, so it survives a restart. The menu then shows

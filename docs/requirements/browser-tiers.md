@@ -505,11 +505,15 @@ Applies from the next release after 0.12.0. Decided answers: Q3 and Q5 of the AD
   do not change.
 - R7.3.1.5 **Every child launch.** The full signature validation runs right before every launch of
   the managed child (`launcher.launch`): the first start, a start after the install changed, and a
-  restart after a crash. A Chrome update is picked up at that launch. Only that launch-time check
-  records a pass, and only when the identity read before the check equals the identity read after it;
-  otherwise nothing is recorded. A call that starts no child (status, the startup probe, a spec check)
-  never records a pass: `locate()` uses the recorded pass while the identity is unchanged and runs the
-  full check, for that call only, when it is not. The identity holds device, inode, size, mode, mtime
+  restart after a crash. A Chrome update is picked up at that launch. Only a launch-time check
+  can make a pass reusable, and only once the child's initialize has succeeded; a failed spawn or
+  initialize leaves no pass. The identity is read before and after the check; if it differs the check
+  runs once more, and if it still differs the launch is refused with the retryable class
+  `chrome_changed_during_check`. The check of the `locate()` call that immediately precedes a launch
+  (at most 10 s earlier, same identity) is taken over, so the first launch costs one full check. A call
+  that starts no child (status, the startup probe) never makes a pass reusable: `locate()` uses the pass
+  of the last successful launch while the identity is unchanged and otherwise runs the full check, for
+  that call only. The check at app start is such a call, so it costs about a second once. The identity holds device, inode, size, mode, mtime
   and ctime (nanoseconds) of the app bundle folder, `Contents/MacOS/Google Chrome`,
   `Contents/Info.plist` and, when present, `Contents/_CodeSignature/CodeResources`. A failed check is
   never remembered as a pass. The pass is dropped when the backend is shut down, when a check fails, and

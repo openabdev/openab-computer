@@ -196,12 +196,20 @@ final class InstalledChromeStartCheckTests: XCTestCase {
             .write(to: tree.root.appendingPathComponent("install.json"), atomically: true, encoding: .utf8)
     }
 
-    private func setup(_ v: any ChromeSignatureVerifying) throws -> (tree: InstallTree, chrome: FakeChromeBundle, locator: ManagedPlaywrightLocator) {
+    /// A launch that succeeded: the gate before the spawn, then after the child's initialize.
+    private func launch(_ l: ManagedPlaywrightLocator) -> PlaywrightTransportError? {
+        if let e = l.checkAtLaunch(.before) { return e }
+        _ = l.checkAtLaunch(.succeeded)
+        return nil
+    }
+
+    private func setup(_ v: any ChromeSignatureVerifying, clock: @escaping @Sendable () -> Date = { Date() })
+        throws -> (tree: InstallTree, chrome: FakeChromeBundle, locator: ManagedPlaywrightLocator) {
         let tree = try InstallTree()
         let chrome = try FakeChromeBundle()
         try record(tree, chrome)
         let checker = InstalledChromeChecker(directories: [chrome.applications], verifier: v)
-        return (tree, chrome, ManagedPlaywrightLocator(root: tree.root, chrome: checker))
+        return (tree, chrome, ManagedPlaywrightLocator(root: tree.root, chrome: checker, clock: clock))
     }
 
     private func touch(_ url: URL, _ seconds: TimeInterval) throws {
@@ -223,7 +231,7 @@ final class InstalledChromeStartCheckTests: XCTestCase {
         let v = StubChromeVerifier()
         let (tree, _, locator) = try setup(v)
         defer { withExtendedLifetime(tree) {} }
-        XCTAssertNil(locator.checkAtLaunch())
+        XCTAssertNil(launch(locator))
         XCTAssertEqual(v.calls.value, 1)
         for _ in 0..<5 { guard case .success = locator.locate() else { return XCTFail() } }
         XCTAssertEqual(v.calls.value, 1, "the launch-time pass stands while the identity is unchanged")
@@ -235,34 +243,54 @@ final class InstalledChromeStartCheckTests: XCTestCase {
         defer { withExtendedLifetime(tree) {} }
         for _ in 0..<3 { guard case .success = locator.locate() else { return XCTFail() } }
         XCTAssertEqual(v.calls.value, 3, "each locate() without a launch runs the full check; none is remembered")
-        XCTAssertNil(locator.checkAtLaunch())
-        XCTAssertEqual(v.calls.value, 4)
         _ = locator.locate()
-        XCTAssertEqual(v.calls.value, 4, "only the launch-time check was remembered")
+        XCTAssertEqual(v.calls.value, 4, "locate() reuses nothing it recorded itself, so it checks every time")
+        XCTAssertNil(launch(locator))
+        XCTAssertEqual(v.calls.value, 4, "the launch right after takes over the pending check")
+        _ = locator.locate()
+        XCTAssertEqual(v.calls.value, 4, "only a successful launch made the pass reusable")
     }
 
     func testAChangedIdentityRunsTheFullCheckAgainBeforeTheNextCall() throws {
         let v = StubChromeVerifier()
         let (tree, chrome, locator) = try setup(v)
         defer { withExtendedLifetime(tree) {} }
-        XCTAssertNil(locator.checkAtLaunch())
-        try touch(chrome.executable, 1_000_000)
-        guard case .success = locator.locate() else { return XCTFail() }
-        XCTAssertEqual(v.calls.value, 2, "program mtime changed")
-        XCTAssertNil(locator.checkAtLaunch())
-        try touch(chrome.app, 2_000_000)
-        _ = locator.locate()
-        XCTAssertEqual(v.calls.value, 4, "bundle directory mtime changed")
-        XCTAssertNil(locator.checkAtLaunch())
+        XCTAssertNil(launch(locator))
+        var n = v.calls.value
         let plist = chrome.app.appendingPathComponent("Contents/Info.plist")
-        try touch(plist, 3_000_000)
+        for (label, change) in [("program mtime", { try self.touch(chrome.executable, 1_000_000) }),
+                                ("bundle directory mtime", { try self.touch(chrome.app, 2_000_000) }),
+                                ("Info.plist mtime", { try self.touch(plist, 3_000_000) }),
+                                ("program replaced", { try chrome.write(version: "158.0.1") })] as [(String, () throws -> Void)] {
+            try change()
+            guard case .success = locator.locate() else { return XCTFail(label) }
+            n += 1
+            XCTAssertEqual(v.calls.value, n, "\(label) changed, so the full check ran")
+            XCTAssertNil(launch(locator))
+            XCTAssertEqual(v.calls.value, n, "the launch took over the pending check")
+            _ = locator.locate()
+            XCTAssertEqual(v.calls.value, n, "after the launch the new identity stands")
+        }
+    }
+
+    func testTheFirstLaunchCostsOneFullCheckAndAStalePendingCheckIsNotTakenOver() throws {
+        let clock = TestClock()
+        let v = StubChromeVerifier()
+        let (tree, chrome, locator) = try setup(v, clock: { clock.date() })
+        defer { withExtendedLifetime(tree) {} }
         _ = locator.locate()
-        XCTAssertEqual(v.calls.value, 6, "Info.plist mtime changed")
-        XCTAssertNil(locator.checkAtLaunch())
-        // The program replaced (new inode, same path).
-        try chrome.write(version: "158.0.1")
+        XCTAssertNil(launch(locator))
+        XCTAssertEqual(v.calls.value, 1, "locate() then the first launch: one full check")
+        locator.forgetChromeCheck()
         _ = locator.locate()
-        XCTAssertEqual(v.calls.value, 8)
+        clock.advance(ManagedPlaywrightLocator.pendingTTL + 1)
+        XCTAssertNil(launch(locator))
+        XCTAssertEqual(v.calls.value, 3, "a pending check older than the TTL is not taken over")
+        locator.forgetChromeCheck()
+        _ = locator.locate()
+        try touch(chrome.executable, 1_000_000)
+        XCTAssertNil(launch(locator))
+        XCTAssertEqual(v.calls.value, 5, "a pending check of another identity is not taken over")
     }
 
     func testAnEditThatRestoresMtimeIsStillSeenThroughCtimeAndCodeResources() throws {
@@ -273,41 +301,51 @@ final class InstalledChromeStartCheckTests: XCTestCase {
         try FileManager.default.createDirectory(at: sig, withIntermediateDirectories: true)
         let resources = sig.appendingPathComponent("CodeResources")
         try "<plist>AAAA</plist>".write(to: resources, atomically: true, encoding: .utf8)
-        XCTAssertNil(locator.checkAtLaunch())
+        XCTAssertNil(launch(locator))
         _ = locator.locate()
         XCTAssertEqual(v.calls.value, 1)
         try editKeepingMtime(chrome.executable)
         _ = locator.locate()
         XCTAssertEqual(v.calls.value, 2, "program edited in place with its old mtime put back: ctime differs")
-        XCTAssertNil(locator.checkAtLaunch())
+        XCTAssertNil(launch(locator))
         let after = v.calls.value
         try editKeepingMtime(resources)
         _ = locator.locate()
         XCTAssertEqual(v.calls.value, after + 1, "CodeResources is part of the identity")
-        XCTAssertNil(locator.checkAtLaunch())
+        XCTAssertNil(launch(locator))
         let again = v.calls.value
         try FileManager.default.removeItem(at: resources)
         _ = locator.locate()
         XCTAssertEqual(v.calls.value, again + 1, "CodeResources vanishing is a change")
     }
 
-    func testASwapDuringTheCheckIsNotCached() throws {
+    func testASwapDuringTheCheckRunsTheCheckOnceMoreAndThenRefusesTheLaunch() throws {
         let v = HookChromeVerifier()
         let (tree, chrome, locator) = try setup(v)
         defer { withExtendedLifetime(tree) {} }
-        v.onVerify.value = { try? self.touch(chrome.executable, 1_000_000) }
-        XCTAssertNil(locator.checkAtLaunch(), "the check itself passed")
-        v.onVerify.value = nil
-        XCTAssertEqual(v.calls.value, 1)
+        let swaps = MutableBox(0)
+        // One swap during the first check: the second check sees a stable bundle and the launch goes on.
+        v.onVerify.value = { if swaps.value == 0 { swaps.value = 1; try? self.touch(chrome.executable, 1_000_000) } }
+        XCTAssertNil(launch(locator))
+        XCTAssertEqual(v.calls.value, 2)
         _ = locator.locate()
-        XCTAssertEqual(v.calls.value, 2, "the identity changed during the check, so no pass was recorded")
+        XCTAssertEqual(v.calls.value, 2, "the stable second check was recorded")
+        // A bundle that keeps changing: the launch is refused with a retryable class and no pass is left.
+        locator.forgetChromeCheck()
+        v.onVerify.value = { swaps.value += 1; try? self.touch(chrome.executable, TimeInterval(2_000_000 + swaps.value)) }
+        XCTAssertEqual(locator.checkAtLaunch(.before)?.errorClass, "chrome_changed_during_check")
+        XCTAssertEqual(v.calls.value, 4)
+        v.onVerify.value = nil
+        _ = locator.checkAtLaunch(.succeeded)
+        _ = locator.locate()
+        XCTAssertEqual(v.calls.value, 5, "no pass was recorded")
     }
 
     func testAnEngineSwitchClearsThePass() throws {
         let v = StubChromeVerifier()
         let (tree, chrome, locator) = try setup(v)
         defer { withExtendedLifetime(tree) {} }
-        XCTAssertNil(locator.checkAtLaunch())
+        XCTAssertNil(launch(locator))
         try record(tree, chrome, systemChrome: false)
         // The downloaded Chromium: the managed install has no chromium file here, so only the effect on the pass is read.
         _ = locator.locate()
@@ -320,7 +358,7 @@ final class InstalledChromeStartCheckTests: XCTestCase {
         let v = StubChromeVerifier()
         let (tree, _, locator) = try setup(v)
         defer { withExtendedLifetime(tree) {} }
-        XCTAssertNil(locator.checkAtLaunch())
+        XCTAssertNil(launch(locator))
         v.result.value = false
         XCTAssertEqual(locator.checkAtLaunch()?.errorClass, "chrome_invalid_signature")
         v.result.value = true
@@ -332,7 +370,7 @@ final class InstalledChromeStartCheckTests: XCTestCase {
         let v = StubChromeVerifier()
         let (tree, chrome, locator) = try setup(v)
         defer { withExtendedLifetime(tree) {} }
-        XCTAssertNil(locator.checkAtLaunch())
+        XCTAssertNil(launch(locator))
         v.result.value = false
         try touch(chrome.executable, 1_000_000)
         guard case .failure(let e) = locator.locate() else { return XCTFail("a failing re-check must fail") }
@@ -349,6 +387,7 @@ final class InstalledChromeStartCheckTests: XCTestCase {
         let (tree, _, locator) = try setup(v)
         defer { withExtendedLifetime(tree) {} }
         guard case .success(let spec) = locator.locate() else { return XCTFail() }
+        locator.forgetChromeCheck()
         let launcher = FakeLauncher(.healthy)
         let clock = TestClock()
         let t = ManagedPlaywrightTransport(spec: spec, launcher: launcher, initializeTimeout: 2, clock: { clock.date() },
@@ -379,11 +418,62 @@ final class InstalledChromeStartCheckTests: XCTestCase {
         XCTAssertEqual(launcher.launches, 0)
     }
 
+    private final class ThrowingLauncher: ChildLauncher, @unchecked Sendable {
+        func launch(_ spec: ManagedLaunchSpec) throws -> any ManagedChild { throw CocoaError(.fileNoSuchFile) }
+    }
+
+    func testAFailedSpawnLeavesNoPass() async throws {
+        let v = StubChromeVerifier()
+        let (tree, _, locator) = try setup(v)
+        defer { withExtendedLifetime(tree) {} }
+        XCTAssertNil(launch(locator))   // an earlier successful launch left a pass
+        _ = locator.locate()
+        XCTAssertEqual(v.calls.value, 1)
+        let spec = ManagedLaunchSpec(executable: "/bin/false", arguments: [], environment: [:], workingDirectory: "/tmp")
+        let t = ManagedPlaywrightTransport(spec: spec, launcher: ThrowingLauncher(), initializeTimeout: 2, launchGate: locator.launchGate)
+        do { try await t.healthCheck(); XCTFail("must throw") }
+        catch let e as PlaywrightTransportError { XCTAssertEqual(e.errorClass, "playwright_spawn_failed") }
+        XCTAssertEqual(v.calls.value, 2, "the launch check ran")
+        _ = locator.locate()
+        XCTAssertEqual(v.calls.value, 3, "the failed launch left no reusable pass")
+        _ = locator.locate()
+        XCTAssertEqual(v.calls.value, 4)
+    }
+
+    func testAFailedInitializeLeavesNoPass() async throws {
+        let v = StubChromeVerifier()
+        let (tree, _, locator) = try setup(v)
+        defer { withExtendedLifetime(tree) {} }
+        XCTAssertNil(launch(locator))
+        let spec = ManagedLaunchSpec(executable: "/bin/false", arguments: [], environment: [:], workingDirectory: "/tmp")
+        let t = ManagedPlaywrightTransport(spec: spec, launcher: FakeLauncher(.dieAtStart), initializeTimeout: 2,
+                                           launchGate: locator.launchGate)
+        do { try await t.healthCheck(); XCTFail("must throw") } catch {}
+        let n = v.calls.value
+        _ = locator.locate()
+        XCTAssertEqual(v.calls.value, n + 1, "the failed launch left no reusable pass")
+        _ = locator.locate()
+        XCTAssertEqual(v.calls.value, n + 2)
+    }
+
+    func testAShutdownClearsThePass() async throws {
+        let v = StubChromeVerifier()
+        let (tree, _, locator) = try setup(v)
+        defer { withExtendedLifetime(tree) {} }
+        XCTAssertNil(launch(locator))
+        _ = locator.locate()
+        XCTAssertEqual(v.calls.value, 1)
+        let backend = PlaywrightBackend(managed: locator)
+        await backend.shutdown()
+        _ = locator.locate()
+        XCTAssertEqual(v.calls.value, 2, "shutdown dropped the pass")
+    }
+
     func testTheFailureIsLoggedAndReturnedByTheBackendOnARecheck() async throws {
         let v = StubChromeVerifier()
         let (tree, chrome, locator) = try setup(v)
         defer { withExtendedLifetime(tree) {} }
-        XCTAssertNil(locator.checkAtLaunch())
+        XCTAssertNil(launch(locator))
         let logs = MutableBox<[String]>([])
         let backend = PlaywrightBackend(managed: locator, log: { logs.value += [$0] })
         v.result.value = false
@@ -734,9 +824,9 @@ final class InstalledChromeFlowTests: InstallerTestCase {
         let base = v.calls.value
         guard case .success(let spec) = loc.locate() else { return XCTFail() }
         XCTAssertEqual(v.calls.value, base + 1, "a call that starts no child checks in full and remembers nothing")
-        XCTAssertNil(loc.checkAtLaunch())
+        XCTAssertNil(loc.checkAtLaunch(.before)); _ = loc.checkAtLaunch(.succeeded)
         _ = loc.locate()
-        XCTAssertEqual(v.calls.value, base + 2, "after the launch-time check an unchanged identity is not checked in full again")
+        XCTAssertEqual(v.calls.value, base + 1, "the launch took over the check; afterwards an unchanged identity is not checked again")
         XCTAssertTrue(spec.arguments.contains(chrome.executable.path))
 
         // Signature no longer valid: the browser tools stop until it passes again. There is no fall back to unchecked use.
