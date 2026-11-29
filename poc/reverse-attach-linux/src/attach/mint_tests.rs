@@ -457,7 +457,7 @@ fn a_json_escaped_credential_is_refused_as_secret_and_not_echoed_in_errors() {
         60,
     )
     .unwrap_err();
-    assert_eq!(err, "mint HTTP 400: the runtime refused the request");
+    assert_eq!(err, format!("mint HTTP 400: {}", mint_error_hint(400)));
     assert!(!err.contains(&esc), "{err}");
 }
 
@@ -640,10 +640,7 @@ fn hints_are_fixed_per_status() {
     assert!(mint_error_hint(404).contains("no such session"));
     assert!(mint_error_hint(400).contains("rejected the request"));
     assert!(mint_error_hint(409).contains("conflict"));
-    assert_eq!(
-        mint_error_hint(500),
-        "the runtime refused the request"
-    );
+    assert_eq!(mint_error_hint(500), "the runtime refused the request");
     assert_eq!(mint_error_hint(418), mint_error_hint(500));
 }
 
@@ -672,8 +669,7 @@ fn a_non_2xx_body_never_reaches_the_error() {
     ] {
         let err = non_2xx_error("401 Unauthorized", body.clone().into_bytes());
         assert_eq!(
-            err,
-            "mint HTTP 401: the runtime refused the admin credential",
+            err, "mint HTTP 401: the runtime refused the admin credential",
             "{body}"
         );
         assert_no_credential(&err);
