@@ -13,7 +13,7 @@ use std::time::Duration;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose, SanType};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
-use super::{mint_with, MintTrust};
+use super::{mint_error_hint, mint_with, MintTrust};
 
 const CRED: &str = "adm-9f3c-SECRET-credential";
 
