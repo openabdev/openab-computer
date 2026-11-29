@@ -533,7 +533,7 @@ fn plain_http_behaviour_is_unchanged() {
     .unwrap_err();
     assert_eq!(
         err,
-        "mint HTTP 403: the runtime refused the admin credential"
+        "mint HTTP 403: the runtime refused the admin credential: the runtime said: nope"
     );
 
     let no_secret = fake(None, |_| http("200 OK", "", b"{}"));
