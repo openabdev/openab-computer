@@ -47,7 +47,7 @@ final class FakeLauncher: ChildLauncher, @unchecked Sendable {
 private let dummySpec = ManagedLaunchSpec(executable: "/bin/false", arguments: [], environment: [:], workingDirectory: "/tmp")
 
 final class ManagedPlaywrightSupervisionTests: XCTestCase {
-    private func klass(_ t: ManagedPlaywrightTransport) async -> String {
+    private func klass(_ t: any PlaywrightTransport) async -> String {
         do { try await t.healthCheck(); return "ok" }
         catch let e as PlaywrightTransportError { return e.errorClass }
         catch { return "other" }

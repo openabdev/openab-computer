@@ -154,6 +154,8 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
     public static let backoff: [TimeInterval] = [1, 2, 4, 8, 16, 30]
     public static let failureWindow: TimeInterval = 120
     public static let failureLimit = 5
+    /// A child must run this long before its failure restarts the backoff at 1 s.
+    public static let stableRun: TimeInterval = 60
 
     private let spec: ManagedLaunchSpec
     private let launcher: any ChildLauncher
