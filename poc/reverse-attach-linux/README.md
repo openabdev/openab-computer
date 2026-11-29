@@ -105,13 +105,11 @@ command line. Environment variables keep working; when both are set the flag win
 
 | Flag | Meaning | Replaces |
 |---|---|---|
-| `--host ADDR`, `--port N` | Listen address. Each replaces its half of `BIND` (default `127.0.0.1:8790`). | `BIND` |
+| `--host ADDR`, `--port N` | Listen address. Each replaces its half of `BIND` (default `127.0.0.1:8790`); an empty `BIND` counts as unset. | `BIND` |
 | `--allow-login LOGIN` | Tailscale login that may use the node; repeatable. When given, the list replaces the variable's. | `MCP_ALLOW_LOGIN` |
 | `--token-file PATH` | Bearer token from a file (trailing newline stripped). An empty or unreadable file stops the daemon. Replaces both token variables. | `MCP_TOKEN`, `MCP_TOKEN_FILE` |
 | `--insecure-local` | Start with no token and no login set; loopback debugging only. It can only turn this on. | `MCP_INSECURE_LOCAL=1` |
 | `--no-attach` | `/attach` answers 404 (before auth, as on the Mac) and saved grants are not re-dialled. | none |
-| `--no-desktop` | The tools marked `uses_desktop` (`screenshot`, `mouse`, `key`) are neither listed nor callable, `sys_info` does not probe the display (it reports none), the instructions do not mention them, and the input devices are not started. For a node with no seat. This shapes what the node offers; it is not isolation, because `bash` can still run what the node user can. | none |
-| `--log-requests` | One stderr line per session open, per `tools/call` and per deny on the HTTP `/mcp` path. Calls over a reverse attach are not logged. | none |
 
 Differences from the Swift daemon:
 
@@ -119,29 +117,12 @@ Differences from the Swift daemon:
 |---|---|---|
 | Default port | 8795 | 8790 (the systemd unit sets 8795) |
 | `--token` | accepted | refused (exit 64); use `--token-file` |
-| `--quiet` | silences the log | not offered |
-| `--no-desktop`, `--log-requests` | not offered | Linux only |
-| Log suffix for a failed call | ` -> rpc error`, for a JSON-RPC error only | ` -> error`, for a JSON-RPC error or a result with `isError: true` |
-| Calls over a reverse attach | logged as `sandbox[<session>] tools/call ...` | not logged |
+| `--quiet` | silences the request log | not offered (there is no request log) |
+| Request log (`agent.log` lines) | on by default | not offered (#206) |
 | `~` in `--token-file` | expanded | not expanded |
 
 No flag changes an auth default: with nothing configured the daemon still refuses to start. There is
 no `--token`, because a token on the command line shows up in `ps`; it is refused with exit 64.
-
-`--log-requests` lines, UTC timestamp first, follow the Swift `agent.log` shape:
-
-```text
-2026-11-24T10:00:00Z session 3f2c9e0a-... opened by flag@example.com (connect)
-2026-11-24T10:00:01Z flag@example.com tools/call key
-2026-11-24T10:00:02Z flag@example.com tools/call key -> error
-2026-11-24T10:00:03Z deny POST /mcp from local: bad token
-```
-
-A `-> error` suffix marks a JSON-RPC error or a result with `isError: true`. A line holds the
-principal, the session id, the client name, the tool name and the deny reason, and control characters in client-supplied text become `?`. It never holds a token, an `Authorization`
-header, a tool argument (so no `set_value` value and no typed text) or a result. It covers the HTTP
-`/mcp` path only; calls that arrive over a reverse attach are not logged by this flag. Without the flag a
-deny keeps its older one-line form.
 
 On a Raspberry Pi: systemd user unit `oab-computer.service` (BIND 127.0.0.1:8795, seat env
 `WAYLAND_DISPLAY=wayland-0`, linger on) + `tailscale serve --bg --https=8444 http://127.0.0.1:8795`

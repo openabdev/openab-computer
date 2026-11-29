@@ -17,7 +17,7 @@ use crate::attach::{
     grant_json, new_grant_id, now_epoch_secs, valid_session, GrantInfo, Registry, GRANT_COUNTER,
 };
 use crate::auth::AuthPolicy;
-use crate::mcp::{answer_request_flagged, error_response, parse_request_bytes, UPSTREAMS};
+use crate::mcp::{answer_request, error_response, parse_request_bytes, UPSTREAMS};
 
 // ---------------------------------------------------------------------------
 // HTTP control server
@@ -52,10 +52,6 @@ pub fn serve(flags: &crate::config::Flags) {
         }
     };
     eprintln!("auth: {}", policy.describe());
-    eprintln!(
-        "flags: attach={} desktop={} log_requests={}",
-        !flags.no_attach, !flags.no_desktop, flags.log_requests
-    );
     // The router picks the browser backend (managed child or external listener) and may exit 64.
     let ups = crate::backend::build_for_daemon(&crate::backend::EnvIn::from_env());
     if let Ok(mut g) = UPSTREAMS.lock() {
@@ -75,7 +71,8 @@ pub fn serve(flags: &crate::config::Flags) {
         .map(|a| a.to_string())
         .unwrap_or_else(|_| bind.clone());
     eprintln!("reverse-attach control server listening on {bound}");
-    if flags.no_attach {
+    let no_attach = flags.no_attach;
+    if no_attach {
         eprintln!("attach: disabled (--no-attach); saved grants are not re-dialled");
     } else {
         resume_grants(&registry);
@@ -89,7 +86,7 @@ pub fn serve(flags: &crate::config::Flags) {
                 let pol = policy.clone();
                 let ses = sessions.clone();
                 thread::spawn(move || {
-                    if let Err(e) = handle_conn(s, reg, pol, &ses) {
+                    if let Err(e) = handle_conn(s, reg, pol, &ses, no_attach) {
                         eprintln!("connection error: {e}");
                     }
                 });
@@ -321,9 +318,6 @@ pub(crate) struct McpReply {
     pub(crate) body: String,
     /// `Mcp-Session-Id` to send, set only on `initialize`.
     pub(crate) session_id: Option<String>,
-    /// What the request log needs, taken from the parsed request and the answer. `None` for a
-    /// reply that has no log line.
-    pub(crate) log: Option<crate::config::LogMeta>,
 }
 
 impl McpReply {
@@ -333,7 +327,6 @@ impl McpReply {
             content_type: "text/plain",
             body: body.to_string(),
             session_id: None,
-            log: None,
         }
     }
 }
@@ -383,7 +376,6 @@ pub(crate) fn mcp_route(
                 content_type: "application/json",
                 body: error_response(&Value::Null, code, &message),
                 session_id: None,
-                log: None,
             }
         }
     };
@@ -395,14 +387,12 @@ pub(crate) fn mcp_route(
             return McpReply::text(404, "unknown session\n");
         }
     }
-    match answer_request_flagged(&req, "owner", None) {
-        Some((reply, errored)) => McpReply {
+    match answer_request(&req, "owner", None) {
+        Some(reply) => McpReply {
             status: 200,
             content_type: "application/json",
             body: reply,
             session_id: issued,
-            log: crate::config::log_requests()
-                .then(|| crate::config::LogMeta::from_request(&req, errored)),
         },
         None => McpReply {
             session_id: issued,
@@ -411,7 +401,7 @@ pub(crate) fn mcp_route(
     }
 }
 
-fn handle_mcp(stream: &mut TcpStream, req: &HttpRequest, sessions: &McpSessions, principal: &str) {
+fn handle_mcp(stream: &mut TcpStream, req: &HttpRequest, sessions: &McpSessions) {
     let reply = mcp_route(
         &req.method,
         req.content_type.as_deref(),
@@ -419,15 +409,6 @@ fn handle_mcp(stream: &mut TcpStream, req: &HttpRequest, sessions: &McpSessions,
         &req.body_bytes,
         sessions,
     );
-    if crate::config::log_requests() && req.method == "POST" && reply.status == 200 {
-        if let Some(line) = reply
-            .log
-            .as_ref()
-            .and_then(|meta| crate::config::mcp_line(principal, meta, reply.session_id.as_deref()))
-        {
-            crate::config::emit(&line);
-        }
-    }
     let reason = match reply.status {
         200 => "OK",
         202 => "Accepted",
@@ -573,6 +554,7 @@ fn handle_conn(
     registry: Registry,
     policy: Arc<AuthPolicy>,
     sessions: &McpSessions,
+    no_attach: bool,
 ) -> Result<(), String> {
     let req = read_http_request(&mut stream)?;
 
@@ -585,7 +567,7 @@ fn handle_conn(
     }
 
     // With --no-attach the attach routes do not exist: 404 before auth, as Swift does.
-    if crate::config::no_attach() && (route == "/attach" || route.starts_with("/attach/")) {
+    if no_attach && (route == "/attach" || route.starts_with("/attach/")) {
         let body = json!({ "error": "not found" }).to_string();
         write_response(&mut stream, 404, "Not Found", &body);
         return Ok(());
@@ -594,16 +576,7 @@ fn handle_conn(
     let principal = match policy.check(&req) {
         Ok(principal) => principal,
         Err(reason) => {
-            if crate::config::log_requests() {
-                crate::config::emit(&crate::config::deny_line(
-                    &req.method,
-                    &route,
-                    req.forwarded_for.as_deref(),
-                    &reason,
-                ));
-            } else {
-                eprintln!("deny {} {} : {reason}", req.method, route);
-            }
+            eprintln!("deny {} {} : {reason}", req.method, route);
             write_response(
                 &mut stream,
                 401,
@@ -616,7 +589,7 @@ fn handle_conn(
 
     match (req.method.as_str(), route.as_str()) {
         (_, "/mcp") => {
-            handle_mcp(&mut stream, &req, sessions, &principal);
+            handle_mcp(&mut stream, &req, sessions);
             Ok(())
         }
         ("POST", "/attach") => handle_attach(&mut stream, &req.body, registry, &principal),
@@ -895,6 +868,34 @@ mod mcp_socket_tests {
     }
 
     #[test]
+    fn no_attach_answers_404_on_the_attach_routes_and_leaves_mcp_alone() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let policy = Arc::new(AuthPolicy::new(None, vec![], true).unwrap());
+        let sessions = Arc::new(McpSessions::default());
+        thread::spawn(move || {
+            for s in listener.incoming().flatten() {
+                let _ = handle_conn(s, registry.clone(), policy.clone(), &sessions, true);
+            }
+        });
+        for head in [
+            "POST /attach HTTP/1.1\r\nHost: x",
+            "GET /attach HTTP/1.1\r\nHost: x",
+            "DELETE /attach/g1 HTTP/1.1\r\nHost: x",
+        ] {
+            let (status, _, _) = exchange(addr, head, "{}");
+            assert_eq!(status, 404, "{head}");
+        }
+        let (status, head, _) = exchange(
+            addr,
+            "POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json",
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+        );
+        assert_eq!(status, 200, "{head}");
+    }
+
+    #[test]
     fn sessions_content_type_and_methods_over_the_socket() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -903,7 +904,7 @@ mod mcp_socket_tests {
         let sessions = Arc::new(McpSessions::default());
         thread::spawn(move || {
             for s in listener.incoming().flatten() {
-                let _ = handle_conn(s, registry.clone(), policy.clone(), &sessions);
+                let _ = handle_conn(s, registry.clone(), policy.clone(), &sessions, false);
             }
         });
         let post = "POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json";

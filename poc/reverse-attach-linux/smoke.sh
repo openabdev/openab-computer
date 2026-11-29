@@ -235,7 +235,7 @@ check "a revoked grant is not resumed" "[[ \$($C 127.0.0.1:8790/attach | python3
 
 echo "== daemon flags (#32 item 8) =="
 kill $RA 2>/dev/null; wait $RA 2>/dev/null
-FTOK="flagtok-SECRET-0123"; ETOK="envtok-SECRET-4567"; TYPED="TYPEDTEXT-SECRET-89"
+FTOK="flagtok-SECRET-0123"; ETOK="envtok-SECRET-4567"
 printf '%s\n' "$FTOK" > "$GRANTS_DIR/flag.token"
 FLOG=/tmp/oab-computer-flags-smoke.log; rm -f "$FLOG"
 FB=127.0.0.1:8791
@@ -262,7 +262,7 @@ done
 HELPF="$GRANTS_DIR/help.out"
 $BIN --help >"$HELPF" 2>&1; rc=$?
 check "--help exits 0" "[[ $rc == 0 ]]"
-check "--help lists the flags" "grep -q -e '--log-requests' $HELPF"
+check "--help lists the flags" "grep -q -e '--no-attach' $HELPF"
 $BIN --bogus --help >/dev/null 2>&1; rc=$?
 check "an unknown argument beats --help (exit 64)" "[[ $rc == 64 ]]"
 BIND=nonsense MCP_INSECURE_LOCAL=1 timeout 5 $BIN >/dev/null 2>&1; rc=$?
@@ -277,7 +277,7 @@ check "no auth configured still refuses to start (exit 2)" "env -i PATH=\"\$PATH
 # BIND and MCP_TOKEN are set but the flags win: --port beats BIND, --token-file beats MCP_TOKEN.
 BIND=127.0.0.1:1 MCP_TOKEN=$ETOK MCP_GRANTS_FILE="$MCP_GRANTS_FILE" \
   $BIN --host 127.0.0.1 --port 8791 --token-file "$GRANTS_DIR/flag.token" --allow-login Flag@Example.com \
-       --no-attach --no-desktop --log-requests > "$FLOG" 2>&1 &
+       --no-attach > "$FLOG" 2>&1 &
 FL=$!
 sleep 0.7
 check "--port wins over BIND" "[[ \$($C -o /dev/null -w '%{http_code}' $FB/healthz) == 200 ]]"
@@ -290,34 +290,16 @@ check "the MCP_TOKEN value no longer works (flag won) → 401" "[[ \$(code $H $L
 check "a login not in --allow-login → 401" "[[ \$(code $H -H Tailscale-User-Login:other@example.com -H 'Authorization: Bearer $FTOK' -X POST $FB/mcp -d '$INIT') == 401 ]]"
 check "no login header with --allow-login set → 401" "[[ \$(code $H -H 'Authorization: Bearer $FTOK' -X POST $FB/mcp -d '$INIT') == 401 ]]"
 AUTH="$H $LG -H 'Authorization: Bearer $FTOK'"
-TL="$GRANTS_DIR/tools-list.json"
-eval $C -o "$TL" $AUTH -X POST $FB/mcp -d "'{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}'"
-check "--no-desktop hides screenshot, mouse and key" "! grep -Eq '\"name\":\"(screenshot|mouse|key)\"' $TL"
-check "--no-desktop keeps sys_info and bash" "grep -q '\"name\":\"sys_info\"' $TL && grep -q '\"name\":\"bash\"' $TL"
-SIF="$GRANTS_DIR/sys-info.json"
-eval $C -o "$SIF" $AUTH -X POST $FB/mcp -d "'{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"sys_info\",\"arguments\":{}}}'"
-# The result is JSON inside a text string, so its quotes are backslash-escaped in the reply.
-no_display() { grep -Eq 'displays.{0,3}: *\[\]' "$1"; }
-check "--no-desktop: sys_info reports no display" "no_display $SIF"
-r=$(eval $C $AUTH -X POST $FB/mcp -d "'{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"key\",\"arguments\":{\"action\":\"type\",\"text\":\"$TYPED\"}}}'")
-check "a call to a hidden desktop tool is an unknown tool" "[[ '$r' == *'unknown tool: key'* ]]"
 check "--no-attach: /attach is 404 without auth" "[[ \$(code $FB/attach) == 404 ]]"
 check "--no-attach: /attach is 404 with auth" "[[ \$(code $AUTH $FB/attach) == 404 ]]"
 check "--no-attach: POST /attach is 404" "[[ \$(code $AUTH -X POST $FB/attach -d '{}') == 404 ]]"
 sleep 0.3
-check "log: a session-open line with principal and client" "grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z session [0-9a-f-]+ opened by flag@example.com \\(smoke\\)\$' $FLOG"
-check "log: a tools/call line" "grep -Eq 'Z flag@example.com tools/call sys_info\$' $FLOG"
-check "log: a rejected call is marked error" "grep -Eq 'Z flag@example.com tools/call key -> error\$' $FLOG"
-check "log: a deny line in the Swift shape" "grep -Eq 'Z deny POST /mcp from local: (bad token|no Tailscale identity on request)\$' $FLOG"
-check "log: no token appears" "! grep -q -e '$FTOK' -e '$ETOK' $FLOG"
-check "log: no typed text appears" "! grep -q '$TYPED' $FLOG"
+check "no token appears on stderr" "! grep -q -e '$FTOK' -e '$ETOK' $FLOG"
 check "attach disabled is announced at startup" "grep -q 'attach: disabled (--no-attach)' $FLOG"
 kill $FL 2>/dev/null; wait $FL 2>/dev/null
-# Without --log-requests the request path logs nothing but the legacy deny line.
+# Without --no-attach the attach plane is on, as before the flags.
 MCP_INSECURE_LOCAL=1 $BIN --port 8791 > "$FLOG" 2>&1 &
 FL=$!; sleep 0.5
-$C -o /dev/null -H Content-Type:application/json -X POST $FB/mcp -d "$INIT"
-check "without --log-requests there are no session lines" "! grep -q 'opened by' $FLOG"
 check "--insecure-local / MCP_INSECURE_LOCAL still serves /attach (default is unchanged)" "[[ \$(code $FB/attach) == 200 ]]"
 kill $FL 2>/dev/null; wait $FL 2>/dev/null
 $BIN --port 8791 --insecure-local > "$FLOG" 2>&1 &

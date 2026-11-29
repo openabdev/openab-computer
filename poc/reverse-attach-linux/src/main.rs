@@ -124,10 +124,6 @@ fn main() {
             }
         }
     };
-    if let Err(e) = config::install(&flags) {
-        eprintln!("{e}");
-        std::process::exit(70);
-    }
     // SIGTERM, SIGINT and SIGHUP stop the managed child and its tree, then end the daemon. SIGKILL
     // cannot be handled: the transient unit (BindsTo the daemon unit) is what covers it.
     if let Err(e) = sigstop::install_daemon_handlers(sigstop::stop_all) {
@@ -135,9 +131,6 @@ fn main() {
     }
     // Input devices first, so clients see pointer/keyboard capabilities before any tool
     // call (see platform/linux/seat.rs). Non-fatal: a node without a seat still serves bash.
-    // `--no-desktop`: no seat on this node, so no input devices are started either.
-    if !flags.no_desktop {
-        platform::linux::seat::warm_up(platform::linux::wlroots::seat_command);
-    }
+    platform::linux::seat::warm_up(platform::linux::wlroots::seat_command);
     http::serve(&flags);
 }

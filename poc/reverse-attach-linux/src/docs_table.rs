@@ -61,8 +61,6 @@ const FLAGS: &[Flag] = &[
     f(DAEMON, "`--token-file PATH`", "A file that holds the bearer token. Replaces `MCP_TOKEN` and `MCP_TOKEN_FILE`; an empty or unreadable file stops the daemon. There is no `--token`: it would show in `ps`.", &[]),
     f(DAEMON, "`--insecure-local`", "Same as `MCP_INSECURE_LOCAL=1`: start with no token and no login set. Loopback debugging only.", &[]),
     f(DAEMON, "`--no-attach`", "Turns the reverse-attach routes (`/attach`) off: they answer 404 and saved grants are not re-dialled.", &[]),
-    f(DAEMON, "`--no-desktop`", "Does not serve `screenshot`, `mouse` and `key` and does not start the input devices. For a node with no desktop seat. This shapes what the node offers; it is not isolation.", &[]),
-    f(DAEMON, "`--log-requests`", "Writes one line on stderr per session open, per `tools/call` and per deny on the HTTP `/mcp` path (calls over a reverse attach are not logged), in the shape of the Swift `agent.log`. It never writes a token, a tool argument or typed text.", &[]),
     f("`oab-computer browser plan`", "-", "Prints what an install downloads, from where, how much, and where it goes. Downloads and writes nothing.", &["plan"]),
     f("`oab-computer browser preflight`", "-", "Checks this host (libc and its floor, user namespaces, disk, seat, missing libraries). Installs nothing and never uses root.", &["preflight"]),
     f("`oab-computer browser preflight`", "`--root-actions`", "Prints only the root actions, one `command`, a tab and the reason per line. The installer reads this.", &["preflight", "--root-actions"]),
