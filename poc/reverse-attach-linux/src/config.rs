@@ -1,7 +1,8 @@
 //! Command-line flags of the daemon (#32 item 8), beside the environment variables.
 //!
-//! The names and meaning follow the Swift daemon (`Sources/oab-computer/main.swift`), so the
-//! Connect and Remote docs apply to both platforms. Rules:
+//! The flag names follow the Swift daemon (`Sources/oab-computer/main.swift`) where the flag
+//! exists there. The two daemons differ (default port, `--token`, `--quiet`, the log suffix; see
+//! the README table), so a Mac command line is not always valid here. Rules:
 //!
 //! - an environment variable keeps working; when a flag and its variable are both set the flag wins;
 //! - no flag changes an auth default: with no auth configured the daemon still refuses to start,
@@ -61,7 +62,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
     }
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--host" => f.host = Some(nonblank(&mut it, "--host")?),
+            "--host" => f.host = Some(check_host(&nonblank(&mut it, "--host")?, "--host")?),
             "--port" => {
                 let v = value(&mut it, "--port")?;
                 f.port = Some(
@@ -88,8 +89,8 @@ pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
 }
 
 /// The listen address: `--host` / `--port` replace the matching half of `BIND`
-/// (default `127.0.0.1:8790`). A `BIND` that cannot be read is an error (a usage error in the
-/// daemon), never passed on as written; without `--port`, `BIND` must carry a port.
+/// (default `127.0.0.1:8790`). A `BIND` or `--host` that cannot be read is an error (a usage error
+/// in the daemon), never passed on as written; without `--port`, `BIND` must carry a port.
 pub(crate) fn bind_addr(
     host: Option<&str>,
     port: Option<u16>,
@@ -102,52 +103,82 @@ pub(crate) fn bind_addr(
     if env_bind.is_some() && port.is_none() && env_port.is_none() {
         return Err("BIND needs a port (host:port, or [v6]:port), or pass --port".to_string());
     }
-    let host = host
-        .map(str::to_string)
-        .or(env_host)
-        .unwrap_or_else(|| DEFAULT_HOST.to_string());
+    let host = match host {
+        Some(h) => check_host(h, "--host")?,
+        None => env_host.unwrap_or_else(|| DEFAULT_HOST.to_string()),
+    };
     let port = port.or(env_port).unwrap_or(DEFAULT_PORT);
-    Ok(if host.contains(':') && !host.starts_with('[') {
+    Ok(if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
     })
 }
 
+/// A host on its own: an IPv4 or IPv6 address (brackets allowed) or a host name. A value with a
+/// port in it (`127.0.0.1:9999`) is refused: the port comes from `--port` or `BIND`. Returns the
+/// host without brackets.
+pub(crate) fn check_host(h: &str, what: &str) -> Result<String, String> {
+    let bad = |why: &str| format!("{what} \"{}\": {why}", sanitize(h));
+    let inner = h
+        .strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .unwrap_or(h);
+    if inner.is_empty() {
+        return Err(bad("the host is empty"));
+    }
+    if inner.contains(':') {
+        return inner
+            .parse::<std::net::Ipv6Addr>()
+            .map(|_| inner.to_string())
+            .map_err(|_| bad("not an IPv6 address; put the port in --port, not in the host"));
+    }
+    if inner.parse::<std::net::Ipv4Addr>().is_ok()
+        || inner
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+    {
+        return Ok(inner.to_string());
+    }
+    Err(bad("not an IP address or a host name"))
+}
+
 /// `BIND` as host and port: `host:port`, `[v6]:port`, a bare host, or a bare IPv6 address such as
-/// `::1` (no port: more than one colon outside brackets).
+/// `::1` (no port). A bare IPv6 address that could also be read as `address:port` (`::1:8795`) is
+/// refused: write `[::1]:8795`, or `[::1]` with `--port`.
 fn split_bind(b: &str) -> Result<(Option<String>, Option<u16>), String> {
     let bad = |why: &str| format!("BIND \"{}\": {why}", sanitize(b));
     let port = |p: &str| {
         p.parse::<u16>()
             .map_err(|_| bad("the port must be a number from 0 to 65535"))
     };
-    let host = |h: &str| {
-        if h.trim().is_empty() {
-            Err(bad("the host is empty"))
-        } else {
-            Ok(h.to_string())
-        }
-    };
     if let Some(rest) = b.strip_prefix('[') {
         let (h, tail) = rest
             .split_once(']')
             .ok_or_else(|| bad("a [ without a closing ]"))?;
+        let host = check_host(&format!("[{h}]"), "BIND")?;
         return match tail {
-            "" => Ok((Some(host(h)?), None)),
+            "" => Ok((Some(host), None)),
             t => match t.strip_prefix(':') {
-                Some(p) => Ok((Some(host(h)?), Some(port(p)?))),
+                Some(p) => Ok((Some(host), Some(port(p)?))),
                 None => Err(bad("expected :port after ]")),
             },
         };
     }
-    match b.matches(':').count() {
-        0 => Ok((Some(host(b)?), None)),
-        1 => {
-            let (h, p) = b.split_once(':').unwrap_or((b, ""));
-            Ok((Some(host(h)?), Some(port(p)?)))
+    if b.matches(':').count() >= 2 {
+        // A bare IPv6 address.
+        if let Some((h, p)) = b.rsplit_once(':') {
+            if h.parse::<std::net::Ipv6Addr>().is_ok() && p.parse::<u16>().is_ok() {
+                return Err(bad(
+                    "an IPv6 address with a port needs brackets: [addr]:port",
+                ));
+            }
         }
-        _ => Ok((Some(host(b)?), None)),
+        return Ok((Some(check_host(b, "BIND")?), None));
+    }
+    match b.split_once(':') {
+        Some((h, p)) => Ok((Some(check_host(h, "BIND")?), Some(port(p)?))),
+        None => Ok((Some(check_host(b, "BIND")?), None)),
     }
 }
 
@@ -455,6 +486,35 @@ mod tests {
         assert!(bind_addr(None, Some(9001), Some("[::1")).is_err());
         let e = bind_addr(None, None, Some("whatever")).unwrap_err();
         assert!(e.contains("BIND"), "{e}");
+    }
+
+    #[test]
+    fn a_host_with_a_port_in_it_is_refused() {
+        // --host takes a host only.
+        let e = parse(&a(&["--host", "127.0.0.1:9999"])).unwrap_err();
+        assert!(e.contains("--host") && e.contains("--port"), "{e}");
+        assert!(parse(&a(&["--host", "localhost:80"])).is_err());
+        assert!(bind_addr(Some("127.0.0.1:9999"), Some(9001), None).is_err());
+        // Hosts that are fine.
+        for h in ["127.0.0.1", "localhost", "my-node.local", "::1", "[::1]", "fe80::1"] {
+            assert!(parse(&a(&["--host", h])).is_ok(), "{h}");
+        }
+        assert!(parse(&a(&["--host", "bad host"])).is_err());
+        assert_eq!(bind(Some("[::1]"), Some(9001), None), "[::1]:9001");
+    }
+
+    #[test]
+    fn an_unbracketed_ipv6_with_a_port_is_refused_but_a_bare_one_works() {
+        // The review's example: `::1:8795` read as `[::1:8795]:9001` before.
+        let e = bind_addr(None, Some(9001), Some("::1:8795")).unwrap_err();
+        assert!(e.contains("brackets"), "{e}");
+        assert!(bind_addr(None, None, Some("::1:8795")).is_err());
+        assert!(bind_addr(None, Some(9001), Some("2001:db8::1:8795")).is_err());
+        // `BIND=::1 --port 9001` keeps working, so does the bracketed spelling.
+        assert_eq!(bind(None, Some(9001), Some("::1")), "[::1]:9001");
+        assert_eq!(bind(None, None, Some("[::1]:8795")), "[::1]:8795");
+        assert_eq!(bind(None, Some(9001), Some("[::1]")), "[::1]:9001");
+        assert_eq!(bind(None, Some(9001), Some("fe80::1")), "[fe80::1]:9001");
     }
 
     #[test]

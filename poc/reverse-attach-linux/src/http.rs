@@ -401,7 +401,8 @@ pub(crate) fn mcp_route(
             content_type: "application/json",
             body: reply,
             session_id: issued,
-            log: Some(crate::config::LogMeta::from_request(&req, errored)),
+            log: crate::config::log_requests()
+                .then(|| crate::config::LogMeta::from_request(&req, errored)),
         },
         None => McpReply {
             session_id: issued,

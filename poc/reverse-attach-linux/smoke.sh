@@ -269,6 +269,10 @@ BIND=nonsense MCP_INSECURE_LOCAL=1 timeout 5 $BIN >/dev/null 2>&1; rc=$?
 check "an unreadable BIND is a usage error (exit 64)" "[[ $rc == 64 ]]"
 BIND=127.0.0.1:notaport MCP_INSECURE_LOCAL=1 timeout 5 $BIN --host 127.0.0.1 >/dev/null 2>&1; rc=$?
 check "a BIND with a bad port is a usage error (exit 64)" "[[ $rc == 64 ]]"
+MCP_INSECURE_LOCAL=1 timeout 5 $BIN --host 127.0.0.1:9999 >/dev/null 2>&1; rc=$?
+check "--host with a port in it is a usage error (exit 64)" "[[ $rc == 64 ]]"
+BIND=::1:8795 MCP_INSECURE_LOCAL=1 timeout 5 $BIN --port 8793 >/dev/null 2>&1; rc=$?
+check "an unbracketed IPv6 BIND with a port is a usage error (exit 64)" "[[ $rc == 64 ]]"
 check "no auth configured still refuses to start (exit 2)" "env -i PATH=\"\$PATH\" HOME=\"\$HOME\" MCP_GRANTS_FILE=\"$MCP_GRANTS_FILE\" MCP_AUDIT_FILE=\"$MCP_AUDIT_FILE\" timeout 5 $BIN --port 8792 >/dev/null 2>&1; [[ \$? == 2 ]]"
 # BIND and MCP_TOKEN are set but the flags win: --port beats BIND, --token-file beats MCP_TOKEN.
 BIND=127.0.0.1:1 MCP_TOKEN=$ETOK MCP_GRANTS_FILE="$MCP_GRANTS_FILE" \
@@ -325,8 +329,11 @@ kill $FL 2>/dev/null; wait $FL 2>/dev/null
 # the daemon must still not dial it.
 rm -f "$MCP_GRANTS_FILE"
 BIND=127.0.0.1:8790 MCP_INSECURE_LOCAL=1 $BIN >> "$RA_LOG" 2>&1 & RA=$!; sleep 0.5
+# Earlier sections already attached "keep", so wait on a count taken just before this POST.
+pre_post=$(attaches)
 $C -o /dev/null -X POST 127.0.0.1:8790/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"keep","profile":"owner","ttl_secs":120,"secret":"k1"}'
-for i in $(seq 1 20); do [[ $(attaches) -ge 1 ]] && break; sleep 0.3; done
+for i in $(seq 1 20); do [[ $(attaches) -gt $pre_post ]] && break; sleep 0.3; done
+check "no-attach case: the grant was dialled once before the restart" "[[ \$(attaches) -gt $pre_post ]]"
 check "no-attach case: the grant is persisted" "grep -q keep \"$MCP_GRANTS_FILE\""
 kill -9 $RA 2>/dev/null; wait $RA 2>/dev/null
 before=$(attaches); NAL="$GRANTS_DIR/no-attach.log"

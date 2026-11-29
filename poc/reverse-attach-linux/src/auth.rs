@@ -82,8 +82,9 @@ impl AuthPolicy {
         let allow_logins: Vec<String> = allow_logins.iter().map(|l| l.to_lowercase()).collect();
         if token.is_none() && allow_logins.is_empty() && !insecure_local {
             return Err(
-                "refusing to start with no auth: set MCP_TOKEN / MCP_TOKEN_FILE and/or \
-                        MCP_ALLOW_LOGIN (or MCP_INSECURE_LOCAL=1 for loopback debugging)"
+                "refusing to start with no auth: set --token-file (or MCP_TOKEN / \
+                        MCP_TOKEN_FILE) and/or --allow-login (or MCP_ALLOW_LOGIN), or pass \
+                        --insecure-local (MCP_INSECURE_LOCAL=1) for loopback debugging"
                     .to_string(),
             );
         }
