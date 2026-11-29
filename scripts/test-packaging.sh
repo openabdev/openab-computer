@@ -49,9 +49,9 @@ fi
 
 ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME1" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 TEST_WITH_UPSTREAM=1 \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid >/dev/null
-INSTALLED="$HOME1/.local/oab-instance-mcp/oab-instance-mcp.app"
-PLIST="$HOME1/Library/LaunchAgents/dev.openab.instance-mcp.plist"
-TOKEN="$HOME1/.config/oab-instance-mcp/token"
+INSTALLED="$HOME1/.local/oab-computer/oab-computer.app"
+PLIST="$HOME1/Library/LaunchAgents/dev.openab.computer.plist"
+TOKEN="$HOME1/.config/oab-computer/token"
 [ -d "$INSTALLED" ] && [ -f "$PLIST" ] && [ -s "$TOKEN" ]
 cmp "$APP/Contents/MacOS/oab-instance-mcp" "$INSTALLED/Contents/MacOS/oab-instance-mcp"
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$INSTALLED/Contents/Info.plist")" = dev.openab.instance-mcp ]
@@ -136,7 +136,7 @@ chmod 755 "$FAKE_TS"
 ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME2" SKIP_LAUNCH=1 \
   TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG" \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" >/dev/null
-AUTO_PLIST="$HOME2/Library/LaunchAgents/dev.openab.instance-mcp.plist"
+AUTO_PLIST="$HOME2/Library/LaunchAgents/dev.openab.computer.plist"
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -q 'fixture@example.invalid'
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -q 'https://fixture.tail.example:8444/mcp'
 grep -q 'serve --bg --https=8444 http://127.0.0.1:8795' "$TS_LOG"
@@ -163,7 +163,7 @@ EXPANDED="$TMP/expanded"
 # must repair only our paths before dropping root, or the user installer cannot
 # atomically rename it.
 grep -q '/usr/sbin/chown -R' "$EXPANDED/Scripts/postinstall"
-grep -q '\.local/oab-instance-mcp' "$EXPANDED/Scripts/postinstall"
+grep -q '\.local/oab-computer' "$EXPANDED/Scripts/postinstall"
 # A bundle listed under <relocate> is moved to any existing matching bundle on
 # the target Mac; then postinstall's payload path vanishes (the first v0.6.0
 # install failed exactly this way). The explicit component plist must remove it.

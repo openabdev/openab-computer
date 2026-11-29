@@ -23,9 +23,12 @@ GID_=$(/usr/bin/id -g "$CONSOLE_USER")
 # This also makes a partially interrupted package retry idempotent. Do not chown
 # a parent directory owned by the user, and never touch unrelated files.
 for owned in \
+  "$HOME_DIR/.local/oab-computer" \
+  "$HOME_DIR/.config/oab-computer" \
   "$HOME_DIR/.local/oab-instance-mcp" \
   "$HOME_DIR/.config/oab-instance-mcp" \
   "$HOME_DIR/Library/Logs/oab-instance-mcp" \
+  "$HOME_DIR/Library/LaunchAgents/dev.openab.computer.plist" \
   "$HOME_DIR/Library/LaunchAgents/dev.openab.instance-mcp.plist"; do
   if [ -e "$owned" ]; then /usr/sbin/chown -R "$UID_:$GID_" "$owned"; fi
 done

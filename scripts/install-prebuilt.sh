@@ -27,14 +27,16 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-LABEL=dev.openab.instance-mcp
+LABEL=dev.openab.computer
+LEGACY_LABEL=dev.openab.instance-mcp
 OLD_LABEL=dev.openab.mac-agent
 BUNDLE_ID=dev.openab.instance-mcp
 EXPECT_TEAM="${EXPECT_TEAM:-6LPQNY95AQ}"
 HOME_DIR="${INSTALL_HOME:-$HOME}"
-BASE="$HOME_DIR/.local/oab-instance-mcp"
-APP="$BASE/oab-instance-mcp.app"
-TOKEN_FILE="$HOME_DIR/.config/oab-instance-mcp/token"
+BASE="$HOME_DIR/.local/oab-computer"
+APP="$BASE/oab-computer.app"
+TOKEN_FILE="$HOME_DIR/.config/oab-computer/token"
+LEGACY_TOKEN_FILE="$HOME_DIR/.config/oab-instance-mcp/token"
 PLIST="$HOME_DIR/Library/LaunchAgents/$LABEL.plist"
 LOG_DIR="$HOME_DIR/Library/Logs/oab-instance-mcp"
 UID_=$(id -u)
@@ -110,6 +112,12 @@ fi
 
 mkdir -p "$BASE" "$LOG_DIR" "$(dirname "$TOKEN_FILE")" "$(dirname "$PLIST")"
 
+# One-shot migration from the pre-rename token path, so clients that hold the old
+# token keep working after the switch to ~/.config/oab-computer.
+if [ -s "$LEGACY_TOKEN_FILE" ] && [ ! -s "$TOKEN_FILE" ]; then
+  mv "$LEGACY_TOKEN_FILE" "$TOKEN_FILE"
+fi
+
 # One-shot migration from the pre-0.4.0 name, before generation so the old token
 # wins and existing clients keep working.
 if [ -s "$HOME_DIR/.config/oab-mac-agent/token" ] && [ ! -s "$TOKEN_FILE" ]; then
@@ -140,6 +148,7 @@ chmod 600 "$TOKEN_FILE"
 if [ "${SKIP_LAUNCH:-0}" != "1" ]; then
   /bin/launchctl bootout "gui/$UID_/$LABEL" >/dev/null 2>&1 || true
   /bin/launchctl bootout "gui/$UID_/$OLD_LABEL" >/dev/null 2>&1 || true
+  /bin/launchctl bootout "gui/$UID_/$LEGACY_LABEL" >/dev/null 2>&1 || true
   for _ in $(/usr/bin/seq 1 40); do
     /bin/launchctl print "gui/$UID_/$LABEL" >/dev/null 2>&1 || break
     sleep 0.25
@@ -151,11 +160,12 @@ if [ "${SKIP_LAUNCH:-0}" != "1" ]; then
   fi
 fi
 rm -f "$HOME_DIR/Library/LaunchAgents/$OLD_LABEL.plist"
+rm -f "$HOME_DIR/Library/LaunchAgents/$LEGACY_LABEL.plist"
 
 # Copy to a sibling and verify there, then replace atomically. `ditto` preserves
 # the Developer ID signature and notarization ticket; we never run codesign here.
-STAGED="$BASE/.oab-instance-mcp.app.installing.$$"
-BACKUP="$BASE/.oab-instance-mcp.app.previous.$$"
+STAGED="$BASE/.oab-computer.app.installing.$$"
+BACKUP="$BASE/.oab-computer.app.previous.$$"
 rm -rf "$STAGED" "$BACKUP"
 /usr/bin/ditto "$SOURCE" "$STAGED"
 if [ "${ALLOW_UNSIGNED:-0}" != "1" ]; then
