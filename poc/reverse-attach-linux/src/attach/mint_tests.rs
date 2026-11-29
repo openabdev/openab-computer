@@ -637,11 +637,30 @@ fn hints_are_fixed_per_status() {
         "the runtime refused the admin credential"
     );
     assert_eq!(mint_error_hint(403), mint_error_hint(401));
-    assert!(mint_error_hint(404).contains("no such session"));
-    assert!(mint_error_hint(400).contains("rejected the request"));
-    assert!(mint_error_hint(429).contains("rate-limiting"));
-    assert!(mint_error_hint(501).contains("tools-attach plane is disabled"));
-    assert_eq!(mint_error_hint(409), mint_error_hint(500));
+    assert_eq!(
+        mint_error_hint(404),
+        "the runtime has no such session or endpoint; check the runtime address and session"
+    );
+    assert_eq!(
+        mint_error_hint(400),
+        "the runtime rejected the request; check the session id and the requested lifetime"
+    );
+    assert_eq!(
+        mint_error_hint(413),
+        "the admin credential is longer than the runtime accepts (1024 bytes); check the configured credential"
+    );
+    assert_eq!(
+        mint_error_hint(429),
+        "the runtime is rate-limiting admin requests; wait and try again"
+    );
+    assert_eq!(
+        mint_error_hint(503),
+        "the runtime is busy verifying other admin requests; try again"
+    );
+    assert_eq!(
+        mint_error_hint(501),
+        "the runtime's tools-attach plane is disabled; set [pty].tools_listen or PTY_TOOLS_LISTEN on the runtime"
+    );
     assert_eq!(mint_error_hint(500), "the runtime refused the request");
     assert_eq!(mint_error_hint(418), mint_error_hint(500));
 }
