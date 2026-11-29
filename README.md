@@ -1,19 +1,35 @@
 # OpenAB Computer (`oab-computer`)
 
+<p align="center"><img src="docs/images/oab-computer-hero.png" alt="Diagram: an AI agent on the left reaches, over MCP, a Mac (directly or through a switchboard) or a Linux computer such as a Raspberry Pi (directly), to see the screen, operate the desktop and run commands, under an Observe (read-only) or Owner (full control) profile." width="720"></p>
+<p align="center"><em>Lend your own computer to a remote AI agent: see the screen, operate the desktop, run commands, under an Observe (read-only) or Owner (full control) profile. The switchboard path is macOS only; Linux nodes are reached directly over the tailnet.</em></p>
+
 > **Name.** The product is OpenAB Computer (repository `openabdev/openab-computer`, tracked in
 > [#63](https://github.com/openabdev/openab-computer/issues/63)). Since 0.12.0 the executable, bundle
 > id (`dev.openab.computer`), LaunchAgent, systemd units, directories and release assets are all named
 > `oab-computer`. It was `oab-instance-mcp` up to 0.11; see
 > [Upgrading from 0.11 or earlier](#upgrading-from-011-or-earlier). Commands in this README use the new names.
 
+## Features
+
+- **Screen and desktop:** `screenshot`, `mouse` and `key` on macOS and Linux, plus `osascript` (AppleScript and JXA) on macOS. See [Tools](#tools).
+- **Accessibility tree (macOS):** `ui_snapshot` reads a native window's controls, and `ui_action` acts on them by ref without moving the pointer. Linux is deferred ([#102](https://github.com/openabdev/openab-computer/issues/102)). See [Tools](#tools).
+- **Shell and background jobs:** `exec` on macOS, `bash` on Linux, and `exec_start` / `exec_poll` / `exec_list` / `exec_cancel` for long builds that keep running if the connection drops. See [Tools](#tools).
+- **Browser tools:** 32 `browser_*` tools from a managed Playwright that the app installs and runs (on Linux, in releases after 0.12.0), or from an external one via `--upstream`. See [Browser tools](#browser-tools).
+- **Auth:** as installed, a direct caller needs both an allow-listed Tailscale login, stamped by `tailscale serve`, and a bearer token. Every check that is configured must pass. See [Auth](#auth).
+- **Profiles:** `observe` is read-only (`sys_info` and `screenshot`), and `owner` is full control (every local and browser tool). Only `observe` is a security boundary. See [`docs/tool-profiles.md`](docs/tool-profiles.md).
+- **Reverse attach:** lend the machine to a sandboxed agent session with a time-limited grant that can be revoked; the machine dials the session. See [Reverse attach](#lending-this-mac-to-a-sandboxed-agent-reverse-attach).
+- **Switchboard mode (macOS):** the Mac dials out to an openab-sb switchboard, so callers reach it without an inbound port on the Mac, each with its own bearer token and an optional tool allowlist. Linux nodes are reached directly over the tailnet. See [Switchboard](#serving-a-switchboard---switchboard).
+- **macOS app:** a signed, notarized `.pkg` with a permissions wizard and a menu bar item. See [Download and install](#download-and-install) and [Menu bar](#menu-bar).
+- **Linux hands nodes:** a Raspberry Pi or a mini PC on arm64 or amd64, set up with `install-linux.sh`. See [Platforms](#platforms) and [`docs/linux-setup.md`](docs/linux-setup.md).
+
 The "hands and feet" half of [openabdev/openab#1544](https://github.com/openabdev/openab/issues/1544):
-a thin daemon that lives in a Mac's logged-in desktop session and exposes the machine to a
+a thin daemon that lives in a computer's logged-in desktop session (a Mac, or a Linux node) and exposes the machine to a
 coding CLI or agent elsewhere on the tailnet as **MCP servers**. Nothing here is smart; all
 the intelligence stays in the caller.
 
 > **Read before deploying.** `exec` is an unrestricted shell as the logged-in user, and `mouse`,
 > `key` and `osascript` drive the desktop. There are two profiles: `observe` (`sys_info` and
-> `screenshot`) and `owner` (every local tool and browser tool). Every `/mcp` and `/attach`
+> `screenshot`) and `owner` (every local tool and browser tool). As installed, every `/mcp` and `/attach`
 > request, and every switchboard caller, must present a bearer token. A switchboard can also keep
 > a per-caller allow-list. `owner` is not a security boundary
 > ([#45](https://github.com/openabdev/openab-computer/issues/45)). Run this only on a Mac you own,
@@ -84,7 +100,7 @@ the macOS app. The Linux node is described in [`docs/linux-setup.md`](docs/linux
 
 ## Contents
 
-- [Goal](#goal) · [Features](#features) · [Status and known limits](#status-and-known-limits) · [Quick start](#quick-start) · [Platforms](#platforms)
+- [Features](#features) · [Goal](#goal) · [Status and known limits](#status-and-known-limits) · [Quick start](#quick-start) · [Platforms](#platforms)
 - [Tools](#tools) · [Auth](#auth) · [Network interfaces and ports](#network-interfaces-and-ports)
 - [Reverse attach](#lending-this-mac-to-a-sandboxed-agent-reverse-attach) · [Switchboard](#serving-a-switchboard---switchboard) · [Browser tools](#browser-tools)
 - Deploy & operate: [Download and install](#download-and-install) · [Upgrading from 0.11](#upgrading-from-011-or-earlier) · [Build & test](#build--test-on-the-build-mac-the-laptop-never-compiles-swift) · [Deploy](#deploy-run-on-the-target) · [Menu bar](#menu-bar) · [Operate](#operate)
@@ -99,7 +115,7 @@ Design notes: [`docs/requirements/connect-closed-loop.md`](docs/requirements/con
 
 ## Goal
 
-![OpenAB Computer overview: agents on your tailnet reach your own computers through a switchboard; the computers dial out, so they need no inbound port.](docs/images/oab-computer-overview.svg)
+![OpenAB Computer overview: agents on your tailnet reach your own computers: a Mac directly or through a switchboard it dials out to (no inbound port), and a Linux node directly over the tailnet.](docs/images/oab-computer-overview.svg)
 
 Let agents on your tailnet use your own computers, a Mac mini, a Linux mini PC or a Raspberry Pi,
 once you have authorized or paired them with a token and a tool profile. An agent can drive the
@@ -108,20 +124,6 @@ and run everyday tasks. Each grant is per agent and can be revoked. The `observe
 read-only access (screenshot and system info), and `owner` gives full control. On macOS the full
 tool set is available, including the accessibility-tree tools. On Linux the browser, shell,
 screenshot, mouse and key tools are available, but the accessibility-tree tools are not yet
-([#102](https://github.com/openabdev/openab-computer/issues/102)).
-
-## Features
-
-- **Browser:** a Playwright-driven Chromium on the machine. `browser_snapshot` returns the page as an accessibility tree. The `browser_*` tools need the `owner` profile.
-- **Shell, build and test:** `bash` on Linux, `exec` on macOS. Background jobs (`exec_start`, `exec_poll`, `exec_list`, `exec_cancel`) run long builds, and they keep running if the connection drops.
-- **Desktop control:** screenshots, mouse and keyboard. AppleScript (`osascript`) is macOS only.
-- **Accessibility tree (macOS):** `ui_snapshot` reads a window's controls with refs. `ui_action` presses or sets them by ref without moving the pointer.
-- **Access control:** a bearer token per caller. A caller gets the `observe` profile (read-only: `sys_info` and `screenshot`) or `owner` (full control). A switchboard can also keep a per-caller tool allowlist.
-- **Reverse attach:** lend a machine to a sandboxed agent session with a time-limited grant that can be revoked.
-- **Switchboard:** the machine dials out to a relay, so callers reach it without an inbound port on the machine.
-- **Platforms:** macOS (signed, notarized `.pkg`) and Linux nodes such as a Raspberry Pi or a mini PC, installed with an installer script.
-
-The accessibility-tree tools are macOS only for now; Linux is deferred
 ([#102](https://github.com/openabdev/openab-computer/issues/102)).
 
 ## Status and known limits
@@ -148,17 +150,38 @@ The accessibility-tree tools are macOS only for now; Linux is deferred
 - The Linux installer asked for `wlrctl` in 0.12.0 and earlier, although nothing uses it, and exited 78 on
   Ubuntu arm64 where it is not packaged. It no longer asks for it
   ([#130](https://github.com/openabdev/openab-computer/issues/130)).
+- <a id="known-limit-tailscale-194-login"></a>With Tailscale 1.94 the `.pkg` cannot read your
+  Tailscale login and the install fails ("could not determine the Tailscale login"), and the agent
+  does not turn on tailnet access ([#188](https://github.com/openabdev/openab-computer/issues/188)).
+  Workaround: run `install-prebuilt.sh <app> --allow-login <your-login>` (see
+  [Download and install](#download-and-install)). Token auth then works. Tailnet login access stays
+  off until the fix.
 
 ## Quick start
 
 **macOS** — download `oab-computer-VERSION-universal.pkg` from
 [Releases](https://github.com/openabdev/openab-computer/releases), double-click, and follow the
-permissions wizard ([details](#download-and-install)). Then point a caller at it:
+permissions wizard ([details](#download-and-install); with Tailscale 1.94, see the
+[known limit](#known-limit-tailscale-194-login)). Then point a caller at it. kiro-cli 3.6 has no
+header option, so register the URL and then add the bearer token to that server's entry in
+`~/.kiro/settings/mcp.json`:
 
 ```sh
-kiro-cli mcp add --name mac-mcp --url https://<host>.<tailnet>.ts.net:8444/mcp \
-  --header "Authorization: Bearer $(ssh <host> 'cat ~/.config/oab-computer/token')" \
-  --scope global --timeout 30000
+kiro-cli mcp add --name mac-mcp --url https://<host>.<tailnet>.ts.net:8444/mcp --scope global --timeout 30000
+```
+
+```json
+{
+  "mcpServers": {
+    "mac-mcp": {
+      "url": "https://<host>.<tailnet>.ts.net:8444/mcp",
+      "timeout": 30000,
+      "headers": {
+        "Authorization": "Bearer <token from ~/.config/oab-computer/token on the Mac>"
+      }
+    }
+  }
+}
 ```
 
 **Through a switchboard** (the usual path for a Mac that dials out): the caller uses the
@@ -182,10 +205,11 @@ V=X.Y.Z   # a release after 0.12.0: this page describes its installer. 0.12.0 sh
 A=$(dpkg --print-architecture)   # arm64 | amd64
 curl -fsSLO "https://github.com/openabdev/openab-computer/releases/download/v$V/oab-computer-$V-linux-$A.tar.gz"
 tar xzf oab-computer-$V-linux-$A.tar.gz && cd oab-computer-$V-linux-$A
-./install-linux.sh                # a box with no desktop: add --headless-seat
+./install-linux.sh --apply-system-changes   # or run the printed sudo commands yourself
+                                            # a box with no desktop: add --headless-seat
 ```
 
-The URL is `https://<host>.<tailnet>.ts.net:8444/mcp` and the bearer token is in
+Once `tailscale serve` has run, the URL is `https://<host>.<tailnet>.ts.net:8444/mcp` and the bearer token is in
 `~/.config/oab-computer/token` on the node.
 
 ## Platforms
@@ -267,8 +291,8 @@ Configured checks are **AND**-combined: a request must pass every check that is 
 - `--token <s>` / `--token-file <p>` — additionally require `Authorization: Bearer`, constant-time
   compared. The token after the `Bearer` scheme (case-insensitive) must match byte for byte;
   whitespace around the whole header value is stripped by the HTTP parser, nothing inside it is.
-  **`deploy.sh` now generates one at `~/.config/oab-computer/token` (mode 600) and passes
-  `--token-file`**, so the deployed agent requires *both* an allow-listed Tailscale login *and* the
+  **The installer (`install-prebuilt.sh`, which the `.pkg` and `deploy.sh` both run) generates one at
+  `~/.config/oab-computer/token` (mode 600) and passes `--token-file`**, so the deployed agent requires *both* an allow-listed Tailscale login *and* the
   bearer token. This is defence-in-depth: a leaked tailnet auth key that enrols a node as
   your Tailscale login passes the login check but still gets `401` without the token (verified
   2026-09-23: no token → 401, correct token → 200, wrong token → 401). The token is stable across
@@ -431,7 +455,7 @@ Example:
 Network
 Local MCP: http://127.0.0.1:8795/mcp (this Mac only)
 Tailnet: On, https://<host>.<tailnet>.ts.net:8444/mcp (your tailnet only)
-Browser tools: 127.0.0.1:8794 (separate process, this Mac only)
+Browser tools: Playwright ready
 Switchboard: not configured
 Reverse attach: 0 live grants
 ```
@@ -725,7 +749,8 @@ Tagged releases publish a universal, Developer-ID-signed and Apple-notarized ins
 1. Download `oab-computer-VERSION-universal.pkg` from
    [GitHub Releases](https://github.com/openabdev/openab-computer/releases).
 2. Sign into Tailscale and keep a desktop user logged in.
-3. Double-click the package. It auto-detects your Tailscale login/name, preserves or creates the
+3. Double-click the package. It auto-detects your Tailscale login/name (this fails with Tailscale 1.94; see the
+   [known limit](#known-limit-tailscale-194-login) for the workaround), preserves or creates the
    bearer token, installs the LaunchAgent, detects the Playwright upstream, and runs
    `tailscale serve --bg --https=8444`. **So the Mac is reachable on your tailnet at `:8444` as soon as
    the package finishes, before the wizard asks.** A caller still needs the bearer token and an allowed
@@ -857,19 +882,20 @@ ssh <mac> 'cd ~/src/oab-computer && \
 
 `deploy.sh` wraps the binary in `~/.local/oab-computer/oab-computer.app` (bundle id
 `dev.openab.computer`) so TCC grants bind to a stable identity, signs it with the
-given Apple Development identity (any cert of yours; TCC grants are keyed on identity + bundle id, so keep using the same one), installs LaunchAgent `dev.openab.computer` in `gui/501`,
+given Apple Development identity (any cert of yours; TCC grants are keyed on identity + bundle id, so keep using the same one), installs LaunchAgent `dev.openab.computer` in `gui/$(id -u)`,
 and runs `tailscale serve --bg --https=8444 http://127.0.0.1:8795`.
 
 Then, once, on the Mac's own screen, System Settings → Privacy & Security:
 
-- Screen & System Audio Recording → enable **OpenAB Computer**
-- Accessibility → enable **OpenAB Computer**
+- Screen & System Audio Recording → enable **oab-computer** (shown as OpenAB Computer on some systems, see [#185](https://github.com/openabdev/openab-computer/issues/185))
+- Accessibility → enable **oab-computer** (same name note)
 
-The app shows as **OpenAB Computer** in System Settings, Finder and the menu bar. Its bundle id is
+The menu bar shows **OpenAB Computer**. Finder and System Settings may list the app as
+`oab-computer` ([#185](https://github.com/openabdev/openab-computer/issues/185)). Its bundle id is
 `dev.openab.computer` since 0.12.0 (earlier builds used `dev.openab.instance-mcp`), so grants made to
 a build before 0.12.0 do not carry over.
 
-then `launchctl kickstart -k gui/501/dev.openab.computer`. `sys_info` reports both as `true` when
+then `launchctl kickstart -k gui/$(id -u)/dev.openab.computer`. `sys_info` reports both as `true` when
 done. Grants survive re-signing with the same identity + bundle id (verified across 0.1.0→0.2.0).
 
 Also on the Mac: `sudo pmset -a displaysleep 0`. With display sleep on, an idle Mac returns black
@@ -881,7 +907,7 @@ With `--menu-bar` (deploy.sh sets it) the agent shows a status item: the name "O
 (click to copy), a masked bearer token line (click to copy the full token), live ✓/✗/? rows for
 Screen Recording, Accessibility, and Full Disk Access, **Set Up Permissions…** (the same window, which opens on launch when a permission is missing and
 reopens while Screen Recording or Accessibility is still off), session / call counters with the
-last tool call, the Playwright items (install, update, remove, sign in; see [Browser tools](#browser-tools)), Open Log, Restart, and Quit. The setup window opens the exact System Settings pane
+last tool call, the Playwright items (install, update, remove, sign in; see [Browser tools](#browser-tools)), Open Log, Restart Agent, and Quit (labelled "Quit Agent (stops launchd job)" when launchd runs it). The setup window opens the exact System Settings pane
 for each permission. Its Allow button calls the system permission request and re-tests, and it
 opens the pane only if the permission is still off. The window re-tests when the app becomes
 active or the user clicks Check Again. The menu bar checks Screen Recording and Accessibility every
@@ -916,9 +942,9 @@ and the profiles in [docs/tool-profiles.md](docs/tool-profiles.md). The menu off
 ## Operate
 
 ```sh
-ssh <mac> 'launchctl print gui/501/dev.openab.computer | grep -E "state|pid"'
+ssh <mac> 'launchctl print gui/$(id -u)/dev.openab.computer | grep -E "state|pid"'
 ssh <mac> 'tail -20 ~/Library/Logs/oab-computer/agent.log'      # one line per session open / tools/call / deny
-ssh <mac> 'launchctl kickstart -k gui/501/dev.openab.computer'  # restart
+ssh <mac> 'launchctl kickstart -k gui/$(id -u)/dev.openab.computer'  # restart
 ssh <mac> '/Applications/Tailscale.app/Contents/MacOS/Tailscale serve status'
 curl -s https://<host>.<tailnet>.ts.net:8444/healthz
 ssh <mac> 'ls -lt ~/Library/Logs/oab-computer/jobs/'             # exec_start job logs (<id>.out/.err), GC'd after 7 days
