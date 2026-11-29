@@ -300,11 +300,11 @@ mod flag_tests {
     fn env_alone_keeps_working() {
         let env = |k: &str| match k {
             "MCP_TOKEN" => Some("envtok".to_string()),
-            "MCP_ALLOW_LOGIN" => Some("A@x.io, b@x.io".to_string()),
+            "MCP_ALLOW_LOGIN" => Some("A@example.com, b@example.com".to_string()),
             _ => None,
         };
         let p = AuthPolicy::from_inputs(&Flags::default(), &env).unwrap();
-        assert_eq!(p.allow_logins, ["a@x.io", "b@x.io"]);
+        assert_eq!(p.allow_logins, ["a@example.com", "b@example.com"]);
         // A login list is set, so a token alone with no Tailscale identity is denied.
         assert!(matches!(bearer(&p, "envtok"), Decision::Deny(_)));
     }
@@ -344,12 +344,12 @@ mod flag_tests {
     #[test]
     fn allow_login_flags_replace_the_variable() {
         let f = Flags {
-            allow_logins: vec!["Flag@x.io".into()],
+            allow_logins: vec!["Flag@example.com".into()],
             ..Flags::default()
         };
-        let env = |k: &str| (k == "MCP_ALLOW_LOGIN").then(|| "env@x.io".to_string());
+        let env = |k: &str| (k == "MCP_ALLOW_LOGIN").then(|| "env@example.com".to_string());
         let p = AuthPolicy::from_inputs(&f, &env).unwrap();
-        assert_eq!(p.allow_logins, ["flag@x.io"]);
+        assert_eq!(p.allow_logins, ["flag@example.com"]);
     }
 
     #[test]
@@ -371,18 +371,18 @@ mod flag_tests {
     fn a_flag_never_loosens_the_check_the_variables_set() {
         // MCP_TOKEN set, plus an --allow-login flag: both checks apply, as with both variables.
         let f = Flags {
-            allow_logins: vec!["a@x.io".into()],
+            allow_logins: vec!["a@example.com".into()],
             ..Flags::default()
         };
         let env = |k: &str| (k == "MCP_TOKEN").then(|| "envtok".to_string());
         let p = AuthPolicy::from_inputs(&f, &env).unwrap();
         assert!(matches!(
-            p.decide(None, Some("a@x.io"), true, true),
+            p.decide(None, Some("a@example.com"), true, true),
             Decision::Deny(_)
         ));
         assert_eq!(
-            p.decide(Some("Bearer envtok"), Some("a@x.io"), true, true),
-            Decision::Allow("a@x.io".into())
+            p.decide(Some("Bearer envtok"), Some("a@example.com"), true, true),
+            Decision::Allow("a@example.com".into())
         );
     }
 }

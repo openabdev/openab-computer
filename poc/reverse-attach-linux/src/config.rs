@@ -274,9 +274,9 @@ mod tests {
             "--port",
             "9000",
             "--allow-login",
-            "A@x.io",
+            "A@example.com",
             "--allow-login",
-            "b@x.io",
+            "b@example.com",
             "--token-file",
             "/p/t",
             "--insecure-local",
@@ -286,7 +286,7 @@ mod tests {
         ]);
         assert_eq!(f.host.as_deref(), Some("::1"));
         assert_eq!(f.port, Some(9000));
-        assert_eq!(f.allow_logins, ["A@x.io", "b@x.io"]);
+        assert_eq!(f.allow_logins, ["A@example.com", "b@example.com"]);
         assert_eq!(f.token_file.as_deref(), Some("/p/t"));
         assert!(f.insecure_local && f.no_attach && f.no_desktop && f.log_requests);
     }
@@ -419,12 +419,12 @@ mod tests {
     fn tools_call_line_names_the_tool_and_flags_an_rpc_error() {
         let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"key","arguments":{"action":"type","text":"hunter2"}}}"#;
         assert_eq!(
-            mcp_line("a@x.io", call.as_bytes(), OK_REPLY, None).as_deref(),
-            Some("a@x.io tools/call key")
+            mcp_line("a@example.com", call.as_bytes(), OK_REPLY, None).as_deref(),
+            Some("a@example.com tools/call key")
         );
         assert_eq!(
-            mcp_line("a@x.io", call.as_bytes(), ERR_REPLY, None).as_deref(),
-            Some("a@x.io tools/call key -> rpc error")
+            mcp_line("a@example.com", call.as_bytes(), ERR_REPLY, None).as_deref(),
+            Some("a@example.com tools/call key -> rpc error")
         );
     }
 
