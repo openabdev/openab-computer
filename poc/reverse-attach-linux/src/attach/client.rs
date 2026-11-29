@@ -65,18 +65,17 @@ fn redact(text: &str, credential: &str) -> String {
     }
 }
 
-/// Longest runtime error text that is passed on to the caller.
-const RUNTIME_TEXT_MAX: usize = 200;
-
-/// The trimmed body when it is non-empty, at most `RUNTIME_TEXT_MAX` bytes of printable ASCII
-/// (space to `~`), with no backslash and no `%`; otherwise None.
-fn plain_runtime_text(body: &[u8]) -> Option<&str> {
-    let text = std::str::from_utf8(body).ok()?.trim();
-    let plain = |b: u8| (0x20..=0x7e).contains(&b) && b != b'\\' && b != b'%';
-    if text.is_empty() || text.len() > RUNTIME_TEXT_MAX || !text.bytes().all(plain) {
-        return None;
+/// Fixed hint for a non-2xx mint status. Runtime bytes are never copied into the error: a
+/// runtime can echo the credential in an encoded form (base64, entities, escapes, a partial
+/// echo) that no redaction list can cover.
+fn mint_error_hint(status: u16) -> &'static str {
+    match status {
+        401 | 403 => "the runtime refused the admin credential",
+        404 => "the runtime has no such session or endpoint; check the runtime address and session",
+        400 => "the runtime rejected the request; check the session id and the requested lifetime",
+        409 => "the runtime reports a conflict; the session may have expired or changed, try again",
+        _ => "the runtime refused the request",
     }
-    Some(text)
 }
 
 /// Decodes `%XX` escapes, or returns None when an escape is not two hex digits.
@@ -260,24 +259,7 @@ fn mint_inner(
         ));
     }
     if !(200..=299).contains(&status) {
-        // The body is returned only when it is short, plain printable ASCII with no backslash
-        // and no `%`: a runtime can echo the credential in an escaped form (JSON \\uXXXX,
-        // percent-encoding) that a literal redaction does not see, and those forms need one of
-        // those characters. Anything else gets the fixed hint alone.
-        let hint = match status {
-            401 | 403 => "the runtime refused the admin credential",
-            404 => {
-                "the runtime has no such session or endpoint; check the runtime address and session"
-            }
-            _ => "the runtime refused the request",
-        };
-        return Err(match plain_runtime_text(&raw) {
-            Some(text) => format!(
-                "mint HTTP {status}: {hint}: the runtime said: {}",
-                redact(text, admin_credential)
-            ),
-            None => format!("mint HTTP {status}: {hint}"),
-        });
+        return Err(format!("mint HTTP {status}: {}", mint_error_hint(status)));
     }
 
     let v: Value = serde_json::from_str(resp_body.trim())

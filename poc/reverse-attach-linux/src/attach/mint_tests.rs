@@ -533,7 +533,7 @@ fn plain_http_behaviour_is_unchanged() {
     .unwrap_err();
     assert_eq!(
         err,
-        "mint HTTP 403: the runtime refused the admin credential: the runtime said: nope"
+        "mint HTTP 403: the runtime refused the admin credential"
     );
 
     let no_secret = fake(None, |_| http("200 OK", "", b"{}"));
@@ -631,64 +631,51 @@ fn non_2xx_error(status: &str, body: Vec<u8>) -> String {
 }
 
 #[test]
-fn a_short_printable_runtime_body_is_returned_after_the_fixed_hint() {
-    let err = non_2xx_error("404 Not Found", b"session expired, mint a new one".to_vec());
+fn hints_are_fixed_per_status() {
     assert_eq!(
-        err,
-        "mint HTTP 404: the runtime has no such session or endpoint; check the runtime \
-         address and session: the runtime said: session expired, mint a new one"
+        mint_error_hint(401),
+        "the runtime refused the admin credential"
     );
+    assert_eq!(mint_error_hint(403), mint_error_hint(401));
+    assert!(mint_error_hint(404).contains("no such session"));
+    assert!(mint_error_hint(400).contains("rejected the request"));
+    assert!(mint_error_hint(409).contains("conflict"));
+    assert_eq!(
+        mint_error_hint(500),
+        "the runtime refused the request"
+    );
+    assert_eq!(mint_error_hint(418), mint_error_hint(500));
 }
 
 #[test]
-fn a_runtime_body_that_contains_the_credential_is_redacted() {
-    let err = non_2xx_error(
-        "401 Unauthorized",
-        format!("bad token {CRED} given").into_bytes(),
-    );
-    assert_no_credential(&err);
-    assert!(
-        err.ends_with("the runtime said: bad token [redacted] given"),
-        "{err}"
-    );
-}
-
-#[test]
-fn a_runtime_body_with_control_characters_or_escapes_keeps_only_the_fixed_hint() {
-    let fixed = "mint HTTP 400: the runtime refused the request";
+fn a_non_2xx_body_never_reaches_the_error() {
+    let b64: String = {
+        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bytes = CRED.as_bytes();
+        let mut out = String::new();
+        for ch in bytes.chunks(3) {
+            let n = (ch[0] as u32) << 16
+                | (*ch.get(1).unwrap_or(&0) as u32) << 8
+                | *ch.get(2).unwrap_or(&0) as u32;
+            for i in 0..=ch.len() {
+                out.push(A[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            }
+        }
+        out
+    };
+    let entities: String = CRED.bytes().map(|b| format!("&#{b};")).collect();
     for body in [
-        b"line one\r\nline two".to_vec(),
-        b"esc \x1b[31mred".to_vec(),
-        b"nul\x00byte".to_vec(),
-        b"tab\there".to_vec(),
-        "non-ascii \u{4f60}\u{597d}".as_bytes().to_vec(),
-        b"json \\u0041 escape".to_vec(),
-        b"windows C:\\path".to_vec(),
-        b"percent %41 sequence".to_vec(),
-        b"bare % sign".to_vec(),
-        format!("{{\"k\":\"{}\"}}", json_escape_all(CRED)).into_bytes(),
-        CRED.replace('-', "%2D").into_bytes(),
+        format!("bad token {CRED} given"),
+        format!("bad token {b64} given"),
+        format!("bad token {entities} given"),
+        format!("{{\"k\":\"{}\"}}", json_escape_all(CRED)),
     ] {
-        let err = non_2xx_error("400 Bad Request", body.clone());
-        assert_eq!(err, fixed, "{:?}", String::from_utf8_lossy(&body));
+        let err = non_2xx_error("401 Unauthorized", body.clone().into_bytes());
+        assert_eq!(
+            err,
+            "mint HTTP 401: the runtime refused the admin credential",
+            "{body}"
+        );
+        assert_no_credential(&err);
     }
-}
-
-#[test]
-fn an_empty_or_long_runtime_body_keeps_only_the_fixed_hint() {
-    let fixed = "mint HTTP 500: the runtime refused the request";
-    assert_eq!(
-        non_2xx_error("500 Internal Server Error", Vec::new()),
-        fixed
-    );
-    assert_eq!(
-        non_2xx_error("500 Internal Server Error", b"  \n".to_vec()),
-        fixed
-    );
-    assert_eq!(
-        non_2xx_error("500 Internal Server Error", vec![b'a'; 201]),
-        fixed
-    );
-    let ok200 = non_2xx_error("500 Internal Server Error", vec![b'a'; 200]);
-    assert!(ok200.ends_with(&"a".repeat(200)), "{ok200}");
 }
