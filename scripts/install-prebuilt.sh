@@ -119,6 +119,20 @@ if [ "${SKIP_TAILSCALE:-0}" != "1" ]; then
         ;;
     esac
     LOGIN=$(/usr/bin/plutil -extract "User.$USER_ID.LoginName" raw -o - "$STATUS" 2>/dev/null || true)
+    case "$LOGIN" in
+      ''|*'Could not extract'*)
+        # Tailscale 1.94.1 on macOS prints "User": null with --peers=false (#188). The full status still maps
+        # Self.UserID to its login, so read it there. Only on this path: it lists every peer.
+        "$TS" status --json >"$STATUS" || {
+          echo "installer: cannot read the full Tailscale status (is it logged in?)" >&2; exit 69
+        }
+        USER_ID=$(/usr/bin/plutil -extract Self.UserID raw -o - "$STATUS" 2>/dev/null || true)
+        case "$USER_ID" in
+          ''|*[!0-9]*) LOGIN="" ;;
+          *) LOGIN=$(/usr/bin/plutil -extract "User.$USER_ID.LoginName" raw -o - "$STATUS" 2>/dev/null || true) ;;
+        esac
+        ;;
+    esac
   fi
   rm -f "$STATUS"
   trap - EXIT

@@ -222,7 +222,8 @@ public enum FirstRunSetup {
 
     /// The login the installer passes to --allow-login. It reads the same fields from
     /// `tailscale status --self --peers=false --json`: Self.DNSName, Self.UserID (digits), and
-    /// User.<UserID>.LoginName. Returns nil when any of them is missing or empty.
+    /// User.<UserID>.LoginName. Returns nil when any of them is missing or empty. The full `status --json` has the
+    /// same fields, so this also parses it (see `selfOnlyStatusLacksLogin`).
     public static func tailscaleLogin(statusJSON: Data) -> String? {
         guard let root = (try? JSONSerialization.jsonObject(with: statusJSON)) as? [String: Any],
               let me = root["Self"] as? [String: Any],
@@ -235,6 +236,19 @@ public enum FirstRunSetup {
               !login.isEmpty
         else { return nil }
         return login
+    }
+
+    /// True when `statusJSON` is a status of this node (Self.DNSName and a numeric Self.UserID present) whose User
+    /// map has no login for Self.UserID. Tailscale 1.94.1 on macOS prints `"User": null` with `--peers=false`
+    /// (#188); the full status still has the entry. Anything else (GUI error text, no Self) is not this case.
+    static func selfOnlyStatusLacksLogin(statusJSON: Data) -> Bool {
+        guard tailscaleLogin(statusJSON: statusJSON) == nil,
+              tailscaleSelfDNSName(statusJSON: statusJSON) != nil,
+              let root = (try? JSONSerialization.jsonObject(with: statusJSON)) as? [String: Any],
+              let me = root["Self"] as? [String: Any],
+              me["UserID"] is NSNumber
+        else { return false }
+        return true
     }
 
     /// The machine's tailnet name from the same status JSON: Self.DNSName without its trailing dot. Nil when missing.
@@ -269,6 +283,8 @@ public enum FirstRunSetup {
     public typealias TailscaleCommandRunner = (_ cli: String, _ arguments: [String], _ timeout: TimeInterval) -> TailscaleRun
 
     static let tailscaleStatusArguments = ["status", "--self", "--peers=false", "--json"]
+    /// The full status, peers included. Read only when the self-only status has no login (#188).
+    static let tailscaleFullStatusArguments = ["status", "--json"]
 
     /// The environment for the CLI. The Tailscale.app binary acts as the command-line tool only when TERM_PROGRAM
     /// is set (as in any terminal); without it, as in a Finder or launchd launch, it prints a GUI error to stdout
@@ -283,6 +299,11 @@ public enum FirstRunSetup {
     /// waits (a full pipe cannot stall it), and kills it at the timeout.
     public static let systemTailscaleRunner: TailscaleRunner = { cli, timeout in
         systemTailscaleCommandRunner(cli, tailscaleStatusArguments, timeout)
+    }
+
+    /// The same runner with `tailscaleFullStatusArguments`.
+    public static let systemTailscaleFullStatusRunner: TailscaleRunner = { cli, timeout in
+        systemTailscaleCommandRunner(cli, tailscaleFullStatusArguments, timeout)
     }
 
     /// The same runner for any arguments (same environment, drain, timeout and kill). The only place that starts the CLI.
@@ -341,6 +362,7 @@ public enum FirstRunSetup {
         backoff: [TimeInterval] = [0.5, 1.0],
         candidates: () -> [String] = { FirstRunSetup.tailscaleCandidates() },
         runner: TailscaleRunner = FirstRunSetup.systemTailscaleRunner,
+        fullStatusRunner: TailscaleRunner = FirstRunSetup.systemTailscaleFullStatusRunner,
         now: () -> Date = { Date() },
         sleep: (TimeInterval) -> Void = { usleep(UInt32($0 * 1_000_000)) },
         note: (String) -> Void = { _ in }
@@ -355,7 +377,17 @@ public enum FirstRunSetup {
                     note("Tailscale login: attempt \(attempt) skipped, the \(Int(budget)) s budget is used up")
                     return nil
                 }
-                let run = runner(cli, min(timeout, remaining))
+                var run = runner(cli, min(timeout, remaining))
+                if case let .finished(output, 0) = run, selfOnlyStatusLacksLogin(statusJSON: output) {
+                    // #188: the self-only status names Self.UserID but has no User entry for it.
+                    let left = budget - now().timeIntervalSince(start)
+                    guard left > 0.05 else {
+                        note("Tailscale login: attempt \(attempt) with \(cli): no user entry without peers, and the \(Int(budget)) s budget is used up")
+                        return nil
+                    }
+                    note("Tailscale login: attempt \(attempt) with \(cli): no user entry without peers, reading the full status")
+                    run = fullStatusRunner(cli, min(timeout, left))
+                }
                 switch classify(run) {
                 case .success(let login):
                     if attempt > 1 { note("Tailscale login: found on attempt \(attempt)") }

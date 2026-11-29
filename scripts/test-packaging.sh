@@ -169,9 +169,17 @@ case "$1" in
   status)
     if [ "${FAKE_TS_BAD:-0}" = 1 ]; then
       echo '{"Self":{"DNSName":"fixture.tail.example."},"User":{}}'
+    elif [ "${FAKE_TS_USER_NULL:-0}" = 1 ] && [ "$*" = "status --self --peers=false --json" ]; then
+      # Tailscale 1.94.1 on macOS (#188): the self-only status has "User": null.
+      echo '{"Self":{"DNSName":"fixture.tail.example.","UserID":12345},"Peer":null,"User":null}'
+    elif [ "${FAKE_TS_USER_NULL:-0}" = 1 ] && [ "${FAKE_TS_FULL_NULL:-0}" = 1 ]; then
+      echo '{"Self":{"DNSName":"fixture.tail.example.","UserID":12345},"Peer":null,"User":null}'
+    elif [ "${FAKE_TS_USER_NULL:-0}" = 1 ]; then
+      echo '{"Self":{"DNSName":"fixture.tail.example.","UserID":12345},"Peer":{"nodekey:0":{"DNSName":"peer.tail.example.","UserID":67890}},"User":{"67890":{"ID":67890,"LoginName":"peer@example.invalid"},"12345":{"ID":12345,"LoginName":"fixture@example.invalid"}}}'
     else
       echo '{"Self":{"DNSName":"fixture.tail.example.","UserID":12345},"User":{"12345":{"ID":12345,"LoginName":"fixture@example.invalid"}}}'
     fi
+    printf '%s\n' "$*" >>"$TEST_TS_LOG"
     ;;
   serve) printf '%s\n' "$*" >>"$TEST_TS_LOG" ;;
   *) exit 64 ;;
@@ -198,6 +206,26 @@ if ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-bad-ts" SKIP_LAUNCH=1 \
   exit 1
 fi
 grep -q 'Tailscale self UserID is empty or missing' "$TMP/bad-ts.out"
+# #188: "User": null in the self-only status. The installer reads the login from the full status instead, and
+# only then: the normal fixture above made exactly one status call.
+[ "$(grep -c '^status' "$TS_LOG")" = 2 ] # the good run and the bad run, one status call each
+HOME_NULL="$TMP/home-user-null"
+TS_LOG_NULL="$TMP/tailscale-user-null.log"
+ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_NULL" SKIP_LAUNCH=1 \
+  TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_NULL" FAKE_TS_USER_NULL=1 \
+  "$ROOT/scripts/install-prebuilt.sh" "$APP" >/dev/null
+NULL_ARGS=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$HOME_NULL/Library/LaunchAgents/dev.openab.computer.plist")
+echo "$NULL_ARGS" | grep -qx ' *fixture@example.invalid'
+if echo "$NULL_ARGS" | grep -q 'peer@example.invalid'; then echo "packaging test: took a peer's login" >&2; exit 1; fi
+[ "$(grep '^status' "$TS_LOG_NULL")" = "status --self --peers=false --json
+status --json" ]
+if ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-full-null" SKIP_LAUNCH=1 \
+     TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TMP/tailscale-full-null.log" FAKE_TS_USER_NULL=1 FAKE_TS_FULL_NULL=1 \
+     "$ROOT/scripts/install-prebuilt.sh" "$APP" >"$TMP/full-null.out" 2>&1; then
+  echo "packaging test: a status with no login anywhere was accepted" >&2
+  exit 1
+fi
+grep -q 'could not determine the Tailscale login' "$TMP/full-null.out"
 
 # Build and inspect the unsigned package shape. A real release passes both sign
 # identities and notarizes; CI cannot access those secrets on a PR.
