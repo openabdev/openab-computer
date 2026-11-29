@@ -42,8 +42,10 @@ scan() { # name regex [filter-function]
     [ -f "$f" ] || continue
     grep -nIiE -- "$re" "$f" 2>/dev/null | while IFS= read -r l; do
       n="${l%%:*}"
-      # keep the line only if some match survives the placeholder filter
-      printf '%s\n' "${l#*:}" | grep -oiE -- "$re" | sed -E 's/^[^0-9A-Za-z]//' | "$filt" | grep -q . || continue
+      # keep the line only if some match survives the placeholder filter. grep reads to EOF (no -q):
+      # one line with many matches fills the pipe, and an early-exiting grep -q would SIGPIPE the
+      # upstream stages, so pipefail returns 141 and the hit is silently dropped (#197).
+      printf '%s\n' "${l#*:}" | grep -oiE -- "$re" | sed -E 's/^[^0-9A-Za-z]//' | "$filt" | grep . >/dev/null || continue
       echo "$name $f:$n"
     done
   done <"$T/files" >>"$T/hits"

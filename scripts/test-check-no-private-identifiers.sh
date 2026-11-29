@@ -25,6 +25,14 @@ for s in "${SAMPLES[@]}"; do
     echo "FAIL: not detected: $s"; rc=1
   else echo "ok: detected: ${s%% *}..."; fi
 done
+# One line with many matches: grep -o fans out past the pipe buffer, which once made an early-exiting
+# grep -q SIGPIPE the filter chain under pipefail and drop the hit (#197). Must still be detected.
+rm -rf "$T/repo"; mkdir -p "$T/repo/scripts" "$T/repo/docs"; cp "$T/scripts/"* "$T/repo/scripts/"
+ip="192.168.""0.25"; line=""; for _ in $(seq 10000); do line+="$ip "; done
+printf '%s\n' "$line" >"$T/repo/docs/x.md"
+if NO_GIT=1 "$T/repo/scripts/check-no-private-identifiers.sh" "$T/repo" >/dev/null 2>&1; then
+  echo "FAIL: not detected: 10000 matches on one line"; rc=1
+else echo "ok: detected: 10000 matches on one line"; fi
 rm -rf "$T/repo"; mkdir -p "$T/repo/scripts" "$T/repo/docs"; cp "$T/scripts/"* "$T/repo/scripts/"
 printf '%s\n' "wss://<host>.<tailnet>.ts.net 100.64.0.1 192.0.2.5 you@example.com" >"$T/repo/docs/x.md"
 if NO_GIT=1 "$T/repo/scripts/check-no-private-identifiers.sh" "$T/repo" >/dev/null 2>&1; then echo "ok: placeholders pass"; else echo "FAIL: placeholders flagged"; rc=1; fi

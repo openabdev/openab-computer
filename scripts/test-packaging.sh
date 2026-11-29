@@ -246,7 +246,7 @@ grep -q '\.local/oab-computer' "$EXPANDED/Scripts/postinstall"
 # A bundle listed under <relocate> is moved to any existing matching bundle on
 # the target Mac; then postinstall's payload path vanishes (the first v0.6.0
 # install failed exactly this way). The explicit component plist must remove it.
-if /usr/bin/sed -n '/<relocate>/,/<\/relocate>/p' "$EXPANDED/PackageInfo" | /usr/bin/grep -q '<bundle'; then
+if /usr/bin/sed -n '/<relocate>/,/<\/relocate>/p' "$EXPANDED/PackageInfo" | /usr/bin/grep '<bundle' >/dev/null; then
   echo "packaging test: app is still marked relocatable" >&2
   exit 1
 fi
