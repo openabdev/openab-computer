@@ -496,7 +496,14 @@ mod tests {
         assert!(parse(&a(&["--host", "localhost:80"])).is_err());
         assert!(bind_addr(Some("127.0.0.1:9999"), Some(9001), None).is_err());
         // Hosts that are fine.
-        for h in ["127.0.0.1", "localhost", "my-node.local", "::1", "[::1]", "fe80::1"] {
+        for h in [
+            "127.0.0.1",
+            "localhost",
+            "my-node.local",
+            "::1",
+            "[::1]",
+            "fe80::1",
+        ] {
             assert!(parse(&a(&["--host", h])).is_ok(), "{h}");
         }
         assert!(parse(&a(&["--host", "bad host"])).is_err());
