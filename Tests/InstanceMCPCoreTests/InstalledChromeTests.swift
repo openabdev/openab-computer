@@ -493,6 +493,34 @@ final class InstalledChromeStartCheckTests: XCTestCase {
         XCTAssertFalse(logs.value.joined().contains(chrome.app.path), "no path in a log line")
     }
 
+    func testAChangeDuringTheLaunchCheckIsLoggedAndRetriedThroughTheBackend() async throws {
+        let v = HookChromeVerifier()
+        let (tree, chrome, locator) = try setup(v)
+        defer { withExtendedLifetime(tree) {} }
+        let logs = MutableBox<[String]>([])
+        let backend = PlaywrightBackend(managed: locator, makeTransport: { spec, gate, log in
+            ManagedPlaywrightTransport(spec: spec, launcher: FakeLauncher(.healthy), initializeTimeout: 2, log: log, launchGate: gate)
+        }, log: { logs.value += [$0] })
+        // A bundle that keeps changing: every launch-time check sees another identity, so every launch is refused.
+        let swaps = MutableBox(0)
+        v.onVerify.value = { swaps.value += 1; try? self.touch(chrome.executable, TimeInterval(3_000_000 + swaps.value)) }
+        let retry = "browser: chrome_check_retry class=chrome_changed_during_check"
+        let status = await backend.status()
+        XCTAssertEqual(status, .unavailable("chrome_changed_during_check"))
+        let tools = await backend.tools()
+        XCTAssertEqual(tools, [])
+        do { _ = try await backend.call("browser_navigate", arguments: .object([:])); XCTFail("must throw") }
+        catch let e as BrowserBackendError {
+            XCTAssertEqual(e, BrowserBackendError("chrome_changed_during_check"), "retryable: never setupLost")
+        }
+        XCTAssertEqual(logs.value, [retry, retry, retry])
+        XCTAssertFalse(logs.value.joined().contains(chrome.app.path), "no path in a log line")
+        // A stable bundle again: the next call needs no setup step, it launches.
+        v.onVerify.value = nil
+        let again = await backend.status()
+        XCTAssertEqual(again, .ready)
+    }
+
     func testTheFailureIsLoggedAndReturnedByTheBackendOnARecheck() async throws {
         let v = StubChromeVerifier()
         let (tree, chrome, locator) = try setup(v)

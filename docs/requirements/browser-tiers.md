@@ -536,7 +536,8 @@ Applies from the next release after 0.12.0. Decided answers: Q3 and Q5 of the AD
   profile and its bundle are never copied, moved, changed or deleted by the app, and
   `com.apple.quarantine` is never set or removed.
 - R7.3.1.9 **Logs.** `browser: chrome_consent_shown`, `chrome_consent_cancelled`,
-  `chrome_consent_confirmed`, `chrome_check_failed class=<chrome class>`, `chrome_switch_back` and
+  `chrome_consent_confirmed`, `chrome_check_failed class=<chrome class>`,
+  `chrome_check_retry class=chrome_changed_during_check`, `chrome_switch_back` and
   `playwright_install_engine engine=installed_chrome`. No paths or URLs.
 
 #### R7.4 Running it

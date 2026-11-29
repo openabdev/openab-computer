@@ -35,6 +35,8 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
     public let chrome: any InstalledChromeChecking
     /// How long a full check made by `locate()` may be taken over by the launch that immediately follows it.
     public static let pendingTTL: TimeInterval = 10
+    /// The retryable class of a launch refused because the bundle kept changing during the launch-time check.
+    public static let chromeChangedDuringCheck = "chrome_changed_during_check"
     private let clock: @Sendable () -> Date
     private let lock = NSLock()
     /// The pass of the last child launch that succeeded; `locate()` reuses it while the identity is unchanged.
@@ -115,7 +117,7 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
             }
         }
         forgetChromeCheck()
-        return .init(errorClass: "chrome_changed_during_check")
+        return .init(errorClass: Self.chromeChangedDuringCheck)
     }
 
     private func takePending(appPath: String, identity: ChromeIdentity) -> String? {

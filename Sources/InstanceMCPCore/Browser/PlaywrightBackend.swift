@@ -99,6 +99,17 @@ public actor PlaywrightBackend: BrowserBackend {
         return true
     }
 
+    /// The retryable launch refusal (`chrome_changed_during_check`): logged, and never `setupLost`, because the next
+    /// call runs the full check again. The cached tool list is kept: a listed tool runs nothing, and every call still
+    /// passes the launch gate. Returns true when `error` was such a refusal.
+    private func chromeChangedAtLaunch(_ error: Error) -> Bool {
+        guard managed != nil, let e = error as? PlaywrightTransportError,
+              e.errorClass == ManagedPlaywrightLocator.chromeChangedDuringCheck else { return false }
+        health = nil
+        log("browser: chrome_check_retry class=\(e.errorClass)")
+        return true
+    }
+
     private func managedTransportFor() async -> Result<any PlaywrightTransport, PlaywrightTransportError> {
         guard let m = managed else { return .failure(.init(errorClass: "playwright_not_installed")) }
         switch m.locator.locate() {
@@ -141,6 +152,7 @@ public actor PlaywrightBackend: BrowserBackend {
         do { try await transport.healthCheck(); s = .ready }
         catch {
             if await chromeCheckFailedAtLaunch(error), let e = error as? PlaywrightTransportError { return .needsSetup(e.errorClass) }
+            _ = chromeChangedAtLaunch(error)
             s = .unavailable((error as? PlaywrightTransportError)?.errorClass ?? "upstream_unreachable")
         }
         // A restart gate is short; do not hold it for the whole TTL.
@@ -174,6 +186,7 @@ public actor PlaywrightBackend: BrowserBackend {
             return list
         } catch {
             if await chromeCheckFailedAtLaunch(error) { return [] }
+            _ = chromeChangedAtLaunch(error)
         }
         return toolCache?.list ?? []   // a transient failure keeps the last known list
     }
@@ -196,6 +209,7 @@ public actor PlaywrightBackend: BrowserBackend {
         do { return try await transport.callTool(name, arguments: arguments) }
         catch let err as PlaywrightTransportError {
             if await chromeCheckFailedAtLaunch(err) { throw BrowserBackendError(err.errorClass, setupLost: true) }
+            if chromeChangedAtLaunch(err) { throw BrowserBackendError(err.errorClass) }
             if err.errorClass == "playwright_unavailable" { health = nil; throw BrowserBackendError(err.errorClass, setupLost: true) }
             throw BrowserBackendError(err.errorClass)
         } catch { throw BrowserBackendError("upstream_unreachable") }

@@ -118,7 +118,8 @@ Cancel leaves the page as it was.
   starts no child never makes a pass reusable, so until a launch has succeeded each such call (a status
   refresh, the check at app start) runs the full check, about a second. A launch that fails to spawn or
   to initialize leaves no pass. If the bundle changes during the launch check, the check runs once more;
-  if it changes again the launch is refused (`chrome_changed_during_check`) and the next call retries. An edit deep inside Chrome's nested frameworks that leaves those files
+  if it changes again the launch is refused (`chrome_changed_during_check`, logged as `chrome_check_retry`) and
+  the next call retries, with no setup step. An edit deep inside Chrome's nested frameworks that leaves those files
   and their change time untouched is not seen by that comparison; the full check at the next child launch
   catches it. The managed Playwright server can also start Chrome again by itself without a new child launch
   (it has an idle timeout), so in a long run the next launch can be far off.
