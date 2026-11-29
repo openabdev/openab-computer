@@ -528,6 +528,42 @@ final class InstalledChromeStartCheckTests: XCTestCase {
         XCTAssertEqual(again, .ready)
     }
 
+    func testASpecForTheUsersChromeIsNeverLaunchedWithoutTheGate() async throws {
+        let v = StubChromeVerifier()
+        let (tree, _, locator) = try setup(v)
+        defer { withExtendedLifetime(tree) {} }
+        guard case .success(let spec) = locator.locate() else { return XCTFail() }
+        XCTAssertNotNil(spec.chromeAppPath)
+        let launcher = FakeLauncher(.healthy)
+        let t = ManagedPlaywrightTransport(spec: spec, launcher: launcher, initializeTimeout: 2)   // no gate
+        do { try await t.healthCheck(); XCTFail("must refuse") }
+        catch let e as PlaywrightTransportError { XCTAssertEqual(e.errorClass, "chrome_gate_missing") }
+        XCTAssertEqual(launcher.launches, 0, "nothing was launched")
+        // The downloaded Chromium has nothing to check and needs no gate.
+        let plain = ManagedLaunchSpec(executable: "/bin/false", arguments: [], environment: [:], workingDirectory: "/tmp")
+        try await ManagedPlaywrightTransport(spec: plain, launcher: launcher, initializeTimeout: 2).healthCheck()
+        XCTAssertEqual(launcher.launches, 1)
+    }
+
+    func testOneBundleHasOneKeyWhateverTheSpellingInInstallJson() throws {
+        let v = StubChromeVerifier()
+        let (tree, chrome, locator) = try setup(v)
+        defer { withExtendedLifetime(tree) {} }
+        let odd = chrome.applications.path + "/./../Applications/Google Chrome.app/"
+        XCTAssertNotEqual(odd, chrome.app.path)
+        let record = "{\"version\":\"1.0\",\"chromiumExecutable\":\"chromium/chrome\","
+            + "\"systemChrome\":{\"appPath\":\"\(odd)\",\"versionAtConsent\":\"157.0.8103.79\"}}"
+        try record.write(to: tree.root.appendingPathComponent("install.json"), atomically: true, encoding: .utf8)
+        guard case .success(let spec) = locator.locate() else { return XCTFail() }
+        XCTAssertEqual(spec.chromeAppPath, chrome.app.path, "the spec carries the standardized path")
+        // A gate given another spelling of the same bundle and the locator's own key meet in the same slot.
+        XCTAssertNil(locator.checkAtLaunch(.before, chromeAppPath: odd))
+        _ = locator.checkAtLaunch(.succeeded, chromeAppPath: chrome.app.path)
+        let n = v.calls.value
+        _ = locator.locate()
+        XCTAssertEqual(v.calls.value, n, "the pass made through one spelling is found through the other")
+    }
+
     func testTheFailureIsLoggedAndReturnedByTheBackendOnARecheck() async throws {
         let v = StubChromeVerifier()
         let (tree, chrome, locator) = try setup(v)
@@ -586,7 +622,9 @@ final class InstalledChromeStartCheckTests: XCTestCase {
         XCTAssertEqual(launcher.launches, 1, "the running child is kept")
         await backend.shutdown()
         _ = locator.locate()
-        XCTAssertEqual(v.calls.value, 3, "without a standing launch a check is not reusable")
+        XCTAssertEqual(v.calls.value, 3, "without a standing launch locate() checks in full")
+        _ = locator.locate()
+        XCTAssertEqual(v.calls.value, 4, "and what it checked is not reusable by the next locate()")
     }
 }
 

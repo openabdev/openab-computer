@@ -77,6 +77,12 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
         return .systemChrome(version: chrome.displayVersion(appPath: choice.appPath))
     }
 
+    /// The one spelling of a Chrome path used for the identity read, the remembered passes and `check()`: a trailing
+    /// slash, `.` or `..` in `install.json` never makes two keys for one bundle.
+    static func standardized(_ path: String) -> String {
+        URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.path
+    }
+
     /// Drops every remembered check, so the next `locate()` runs the full check.
     public func forgetChromeCheck() { lock.withLock { last = nil; pending = nil; staged = nil } }
 
@@ -100,7 +106,8 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
         case .before:
             break
         }
-        guard let appPath = chromeAppPath else { forgetChromeCheck(); return nil }
+        guard let raw = chromeAppPath else { forgetChromeCheck(); return nil }
+        let appPath = Self.standardized(raw)
         lock.withLock { staged = nil }
         for attempt in 0..<2 {
             let before = ChromeIdentity.read(appPath: appPath)   // nil: the full check below names the real class
@@ -179,22 +186,25 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
         guard let node = inside("node/bin/node", executable: true),
               let cli = inside("pkg/node_modules/@playwright/mcp/cli.js", executable: false) else { return invalid }
         let chromium: String
+        var chromePath: String?
         if let choice = m.systemChrome {
+            let appPath = Self.standardized(choice.appPath)
+            chromePath = appPath
             // The user's own Chrome, chosen with consent. A pass from a successful child launch stands while the
             // identity is unchanged; otherwise the full check runs here, answers this call, and is left as a
             // pending check for the launch that may follow. A failure is never remembered as a pass.
-            let identity = ChromeIdentity.read(appPath: choice.appPath)
-            if let identity, let ok = passed(appPath: choice.appPath, identity: identity) {
+            let identity = ChromeIdentity.read(appPath: appPath)
+            if let identity, let ok = passed(appPath: appPath, identity: identity) {
                 chromium = ok
             } else {
-                switch chrome.check(appPath: choice.appPath) {
+                switch chrome.check(appPath: appPath) {
                 case .success(let c):
                     chromium = c.executablePath
-                    if let identity, ChromeIdentity.read(appPath: choice.appPath) == identity {
+                    if let identity, ChromeIdentity.read(appPath: appPath) == identity {
                         let now = clock()
                         lock.withLock {
-                            pending = (choice.appPath, identity, c.executablePath, now)
-                            if let l = last, l.appPath == choice.appPath { last = (choice.appPath, identity, c.executablePath) }
+                            pending = (appPath, identity, c.executablePath, now)
+                            if let l = last, l.appPath == appPath { last = (appPath, identity, c.executablePath) }
                         }
                     }
                 case .failure(let problem): return .failure(.init(errorClass: problem.errorClass))
@@ -213,7 +223,7 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
             catch { return .failure(.init(errorClass: "playwright_install_invalid")) }
         }
         return .success(Self.launchSpec(node: node, cli: cli, chromium: chromium, profile: profile, output: output,
-                                        workingDirectory: root.path, chromeAppPath: m.systemChrome?.appPath))
+                                        workingDirectory: root.path, chromeAppPath: chromePath))
     }
 
     /// The one place the launch vector is built (R7.4): no `--port`, `--host` or `--allowed-hosts`,
@@ -439,6 +449,8 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
     private func start() async throws {
         if closed { throw PlaywrightTransportError(errorClass: "playwright_closed") }
         // Every child launch (first start, a changed install, a restart after a crash) passes the gate first.
+        // Fail closed: a spec for the user's Chrome is never launched without the check.
+        if spec.chromeAppPath != nil && launchGate == nil { throw PlaywrightTransportError(errorClass: "chrome_gate_missing") }
         if let stop = launchGate?(.before) { throw stop }
         let c: any ManagedChild
         do { c = try launcher.launch(spec) }
