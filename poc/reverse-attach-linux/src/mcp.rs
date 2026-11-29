@@ -69,6 +69,17 @@ pub(crate) fn profile_is_shell_equivalent(profile: &str) -> bool {
 
 /// Whether a local tool is visible/callable under `profile`.
 pub(crate) fn local_tool_allowed(name: &str, profile: &str) -> bool {
+    local_tool_allowed_with(name, profile, crate::config::no_desktop())
+}
+
+/// The tools that drive this node's display and input. `--no-desktop` hides and refuses them.
+pub(crate) const DESKTOP_TOOLS: &[&str] = &["screenshot", "mouse", "key"];
+
+/// `local_tool_allowed` with `--no-desktop` given explicitly (tests).
+pub(crate) fn local_tool_allowed_with(name: &str, profile: &str, no_desktop: bool) -> bool {
+    if no_desktop && DESKTOP_TOOLS.contains(&name) {
+        return false;
+    }
     match normalize_profile(profile) {
         Some("owner") => true,
         // Both: on the allowlist *and* classified as observation. A tool added to the
@@ -703,6 +714,31 @@ pub(crate) fn handle_tool_call_with(
 #[cfg(test)]
 mod profile_tests {
     use super::*;
+
+    #[test]
+    fn no_desktop_hides_the_display_and_input_tools_under_every_profile() {
+        for profile in PROFILES {
+            for tool in DESKTOP_TOOLS {
+                assert!(
+                    !local_tool_allowed_with(tool, profile, true),
+                    "{tool} under {profile}"
+                );
+            }
+        }
+        // Off by default, and the rest of the surface is untouched.
+        assert!(local_tool_allowed_with("screenshot", "observe", false));
+        assert!(local_tool_allowed_with("mouse", "owner", false));
+        assert!(local_tool_allowed_with("sys_info", "observe", true));
+        assert!(local_tool_allowed_with("bash", "owner", true));
+        assert!(local_tool_allowed_with("exec_start", "owner", true));
+    }
+
+    #[test]
+    fn desktop_tools_are_local_tools() {
+        for t in DESKTOP_TOOLS {
+            assert!(LOCAL_TOOL_NAMES.contains(t), "{t}");
+        }
+    }
 
     #[test]
     fn unknown_profiles_including_the_old_sandbox_name_do_not_widen() {

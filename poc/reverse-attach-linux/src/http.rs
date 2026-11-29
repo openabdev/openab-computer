@@ -23,8 +23,12 @@ use crate::mcp::{answer_request, error_response, parse_request_bytes, UPSTREAMS}
 // HTTP control server
 // ---------------------------------------------------------------------------
 
-pub fn serve() {
-    let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:8790".to_string());
+pub fn serve(flags: &crate::config::Flags) {
+    let bind = crate::config::bind_addr(
+        flags.host.as_deref(),
+        flags.port,
+        std::env::var("BIND").ok().as_deref(),
+    );
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
     match store::init_from_env() {
         Some(path) => eprintln!("grants: persisted at {}", path.display()),
@@ -34,7 +38,7 @@ pub fn serve() {
         Some(path) => eprintln!("audit: profile mappings recorded at {}", path.display()),
         None => eprintln!("audit: off (MCP_AUDIT_FILE=off)"),
     }
-    let policy: Arc<AuthPolicy> = match AuthPolicy::from_env() {
+    let policy: Arc<AuthPolicy> = match AuthPolicy::from_inputs(flags, &|k| std::env::var(k).ok()) {
         Ok(p) => Arc::new(p),
         Err(e) => {
             eprintln!("{e}");
@@ -42,6 +46,10 @@ pub fn serve() {
         }
     };
     eprintln!("auth: {}", policy.describe());
+    eprintln!(
+        "flags: attach={} desktop={} log_requests={}",
+        !flags.no_attach, !flags.no_desktop, flags.log_requests
+    );
     // The router picks the browser backend (managed child or external listener) and may exit 64.
     let ups = crate::backend::build_for_daemon(&crate::backend::EnvIn::from_env());
     if let Ok(mut g) = UPSTREAMS.lock() {
@@ -56,7 +64,11 @@ pub fn serve() {
         }
     };
     eprintln!("reverse-attach control server listening on {bind}");
-    resume_grants(&registry);
+    if flags.no_attach {
+        eprintln!("attach: disabled (--no-attach); saved grants are not re-dialled");
+    } else {
+        resume_grants(&registry);
+    }
     let sessions = Arc::new(McpSessions::default());
 
     for stream in listener.incoming() {
@@ -381,7 +393,7 @@ pub(crate) fn mcp_route(
     }
 }
 
-fn handle_mcp(stream: &mut TcpStream, req: &HttpRequest, sessions: &McpSessions) {
+fn handle_mcp(stream: &mut TcpStream, req: &HttpRequest, sessions: &McpSessions, principal: &str) {
     let reply = mcp_route(
         &req.method,
         req.content_type.as_deref(),
@@ -389,6 +401,16 @@ fn handle_mcp(stream: &mut TcpStream, req: &HttpRequest, sessions: &McpSessions)
         &req.body_bytes,
         sessions,
     );
+    if crate::config::log_requests() && req.method == "POST" && reply.status == 200 {
+        if let Some(line) = crate::config::mcp_line(
+            principal,
+            &req.body_bytes,
+            &reply.body,
+            reply.session_id.as_deref(),
+        ) {
+            crate::config::emit(&line);
+        }
+    }
     let reason = match reply.status {
         200 => "OK",
         202 => "Accepted",
@@ -545,10 +567,26 @@ fn handle_conn(
         return Ok(());
     }
 
+    // With --no-attach the attach routes do not exist: 404 before auth, as Swift does.
+    if crate::config::no_attach() && (route == "/attach" || route.starts_with("/attach/")) {
+        let body = json!({ "error": "not found" }).to_string();
+        write_response(&mut stream, 404, "Not Found", &body);
+        return Ok(());
+    }
+
     let principal = match policy.check(&req) {
         Ok(principal) => principal,
         Err(reason) => {
-            eprintln!("deny {} {} : {reason}", req.method, route);
+            if crate::config::log_requests() {
+                crate::config::emit(&crate::config::deny_line(
+                    &req.method,
+                    &route,
+                    req.forwarded_for.as_deref(),
+                    &reason,
+                ));
+            } else {
+                eprintln!("deny {} {} : {reason}", req.method, route);
+            }
             write_response(
                 &mut stream,
                 401,
@@ -561,7 +599,7 @@ fn handle_conn(
 
     match (req.method.as_str(), route.as_str()) {
         (_, "/mcp") => {
-            handle_mcp(&mut stream, &req, sessions);
+            handle_mcp(&mut stream, &req, sessions, &principal);
             Ok(())
         }
         ("POST", "/attach") => handle_attach(&mut stream, &req.body, registry, &principal),

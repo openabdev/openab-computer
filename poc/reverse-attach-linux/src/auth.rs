@@ -16,28 +16,59 @@ pub(crate) struct AuthPolicy {
 }
 
 impl AuthPolicy {
-    pub(crate) fn from_env() -> Result<AuthPolicy, String> {
-        let mut token = std::env::var("MCP_TOKEN").ok().filter(|s| !s.is_empty());
-        if token.is_none() {
-            if let Ok(path) = std::env::var("MCP_TOKEN_FILE") {
-                let t = std::fs::read_to_string(&path)
-                    .map_err(|e| format!("MCP_TOKEN_FILE {path}: {e}"))?;
+    /// The policy from the flags and the environment; a flag wins over its variable.
+    /// `var` reads one environment variable (tests pass a fake).
+    pub(crate) fn from_inputs(
+        flags: &crate::config::Flags,
+        var: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<AuthPolicy, String> {
+        let token = match &flags.token_file {
+            // The flag names the token outright; an unreadable or empty file is an error, as in
+            // Swift (`--token-file is empty`), never "no token".
+            Some(path) => {
+                let t = std::fs::read_to_string(path)
+                    .map_err(|e| format!("--token-file {path}: {e}"))?;
                 let t = t.trim().to_string();
-                if !t.is_empty() {
-                    token = Some(t);
+                if t.is_empty() {
+                    return Err(format!("--token-file {path} is empty"));
                 }
+                Some(t)
             }
-        }
-        let allow_logins: Vec<String> = std::env::var("MCP_ALLOW_LOGIN")
-            .unwrap_or_default()
-            .split(',')
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let insecure_local = matches!(
-            std::env::var("MCP_INSECURE_LOCAL").as_deref(),
-            Ok("1") | Ok("true")
-        );
+            None => {
+                let mut token = var("MCP_TOKEN").filter(|s| !s.is_empty());
+                if token.is_none() {
+                    if let Some(path) = var("MCP_TOKEN_FILE") {
+                        let t = std::fs::read_to_string(&path)
+                            .map_err(|e| format!("MCP_TOKEN_FILE {path}: {e}"))?;
+                        let t = t.trim().to_string();
+                        if !t.is_empty() {
+                            token = Some(t);
+                        }
+                    }
+                }
+                token
+            }
+        };
+        let allow_logins: Vec<String> = if flags.allow_logins.is_empty() {
+            var("MCP_ALLOW_LOGIN")
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            flags
+                .allow_logins
+                .iter()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        let insecure_local = flags.insecure_local
+            || matches!(
+                var("MCP_INSECURE_LOCAL").as_deref(),
+                Some("1") | Some("true")
+            );
         Self::new(token, allow_logins, insecure_local)
     }
 
@@ -230,6 +261,128 @@ mod conformance {
             failures.is_empty(),
             "drift from Swift oracle:\n{}",
             failures.join("\n")
+        );
+    }
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use super::*;
+    use crate::config::Flags;
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    fn tmp_token(contents: &str) -> String {
+        let p = std::env::temp_dir().join(format!(
+            "oac-flag-token-{}-{}",
+            std::process::id(),
+            contents.len()
+        ));
+        std::fs::write(&p, contents).unwrap();
+        p.to_string_lossy().into_owned()
+    }
+
+    fn bearer(p: &AuthPolicy, t: &str) -> Decision {
+        p.decide(Some(&format!("Bearer {t}")), None, false, true)
+    }
+
+    #[test]
+    fn nothing_configured_still_refuses_to_start() {
+        let e = AuthPolicy::from_inputs(&Flags::default(), &no_env)
+            .err()
+            .expect("no auth must stay refused");
+        assert!(e.contains("refusing to start"), "{e}");
+    }
+
+    #[test]
+    fn env_alone_keeps_working() {
+        let env = |k: &str| match k {
+            "MCP_TOKEN" => Some("envtok".to_string()),
+            "MCP_ALLOW_LOGIN" => Some("A@x.io, b@x.io".to_string()),
+            _ => None,
+        };
+        let p = AuthPolicy::from_inputs(&Flags::default(), &env).unwrap();
+        assert_eq!(p.allow_logins, ["a@x.io", "b@x.io"]);
+        // A login list is set, so a token alone with no Tailscale identity is denied.
+        assert!(matches!(bearer(&p, "envtok"), Decision::Deny(_)));
+    }
+
+    #[test]
+    fn token_file_flag_wins_over_both_token_variables() {
+        let f = Flags {
+            token_file: Some(tmp_token("flagtok\n")),
+            ..Flags::default()
+        };
+        let env = |k: &str| match k {
+            "MCP_TOKEN" => Some("envtok".to_string()),
+            "MCP_TOKEN_FILE" => Some("/nonexistent".to_string()),
+            _ => None,
+        };
+        let p = AuthPolicy::from_inputs(&f, &env).unwrap();
+        assert_eq!(bearer(&p, "flagtok"), Decision::Allow("token".into()));
+        assert!(matches!(bearer(&p, "envtok"), Decision::Deny(_)));
+    }
+
+    #[test]
+    fn an_empty_or_missing_token_file_flag_is_an_error() {
+        let empty = Flags {
+            token_file: Some(tmp_token("\n")),
+            ..Flags::default()
+        };
+        let e = AuthPolicy::from_inputs(&empty, &no_env).err().unwrap();
+        assert!(e.contains("--token-file") && e.contains("empty"), "{e}");
+        let missing = Flags {
+            token_file: Some("/nonexistent/oac-token".into()),
+            ..Flags::default()
+        };
+        let e = AuthPolicy::from_inputs(&missing, &no_env).err().unwrap();
+        assert!(e.contains("--token-file"), "{e}");
+    }
+
+    #[test]
+    fn allow_login_flags_replace_the_variable() {
+        let f = Flags {
+            allow_logins: vec!["Flag@x.io".into()],
+            ..Flags::default()
+        };
+        let env = |k: &str| (k == "MCP_ALLOW_LOGIN").then(|| "env@x.io".to_string());
+        let p = AuthPolicy::from_inputs(&f, &env).unwrap();
+        assert_eq!(p.allow_logins, ["flag@x.io"]);
+    }
+
+    #[test]
+    fn insecure_local_flag_turns_it_on_and_the_variable_still_does() {
+        let f = Flags {
+            insecure_local: true,
+            ..Flags::default()
+        };
+        assert!(AuthPolicy::from_inputs(&f, &no_env).unwrap().insecure_local);
+        let env = |k: &str| (k == "MCP_INSECURE_LOCAL").then(|| "1".to_string());
+        assert!(
+            AuthPolicy::from_inputs(&Flags::default(), &env)
+                .unwrap()
+                .insecure_local
+        );
+    }
+
+    #[test]
+    fn a_flag_never_loosens_the_check_the_variables_set() {
+        // MCP_TOKEN set, plus an --allow-login flag: both checks apply, as with both variables.
+        let f = Flags {
+            allow_logins: vec!["a@x.io".into()],
+            ..Flags::default()
+        };
+        let env = |k: &str| (k == "MCP_TOKEN").then(|| "envtok".to_string());
+        let p = AuthPolicy::from_inputs(&f, &env).unwrap();
+        assert!(matches!(
+            p.decide(None, Some("a@x.io"), true, true),
+            Decision::Deny(_)
+        ));
+        assert_eq!(
+            p.decide(Some("Bearer envtok"), Some("a@x.io"), true, true),
+            Decision::Allow("a@x.io".into())
         );
     }
 }

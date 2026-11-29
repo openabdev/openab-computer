@@ -477,6 +477,14 @@ To change it, edit that file and run `OAB_UPDATE_DOCS=1 cargo test --release doc
 | `scripts/install-linux.sh` | `--headless-seat` | No desktop on this node: run sway headless as the user unit `oab-seat.service`. sway must already be installed (`apt-get install sway`); the installer exits 78 if it is missing. |
 | `scripts/install-linux.sh` | `--port N` | The daemon's loopback port. Default 8795. |
 | `scripts/install-linux.sh` | `--serve-port N` | The HTTPS port `tailscale serve` uses. Default 8444. |
+| `oab-computer` (the daemon) | `--host ADDR` | Listen address. Replaces the host of `BIND`. Default `127.0.0.1`; keep it on loopback and publish with `tailscale serve`. |
+| `oab-computer` (the daemon) | `--port N` | Listen port. Replaces the port of `BIND`. Default 8790 (the unit sets 8795). |
+| `oab-computer` (the daemon) | `--allow-login LOGIN` | A Tailscale login that may use the node. Repeatable. When given, replaces `MCP_ALLOW_LOGIN`. |
+| `oab-computer` (the daemon) | `--token-file PATH` | A file that holds the bearer token. Replaces `MCP_TOKEN` and `MCP_TOKEN_FILE`; an empty or unreadable file stops the daemon. There is no `--token`: it would show in `ps`. |
+| `oab-computer` (the daemon) | `--insecure-local` | Same as `MCP_INSECURE_LOCAL=1`: start with no token and no login set. Loopback debugging only. |
+| `oab-computer` (the daemon) | `--no-attach` | Turns the reverse-attach routes (`/attach`) off: they answer 404 and saved grants are not re-dialled. |
+| `oab-computer` (the daemon) | `--no-desktop` | Does not serve `screenshot`, `mouse` and `key` and does not start the input devices. For a node with no desktop seat. |
+| `oab-computer` (the daemon) | `--log-requests` | Writes one line on stderr per session open, per `tools/call` and per deny, in the shape of the Swift `agent.log`. It never writes a token, a tool argument or typed text. |
 | `oab-computer browser plan` | - | Prints what an install downloads, from where, how much, and where it goes. Downloads and writes nothing. |
 | `oab-computer browser preflight` | - | Checks this host (libc and its floor, user namespaces, disk, seat, missing libraries). Installs nothing and never uses root. |
 | `oab-computer browser preflight` | `--root-actions` | Prints only the root actions, one `command`, a tab and the reason per line. The installer reads this. |

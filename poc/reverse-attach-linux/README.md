@@ -97,6 +97,40 @@ JPEG in 0.07 s vs a 2.0 MB PNG in 1.0 s.
 `sys_info` carries the `host` / `displays` / `permissions.screen_recording` / `agent.version`
 fields the Screens pane reads.
 
+### Flags (#32 item 8)
+
+The daemon takes the Swift daemon's flags beside the environment variables, so the Connect and
+Remote docs apply on both platforms. Environment variables keep working; when both are set the flag
+wins. An unknown argument is a usage error (exit 64), and `oab-computer --help` lists everything.
+
+| Flag | Meaning | Replaces |
+|---|---|---|
+| `--host ADDR`, `--port N` | Listen address. Each replaces its half of `BIND` (default `127.0.0.1:8790`). | `BIND` |
+| `--allow-login LOGIN` | Tailscale login that may use the node; repeatable. When given, the list replaces the variable's. | `MCP_ALLOW_LOGIN` |
+| `--token-file PATH` | Bearer token from a file (trailing newline stripped). An empty or unreadable file stops the daemon. Replaces both token variables. | `MCP_TOKEN`, `MCP_TOKEN_FILE` |
+| `--insecure-local` | Start with no token and no login set; loopback debugging only. It can only turn this on. | `MCP_INSECURE_LOCAL=1` |
+| `--no-attach` | `/attach` answers 404 (before auth, as on the Mac) and saved grants are not re-dialled. | none |
+| `--no-desktop` | `screenshot`, `mouse` and `key` are neither listed nor callable, and the input devices are not started. For a node with no seat. | none |
+| `--log-requests` | One stderr line per session open, per `tools/call` and per deny, in the Swift `agent.log` shape. | none |
+
+No flag changes an auth default: with nothing configured the daemon still refuses to start. There is
+no `--token`, because a token on the command line shows up in `ps`; it is refused with exit 64.
+
+`--log-requests` lines, UTC timestamp first, are the Swift ones:
+
+```text
+2026-11-24T10:00:00Z session 3f2c9e0a-... opened by flag@example.com (connect)
+2026-11-24T10:00:01Z flag@example.com tools/call key
+2026-11-24T10:00:02Z flag@example.com tools/call key -> rpc error
+2026-11-24T10:00:03Z deny POST /mcp from local: bad token
+```
+
+A line holds the principal, the session id, the client name, the tool name and the deny reason, and
+control characters in client-supplied text become `?`. It never holds a token, an `Authorization`
+header, a tool argument (so no `set_value` value and no typed text) or a result. It covers `/mcp`
+requests; calls that arrive over a reverse attach are not logged by this flag. Without the flag a
+deny keeps its older one-line form.
+
 On a Raspberry Pi: systemd user unit `oab-computer.service` (BIND 127.0.0.1:8795, seat env
 `WAYLAND_DISPLAY=wayland-0`, linger on) + `tailscale serve --bg --https=8444 http://127.0.0.1:8795`
 → `https://<node>.<tailnet>.ts.net:8444/mcp`. Verified from the laptop: wrong token 401,

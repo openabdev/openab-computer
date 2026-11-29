@@ -18,6 +18,7 @@ mod browser_cli;
 mod cancel;
 mod catalog;
 mod child;
+mod config;
 mod consent;
 mod containment;
 #[cfg(test)]
@@ -96,6 +97,34 @@ fn main() {
         };
         std::process::exit(browser_cli::run(&rest));
     }
+    // Daemon flags (#32 item 8). Anything the daemon does not know is a usage error (exit 64), as in
+    // the Swift daemon; environment variables keep working and a flag wins over its variable.
+    let flags = {
+        let Some(rest) = args[1..]
+            .iter()
+            .map(|a| a.to_str().map(str::to_string))
+            .collect::<Option<Vec<String>>>()
+        else {
+            eprintln!("arguments must be UTF-8");
+            std::process::exit(64);
+        };
+        match config::parse(&rest) {
+            Ok(config::Parsed::Run(f)) => f,
+            Ok(config::Parsed::Help) => {
+                print!("{}", config::usage());
+                std::process::exit(0);
+            }
+            Ok(config::Parsed::Version) => {
+                println!("{}", tools::sysinfo::AGENT_VERSION);
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("{e}\n\n{}", config::usage());
+                std::process::exit(64);
+            }
+        }
+    };
+    config::install(&flags);
     // SIGTERM, SIGINT and SIGHUP stop the managed child and its tree, then end the daemon. SIGKILL
     // cannot be handled: the transient unit (BindsTo the daemon unit) is what covers it.
     if let Err(e) = sigstop::install_daemon_handlers(sigstop::stop_all) {
@@ -103,6 +132,9 @@ fn main() {
     }
     // Input devices first, so clients see pointer/keyboard capabilities before any tool
     // call (see platform/linux/seat.rs). Non-fatal: a node without a seat still serves bash.
-    platform::linux::seat::warm_up(platform::linux::wlroots::seat_command);
-    http::serve();
+    // `--no-desktop`: no seat on this node, so no input devices are started either.
+    if !flags.no_desktop {
+        platform::linux::seat::warm_up(platform::linux::wlroots::seat_command);
+    }
+    http::serve(&flags);
 }

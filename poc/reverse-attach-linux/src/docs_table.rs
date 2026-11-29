@@ -21,6 +21,7 @@ const BEGIN: &str = "<!-- BEGIN GENERATED: linux-flags-env (source: poc/reverse-
 const END: &str = "<!-- END GENERATED: linux-flags-env -->";
 
 const INSTALLER: &str = "scripts/install-linux.sh";
+const DAEMON: &str = "`oab-computer` (the daemon)";
 
 /// `(command, flag, what it does)`. `flag` is `-` when the command takes none. `sample` is a
 /// command line that `browser_cli::parse` must accept (empty for installer rows).
@@ -54,6 +55,14 @@ const FLAGS: &[Flag] = &[
     f(INSTALLER, "`--headless-seat`", "No desktop on this node: run sway headless as the user unit `oab-seat.service`. sway must already be installed (`apt-get install sway`); the installer exits 78 if it is missing.", &[]),
     f(INSTALLER, "`--port N`", "The daemon's loopback port. Default 8795.", &[]),
     f(INSTALLER, "`--serve-port N`", "The HTTPS port `tailscale serve` uses. Default 8444.", &[]),
+    f(DAEMON, "`--host ADDR`", "Listen address. Replaces the host of `BIND`. Default `127.0.0.1`; keep it on loopback and publish with `tailscale serve`.", &[]),
+    f(DAEMON, "`--port N`", "Listen port. Replaces the port of `BIND`. Default 8790 (the unit sets 8795).", &[]),
+    f(DAEMON, "`--allow-login LOGIN`", "A Tailscale login that may use the node. Repeatable. When given, replaces `MCP_ALLOW_LOGIN`.", &[]),
+    f(DAEMON, "`--token-file PATH`", "A file that holds the bearer token. Replaces `MCP_TOKEN` and `MCP_TOKEN_FILE`; an empty or unreadable file stops the daemon. There is no `--token`: it would show in `ps`.", &[]),
+    f(DAEMON, "`--insecure-local`", "Same as `MCP_INSECURE_LOCAL=1`: start with no token and no login set. Loopback debugging only.", &[]),
+    f(DAEMON, "`--no-attach`", "Turns the reverse-attach routes (`/attach`) off: they answer 404 and saved grants are not re-dialled.", &[]),
+    f(DAEMON, "`--no-desktop`", "Does not serve `screenshot`, `mouse` and `key` and does not start the input devices. For a node with no desktop seat.", &[]),
+    f(DAEMON, "`--log-requests`", "Writes one line on stderr per session open, per `tools/call` and per deny, in the shape of the Swift `agent.log`. It never writes a token, a tool argument or typed text.", &[]),
     f("`oab-computer browser plan`", "-", "Prints what an install downloads, from where, how much, and where it goes. Downloads and writes nothing.", &["plan"]),
     f("`oab-computer browser preflight`", "-", "Checks this host (libc and its floor, user namespaces, disk, seat, missing libraries). Installs nothing and never uses root.", &["preflight"]),
     f("`oab-computer browser preflight`", "`--root-actions`", "Prints only the root actions, one `command`, a tab and the reason per line. The installer reads this.", &["preflight", "--root-actions"]),
@@ -200,11 +209,39 @@ mod tests {
             .collect();
         let table: BTreeSet<String> = FLAGS
             .iter()
-            .filter(|r| r.cmd != INSTALLER)
+            .filter(|r| r.cmd != INSTALLER && r.cmd != DAEMON)
             .filter_map(|r| r.flag.strip_prefix('`'))
             .map(|f| f.split([' ', '`']).next().unwrap().to_string())
             .collect();
         assert_eq!(named, table, "browser flags: parse() against the table");
+    }
+
+    #[test]
+    fn the_daemons_flags_are_the_tables_flags() {
+        let src = read(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/config.rs"));
+        let body = &src
+            [src.find("pub(crate) fn parse").unwrap()..src.find("/// The listen address").unwrap()];
+        let named: BTreeSet<String> = body
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .filter(|s| {
+                s.starts_with("--") && s.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+            })
+            // `--token` is refused, `--version` and `--help` are not configuration.
+            .filter(|s| !matches!(*s, "--token" | "--version" | "--help"))
+            .map(str::to_string)
+            .collect();
+        let table: BTreeSet<String> = FLAGS
+            .iter()
+            .filter(|r| r.cmd == DAEMON)
+            .filter_map(|r| r.flag.strip_prefix('`'))
+            .map(|f| f.split([' ', '`']).next().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            named, table,
+            "daemon flags: config::parse against the table"
+        );
     }
 
     fn installer_flags_in_script() -> BTreeSet<String> {

@@ -233,6 +233,63 @@ kill $RA 2>/dev/null; wait $RA 2>/dev/null
 start_ra
 check "a revoked grant is not resumed" "[[ \$($C 127.0.0.1:8790/attach | python3 -c 'import sys,json;print(len(json.load(sys.stdin)[\"grants\"]))') == 0 ]]"
 
+echo "== daemon flags (#32 item 8) =="
+kill $RA 2>/dev/null; wait $RA 2>/dev/null
+FTOK="flagtok-SECRET-0123"; ETOK="envtok-SECRET-4567"; TYPED="TYPEDTEXT-SECRET-89"
+printf '%s\n' "$FTOK" > "$GRANTS_DIR/flag.token"
+FLOG=/tmp/oab-computer-flags-smoke.log; rm -f "$FLOG"
+FB=127.0.0.1:8791
+check "--bogus is a usage error (exit 64)" "$BIN --bogus >/dev/null 2>&1; [[ \$? == 64 ]]"
+check "--token is refused (exit 64) and never echoed" "[[ \$($BIN --token $FTOK 2>&1 | grep -c $FTOK) == 0 ]]"
+check "--help lists the flags (exit 0)" "$BIN --help | grep -q -- '--log-requests'"
+check "no auth configured still refuses to start (exit 2)" "env -i PATH=\"\$PATH\" HOME=\"\$HOME\" MCP_GRANTS_FILE=\"$MCP_GRANTS_FILE\" MCP_AUDIT_FILE=\"$MCP_AUDIT_FILE\" timeout 5 $BIN --port 8792 >/dev/null 2>&1; [[ \$? == 2 ]]"
+# BIND and MCP_TOKEN are set but the flags win: --port beats BIND, --token-file beats MCP_TOKEN.
+BIND=127.0.0.1:1 MCP_TOKEN=$ETOK MCP_GRANTS_FILE="$MCP_GRANTS_FILE" \
+  $BIN --host 127.0.0.1 --port 8791 --token-file "$GRANTS_DIR/flag.token" --allow-login Flag@Example.com \
+       --no-attach --no-desktop --log-requests > "$FLOG" 2>&1 &
+FL=$!
+sleep 0.7
+check "--port wins over BIND" "[[ \$($C -o /dev/null -w '%{http_code}' $FB/healthz) == 200 ]]"
+H='-H Content-Type:application/json'
+LG='-H Tailscale-User-Login:flag@example.com'
+INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"smoke"}}}'
+code() { $C -o /dev/null -w '%{http_code}' "$@"; }
+check "--token-file token + --allow-login login → 200" "[[ \$(code $H $LG -H 'Authorization: Bearer $FTOK' -X POST $FB/mcp -d '$INIT') == 200 ]]"
+check "the MCP_TOKEN value no longer works (flag won) → 401" "[[ \$(code $H $LG -H 'Authorization: Bearer $ETOK' -X POST $FB/mcp -d '$INIT') == 401 ]]"
+check "a login not in --allow-login → 401" "[[ \$(code $H -H Tailscale-User-Login:other@example.com -H 'Authorization: Bearer $FTOK' -X POST $FB/mcp -d '$INIT') == 401 ]]"
+check "no login header with --allow-login set → 401" "[[ \$(code $H -H 'Authorization: Bearer $FTOK' -X POST $FB/mcp -d '$INIT') == 401 ]]"
+AUTH="$H $LG -H 'Authorization: Bearer $FTOK'"
+TL="$GRANTS_DIR/tools-list.json"
+eval $C -o "$TL" $AUTH -X POST $FB/mcp -d "'{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}'"
+check "--no-desktop hides screenshot, mouse and key" "! grep -Eq '\"name\":\"(screenshot|mouse|key)\"' $TL"
+check "--no-desktop keeps sys_info and bash" "grep -q '\"name\":\"sys_info\"' $TL && grep -q '\"name\":\"bash\"' $TL"
+eval $C -o /dev/null $AUTH -X POST $FB/mcp -d "'{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"sys_info\",\"arguments\":{}}}'"
+r=$(eval $C $AUTH -X POST $FB/mcp -d "'{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"key\",\"arguments\":{\"action\":\"type\",\"text\":\"$TYPED\"}}}'")
+check "a call to a hidden desktop tool is an unknown tool" "[[ '$r' == *'unknown tool: key'* ]]"
+check "--no-attach: /attach is 404 without auth" "[[ \$(code $FB/attach) == 404 ]]"
+check "--no-attach: /attach is 404 with auth" "[[ \$(code $AUTH $FB/attach) == 404 ]]"
+check "--no-attach: POST /attach is 404" "[[ \$(code $AUTH -X POST $FB/attach -d '{}') == 404 ]]"
+sleep 0.3
+check "log: a session-open line with principal and client" "grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z session [0-9a-f-]+ opened by flag@example.com \\(smoke\\)\$' $FLOG"
+check "log: a tools/call line" "grep -Eq 'Z flag@example.com tools/call sys_info\$' $FLOG"
+check "log: a rejected call is marked rpc error" "grep -Eq 'Z flag@example.com tools/call key -> rpc error\$' $FLOG"
+check "log: a deny line in the Swift shape" "grep -Eq 'Z deny POST /mcp from local: (bad token|no Tailscale identity on request)\$' $FLOG"
+check "log: no token appears" "! grep -q -e '$FTOK' -e '$ETOK' $FLOG"
+check "log: no typed text appears" "! grep -q '$TYPED' $FLOG"
+check "attach disabled is announced at startup" "grep -q 'attach: disabled (--no-attach)' $FLOG"
+kill $FL 2>/dev/null; wait $FL 2>/dev/null
+# Without --log-requests the request path logs nothing but the legacy deny line.
+MCP_INSECURE_LOCAL=1 $BIN --port 8791 > "$FLOG" 2>&1 &
+FL=$!; sleep 0.5
+$C -o /dev/null -H Content-Type:application/json -X POST $FB/mcp -d "$INIT"
+check "without --log-requests there are no session lines" "! grep -q 'opened by' $FLOG"
+check "--insecure-local / MCP_INSECURE_LOCAL still serves /attach (default is unchanged)" "[[ \$(code $FB/attach) == 200 ]]"
+kill $FL 2>/dev/null; wait $FL 2>/dev/null
+$BIN --port 8791 --insecure-local > "$FLOG" 2>&1 &
+FL=$!; sleep 0.5
+check "--insecure-local flag alone starts the daemon" "[[ \$(code $FB/attach) == 200 ]]"
+kill $FL 2>/dev/null; wait $FL 2>/dev/null
+
 echo
 echo "oab-computer stderr:"; sed 's/^/  /' $RA_LOG
 echo "RESULT: $pass passed, $fail failed"
