@@ -58,16 +58,18 @@ attributable in logs), unlike a tailnet key whose revocation needs the admin con
 ## Token lifecycle
 
 **Generation & storage (agent side, macmini).** `deploy.sh` generates a random token on first
-deploy if one does not already exist, stores it at `~/.config/oab-instance-mcp/token` (mode 600),
+deploy if one does not already exist, stores it at `~/.config/oab-computer/token` (mode 600),
 and passes `--token-file` to the LaunchAgent (alongside the existing `--allow-login`). Re-deploys
 reuse the existing file so the token is stable across upgrades (like the TCC grants). Rotation =
 delete the file and re-deploy, then update clients.
 
 ```
 token=$(openssl rand -hex 32)          # 256-bit
-umask 077; printf '%s' "$token" > ~/.config/oab-instance-mcp/token
-# LaunchAgent args: … --allow-login <email> --token-file ~/.config/oab-instance-mcp/token
+umask 077; printf '%s' "$token" > ~/.config/oab-computer/token
+# LaunchAgent args: … --allow-login <email> --token-file ~/.config/oab-computer/token
 ```
+
+Installs made before the rename use the LaunchAgent label `dev.openab.instance-mcp`, the program directory `~/.local/oab-instance-mcp`, and the token `~/.config/oab-instance-mcp/token`.
 
 **Distribution.** The menu bar gains a "Copy Token" action (and shows a masked form) so a human
 at the Mac can copy the token and paste it into Connect. The token is never logged or shown in
@@ -83,7 +85,7 @@ profile.
 
 ### oab-instance-mcp
 
-- `scripts/deploy.sh`: generate/reuse `~/.config/oab-instance-mcp/token`, add `--token-file`.
+- `scripts/deploy.sh`: generate/reuse `~/.config/oab-computer/token`, add `--token-file`.
 - `StatusItemController`: read the token file; add a masked display line + "Copy Token" action.
 - `AuthPolicy`: no code change (AND semantics already present); covered by existing tests.
 - `README.md`: document that the deployed agent now requires a bearer token.

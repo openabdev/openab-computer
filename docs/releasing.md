@@ -18,11 +18,13 @@ The installer:
 
 1. verifies bundle id, code signature and team `6LPQNY95AQ` **before** stopping the running service;
 2. detects the current Tailscale login and MagicDNS name from structured `tailscale status --json`;
-3. installs to `~/.local/oab-instance-mcp/oab-instance-mcp.app` without re-signing it;
-4. creates a bearer token once at `~/.config/oab-instance-mcp/token`, mode 600, and preserves it on updates;
-5. writes/starts the Aqua-user LaunchAgent `dev.openab.instance-mcp`;
+3. installs to `~/.local/oab-computer/oab-computer.app` without re-signing it;
+4. creates a bearer token once at `~/.config/oab-computer/token`, mode 600, and preserves it on updates;
+5. writes/starts the Aqua-user LaunchAgent `dev.openab.computer`;
 6. adds the Playwright upstream when `dev.openab.instance-mcp.pw-mcp` is installed; and
 7. configures `tailscale serve --https=8444` to loopback port 8795.
+
+Installs made before the rename use the LaunchAgent label `dev.openab.instance-mcp`, the program directory `~/.local/oab-instance-mcp`, and the token `~/.config/oab-instance-mcp/token`.
 
 A logged-in GUI user and a logged-in Tailscale app are prerequisites. Package scripts run as root,
 but immediately enter the console user's GUI bootstrap namespace and drop to that user; no token,

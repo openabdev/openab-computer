@@ -79,7 +79,7 @@ permissions wizard ([details](#download-and-install)). Then point a caller at it
 
 ```sh
 kiro-cli mcp add --name macmini-mcp --url https://<host>.<tailnet>.ts.net:8444/mcp \
-  --header "Authorization: Bearer $(ssh <host> cat ~/.config/oab-instance-mcp/token)" \
+  --header "Authorization: Bearer $(ssh <host> cat ~/.config/oab-computer/token)" \
   --scope global --timeout 30000
 ```
 
@@ -167,7 +167,7 @@ Configured checks are **AND**-combined: a request must pass every check that is 
 - `--token <s>` / `--token-file <p>` — additionally require `Authorization: Bearer`, constant-time
   compared. The token after the `Bearer` scheme (case-insensitive) must match byte for byte;
   whitespace around the whole header value is stripped by the HTTP parser, nothing inside it is.
-  **`deploy.sh` now generates one at `~/.config/oab-instance-mcp/token` (mode 600) and passes
+  **`deploy.sh` now generates one at `~/.config/oab-computer/token` (mode 600) and passes
   `--token-file`**, so the deployed agent requires *both* an allow-listed Tailscale login *and* the
   bearer token. This is defence-in-depth: a leaked tailnet auth key that enrols a node as
   your Tailscale login passes the login check but still gets `401` without the token (verified
@@ -254,7 +254,7 @@ runs.
 
 ```sh
 openab-sb gen-secret                    # on the switchboard: verifier → [vm].secret_sha256
-oab-instance-mcp --token-file ~/.config/oab-instance-mcp/token \
+oab-computer --token-file ~/.config/oab-computer/token \
   --switchboard wss://<switchboard>.<tailnet>.ts.net/vm/attach \
   --switchboard-secret-file ~/.config/oab-instance-mcp/switchboard.secret \
   --switchboard-profile observe         # observe (default) | owner
@@ -342,8 +342,8 @@ Linux hands nodes: see [Quick start](#quick-start) and [`docs/linux-setup.md`](d
 The `.app.zip` beside the package is an advanced/manual artifact. After unzipping:
 
 ```sh
-/path/to/oab-instance-mcp.app/Contents/Resources/install-prebuilt.sh \
-  /path/to/oab-instance-mcp.app --allow-login auto
+/path/to/oab-computer.app/Contents/Resources/install-prebuilt.sh \
+  /path/to/oab-computer.app --allow-login auto
 ```
 
 The installer never re-signs the app: doing so would change the identity TCC grants are bound to.
@@ -369,10 +369,10 @@ ssh macmini 'cd ~/src/oab-instance-mcp && \
   bash scripts/deploy.sh you@example.com <codesign-identity-sha1>'
 ```
 
-`deploy.sh` wraps the binary in `~/.local/oab-instance-mcp/oab-instance-mcp.app` (bundle id
+`deploy.sh` wraps the binary in `~/.local/oab-computer/oab-computer.app` (bundle id
 `dev.openab.instance-mcp`) so TCC grants bind to a stable identity, signs it with the
-given Apple Development identity (any cert of yours; TCC grants are keyed on identity + bundle id, so keep using the same one), installs LaunchAgent `dev.openab.instance-mcp` in `gui/501`,
-and runs `tailscale serve --bg --https=8444 http://127.0.0.1:8795`.
+given Apple Development identity (any cert of yours; TCC grants are keyed on identity + bundle id, so keep using the same one), installs LaunchAgent `dev.openab.computer` in `gui/501`,
+and runs `tailscale serve --bg --https=8444 http://127.0.0.1:8795`. Installs made before the rename use the LaunchAgent label `dev.openab.instance-mcp`, the program directory `~/.local/oab-instance-mcp`, and the token `~/.config/oab-instance-mcp/token`.
 
 Then, once, on the Mac's own screen, System Settings → Privacy & Security:
 - Screen & System Audio Recording → enable **OpenAB Computer** (older builds: `oab-instance-mcp`)
@@ -382,7 +382,7 @@ From 0.9.0 the app shows as **OpenAB Computer** in System Settings, Finder and t
 docs and earlier builds call it **oab-instance-mcp**; it is the same app (bundle id
 `dev.openab.instance-mcp`), so grants made under the old name carry over.
 
-then `launchctl kickstart -k gui/501/dev.openab.instance-mcp`. `sys_info` reports both as `true` when
+then `launchctl kickstart -k gui/501/dev.openab.computer`. `sys_info` reports both as `true` when
 done. Grants survive re-signing with the same identity + bundle id (verified across 0.1.0→0.2.0).
 
 Also on the Mac: `sudo pmset -a displaysleep 0`. With display sleep on, an idle Mac returns black
@@ -393,7 +393,7 @@ Client (the deployed agent requires the bearer token — copy it from the menu b
 
 ```sh
 kiro-cli mcp add --name macmini-mcp --url https://<host>.<tailnet>.ts.net:8444/mcp \
-  --header "Authorization: Bearer $(ssh macmini cat ~/.config/oab-instance-mcp/token)" \
+  --header "Authorization: Bearer $(ssh macmini cat ~/.config/oab-computer/token)" \
   --scope global --timeout 30000
 ```
 
@@ -411,9 +411,9 @@ tool call.
 ## Operate
 
 ```sh
-ssh macmini 'launchctl print gui/501/dev.openab.instance-mcp | grep -E "state|pid"'
+ssh macmini 'launchctl print gui/501/dev.openab.computer | grep -E "state|pid"'
 ssh macmini 'tail -20 ~/Library/Logs/oab-instance-mcp/agent.log'      # one line per session open / tools/call / deny
-ssh macmini 'launchctl kickstart -k gui/501/dev.openab.instance-mcp'  # restart
+ssh macmini 'launchctl kickstart -k gui/501/dev.openab.computer'  # restart
 ssh macmini '/Applications/Tailscale.app/Contents/MacOS/Tailscale serve status'
 curl -s https://<host>.<tailnet>.ts.net:8444/healthz
 ssh macmini 'ls -lt ~/Library/Logs/oab-instance-mcp/jobs/'             # exec_start job logs (<id>.out/.err), GC'd after 7 days
