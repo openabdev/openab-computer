@@ -5,8 +5,8 @@ import Darwin
 /// The "use my installed Google Chrome" route (ADR Q3 and Q5, R7.3). Everything here only reads: the app never
 /// copies, moves, edits or deletes the Chrome bundle, never touches its profile and never sets or removes
 /// `com.apple.quarantine`. The version of this Chrome is not pinned and no digest of it is checked; what is
-/// checked is that it is Google's own signed build, in an Applications folder, in full when the managed child starts
-/// and by `ChromeIdentity` on every later call (#169).
+/// checked is that it is Google's own signed build, in an Applications folder, in full at each managed child launch
+/// and by `ChromeIdentity` on calls between launches (#169).
 public struct InstalledChrome: Equatable, Sendable {
     public let appPath: String
     public let executablePath: String
@@ -77,25 +77,37 @@ public struct SecurityFrameworkChromeVerifier: ChromeSignatureVerifying {
     }
 }
 
-/// The cheap per-call identity of an installed Chrome: device, inode and mtime (seconds and nanoseconds) of the app
-/// bundle directory and of its main executable. It catches a replaced bundle or program. A directory's mtime does not
-/// change when a file deeper inside is replaced, so an edit inside nested frameworks is not seen until the next start.
+/// The cheap per-call identity of an installed Chrome, compared between child launches (#169). For each of the app
+/// bundle directory, the main program, `Contents/Info.plist` and `Contents/_CodeSignature/CodeResources` (when present)
+/// it holds device, inode, size, mode, mtime and ctime, both in nanoseconds. A user cannot set ctime back, so a file
+/// edited in place and given its old mtime still differs. Residual limit: an edit deep inside a nested framework
+/// that leaves these four files and their ctime untouched is not seen per call; the full signature check at the next
+/// child launch catches it.
 public struct ChromeIdentity: Equatable, Sendable {
-    struct Node: Equatable, Sendable { let dev: Int64; let ino: UInt64; let sec: Int; let nsec: Int }
+    struct Node: Equatable, Sendable {
+        let dev: Int64; let ino: UInt64; let size: Int64; let mode: UInt16
+        let mtimeSec: Int; let mtimeNsec: Int; let ctimeSec: Int; let ctimeNsec: Int
+    }
     let bundle: Node
     let executable: Node
+    let infoPlist: Node
+    /// nil when the bundle has no `_CodeSignature/CodeResources`; its appearing or vanishing is a change.
+    let codeResources: Node?
 
-    /// nil when either path cannot be read; a nil identity never matches, so the full check runs.
+    /// nil when the bundle, the program or Info.plist cannot be read; a nil identity never matches, so the full check runs.
     public static func read(appPath: String) -> ChromeIdentity? {
-        let exec = appPath + "/Contents/MacOS/\(InstalledChromePolicy.executableName)"
-        guard let b = node(appPath), let e = node(exec) else { return nil }
-        return ChromeIdentity(bundle: b, executable: e)
+        let contents = appPath + "/Contents"
+        guard let b = node(appPath), let e = node(contents + "/MacOS/\(InstalledChromePolicy.executableName)"),
+              let p = node(contents + "/Info.plist") else { return nil }
+        return ChromeIdentity(bundle: b, executable: e, infoPlist: p, codeResources: node(contents + "/_CodeSignature/CodeResources"))
     }
 
     private static func node(_ path: String) -> Node? {
         var st = stat()
         guard lstat(path, &st) == 0 else { return nil }
-        return Node(dev: Int64(st.st_dev), ino: UInt64(st.st_ino), sec: Int(st.st_mtimespec.tv_sec), nsec: Int(st.st_mtimespec.tv_nsec))
+        return Node(dev: Int64(st.st_dev), ino: UInt64(st.st_ino), size: Int64(st.st_size), mode: UInt16(st.st_mode),
+                    mtimeSec: Int(st.st_mtimespec.tv_sec), mtimeNsec: Int(st.st_mtimespec.tv_nsec),
+                    ctimeSec: Int(st.st_ctimespec.tv_sec), ctimeNsec: Int(st.st_ctimespec.tv_nsec))
     }
 }
 
@@ -123,8 +135,8 @@ public final class InstalledChromeChecker: InstalledChromeChecking, @unchecked S
          URL(fileURLWithPath: home, isDirectory: true).appendingPathComponent("Applications", isDirectory: true)]
     }
 
-    /// Every `check` runs the full signature validation: this type never reuses a result. The per-start rule (full
-    /// check once, then `ChromeIdentity` per call) is kept by `ManagedPlaywrightLocator`.
+    /// Every `check` runs the full signature validation: this type never reuses a result. The launch rule (full
+    /// check at each child launch, `ChromeIdentity` between launches) is kept by `ManagedPlaywrightLocator`.
     public init(directories: [URL] = InstalledChromeChecker.defaultDirectories(),
                 verifier: any ChromeSignatureVerifying = SecurityFrameworkChromeVerifier(),
                 minimumMajor: Int = InstalledChromePolicy.minimumMajor) {
@@ -200,7 +212,7 @@ public enum BrowserEngine: Equatable, Sendable {
 /// The stored choice, written into the install record only after consent and a successful health check.
 struct SystemChromeRecord: Codable, Equatable {
     var appPath: String
-    /// The version when the user consented; the live version is read from the bundle on every start.
+    /// The version when the user consented; the live version is read from the bundle at every launch.
     var versionAtConsent: String
     var consentedAt: String?
 }

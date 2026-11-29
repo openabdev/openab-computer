@@ -487,7 +487,7 @@ Applies from the next release after 0.12.0. Decided answers: Q3 and Q5 of the AD
 - R7.3.1.2 **Consent.** Choosing it checks Chrome read-only and shows a text that says: Playwright
   drives the user's Chrome program with this app's own profile folder (`playwright/profile`), never the
   user's Chrome profile; **this app does not pin Chrome's version and checks no digest of it**; what is
-  checked at install and on every start; that Node.js and the MCP server are downloaded and checked
+  checked at install and at every launch of the browser; that Node.js and the MCP server are downloaded and checked
   against the built-in values and Chromium is not; that the app never copies, changes or deletes
   Chrome. Nothing is installed, launched or recorded until the user confirms. Cancel returns to
   the failure state unchanged. If the check fails, the reason is shown instead and there is no consent step.
@@ -503,17 +503,23 @@ Applies from the next release after 0.12.0. Decided answers: Q3 and Q5 of the AD
   program headlessly, and `install.json` gets a `systemChrome` setting (path, version at consent,
   time) and no Chromium revision or digest. The marker, ownership and compare-and-swap rules of R7.7
   do not change.
-- R7.3.1.5 **Every start.** `locate()` runs the same check again when the managed child is started
-  (with the full signature validation), so a Chrome update is picked up when the managed child next
-  starts. On every later call `locate()` compares only the identity (device, inode and mtime in
-  nanoseconds) of the app bundle folder and of `Contents/MacOS/Google Chrome` with the last passing
-  full check, and runs the full check again before the call proceeds when either differs. A failed
-  check is never remembered as a pass. Known limit: a folder's mtime does not change when a file deep
-  inside is replaced, so the identity check catches a replaced bundle or main program but not an edit
-  inside nested frameworks until the next child start, where the full check covers it. The pass is dropped when the backend is shut down or a check fails; a child that the transport restarts by itself after a crash reuses it while the identity is unchanged. A Chrome that
-  is missing, replaced, unsigned or older than the floor stops the browser tools with the classes `chrome_missing`, `chrome_not_google`, `chrome_invalid_signature`, `chrome_too_old` or
-  `chrome_unreadable`. There is no fall back to using it unchecked. The check happens just before the
-  launch, so a swap between the check and the program start cannot be excluded.
+- R7.3.1.5 **Every child launch.** The full signature validation runs right before every launch of
+  the managed child (`launcher.launch`): the first start, a start after the install changed, and a
+  restart after a crash. A Chrome update is picked up at that launch. Only that launch-time check
+  records a pass, and only when the identity read before the check equals the identity read after it;
+  otherwise nothing is recorded. A call that starts no child (status, the startup probe, a spec check)
+  never records a pass: `locate()` uses the recorded pass while the identity is unchanged and runs the
+  full check, for that call only, when it is not. The identity holds device, inode, size, mode, mtime
+  and ctime (nanoseconds) of the app bundle folder, `Contents/MacOS/Google Chrome`,
+  `Contents/Info.plist` and, when present, `Contents/_CodeSignature/CodeResources`. A failed check is
+  never remembered as a pass. The pass is dropped when the backend is shut down, when a check fails, and
+  when the install no longer names the user's Chrome (an engine switch). Known limit: an edit deep
+  inside a nested framework that leaves those files and their ctime untouched is not seen between
+  launches; the full check at the next launch covers it. A Chrome that is missing, replaced, unsigned
+  or older than the floor stops the browser tools with the classes `chrome_missing`,
+  `chrome_not_google`, `chrome_invalid_signature`, `chrome_too_old` or `chrome_unreadable`. There is no
+  fall back to using it unchecked. The check happens just before the launch, so a swap between the
+  check and the program start cannot be excluded.
 - R7.3.1.6 **Launch vector.** The child gets `--browser chromium --executable-path <Chrome program>`
   and `--user-data-dir <root>/profile`, the same vector as the downloaded Chromium with another
   executable. The user's Chrome profile never appears in it.

@@ -103,17 +103,20 @@ Cancel leaves the page as it was.
   installed is what agents drive, including after Chrome updates itself.
 - Only Node.js and the Playwright MCP server are downloaded, checked against the values built into the
   app as for a normal install. Chromium is not downloaded.
-- At install and on every start the app checks that it is `Google Chrome.app` in `/Applications` or
-  `~/Applications` (not a link, not Chromium, Chrome Beta or another fork), signed by Google LLC (a
-  Developer ID Application certificate with team `EQHXZ8M8AV`, checked with the Security framework,
-  nested code included), and version 120 or newer. A failed check stops the browser tools and the menu
-  says why (`chrome_missing`, `chrome_not_google`, `chrome_invalid_signature`, `chrome_too_old`,
-  `chrome_unreadable`); they work again once Chrome passes. The full check (about a second) runs when the
-  managed child is started, and a Chrome update is picked up then. On every later browser call the app
-  only compares the identity (device, inode and modification time) of the Chrome bundle folder and its
-  main program with the last passing check, and runs the full check again when either changed. A
-  folder's modification time does not change when a file deep inside is replaced, so an edit inside
-  Chrome's nested frameworks is not seen until the managed child is next started (the app stops and restarts it when it is set up again or a check fails; a child the app restarts by itself after a crash reuses the last passing check while the identity is unchanged).
+- At install and at every launch of the managed child the app checks that it is `Google Chrome.app` in
+  `/Applications` or `~/Applications` (not a link, not Chromium, Chrome Beta or another fork), signed by
+  Google LLC (a Developer ID Application certificate with team `EQHXZ8M8AV`, checked with the Security
+  framework, nested code included), and version 120 or newer. A failed check stops the browser tools and
+  the menu says why (`chrome_missing`, `chrome_not_google`, `chrome_invalid_signature`, `chrome_too_old`,
+  `chrome_unreadable`); they work again once Chrome passes. The full check (about a second) runs right
+  before each launch of the child: the first start, a start after the install changed, and a restart after
+  a crash. A Chrome update is picked up then. Between launches a browser call compares only an identity
+  of the Chrome bundle folder, its main program, `Contents/Info.plist` and
+  `Contents/_CodeSignature/CodeResources` (device, inode, size, mode, modification time and change time)
+  with the last check made at a launch, and runs the full check again when it differs. A call that starts
+  no child never records a pass. An edit deep inside Chrome's nested frameworks that leaves those files
+  and their change time untouched is not seen by that comparison; the full check at the next child launch
+  catches it.
 - The choice is stored in `install.json`, so it survives a restart. The menu then shows
   **Browser: your installed Google Chrome <version> (not pinned, no digest checked)**, and `sys_info`
   shows `chrome: system <version>` for the backend. **Use the downloaded Chromium instead…** downloads

@@ -26,7 +26,7 @@ public actor PlaywrightBackend: BrowserBackend {
     }
     private struct Managed {
         let locator: ManagedPlaywrightLocator
-        let makeTransport: @Sendable (ManagedLaunchSpec, @escaping @Sendable (String) -> Void) -> any PlaywrightTransport
+        let makeTransport: @Sendable (ManagedLaunchSpec, ManagedLaunchGate?, @escaping @Sendable (String) -> Void) -> any PlaywrightTransport
     }
     private let external: External?
     private let managed: Managed?
@@ -41,8 +41,8 @@ public actor PlaywrightBackend: BrowserBackend {
 
     /// Managed mode: the child under `locator`'s root, started on demand.
     public init(managed locator: ManagedPlaywrightLocator,
-                makeTransport: @escaping @Sendable (ManagedLaunchSpec, @escaping @Sendable (String) -> Void) -> any PlaywrightTransport
-                    = { spec, log in ManagedPlaywrightTransport(spec: spec, log: log) },
+                makeTransport: @escaping @Sendable (ManagedLaunchSpec, ManagedLaunchGate?, @escaping @Sendable (String) -> Void) -> any PlaywrightTransport
+                    = { spec, gate, log in ManagedPlaywrightTransport(spec: spec, log: log, launchGate: gate) },
                 clock: @escaping @Sendable () -> Date = { Date() }, log: @escaping @Sendable (String) -> Void = { _ in }) {
         external = nil; managed = Managed(locator: locator, makeTransport: makeTransport)
         euid = geteuid(); self.clock = clock; self.log = log
@@ -66,9 +66,9 @@ public actor PlaywrightBackend: BrowserBackend {
 
     /// Stops the managed child, if one was started. Call on app quit.
     public func shutdown() async {
-        managed?.locator.forgetChromeCheck()   // the next child is checked in full
         health = nil; toolCache = nil   // a restarted child is judged afresh, never by the old one's cached status
         await managedTransport?.transport.shutdown(); managedTransport = nil
+        managed?.locator.forgetChromeCheck()   // after the transport is down, so an in-flight launch cannot record a pass behind it
     }
 
     // MARK: external
@@ -105,7 +105,7 @@ public actor PlaywrightBackend: BrowserBackend {
                 if let cur = managedTransport, cur.spec == spec { return .success(cur.transport) }   // a concurrent call got there first
                 managedTransport = nil
             }
-            let t = m.makeTransport(spec, log)
+            let t = m.makeTransport(spec, m.locator.launchGate, log)
             managedTransport = (spec, t)
             return .success(t)
         }
