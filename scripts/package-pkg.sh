@@ -77,17 +77,17 @@ fi
 rm -f "$OUT"
 /usr/bin/pkgbuild "${ARGS[@]}" "$OUT"
 
-/usr/sbin/pkgutil --payload-files "$OUT" | /usr/bin/grep -q \
+/usr/sbin/pkgutil --payload-files "$OUT" | /usr/bin/grep >/dev/null \
   '^\./Library/Application Support/OpenAB/computer/oab-computer.app/Contents/MacOS/oab-computer$'
 # Release builds run this script but not test-packaging.sh, so check here that
 # the built package does not list the app under <relocate> (the v0.6.0 failure).
 /usr/sbin/pkgutil --expand "$OUT" "$TMP/expanded"
-if /usr/bin/sed -n '/<relocate>/,/<\/relocate>/p' "$TMP/expanded/PackageInfo" | /usr/bin/grep -q '<bundle'; then
+if /usr/bin/sed -n '/<relocate>/,/<\/relocate>/p' "$TMP/expanded/PackageInfo" | /usr/bin/grep '<bundle' >/dev/null; then
   echo "package-pkg: $OUT still marks the app relocatable" >&2
   rm -f "$OUT"
   exit 70
 fi
 if [ -n "${PKG_SIGN_IDENTITY:-}" ]; then
-  /usr/sbin/pkgutil --check-signature "$OUT" | /usr/bin/grep -q 'Developer ID Installer'
+  /usr/sbin/pkgutil --check-signature "$OUT" | /usr/bin/grep 'Developer ID Installer' >/dev/null
 fi
 echo "packaged: $OUT ($VERSION)"

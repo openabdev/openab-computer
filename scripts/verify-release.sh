@@ -16,16 +16,16 @@ APP=$(find "$TMP" -maxdepth 2 -type d -name 'oab-computer.app' -print -quit)
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP"
 TEAM=$(/usr/bin/codesign -dvv "$APP" 2>&1 | /usr/bin/sed -n 's/^TeamIdentifier=//p')
 [ "$TEAM" = "$TEAM_EXPECTED" ] || { echo "verify-release: app team $TEAM, wanted $TEAM_EXPECTED" >&2; exit 65; }
-/usr/bin/lipo -info "$APP/Contents/MacOS/oab-computer" | /usr/bin/grep -Eq 'x86_64 arm64|arm64 x86_64'
+/usr/bin/lipo -info "$APP/Contents/MacOS/oab-computer" | /usr/bin/grep -E 'x86_64 arm64|arm64 x86_64' >/dev/null
 xcrun stapler validate "$APP"
 /usr/sbin/spctl -a -vv --type execute "$APP"
 
 SIG=$(/usr/sbin/pkgutil --check-signature "$PKG")
-printf '%s\n' "$SIG" | /usr/bin/grep -q 'Developer ID Installer'
-printf '%s\n' "$SIG" | /usr/bin/grep -q "$TEAM_EXPECTED"
+printf '%s\n' "$SIG" | /usr/bin/grep 'Developer ID Installer' >/dev/null
+printf '%s\n' "$SIG" | /usr/bin/grep "$TEAM_EXPECTED" >/dev/null
 xcrun stapler validate "$PKG"
 /usr/sbin/spctl -a -vv --type install "$PKG"
-/usr/sbin/pkgutil --payload-files "$PKG" | /usr/bin/grep -q \
+/usr/sbin/pkgutil --payload-files "$PKG" | /usr/bin/grep >/dev/null \
   '^\./Library/Application Support/OpenAB/computer/oab-computer.app/Contents/MacOS/oab-computer$'
 
 echo "release verification: OK (team $TEAM_EXPECTED, universal, signed, notarized, stapled)"
