@@ -468,12 +468,7 @@ mod tests {
             Some("session abc-123 opened by token (connect)")
         );
         assert_eq!(
-            mcp_line(
-                "local",
-                &meta("initialize", None, None, false),
-                Some("s1")
-            )
-            .as_deref(),
+            mcp_line("local", &meta("initialize", None, None, false), Some("s1")).as_deref(),
             Some("session s1 opened by local (?)")
         );
         // No session issued, no line.
@@ -515,12 +510,7 @@ mod tests {
 
     #[test]
     fn tool_and_client_names_are_sanitised_in_the_line() {
-        let l = mcp_line(
-            "t",
-            &meta("tools/call", Some("a\nb"), None, false),
-            None,
-        )
-        .unwrap();
+        let l = mcp_line("t", &meta("tools/call", Some("a\nb"), None, false), None).unwrap();
         assert!(!l.contains('\n'), "{l:?}");
     }
 
@@ -529,7 +519,10 @@ mod tests {
         for flag in ["--allow-login", "--host", "--token-file"] {
             for blank in ["", "   ", "\t"] {
                 let e = parse(&a(&[flag, blank])).expect_err(&format!("{flag} {blank:?}"));
-                assert!(e.contains(flag) && e.contains("empty"), "{flag} {blank:?}: {e}");
+                assert!(
+                    e.contains(flag) && e.contains("empty"),
+                    "{flag} {blank:?}: {e}"
+                );
             }
         }
         // A blank value among good ones still fails; nothing is silently dropped.
@@ -546,17 +539,33 @@ mod tests {
         assert!(crate::auth::AuthPolicy::from_inputs(&flags, &env).is_ok());
         // Without the flag the variable still applies.
         let p = crate::auth::AuthPolicy::from_inputs(&Flags::default(), &env).unwrap();
-        assert!(p.describe().contains("only@example.com"), "{}", p.describe());
+        assert!(
+            p.describe().contains("only@example.com"),
+            "{}",
+            p.describe()
+        );
     }
 
     #[test]
     fn a_portless_ipv6_bind_keeps_its_host() {
         assert_eq!(bind_addr(None, Some(9001), Some("::1")), "[::1]:9001");
         assert_eq!(bind_addr(None, Some(9001), Some("[::1]")), "[::1]:9001");
-        assert_eq!(bind_addr(None, Some(9001), Some("fe80::1")), "[fe80::1]:9001");
-        assert_eq!(bind_addr(None, Some(9001), Some("localhost")), "localhost:9001");
-        assert_eq!(bind_addr(Some("::2"), None, Some("[::1]:8795")), "[::2]:8795");
-        assert_eq!(bind_addr(None, Some(9001), Some("[::1]:8795")), "[::1]:9001");
+        assert_eq!(
+            bind_addr(None, Some(9001), Some("fe80::1")),
+            "[fe80::1]:9001"
+        );
+        assert_eq!(
+            bind_addr(None, Some(9001), Some("localhost")),
+            "localhost:9001"
+        );
+        assert_eq!(
+            bind_addr(Some("::2"), None, Some("[::1]:8795")),
+            "[::2]:8795"
+        );
+        assert_eq!(
+            bind_addr(None, Some(9001), Some("[::1]:8795")),
+            "[::1]:9001"
+        );
     }
 
     #[test]

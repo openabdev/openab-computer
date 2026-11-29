@@ -408,9 +408,11 @@ fn handle_mcp(stream: &mut TcpStream, req: &HttpRequest, sessions: &McpSessions,
         sessions,
     );
     if crate::config::log_requests() && req.method == "POST" && reply.status == 200 {
-        if let Some(line) = reply.log.as_ref().and_then(|meta| {
-            crate::config::mcp_line(principal, meta, reply.session_id.as_deref())
-        }) {
+        if let Some(line) = reply
+            .log
+            .as_ref()
+            .and_then(|meta| crate::config::mcp_line(principal, meta, reply.session_id.as_deref()))
+        {
             crate::config::emit(&line);
         }
     }

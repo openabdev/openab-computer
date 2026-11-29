@@ -765,7 +765,10 @@ mod profile_tests {
     fn no_desktop_instructions_do_not_mention_mouse_or_key() {
         for profile in PROFILES {
             let i = instructions_with(profile, true);
-            assert!(!i.contains("mouse") && !i.contains("`key`"), "{profile}: {i}");
+            assert!(
+                !i.contains("mouse") && !i.contains("`key`"),
+                "{profile}: {i}"
+            );
         }
         // The job notice stays; with a desktop the UI notice is still there.
         assert!(instructions_with("owner", true).contains("exec_start"));
