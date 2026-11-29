@@ -642,9 +642,15 @@ fn a_short_printable_runtime_body_is_returned_after_the_fixed_hint() {
 
 #[test]
 fn a_runtime_body_that_contains_the_credential_is_redacted() {
-    let err = non_2xx_error("401 Unauthorized", format!("bad token {CRED} given").into_bytes());
+    let err = non_2xx_error(
+        "401 Unauthorized",
+        format!("bad token {CRED} given").into_bytes(),
+    );
     assert_no_credential(&err);
-    assert!(err.ends_with("the runtime said: bad token [redacted] given"), "{err}");
+    assert!(
+        err.ends_with("the runtime said: bad token [redacted] given"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -671,9 +677,18 @@ fn a_runtime_body_with_control_characters_or_escapes_keeps_only_the_fixed_hint()
 #[test]
 fn an_empty_or_long_runtime_body_keeps_only_the_fixed_hint() {
     let fixed = "mint HTTP 500: the runtime refused the request";
-    assert_eq!(non_2xx_error("500 Internal Server Error", Vec::new()), fixed);
-    assert_eq!(non_2xx_error("500 Internal Server Error", b"  \n".to_vec()), fixed);
-    assert_eq!(non_2xx_error("500 Internal Server Error", vec![b'a'; 201]), fixed);
+    assert_eq!(
+        non_2xx_error("500 Internal Server Error", Vec::new()),
+        fixed
+    );
+    assert_eq!(
+        non_2xx_error("500 Internal Server Error", b"  \n".to_vec()),
+        fixed
+    );
+    assert_eq!(
+        non_2xx_error("500 Internal Server Error", vec![b'a'; 201]),
+        fixed
+    );
     let ok200 = non_2xx_error("500 Internal Server Error", vec![b'a'; 200]);
     assert!(ok200.ends_with(&"a".repeat(200)), "{ok200}");
 }
