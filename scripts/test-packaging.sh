@@ -73,6 +73,7 @@ ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME1" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
 
 # Switchboard mode comes from config files and survives an update.
 SBC="$HOME1/.config/oab-instance-mcp"
+mkdir -p "$SBC"
 if /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -q -- '--switchboard'; then
   echo "switchboard args present without config" >&2; exit 1
 fi
