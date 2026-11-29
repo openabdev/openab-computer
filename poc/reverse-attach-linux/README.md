@@ -357,7 +357,7 @@ Design: `docs/adr/linux-browser-tier.md` ("Process containment", V4, V11) and
   be alive after the parent's main process is killed with `SIGKILL`; the child unit is bound to it
   (`BindsTo`, `KillMode=control-group`), and must be gone within 5 s, with every process that was in
   its cgroup, and must not come back when the parent restarts. Cleanup proves itself: each unit is
-  killed whole (`--kill-whom=all`), stopped and reset, and the test fails unless every unit reads
+  killed whole (`--kill-who=all`), stopped and reset, and the test fails unless every unit reads
   `inactive` or `failed`, none is listed, and no process the fixture started remains (by pid and
   start time). Leftover fixture and probe units of a crashed run are killed the same way before the
   next self-test. A failed `systemctl show` is a failed query: `Sys::show` returns `None`, never an
