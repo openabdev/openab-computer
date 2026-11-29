@@ -20,7 +20,7 @@ BIN="$ROOT/.build/release/oab-computer"
 EXPECT_TEAM="${EXPECT_TEAM:-6LPQNY95AQ}"
 
 [ -x "$BIN" ] || { echo "build first: swift build -c release" >&2; exit 1; }
-NEWEST_SRC=$(find "$ROOT/Sources" -name '*.swift' -newer "$BIN" | head -1)
+NEWEST_SRC=$(find "$ROOT/Sources" -name '*.swift' -newer "$BIN" | sed -n 1p)
 [ -z "$NEWEST_SRC" ] || { echo "binary older than $NEWEST_SRC — rebuild first" >&2; exit 1; }
 VERSION=$("$BIN" --version)
 TMP=$(mktemp -d)

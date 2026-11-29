@@ -230,10 +230,10 @@ grep -q 'could not determine the Tailscale login' "$TMP/full-null.out"
 # Build and inspect the unsigned package shape. A real release passes both sign
 # identities and notarizes; CI cannot access those secrets on a PR.
 ALLOW_UNSIGNED=1 "$ROOT/scripts/package-pkg.sh" "$APP" "$PKG" "$VERSION" >/dev/null
-/usr/sbin/pkgutil --payload-files "$PKG" | grep -q \
-  '^\./Library/Application Support/OpenAB/computer/oab-computer.app/Contents/MacOS/oab-computer$'
-/usr/sbin/pkgutil --payload-files "$PKG" | grep -q \
-  '^\./Library/Application Support/OpenAB/computer/oab-computer.app/Contents/Resources/en.lproj/InfoPlist.strings$'
+/usr/sbin/pkgutil --payload-files "$PKG" | grep \
+  '^\./Library/Application Support/OpenAB/computer/oab-computer.app/Contents/MacOS/oab-computer$' >/dev/null
+/usr/sbin/pkgutil --payload-files "$PKG" | grep \
+  '^\./Library/Application Support/OpenAB/computer/oab-computer.app/Contents/Resources/en.lproj/InfoPlist.strings$' >/dev/null
 EXPANDED="$TMP/expanded"
 /usr/sbin/pkgutil --expand "$PKG" "$EXPANDED"
 [ -x "$EXPANDED/Scripts/postinstall" ]

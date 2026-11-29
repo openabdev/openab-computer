@@ -35,5 +35,5 @@ docker run --rm \
     cargo build --release
     chown -R "$HOST_UID:$HOST_GID" target
     # sed reads to EOF, so ldd never gets SIGPIPE under pipefail (head -n 1 exited early, #197).
-    ldd --version 2>&1 | sed -n 1p
+    ldd --version | sed -n 1p
   '
