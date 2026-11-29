@@ -541,9 +541,13 @@ nor Chromium opens a listening socket (V12).
   `singleton lock`, `executable not found`) into app-generated event classes, and logs only those
   classes and numbers. The buffer is never written to disk or returned to a caller. There is no
   `playwright.log`.
-- **Supervision.** Restart with backoff of 1 s, 2 s, 4 s up to 30 s. After 5 failures in
+- **Supervision.** Restart with backoff of 1 s, 2 s, 4 s up to 30 s. The backoff returns to 1 s
+  only after a child has run for 60 s; a successful start alone does not reset it. After 5 failures in
   2 minutes the backend is `unavailable` until the user presses Retry. On quit the app terminates
-  the process group. The pid is kept in memory only. An orphaned Chromium from a crashed app is
+  the child and every descendant: it signals the child's process group, then walks the process
+  tree by parent pid, because Chromium runs detached in its own session and group. A descendant
+  is signalled only if its start time still matches the one recorded, so a reused pid is never
+  hit. The pid is kept in memory only. An orphaned Chromium from a crashed app is
   not killed, because the app cannot prove it is ours; it normally ends by itself when stdin
   closes (V12 confirms). Until then it can hold Chromium's singleton lock on the shared profile,
   and the next managed start reports `profile_locked` ("the browser profile is in use by another

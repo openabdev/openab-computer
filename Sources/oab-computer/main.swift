@@ -279,12 +279,14 @@ let log: @Sendable (String) -> Void = { msg in
 // stay generic.
 let playwrightLocator = ManagedPlaywrightLocator(
     root: opts.playwrightRoot.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? ManagedPlaywrightLocator.defaultRoot)
+// The Retry menu item reaches the managed transport through this handle (the backend builds its transports with it).
+let managedRetryHandle = ManagedTransportRetryHandle()
 let playwrightBackend: PlaywrightBackend = {
     if let b = opts.upstreams.first(where: { $0.0 == "browser" }), let ep = try? BrowserUpstreamURL.endpoint(b.1) {
         return PlaywrightBackend(external: ExternalPlaywrightClient(url: b.1), endpoint: ep,
                                  probe: LibprocPortOwnerProbe(), trust: .operatorFlag, log: log)
     }
-    return PlaywrightBackend(managed: playwrightLocator, log: log)
+    return PlaywrightBackend(managed: playwrightLocator, makeTransport: managedRetryHandle.make, log: log)
 }()
 // The installer writes the same root the locator reads, so an install, an update or a removal takes
 // effect on the next `browser_*` call with no restart. In external mode the serving check is skipped.
@@ -298,6 +300,7 @@ let playwrightInstaller = PlaywrightInstaller.standard(
     log: log)
 let browserRouter = BrowserRouter(playwright: playwrightBackend,
                                   store: UserDefaultsBrowserPreferenceStore(log: log), log: log)
+let browserServedExternally: Bool = opts.upstreams.contains(where: { $0.0 == "browser" })
 let browserServed: Bool = opts.upstreams.contains(where: { $0.0 == "browser" })
     || { if case .success = playwrightLocator.locate() { return true }; return false }()
 let server = MCPServer(
@@ -499,13 +502,18 @@ if opts.menuBar {
     }
     // With the exposure object the menu takes the tailnet URL from it (verified), so the base line is the local one.
     let publicURL = (exposure == nil ? opts.publicURL : nil) ?? "http://\(opts.host):\(opts.port)\(opts.path)"
+    // No Retry with an external provider: there is no managed child to restart.
+    var browserRetry: (@Sendable () async -> Void)?
+    if !browserServedExternally { let h = managedRetryHandle; browserRetry = { await h.retry() } }
+    let retryAction = browserRetry
     statusItem = MainActor.assumeIsolated {
         StatusItemController(version: version, url: publicURL, logPath: logPath, token: opts.token,
                              attach: attachManager, switchboard: switchboardSupervisor, notice: firstRunNotice,
                              exposure: exposure, bindHost: opts.host, bindPort: Int(opts.port), path: opts.path,
                              upstreams: opts.upstreams.map { NetworkUpstream(name: $0.0, url: $0.1) },
                              attachEnabled: opts.attach, browserReport: { await browserRouter.report() },
-                             browserTools: browserTools)
+                             browserTools: browserTools,
+                             browserRetry: retryAction)
     }
     MainActor.assumeIsolated { statusItem?.refreshBrowserState() }
     // A stored opt-in is re-applied once per launch, off the main thread, and only when the mapping is missing.

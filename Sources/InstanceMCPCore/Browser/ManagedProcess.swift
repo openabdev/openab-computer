@@ -158,12 +158,14 @@ enum ProcessTree {
 
     /// Alive, not a zombie, and still the process that was seen.
     static func isAlive(_ id: Identity) -> Bool {
-        isAlive(id.pid)
+        guard let info = bsdInfo(id.pid) else { return false }
+        return info.pbi_status != 5 && startTime(info) == id.start
     }
 
     static func signal(_ ids: Set<Identity>, _ sig: Int32) {
         let me = getpid()
-        for i in ids where i.pid > 1 && i.pid != me { kill(i.pid, sig) }
+        // The start time is read again right before the signal: a pid that now belongs to another process is skipped.
+        for i in ids where i.pid > 1 && i.pid != me && isAlive(i) { kill(i.pid, sig) }
     }
 
     /// TERM the survivors, wait up to 1 s, then KILL.

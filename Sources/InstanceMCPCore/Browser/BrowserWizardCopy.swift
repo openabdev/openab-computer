@@ -22,6 +22,7 @@ extension WizardCopy {
     public static let browserInstallMenu = "Install Playwright…"
     public static let browserSignInMenu = "Open Playwright window to sign in…"
     public static let browserRemoveMenu = "Remove Playwright…"
+    public static let browserRetryMenu = "Retry Playwright"
     public static let browserCancelInstallMenu = "Cancel Playwright Install"
 
     /// Shown before the sign-in window opens, and on the page next to its button.
