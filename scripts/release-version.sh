@@ -11,7 +11,7 @@ SRC="${RELEASE_VERSION_SOURCE:-$(cd "$(dirname "$0")/.." && pwd)/Sources/oab-com
 N=$(grep -c '^let version = "[^"]*"$' "$SRC" || true)
 [ "$N" = 1 ] || { echo "release-version: expected one 'let version = \"…\"' line in $SRC, found $N" >&2; exit 65; }
 V=$(sed -n 's/^let version = "\([^"]*\)"$/\1/p' "$SRC")
-printf '%s\n' "$V" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || {
+printf '%s\n' "$V" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' >/dev/null || {
   echo "release-version: '$V' is not MAJOR.MINOR.PATCH" >&2; exit 65; }
 if [ $# -gt 0 ] && [ "$1" != "v$V" ]; then
   echo "release-version: tag $1 does not match the binary version source ($V)" >&2; exit 65

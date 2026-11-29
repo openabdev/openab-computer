@@ -103,7 +103,7 @@ jobs:
             "$RUNNER_TEMP/build-x86_64/release/oab-computer" \
             -output "$DIST/oab-computer"
           chmod 755 "$DIST/oab-computer"
-          /usr/bin/lipo -info "$DIST/oab-computer" | grep -q 'x86_64 arm64\|arm64 x86_64'
+          /usr/bin/lipo -info "$DIST/oab-computer" | grep 'x86_64 arm64\|arm64 x86_64' >/dev/null
           [ "$($DIST/oab-computer --version)" = "$VERSION" ]
           scripts/assemble-app.sh "$DIST/oab-computer" "$DIST/oab-computer.app" "$VERSION"
 
@@ -160,7 +160,7 @@ jobs:
           EXPECT_TEAM="$EXPECTED_TEAM_ID" PKG_SIGN_IDENTITY="$INSTALLER_SIGN_IDENTITY" \
             PKG_KEYCHAIN="$KEYCHAIN" \
             scripts/package-pkg.sh "$DIST/oab-computer.app" "$PKG" "$VERSION"
-          /usr/sbin/pkgutil --check-signature "$PKG" | grep -q 'Developer ID Installer'
+          /usr/sbin/pkgutil --check-signature "$PKG" | grep 'Developer ID Installer' >/dev/null
           xcrun notarytool submit "$PKG" \
             --key "$RUNNER_TEMP/AuthKey.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --wait
           xcrun stapler staple "$PKG"

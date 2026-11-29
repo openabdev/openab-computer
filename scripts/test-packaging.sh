@@ -230,10 +230,10 @@ grep -q 'could not determine the Tailscale login' "$TMP/full-null.out"
 # Build and inspect the unsigned package shape. A real release passes both sign
 # identities and notarizes; CI cannot access those secrets on a PR.
 ALLOW_UNSIGNED=1 "$ROOT/scripts/package-pkg.sh" "$APP" "$PKG" "$VERSION" >/dev/null
-/usr/sbin/pkgutil --payload-files "$PKG" | grep -q \
-  '^\./Library/Application Support/OpenAB/computer/oab-computer.app/Contents/MacOS/oab-computer$'
-/usr/sbin/pkgutil --payload-files "$PKG" | grep -q \
-  '^\./Library/Application Support/OpenAB/computer/oab-computer.app/Contents/Resources/en.lproj/InfoPlist.strings$'
+/usr/sbin/pkgutil --payload-files "$PKG" | grep \
+  '^\./Library/Application Support/OpenAB/computer/oab-computer.app/Contents/MacOS/oab-computer$' >/dev/null
+/usr/sbin/pkgutil --payload-files "$PKG" | grep \
+  '^\./Library/Application Support/OpenAB/computer/oab-computer.app/Contents/Resources/en.lproj/InfoPlist.strings$' >/dev/null
 EXPANDED="$TMP/expanded"
 /usr/sbin/pkgutil --expand "$PKG" "$EXPANDED"
 [ -x "$EXPANDED/Scripts/postinstall" ]
@@ -246,7 +246,7 @@ grep -q '\.local/oab-computer' "$EXPANDED/Scripts/postinstall"
 # A bundle listed under <relocate> is moved to any existing matching bundle on
 # the target Mac; then postinstall's payload path vanishes (the first v0.6.0
 # install failed exactly this way). The explicit component plist must remove it.
-if /usr/bin/sed -n '/<relocate>/,/<\/relocate>/p' "$EXPANDED/PackageInfo" | /usr/bin/grep -q '<bundle'; then
+if /usr/bin/sed -n '/<relocate>/,/<\/relocate>/p' "$EXPANDED/PackageInfo" | /usr/bin/grep '<bundle' >/dev/null; then
   echo "packaging test: app is still marked relocatable" >&2
   exit 1
 fi

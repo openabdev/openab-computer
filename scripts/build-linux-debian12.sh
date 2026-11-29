@@ -34,5 +34,6 @@ docker run --rm \
     if [ -z "$OAB_RELEASE_VERSION" ]; then unset OAB_RELEASE_VERSION; fi
     cargo build --release
     chown -R "$HOST_UID:$HOST_GID" target
-    ldd --version | head -n 1
+    # sed reads to EOF, so ldd never gets SIGPIPE under pipefail (head -n 1 exited early, #197).
+    ldd --version | sed -n 1p
   '
