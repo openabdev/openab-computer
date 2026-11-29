@@ -74,7 +74,9 @@ fn mint_error_hint(status: u16) -> &'static str {
         404 => "the runtime has no such session or endpoint; check the runtime address and session",
         400 => "the runtime rejected the request; check the session id and the requested lifetime",
         429 => "the runtime is rate-limiting admin requests; wait and try again",
-        501 => "the runtime's tools-attach plane is disabled; set [pty].tools_listen on the runtime",
+        501 => {
+            "the runtime's tools-attach plane is disabled; set [pty].tools_listen on the runtime"
+        }
         _ => "the runtime refused the request",
     }
 }
