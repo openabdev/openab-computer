@@ -265,10 +265,20 @@ ephemeral runner, not advice for hosts. The Debian 12 job also runs its containe
 namespace), and its log says so. Inside that container the install runs as a non-root user, and the
 root actions it needs (apt packages from `browser preflight --root-actions`) run as root. The image has
 no `sudo`, so the container path never calls it: `root_command` removes a leading "sudo" followed by a space and runs the
-line as root, and the host-side `sudo sysctl` line runs before the container starts. The binary under test is built on the runner and is the one that runs
-on Debian 12, so the job also shows that it runs on glibc 2.36. The release tarballs are built on
-`ubuntu-24.04` (amd64) and `ubuntu-24.04-arm` (arm64), the same images as the 24.04 smoke cells, so those
-cells test the same toolchain and glibc as the shipped binaries.
+line as root, and the host-side `sudo sysctl` line runs before the container starts. The binary under test is built in the same Debian 12 container as the release tarballs
+(`scripts/build-linux-debian12.sh`, the digest-pinned image above, on the runner's architecture) and is the
+one that runs on Debian 12, so the job shows that it runs on glibc 2.36.
+
+The release tarballs are built in that Debian 12 container on `ubuntu-24.04` (amd64) and `ubuntu-24.04-arm`
+(arm64), not on the bare runner: a binary built on Ubuntu 24.04 can reference glibc 2.39 symbols
+(`pidfd_spawnp`, `pidfd_getpid`, from the Rust standard library), which the arm64 0.13.0 candidate did, and
+it then fails on Debian 12 and Raspberry Pi OS bookworm with `GLIBC_2.39 not found`. The glibc floor gate,
+`scripts/check-glibc-floor.sh BINARY 2.36`, runs after every such build (the release job, the Debian 12
+smoke job, and the `Linux glibc floor` job of `ci.yml` on each pull request, both architectures). It fails
+when the highest `GLIBC_x.y` symbol version in `objdump -T` is above 2.36. Raising the floor is an explicit
+edit of the gate's argument and of the supported-systems table in `linux-setup.md`. The Ubuntu smoke cells
+still build on their own runner, so they test the runner toolchain, not the shipped binary; the shipped
+binary is the one the Debian 12 jobs run.
 
 Not automated, a person does them once per release and records them: Debian 12 hosts and Raspberry Pi
 OS hardware (a full run per architecture, M4), and M1 to M3 and M5 to M10 of

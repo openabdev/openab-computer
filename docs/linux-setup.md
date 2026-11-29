@@ -204,6 +204,11 @@ cargo build --release              # ~30 s cold on a Pi 4/5; the stripped binary
 bash smoke.sh                      # checks against the bundled mock runtime; all must pass
 ```
 
+A build on your own host links against that host's glibc, so it runs on that glibc or newer. The release
+tarballs are built in a Debian 12 container and carry no `GLIBC` symbol version above 2.36, so they run on
+Debian 12, Raspberry Pi OS bookworm and later (checked by `scripts/check-glibc-floor.sh`, see
+[releasing.md](releasing.md#linux-release-gates)).
+
 `smoke.sh` runs the binary with `MCP_INSECURE_LOCAL=1` against `mock_runtime.py` on loopback.
 It does not need the desktop or the network, so run it first when something is off. The same
 smoke runs in CI on amd64 and arm64 for every push.
