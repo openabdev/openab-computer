@@ -322,7 +322,7 @@ final class AttachEndpointTests: XCTestCase {
     }
 
     func testMintFailureIs502() async {
-        let (ep, _) = makeEndpoint(mint: { _, _, _, _ in throw AttachManager.Failure.mintFailed(status: 401, body: "") })
+        let (ep, _) = makeEndpoint(mint: { _, _, _, _ in throw AttachManager.Failure.mintFailed(status: 401) })
         let r = await ep.handle(req("POST", "/attach", body: ["runtime": "ws://127.0.0.1:9", "session": "s", "admin_credential": "bad"]), remoteIsLoopback: true)
         XCTAssertEqual(r.status, 502)
     }

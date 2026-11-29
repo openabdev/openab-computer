@@ -43,15 +43,37 @@ public actor AttachManager {
 
     public enum Failure: Error, Equatable, CustomStringConvertible {
         case badRequest(String)
-        case mintFailed(status: Int, body: String)
+        /// Status 0 means the runtime could not be reached. Never carries runtime bytes.
+        case mintFailed(status: Int)
         case notFound
 
         public var description: String {
             switch self {
             case .badRequest(let s): return s
-            case .mintFailed(let status, let body): return "runtime refused to mint (HTTP \(status)): \(body)"
+            case .mintFailed(let status):
+                if status == 0 {
+                    return "could not reach the runtime to mint; check the runtime address and that it is reachable"
+                }
+                return "runtime refused to mint (HTTP \(status)): \(AttachManager.mintHint(status))"
             case .notFound: return "no such grant"
             }
+        }
+    }
+
+    /// Fixed hint for a non-2xx mint status, the same table as the Linux client.
+    /// Runtime bytes are never copied into the error: a runtime can echo the
+    /// credential in an encoded form (base64, entities, escapes, a partial echo)
+    /// that no redaction list can cover (#203).
+    static func mintHint(_ status: Int) -> String {
+        switch status {
+        case 401, 403: return "the runtime refused the admin credential"
+        case 404: return "the runtime has no such session or endpoint; check the runtime address and session"
+        case 400: return "the runtime rejected the request; check the session id and the requested lifetime"
+        case 429: return "the runtime is rate-limiting admin requests; wait and try again"
+        case 413: return "the admin credential is longer than the runtime accepts (1024 bytes); check the configured credential"
+        case 503: return "the runtime is busy verifying other admin requests; try again"
+        case 501: return "the runtime's tools-attach plane is disabled; set [pty].tools_listen or PTY_TOOLS_LISTEN on the runtime"
+        default: return "the runtime refused the request"
         }
     }
 
@@ -172,7 +194,7 @@ public actor AttachManager {
             } catch {
                 // Transport failure toward the runtime (unreachable, ATS, TLS…) is the
                 // runtime's side of the fence as far as the caller is concerned: 502.
-                throw Failure.mintFailed(status: 0, body: error.localizedDescription)
+                throw Failure.mintFailed(status: 0)
             }
             secret = minted.secret
             // The runtime's TTL wins; ours is a request, theirs is the grant.
@@ -337,7 +359,7 @@ public actor AttachManager {
         guard status == 201,
               let body = try? JSONCoding.decoder.decode(JSONValue.self, from: data),
               let secret = body["secret"]?.stringValue else {
-            throw Failure.mintFailed(status: status, body: String(decoding: data.prefix(200), as: UTF8.self))
+            throw Failure.mintFailed(status: status)
         }
         return (secret, TimeInterval(body["expires_in_secs"]?.intValue ?? 3600))
     }
