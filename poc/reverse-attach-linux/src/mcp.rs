@@ -799,7 +799,10 @@ mod profile_tests {
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bash","arguments":{"command":"true","timeout_secs":100000}}}"#,
             "owner",
         );
-        assert!(body.contains("\"result\"") && body.contains("\"isError\":true"), "{body}");
+        assert!(
+            body.contains("\"result\"") && body.contains("\"isError\":true"),
+            "{body}"
+        );
         assert!(errored, "{body}");
         // A JSON-RPC error.
         let (body, errored) = flagged(

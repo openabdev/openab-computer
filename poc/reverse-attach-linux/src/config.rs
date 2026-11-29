@@ -413,10 +413,7 @@ mod tests {
     #[test]
     fn bind_defaults_and_env() {
         assert_eq!(bind(None, None, None), "127.0.0.1:8790");
-        assert_eq!(
-            bind(None, None, Some("127.0.0.1:8795")),
-            "127.0.0.1:8795"
-        );
+        assert_eq!(bind(None, None, Some("127.0.0.1:8795")), "127.0.0.1:8795");
     }
 
     #[test]
@@ -626,22 +623,10 @@ mod tests {
     fn a_portless_ipv6_bind_keeps_its_host() {
         assert_eq!(bind(None, Some(9001), Some("::1")), "[::1]:9001");
         assert_eq!(bind(None, Some(9001), Some("[::1]")), "[::1]:9001");
-        assert_eq!(
-            bind(None, Some(9001), Some("fe80::1")),
-            "[fe80::1]:9001"
-        );
-        assert_eq!(
-            bind(None, Some(9001), Some("localhost")),
-            "localhost:9001"
-        );
-        assert_eq!(
-            bind(Some("::2"), None, Some("[::1]:8795")),
-            "[::2]:8795"
-        );
-        assert_eq!(
-            bind(None, Some(9001), Some("[::1]:8795")),
-            "[::1]:9001"
-        );
+        assert_eq!(bind(None, Some(9001), Some("fe80::1")), "[fe80::1]:9001");
+        assert_eq!(bind(None, Some(9001), Some("localhost")), "localhost:9001");
+        assert_eq!(bind(Some("::2"), None, Some("[::1]:8795")), "[::2]:8795");
+        assert_eq!(bind(None, Some(9001), Some("[::1]:8795")), "[::1]:9001");
     }
 
     #[test]
