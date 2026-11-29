@@ -513,7 +513,12 @@ Applies from the next release after 0.12.0. Decided answers: Q3 and Q5 of the AD
   (at most 10 s earlier, same identity) is taken over, so the first launch costs one full check. A call
   that starts no child (status, the startup probe) never makes a pass reusable: `locate()` uses the pass
   of the last successful launch while the identity is unchanged and otherwise runs the full check, for
-  that call only. The check at app start is such a call, so it costs about a second once. The identity holds device, inode, size, mode, mtime
+  that call only. The check at app start is such a call, so it costs about a second once. Exception:
+  while the pass of a successful launch of the same bundle stands, a full check by `locate()` that
+  passes on a changed identity (Chrome updated itself while the child runs) replaces that pass, so an
+  update costs one full check, not one per call; the launch gate never reuses a pass. The launch check
+  verifies the Chrome the launch spec names (`chromeAppPath`), never re-reading `install.json`, so a
+  record changed after `locate()` can neither skip the check nor point it at another bundle. The identity holds device, inode, size, mode, mtime
   and ctime (nanoseconds) of the app bundle folder, `Contents/MacOS/Google Chrome`,
   `Contents/Info.plist` and, when present, `Contents/_CodeSignature/CodeResources`. A failed check is
   never remembered as a pass. The pass is dropped when the backend is shut down, when a check fails, and

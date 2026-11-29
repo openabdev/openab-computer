@@ -128,7 +128,7 @@ public actor PlaywrightBackend: BrowserBackend {
                 if let cur = managedTransport, cur.spec == spec { return .success(cur.transport) }   // a concurrent call got there first
                 managedTransport = nil
             }
-            let t = m.makeTransport(spec, m.locator.launchGate, log)
+            let t = m.makeTransport(spec, m.locator.launchGate(for: spec), log)
             managedTransport = (spec, t)
             return .success(t)
         }

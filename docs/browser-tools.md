@@ -113,7 +113,10 @@ Cancel leaves the page as it was.
   a crash. A Chrome update is picked up then. Between launches a browser call compares only an identity
   of the Chrome bundle folder, its main program, `Contents/Info.plist` and
   `Contents/_CodeSignature/CodeResources` (device, inode, size, mode, modification time and change time)
-  with the last check made at a launch, and runs the full check again when it differs. The check of the call
+  with the last check made at a launch, and runs the full check again when it differs. If Chrome updates
+  itself while the child runs, that full check becomes the new reference, so an update costs one full
+  check, not one per call. The launch check verifies the Chrome the child is launched with, not whatever
+  `install.json` names at that moment. The check of the call
   that immediately precedes a launch is taken over, so the first launch costs one full check. A call that
   starts no child never makes a pass reusable, so until a launch has succeeded each such call (a status
   refresh, the check at app start) runs the full check, about a second. A launch that fails to spawn or
