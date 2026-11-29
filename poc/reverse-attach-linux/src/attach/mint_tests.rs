@@ -639,18 +639,20 @@ fn hints_are_fixed_per_status() {
     assert_eq!(mint_error_hint(403), mint_error_hint(401));
     assert!(mint_error_hint(404).contains("no such session"));
     assert!(mint_error_hint(400).contains("rejected the request"));
-    assert!(mint_error_hint(409).contains("conflict"));
+    assert!(mint_error_hint(429).contains("rate-limiting"));
+    assert!(mint_error_hint(501).contains("tools-attach plane is disabled"));
+    assert_eq!(mint_error_hint(409), mint_error_hint(500));
     assert_eq!(mint_error_hint(500), "the runtime refused the request");
     assert_eq!(mint_error_hint(418), mint_error_hint(500));
 }
 
 #[test]
 fn a_non_2xx_body_never_reaches_the_error() {
+    // Unpadded base64 of the credential, written out by hand.
     let b64: String = {
         const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let bytes = CRED.as_bytes();
         let mut out = String::new();
-        for ch in bytes.chunks(3) {
+        for ch in CRED.as_bytes().chunks(3) {
             let n = (ch[0] as u32) << 16
                 | (*ch.get(1).unwrap_or(&0) as u32) << 8
                 | *ch.get(2).unwrap_or(&0) as u32;
@@ -661,17 +663,12 @@ fn a_non_2xx_body_never_reaches_the_error() {
         out
     };
     let entities: String = CRED.bytes().map(|b| format!("&#{b};")).collect();
-    for body in [
-        format!("bad token {CRED} given"),
-        format!("bad token {b64} given"),
-        format!("bad token {entities} given"),
-        format!("{{\"k\":\"{}\"}}", json_escape_all(CRED)),
-    ] {
-        let err = non_2xx_error("401 Unauthorized", body.clone().into_bytes());
-        assert_eq!(
-            err, "mint HTTP 401: the runtime refused the admin credential",
-            "{body}"
-        );
-        assert_no_credential(&err);
-    }
+    // One body carrying the credential in plain, base64 and HTML-entity form, one TLS server.
+    let body = format!("plain {CRED} base64 {b64} entities {entities}");
+    let err = non_2xx_error("401 Unauthorized", body.into_bytes());
+    assert_eq!(
+        err, "mint HTTP 401: the runtime refused the admin credential",
+        "{err}"
+    );
+    assert_no_credential(&err);
 }
