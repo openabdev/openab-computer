@@ -274,7 +274,22 @@ mod flag_tests {
         None
     }
 
-    fn tmp_token(contents: &str) -> String {
+    /// A token file that is removed when the guard drops, pass or fail.
+    struct TmpToken(std::path::PathBuf);
+
+    impl TmpToken {
+        fn path(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for TmpToken {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn tmp_token(contents: &str) -> TmpToken {
         // A counter, not the length: two tests with same-sized contents must not share a file.
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let p = std::env::temp_dir().join(format!(
@@ -283,7 +298,7 @@ mod flag_tests {
             N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::write(&p, contents).unwrap();
-        p.to_string_lossy().into_owned()
+        TmpToken(p)
     }
 
     fn bearer(p: &AuthPolicy, t: &str) -> Decision {
@@ -313,8 +328,9 @@ mod flag_tests {
 
     #[test]
     fn token_file_flag_wins_over_both_token_variables() {
+        let tok = tmp_token("flagtok\n");
         let f = Flags {
-            token_file: Some(tmp_token("flagtok\n")),
+            token_file: Some(tok.path()),
             ..Flags::default()
         };
         let env = |k: &str| match k {
@@ -329,8 +345,9 @@ mod flag_tests {
 
     #[test]
     fn an_empty_or_missing_token_file_flag_is_an_error() {
+        let tok = tmp_token("\n");
         let empty = Flags {
-            token_file: Some(tmp_token("\n")),
+            token_file: Some(tok.path()),
             ..Flags::default()
         };
         let e = AuthPolicy::from_inputs(&empty, &no_env).err().unwrap();

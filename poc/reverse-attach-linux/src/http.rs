@@ -24,11 +24,17 @@ use crate::mcp::{answer_request_flagged, error_response, parse_request_bytes, UP
 // ---------------------------------------------------------------------------
 
 pub fn serve(flags: &crate::config::Flags) {
-    let bind = crate::config::bind_addr(
+    let bind = match crate::config::bind_addr(
         flags.host.as_deref(),
         flags.port,
         std::env::var("BIND").ok().as_deref(),
-    );
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(64);
+        }
+    };
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
     match store::init_from_env() {
         Some(path) => eprintln!("grants: persisted at {}", path.display()),
@@ -63,7 +69,12 @@ pub fn serve(flags: &crate::config::Flags) {
             std::process::exit(1);
         }
     };
-    eprintln!("reverse-attach control server listening on {bind}");
+    // The bound address, not the request: `--port 0` picks a free port.
+    let bound = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| bind.clone());
+    eprintln!("reverse-attach control server listening on {bound}");
     if flags.no_attach {
         eprintln!("attach: disabled (--no-attach); saved grants are not re-dialled");
     } else {

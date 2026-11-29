@@ -7,8 +7,9 @@
 //! - no flag changes an auth default: with no auth configured the daemon still refuses to start,
 //!   `--insecure-local` can only be turned on, and `--token` is not offered (a token on the command
 //!   line shows up in `ps`; use `--token-file`);
-//! - `--log-requests` writes one line per session open, per `tools/call` and per deny, in the shape
-//!   of the Swift `agent.log`. A line carries the principal, the session id, the client name, the
+//! - `--log-requests` writes one line per session open, per `tools/call` and per deny on the HTTP
+//!   `/mcp` path (not for calls that arrive over a reverse attach), in the shape of the Swift
+//!   `agent.log`. A line carries the principal, the session id, the client name, the
 //!   tool name and the deny reason. It never carries a token, an `Authorization` header, a tool
 //!   argument (so no `set_value` value and no typed text) or a tool result.
 
@@ -41,6 +42,9 @@ const TOKEN_REFUSAL: &str =
 
 pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut f = Flags::default();
+    // `--help` and `--version` are remembered, not returned at once: an unknown argument anywhere
+    // on the line is still a usage error (`--bogus --help` exits 64).
+    let mut early: Option<Parsed> = None;
     let mut it = args.iter();
     fn value<'a>(it: &mut std::slice::Iter<'a, String>, flag: &str) -> Result<&'a String, String> {
         it.next().ok_or_else(|| format!("missing value for {flag}"))
@@ -71,8 +75,8 @@ pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
             "--no-attach" => f.no_attach = true,
             "--no-desktop" => f.no_desktop = true,
             "--log-requests" => f.log_requests = true,
-            "--version" => return Ok(Parsed::Version),
-            "-h" | "--help" => return Ok(Parsed::Help),
+            "--version" => early = early.or(Some(Parsed::Version)),
+            "-h" | "--help" => early = early.or(Some(Parsed::Help)),
             // Never echo what may be a token.
             t if t == "--token" || t.starts_with("--token=") => {
                 return Err(TOKEN_REFUSAL.to_string())
@@ -80,49 +84,70 @@ pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
             other => return Err(format!("unknown argument: {}", sanitize(other))),
         }
     }
-    Ok(Parsed::Run(f))
+    Ok(early.unwrap_or(Parsed::Run(f)))
 }
 
 /// The listen address: `--host` / `--port` replace the matching half of `BIND`
-/// (default `127.0.0.1:8790`). With neither flag, `BIND` is used as written.
-pub(crate) fn bind_addr(host: Option<&str>, port: Option<u16>, env_bind: Option<&str>) -> String {
-    if host.is_none() && port.is_none() {
-        return env_bind
-            .unwrap_or(&format!("{DEFAULT_HOST}:{DEFAULT_PORT}"))
-            .to_string();
+/// (default `127.0.0.1:8790`). A `BIND` that cannot be read is an error (a usage error in the
+/// daemon), never passed on as written; without `--port`, `BIND` must carry a port.
+pub(crate) fn bind_addr(
+    host: Option<&str>,
+    port: Option<u16>,
+    env_bind: Option<&str>,
+) -> Result<String, String> {
+    let (env_host, env_port) = match env_bind {
+        Some(b) => split_bind(b)?,
+        None => (None, None),
+    };
+    if env_bind.is_some() && port.is_none() && env_port.is_none() {
+        return Err("BIND needs a port (host:port, or [v6]:port), or pass --port".to_string());
     }
-    let (env_host, env_port) = env_bind.map(split_bind).unwrap_or((None, None));
     let host = host
         .map(str::to_string)
         .or(env_host)
         .unwrap_or_else(|| DEFAULT_HOST.to_string());
     let port = port.or(env_port).unwrap_or(DEFAULT_PORT);
-    if host.contains(':') && !host.starts_with('[') {
+    Ok(if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
-    }
+    })
 }
 
 /// `BIND` as host and port: `host:port`, `[v6]:port`, a bare host, or a bare IPv6 address such as
 /// `::1` (no port: more than one colon outside brackets).
-fn split_bind(b: &str) -> (Option<String>, Option<u16>) {
+fn split_bind(b: &str) -> Result<(Option<String>, Option<u16>), String> {
+    let bad = |why: &str| format!("BIND \"{}\": {why}", sanitize(b));
+    let port = |p: &str| {
+        p.parse::<u16>()
+            .map_err(|_| bad("the port must be a number from 0 to 65535"))
+    };
+    let host = |h: &str| {
+        if h.trim().is_empty() {
+            Err(bad("the host is empty"))
+        } else {
+            Ok(h.to_string())
+        }
+    };
     if let Some(rest) = b.strip_prefix('[') {
-        return match rest.split_once(']') {
-            Some((h, tail)) => (
-                Some(h.to_string()),
-                tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()),
-            ),
-            None => (None, None),
+        let (h, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| bad("a [ without a closing ]"))?;
+        return match tail {
+            "" => Ok((Some(host(h)?), None)),
+            t => match t.strip_prefix(':') {
+                Some(p) => Ok((Some(host(h)?), Some(port(p)?))),
+                None => Err(bad("expected :port after ]")),
+            },
         };
     }
     match b.matches(':').count() {
-        0 => (Some(b.to_string()), None),
+        0 => Ok((Some(host(b)?), None)),
         1 => {
             let (h, p) = b.split_once(':').unwrap_or((b, ""));
-            (Some(h.to_string()), p.parse::<u16>().ok())
+            Ok((Some(host(h)?), Some(port(p)?)))
         }
-        _ => (Some(b.to_string()), None),
+        _ => Ok((Some(host(b)?), None)),
     }
 }
 
@@ -153,11 +178,13 @@ Surface:
   --no-attach     Disable the reverse-attach plane (POST/GET /attach, DELETE /attach/{id}); the
                   routes answer 404 and saved grants are not re-dialled.
   --no-desktop    Do not serve the display and input tools (screenshot, mouse, key) and do not
-                  start the input devices. For a node with no desktop seat.
+                  start the input devices. For a node with no desktop seat. This shapes what
+                  the node offers; it is not isolation (`bash` can still run what it can run).
 
 Logging:
-  --log-requests  One line on stderr per session open, per tools/call and per deny, as the Swift
-                  agent.log. No token, argument or typed text is ever written.
+  --log-requests  One line on stderr per session open, per tools/call and per deny, on the HTTP
+                  /mcp path only (calls over a reverse attach are not logged). No token, argument
+                  or typed text is ever written.
 
   --version, -h/--help
 "
@@ -174,12 +201,19 @@ struct Runtime {
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
-pub(crate) fn install(f: &Flags) {
-    let _ = RUNTIME.set(Runtime {
+/// Sets the process-wide switches, once. A second call is an error: the first daemon's flags
+/// would otherwise stay in force while the caller believes its own took effect.
+pub(crate) fn install(f: &Flags) -> Result<(), String> {
+    install_into(&RUNTIME, f)
+}
+
+fn install_into(cell: &OnceLock<Runtime>, f: &Flags) -> Result<(), String> {
+    cell.set(Runtime {
         no_attach: f.no_attach,
         no_desktop: f.no_desktop,
         log_requests: f.log_requests,
-    });
+    })
+    .map_err(|_| "flags are already installed for this process".to_string())
 }
 
 pub(crate) fn no_attach() -> bool {
@@ -372,37 +406,79 @@ mod tests {
         }
     }
 
+    fn bind(h: Option<&str>, p: Option<u16>, e: Option<&str>) -> String {
+        bind_addr(h, p, e).unwrap()
+    }
+
     #[test]
     fn bind_defaults_and_env() {
-        assert_eq!(bind_addr(None, None, None), "127.0.0.1:8790");
+        assert_eq!(bind(None, None, None), "127.0.0.1:8790");
         assert_eq!(
-            bind_addr(None, None, Some("127.0.0.1:8795")),
+            bind(None, None, Some("127.0.0.1:8795")),
             "127.0.0.1:8795"
         );
-        // No flag: BIND is used as written, even if odd.
-        assert_eq!(bind_addr(None, None, Some("whatever")), "whatever");
     }
 
     #[test]
     fn flags_win_over_bind() {
         assert_eq!(
-            bind_addr(None, Some(9001), Some("127.0.0.1:8795")),
+            bind(None, Some(9001), Some("127.0.0.1:8795")),
             "127.0.0.1:9001"
         );
         assert_eq!(
-            bind_addr(Some("127.0.0.2"), None, Some("127.0.0.1:8795")),
+            bind(Some("127.0.0.2"), None, Some("127.0.0.1:8795")),
             "127.0.0.2:8795"
         );
         assert_eq!(
-            bind_addr(Some("127.0.0.2"), Some(9002), Some("127.0.0.1:8795")),
+            bind(Some("127.0.0.2"), Some(9002), Some("127.0.0.1:8795")),
             "127.0.0.2:9002"
         );
-        assert_eq!(bind_addr(None, Some(9003), None), "127.0.0.1:9003");
-        assert_eq!(bind_addr(Some("::1"), Some(9004), None), "[::1]:9004");
-        assert_eq!(
-            bind_addr(None, Some(9005), Some("[::1]:8795")),
-            "[::1]:9005"
-        );
+        assert_eq!(bind(None, Some(9003), None), "127.0.0.1:9003");
+        assert_eq!(bind(Some("::1"), Some(9004), None), "[::1]:9004");
+        assert_eq!(bind(None, Some(9005), Some("[::1]:8795")), "[::1]:9005");
+    }
+
+    #[test]
+    fn an_unreadable_bind_is_an_error_not_passed_through() {
+        for b in [
+            "whatever",
+            "::1",
+            "127.0.0.1:abc",
+            "127.0.0.1:99999",
+            "[::1",
+            "[::1]x",
+            ":8795",
+            "[]:8795",
+            "",
+        ] {
+            assert!(bind_addr(None, None, Some(b)).is_err(), "{b:?}");
+        }
+        // A bad port or host in BIND is an error even when a flag could cover it.
+        assert!(bind_addr(None, Some(9001), Some("127.0.0.1:abc")).is_err());
+        assert!(bind_addr(None, Some(9001), Some("[::1")).is_err());
+        let e = bind_addr(None, None, Some("whatever")).unwrap_err();
+        assert!(e.contains("BIND"), "{e}");
+    }
+
+    #[test]
+    fn an_unknown_argument_beats_help_and_version() {
+        assert!(parse(&a(&["--bogus", "--help"])).is_err());
+        assert!(parse(&a(&["--help", "--bogus"])).is_err());
+        assert!(parse(&a(&["--version", "--port", "x"])).is_err());
+        assert_eq!(parse(&a(&["--port", "9000", "--help"])), Ok(Parsed::Help));
+    }
+
+    #[test]
+    fn a_second_install_is_an_error_and_keeps_the_first() {
+        let cell = OnceLock::new();
+        let first = Flags {
+            no_desktop: true,
+            ..Flags::default()
+        };
+        assert!(install_into(&cell, &first).is_ok());
+        let e = install_into(&cell, &Flags::default()).unwrap_err();
+        assert!(e.contains("already"), "{e}");
+        assert!(cell.get().is_some_and(|r| r.no_desktop));
     }
 
     #[test]
@@ -548,22 +624,22 @@ mod tests {
 
     #[test]
     fn a_portless_ipv6_bind_keeps_its_host() {
-        assert_eq!(bind_addr(None, Some(9001), Some("::1")), "[::1]:9001");
-        assert_eq!(bind_addr(None, Some(9001), Some("[::1]")), "[::1]:9001");
+        assert_eq!(bind(None, Some(9001), Some("::1")), "[::1]:9001");
+        assert_eq!(bind(None, Some(9001), Some("[::1]")), "[::1]:9001");
         assert_eq!(
-            bind_addr(None, Some(9001), Some("fe80::1")),
+            bind(None, Some(9001), Some("fe80::1")),
             "[fe80::1]:9001"
         );
         assert_eq!(
-            bind_addr(None, Some(9001), Some("localhost")),
+            bind(None, Some(9001), Some("localhost")),
             "localhost:9001"
         );
         assert_eq!(
-            bind_addr(Some("::2"), None, Some("[::1]:8795")),
+            bind(Some("::2"), None, Some("[::1]:8795")),
             "[::2]:8795"
         );
         assert_eq!(
-            bind_addr(None, Some(9001), Some("[::1]:8795")),
+            bind(None, Some(9001), Some("[::1]:8795")),
             "[::1]:9001"
         );
     }

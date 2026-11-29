@@ -124,7 +124,10 @@ fn main() {
             }
         }
     };
-    config::install(&flags);
+    if let Err(e) = config::install(&flags) {
+        eprintln!("{e}");
+        std::process::exit(70);
+    }
     // SIGTERM, SIGINT and SIGHUP stop the managed child and its tree, then end the daemon. SIGKILL
     // cannot be handled: the transient unit (BindsTo the daemon unit) is what covers it.
     if let Err(e) = sigstop::install_daemon_handlers(sigstop::stop_all) {

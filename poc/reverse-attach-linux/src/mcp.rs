@@ -39,26 +39,35 @@ pub(crate) enum ToolClass {
     Shell,
 }
 
-/// Every local tool, classified. Exhaustive by test: a tool in `LOCAL_TOOL_NAMES`
-/// (or served by `tool_list`) without an entry here fails `profile_tests`, so a new
-/// tool cannot pass the boundary check just by not being listed as dangerous.
-pub(crate) const LOCAL_TOOL_CLASS: &[(&str, ToolClass)] = &[
-    ("sys_info", ToolClass::Observe),
-    ("screenshot", ToolClass::Observe),
-    ("bash", ToolClass::Shell),
-    ("mouse", ToolClass::Shell), // can open a terminal
-    ("key", ToolClass::Shell),   // can type into one
-    ("exec_start", ToolClass::Shell),
-    ("exec_poll", ToolClass::Shell), // reads what a shell job printed
-    ("exec_list", ToolClass::Shell), // lists shell command lines
-    ("exec_cancel", ToolClass::Shell),
+/// Every local tool, classified: its name, its class, and whether it drives this node's display
+/// or input (`uses_desktop`, which `--no-desktop` hides). Exhaustive by test: a tool in
+/// `LOCAL_TOOL_NAMES` (or served by `tool_list`) without an entry here fails `profile_tests`, so
+/// a new tool cannot pass the boundary check just by not being listed as dangerous, and cannot
+/// skip saying whether it needs a desktop.
+pub(crate) const LOCAL_TOOL_CLASS: &[(&str, ToolClass, bool)] = &[
+    ("sys_info", ToolClass::Observe, false),
+    ("screenshot", ToolClass::Observe, true),
+    ("bash", ToolClass::Shell, false),
+    ("mouse", ToolClass::Shell, true), // can open a terminal
+    ("key", ToolClass::Shell, true),   // can type into one
+    ("exec_start", ToolClass::Shell, false),
+    ("exec_poll", ToolClass::Shell, false), // reads what a shell job printed
+    ("exec_list", ToolClass::Shell, false), // lists shell command lines
+    ("exec_cancel", ToolClass::Shell, false),
 ];
 
 pub(crate) fn local_tool_class(name: &str) -> Option<ToolClass> {
     LOCAL_TOOL_CLASS
         .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, c)| *c)
+        .find(|(n, _, _)| *n == name)
+        .map(|(_, c, _)| *c)
+}
+
+/// Whether a local tool drives this node's display or input.
+pub(crate) fn uses_desktop(name: &str) -> bool {
+    LOCAL_TOOL_CLASS
+        .iter()
+        .any(|(n, _, desktop)| *n == name && *desktop)
 }
 
 /// Whether a profile honestly grants the node user's shell (instance-mcp#45).
@@ -72,12 +81,11 @@ pub(crate) fn local_tool_allowed(name: &str, profile: &str) -> bool {
     local_tool_allowed_with(name, profile, crate::config::no_desktop())
 }
 
-/// The tools that drive this node's display and input. `--no-desktop` hides and refuses them.
-pub(crate) const DESKTOP_TOOLS: &[&str] = &["screenshot", "mouse", "key"];
-
-/// `local_tool_allowed` with `--no-desktop` given explicitly (tests).
+/// `local_tool_allowed` with `--no-desktop` given explicitly (tests). `--no-desktop` shapes what
+/// the node offers (it hides the tools `LOCAL_TOOL_CLASS` marks `uses_desktop`); it is not
+/// isolation, since `bash` can still run whatever the node user can.
 pub(crate) fn local_tool_allowed_with(name: &str, profile: &str, no_desktop: bool) -> bool {
-    if no_desktop && DESKTOP_TOOLS.contains(&name) {
+    if no_desktop && uses_desktop(name) {
         return false;
     }
     match normalize_profile(profile) {
@@ -746,11 +754,13 @@ mod profile_tests {
     #[test]
     fn no_desktop_hides_the_display_and_input_tools_under_every_profile() {
         for profile in PROFILES {
-            for tool in DESKTOP_TOOLS {
-                assert!(
-                    !local_tool_allowed_with(tool, profile, true),
-                    "{tool} under {profile}"
-                );
+            for (tool, _, desktop) in LOCAL_TOOL_CLASS {
+                if *desktop {
+                    assert!(
+                        !local_tool_allowed_with(tool, profile, true),
+                        "{tool} under {profile}"
+                    );
+                }
             }
         }
         // Off by default, and the rest of the surface is untouched.
@@ -775,11 +785,48 @@ mod profile_tests {
         assert!(instructions_with("owner", false).contains("`mouse`"));
     }
 
+    fn flagged(body: &str, profile: &str) -> (String, bool) {
+        let req = parse_request_bytes(body.as_bytes()).unwrap();
+        let cancel = AtomicBool::new(false);
+        answer_request_flagged(&req, profile, Some(&cancel)).unwrap()
+    }
+
     #[test]
-    fn desktop_tools_are_local_tools() {
-        for t in DESKTOP_TOOLS {
-            assert!(LOCAL_TOOL_NAMES.contains(t), "{t}");
+    fn the_error_flag_covers_a_result_with_is_error_and_a_json_rpc_error() {
+        // A real `result.isError: true`: bash asked to run longer than an attach allows is refused
+        // as a tool error before anything runs.
+        let (body, errored) = flagged(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bash","arguments":{"command":"true","timeout_secs":100000}}}"#,
+            "owner",
+        );
+        assert!(body.contains("\"result\"") && body.contains("\"isError\":true"), "{body}");
+        assert!(errored, "{body}");
+        // A JSON-RPC error.
+        let (body, errored) = flagged(
+            r#"{"jsonrpc":"2.0","id":2,"method":"no/such/method"}"#,
+            "owner",
+        );
+        assert!(body.contains("\"error\""), "{body}");
+        assert!(errored);
+        // An ordinary result is not an error.
+        let (_, errored) = flagged(r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#, "owner");
+        assert!(!errored);
+    }
+
+    #[test]
+    fn the_desktop_tools_are_exactly_the_display_and_input_tools() {
+        let mut desktop: Vec<&str> = LOCAL_TOOL_CLASS
+            .iter()
+            .filter(|(_, _, d)| *d)
+            .map(|(n, _, _)| *n)
+            .collect();
+        desktop.sort_unstable();
+        assert_eq!(desktop, ["key", "mouse", "screenshot"]);
+        for t in desktop {
+            assert!(LOCAL_TOOL_NAMES.contains(&t), "{t}");
+            assert!(uses_desktop(t));
         }
+        assert!(!uses_desktop("bash") && !uses_desktop("not-a-tool"));
     }
 
     #[test]
@@ -848,7 +895,7 @@ mod profile_tests {
         );
         let stale: Vec<_> = LOCAL_TOOL_CLASS
             .iter()
-            .filter(|(n, _)| !served.iter().any(|s| s == n))
+            .filter(|(n, _, _)| !served.iter().any(|s| s == n))
             .collect();
         assert!(stale.is_empty(), "classified but not served: {stale:?}");
     }

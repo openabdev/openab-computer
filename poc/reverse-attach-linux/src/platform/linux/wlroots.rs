@@ -177,9 +177,11 @@ impl Desktop for Wlroots {
             args.push(m.clone());
         }
         seat::ensure_keyboard(seat_command)?;
-        // One wtype call holds and releases the modifiers. If it dies mid-way nothing stays
-        // stuck: wtype releases the keys it holds when its process exits (upstream README), so
-        // no release fallback is needed (#32 item 10).
+        // One wtype call holds and releases the modifiers. wtype's README says it releases the
+        // keys it holds when its process exits, so #32 item 10 (a release fallback after a
+        // failed call) is closed as not needed. This is not proven: upstream reports modifiers
+        // left pressed on some compositors (labwc, atx/wtype#66). If that shows up here, reopen
+        // item 10.
         run_seat("wtype", &args)
     }
 }

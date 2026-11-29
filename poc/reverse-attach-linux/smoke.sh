@@ -259,7 +259,16 @@ for blank in '' '   '; do
   MCP_INSECURE_LOCAL=1 timeout 5 $BIN --port 8793 --token-file "$blank" >/dev/null 2>&1; rc=$?
   check "blank --token-file '$blank' is a usage error (exit 64)" "[[ $rc == 64 ]]"
 done
-check "--help lists the flags (exit 0)" "$BIN --help | grep -q -- '--log-requests'"
+HELPF="$GRANTS_DIR/help.out"
+$BIN --help >"$HELPF" 2>&1; rc=$?
+check "--help exits 0" "[[ $rc == 0 ]]"
+check "--help lists the flags" "grep -q -e '--log-requests' $HELPF"
+$BIN --bogus --help >/dev/null 2>&1; rc=$?
+check "an unknown argument beats --help (exit 64)" "[[ $rc == 64 ]]"
+BIND=nonsense MCP_INSECURE_LOCAL=1 timeout 5 $BIN >/dev/null 2>&1; rc=$?
+check "an unreadable BIND is a usage error (exit 64)" "[[ $rc == 64 ]]"
+BIND=127.0.0.1:notaport MCP_INSECURE_LOCAL=1 timeout 5 $BIN --host 127.0.0.1 >/dev/null 2>&1; rc=$?
+check "a BIND with a bad port is a usage error (exit 64)" "[[ $rc == 64 ]]"
 check "no auth configured still refuses to start (exit 2)" "env -i PATH=\"\$PATH\" HOME=\"\$HOME\" MCP_GRANTS_FILE=\"$MCP_GRANTS_FILE\" MCP_AUDIT_FILE=\"$MCP_AUDIT_FILE\" timeout 5 $BIN --port 8792 >/dev/null 2>&1; [[ \$? == 2 ]]"
 # BIND and MCP_TOKEN are set but the flags win: --port beats BIND, --token-file beats MCP_TOKEN.
 BIND=127.0.0.1:1 MCP_TOKEN=$ETOK MCP_GRANTS_FILE="$MCP_GRANTS_FILE" \
@@ -311,6 +320,25 @@ $BIN --port 8791 --insecure-local > "$FLOG" 2>&1 &
 FL=$!; sleep 0.5
 check "--insecure-local flag alone starts the daemon" "[[ \$(code $FB/attach) == 200 ]]"
 kill $FL 2>/dev/null; wait $FL 2>/dev/null
+
+# --no-attach with a persisted grant: the grant is on disk, the mock would accept the attach, and
+# the daemon must still not dial it.
+rm -f "$MCP_GRANTS_FILE"
+BIND=127.0.0.1:8790 MCP_INSECURE_LOCAL=1 $BIN >> "$RA_LOG" 2>&1 & RA=$!; sleep 0.5
+$C -o /dev/null -X POST 127.0.0.1:8790/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"keep","profile":"owner","ttl_secs":120,"secret":"k1"}'
+for i in $(seq 1 20); do [[ $(attaches) -ge 1 ]] && break; sleep 0.3; done
+check "no-attach case: the grant is persisted" "grep -q keep \"$MCP_GRANTS_FILE\""
+kill -9 $RA 2>/dev/null; wait $RA 2>/dev/null
+before=$(attaches); NAL="$GRANTS_DIR/no-attach.log"
+BIND=127.0.0.1:8790 MCP_INSECURE_LOCAL=1 $BIN --no-attach > "$NAL" 2>&1 & RA=$!
+sleep 2
+check "--no-attach: a persisted grant is not re-dialled" "[[ \$(attaches) == $before ]]"
+check "--no-attach: the daemon says so" "grep -q 'attach: disabled' $NAL"
+kill $RA 2>/dev/null; wait $RA 2>/dev/null
+# --port 0 picks a free port; the log names the real one, never :0.
+MCP_INSECURE_LOCAL=1 $BIN --port 0 > "$NAL" 2>&1 & RA=$!; sleep 0.5
+check "--port 0 logs the bound port, not :0" "grep -E 'listening on 127.0.0.1:[0-9]+\$' $NAL | grep -qv ':0\$'"
+kill $RA 2>/dev/null; wait $RA 2>/dev/null
 
 echo
 echo "oab-computer stderr:"; sed 's/^/  /' $RA_LOG
