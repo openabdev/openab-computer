@@ -228,10 +228,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.RELEASE_TAG }}
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        # Pinned by commit: this job now holds id-token: write and contents: write.
-        with:
-          toolchain: stable
       - name: Validate tag against the version source
         # Same gate as the macOS job: the tag must equal `let version` in main.swift. The tag
         # is then compiled into the Linux binary, so it cannot report another version (#74).
@@ -241,12 +237,22 @@ jobs:
           case "$RELEASE_TAG" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "tag must be vMAJOR.MINOR.PATCH" >&2; exit 64;; esac
           VERSION=$(scripts/release-version.sh "$RELEASE_TAG")
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-      - name: Build
+      - name: Build in a Debian 12 container
+        # The runner image is newer than Debian 12, and a binary built on it can need a newer glibc
+        # than Debian 12 and Raspberry Pi OS bookworm have (arm64 needed 2.39 in 0.13.0). The
+        # container links against glibc 2.36, so the binary runs there and on everything newer.
+        shell: bash
+        run: |
+          set -euo pipefail
+          OAB_RELEASE_VERSION="$VERSION" scripts/build-linux-debian12.sh
+      - name: glibc floor gate (no GLIBC symbol version above 2.36)
+        shell: bash
+        run: scripts/check-glibc-floor.sh poc/reverse-attach-linux/target/release/oab-computer 2.36
+      - name: Smoke
         working-directory: poc/reverse-attach-linux
         shell: bash
         run: |
           set -euo pipefail
-          OAB_RELEASE_VERSION="$VERSION" cargo build --release
           # Fails unless sys_info and serverInfo report exactly $VERSION.
           EXPECT_AGENT_VERSION="$VERSION" bash smoke.sh
       - name: Package

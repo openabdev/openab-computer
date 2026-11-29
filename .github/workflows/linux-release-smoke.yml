@@ -177,9 +177,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.ref || github.sha }}
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
       - name: Relax the unprivileged user-namespace restriction (this ephemeral runner only)
         run: |
           f=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
@@ -187,9 +184,10 @@ jobs:
             echo "::notice::kernel.apparmor_restrict_unprivileged_userns was $(cat "$f"); setting it to 0 on this ephemeral runner only"
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-      - name: Build the binary (the runner is newer than Debian 12, so this also proves it runs on glibc 2.36)
-        working-directory: poc/reverse-attach-linux
-        run: cargo build --release
+      - name: Build the binary in a Debian 12 container (the same build the release tarballs use)
+        run: scripts/build-linux-debian12.sh
+      - name: glibc floor gate (no GLIBC symbol version above 2.36)
+        run: scripts/check-glibc-floor.sh poc/reverse-attach-linux/target/release/oab-computer 2.36
       - name: Install, preflight and the health check inside the container
         # Chromium's sandbox needs unprivileged user namespaces, which Docker's default seccomp and
         # AppArmor profiles stop. Both are lifted for this one throwaway container, and the log says so.
