@@ -615,3 +615,64 @@ fn a_malformed_or_smuggling_percent_escape_in_the_runtime_is_refused() {
     }
     assert!(server.requests().is_empty());
 }
+
+fn non_2xx_error(status: &str, body: Vec<u8>) -> String {
+    let p = pki();
+    let server = fake(Some(&p), move |_| http(status, "", &body));
+    mint_with(
+        &trust_for(&p),
+        &format!("wss://127.0.0.1:{}", server.port),
+        "s",
+        CRED,
+        60,
+    )
+    .unwrap_err()
+}
+
+#[test]
+fn a_short_printable_runtime_body_is_returned_after_the_fixed_hint() {
+    let err = non_2xx_error("404 Not Found", b"session expired, mint a new one".to_vec());
+    assert_eq!(
+        err,
+        "mint HTTP 404: the runtime has no such session or endpoint; check the runtime \
+         address and session: the runtime said: session expired, mint a new one"
+    );
+}
+
+#[test]
+fn a_runtime_body_that_contains_the_credential_is_redacted() {
+    let err = non_2xx_error("401 Unauthorized", format!("bad token {CRED} given").into_bytes());
+    assert_no_credential(&err);
+    assert!(err.ends_with("the runtime said: bad token [redacted] given"), "{err}");
+}
+
+#[test]
+fn a_runtime_body_with_control_characters_or_escapes_keeps_only_the_fixed_hint() {
+    let fixed = "mint HTTP 400: the runtime refused the request";
+    for body in [
+        b"line one\r\nline two".to_vec(),
+        b"esc \x1b[31mred".to_vec(),
+        b"nul\x00byte".to_vec(),
+        b"tab\there".to_vec(),
+        "non-ascii \u{4f60}\u{597d}".as_bytes().to_vec(),
+        b"json \\u0041 escape".to_vec(),
+        b"windows C:\\path".to_vec(),
+        b"percent %41 sequence".to_vec(),
+        b"bare % sign".to_vec(),
+        format!("{{\"k\":\"{}\"}}", json_escape_all(CRED)).into_bytes(),
+        CRED.replace('-', "%2D").into_bytes(),
+    ] {
+        let err = non_2xx_error("400 Bad Request", body.clone());
+        assert_eq!(err, fixed, "{:?}", String::from_utf8_lossy(&body));
+    }
+}
+
+#[test]
+fn an_empty_or_long_runtime_body_keeps_only_the_fixed_hint() {
+    let fixed = "mint HTTP 500: the runtime refused the request";
+    assert_eq!(non_2xx_error("500 Internal Server Error", Vec::new()), fixed);
+    assert_eq!(non_2xx_error("500 Internal Server Error", b"  \n".to_vec()), fixed);
+    assert_eq!(non_2xx_error("500 Internal Server Error", vec![b'a'; 201]), fixed);
+    let ok200 = non_2xx_error("500 Internal Server Error", vec![b'a'; 200]);
+    assert!(ok200.ends_with(&"a".repeat(200)), "{ok200}");
+}
