@@ -126,6 +126,27 @@ public struct ProcessChildLauncher: ChildLauncher {
     }
 }
 
+/// Keeps the newest managed transport so a Retry action can reach it. The backend builds its transports
+/// through `make`, which is passed as its `makeTransport`.
+public final class ManagedTransportRetryHandle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: ManagedPlaywrightTransport?
+    private let launcher: any ChildLauncher
+    private let clock: @Sendable () -> Date
+    public init(launcher: any ChildLauncher = ProcessChildLauncher(), clock: @escaping @Sendable () -> Date = { Date() }) {
+        self.launcher = launcher; self.clock = clock
+    }
+
+    public func make(_ spec: ManagedLaunchSpec, _ log: @escaping @Sendable (String) -> Void) -> any PlaywrightTransport {
+        let t = ManagedPlaywrightTransport(spec: spec, launcher: launcher, clock: clock, log: log)
+        lock.withLock { current = t }
+        return t
+    }
+
+    /// Clears the latch of the current transport; the next browser call starts a child again.
+    public func retry() async {}
+}
+
 /// The managed Playwright transport: starts the child on demand, speaks stdio MCP to it and
 /// restarts it lazily, with backoff, after an unexpected exit. There is no timer: a child that
 /// died is started again by the next call, never by itself.

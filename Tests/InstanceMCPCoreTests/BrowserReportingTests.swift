@@ -13,6 +13,13 @@ final class BrowserReportingTests: XCTestCase {
     }
     private func row(_ s: NetworkSection) -> String? { s.rows.first { $0.kind == .browser }?.text }
 
+    func testRetryIsOfferedOnlyForTheLatchedManagedChild() {
+        XCTAssertTrue(NetworkBrowser(report: report(state: "unavailable", cls: "playwright_unavailable")).offersRetry)
+        XCTAssertFalse(NetworkBrowser(report: report(state: "unavailable", cls: "playwright_restarting")).offersRetry)
+        XCTAssertFalse(NetworkBrowser(report: report(state: "ready", cls: nil)).offersRetry)
+        XCTAssertFalse(NetworkBrowser(report: report(state: "unavailable", cls: "playwright_unavailable", mode: "external")).offersRetry)
+    }
+
     func testSysInfoReportsManagedNotInstalled() async throws {
         let tool = SysInfoTool(agentVersion: "t", browser: { self.report(state: "needs_setup", cls: "playwright_not_installed") })
         let r = try await tool.call(arguments: [:])

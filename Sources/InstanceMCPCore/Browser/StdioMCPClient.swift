@@ -26,6 +26,8 @@ public actor StdioMCPClient {
     private var reader: Task<Void, Never>?
     /// Lines that were not JSON. Counted, never logged.
     public private(set) var droppedLines = 0
+    /// Timeout timers still sleeping; for tests.
+    private(set) var liveTimers = 0
 
     public init(channel: any StdioChannel) {
         self.channel = channel
@@ -88,12 +90,16 @@ public actor StdioMCPClient {
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<JSONValue, Error>) in
             pending[id] = cont
             channel.send(line)
+            liveTimers += 1
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                await self?.timerEnded()
                 await self?.timedOut(id)
             }
         }
     }
+
+    private func timerEnded() { liveTimers -= 1 }
 
     private func timedOut(_ id: Int) {
         guard let cont = pending.removeValue(forKey: id) else { return }

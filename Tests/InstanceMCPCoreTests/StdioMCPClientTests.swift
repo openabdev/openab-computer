@@ -108,6 +108,16 @@ final class StdioMCPClientTests: XCTestCase {
         XCTAssertTrue(ch.closed)
     }
 
+    func testReplyCancelsTheTimeoutTimer() async throws {
+        let ch = ScriptedChannel()
+        ch.onSend = { v in if v["id"] != nil { ch.feed(okReply(v["id"])) } }
+        let c = StdioMCPClient(channel: ch)
+        try await c.ping(timeout: 30)
+        for _ in 0..<100 where await c.liveTimers > 0 { try await Task.sleep(nanoseconds: 20_000_000) }
+        let live = await c.liveTimers
+        XCTAssertEqual(live, 0, "the 30 s timer must not keep sleeping after the reply")
+    }
+
     func testTimeoutSendsCancelAndFailsWithAClass() async throws {
         let ch = ScriptedChannel()
         let c = StdioMCPClient(channel: ch)

@@ -182,4 +182,21 @@ final class ShutdownSignalsTests: XCTestCase {
         sources.forEach { $0.cancel() }
         signal(SIGUSR1, SIG_DFL); signal(SIGUSR2, SIG_DFL)
     }
+
+    /// A captured descendant whose pid was reused by another process must not be signalled.
+    func testReusedPidIsNotSignalled() async throws {
+        let sleeper = Process()
+        sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep"); sleeper.arguments = ["60"]
+        try sleeper.run()
+        defer { if sleeper.isRunning { sleeper.terminate() } }
+        let real = try XCTUnwrap(ProcessTree.identity(of: sleeper.processIdentifier))
+        let stale = ProcessTree.Identity(pid: real.pid, start: real.start + 1)
+        ProcessTree.signal([stale], SIGKILL)
+        await ProcessTree.sweep([stale])
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertTrue(sleeper.isRunning, "a pid with a different start time was signalled")
+        ProcessTree.signal([real], SIGKILL)
+        sleeper.waitUntilExit()
+        XCTAssertFalse(sleeper.isRunning)
+    }
 }
