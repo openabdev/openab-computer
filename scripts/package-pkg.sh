@@ -47,7 +47,17 @@ chmod 755 "$SCRIPTS/install-prebuilt.sh" "$SCRIPTS/postinstall"
 # its source and fails. Pin the payload path — install-prebuilt performs the
 # intentional per-user copy after dropping root.
 /usr/bin/pkgbuild --analyze --root "$PAYLOAD" "$COMPONENTS" >/dev/null
-/usr/libexec/PlistBuddy -c 'Set :0:BundleIsRelocatable false' "$COMPONENTS"
+# Some macOS releases omit BundleIsRelocatable from --analyze output, so add it
+# when it is missing. A missing :0 entry means --analyze found no bundle at all,
+# which is a packaging fault, not a key to skip.
+/usr/libexec/PlistBuddy -c 'Print :0' "$COMPONENTS" >/dev/null 2>&1 || {
+  echo "package-pkg: pkgbuild --analyze found no bundle in the payload" >&2; exit 70
+}
+if /usr/libexec/PlistBuddy -c 'Print :0:BundleIsRelocatable' "$COMPONENTS" >/dev/null 2>&1; then
+  /usr/libexec/PlistBuddy -c 'Set :0:BundleIsRelocatable false' "$COMPONENTS"
+else
+  /usr/libexec/PlistBuddy -c 'Add :0:BundleIsRelocatable bool false' "$COMPONENTS"
+fi
 
 ARGS=(
   --root "$PAYLOAD"
@@ -69,6 +79,14 @@ rm -f "$OUT"
 
 /usr/sbin/pkgutil --payload-files "$OUT" | /usr/bin/grep -q \
   '^\./Library/Application Support/OpenAB/computer/oab-computer.app/Contents/MacOS/oab-computer$'
+# Release builds run this script but not test-packaging.sh, so check here that
+# the built package does not list the app under <relocate> (the v0.6.0 failure).
+/usr/sbin/pkgutil --expand "$OUT" "$TMP/expanded"
+if /usr/bin/sed -n '/<relocate>/,/<\/relocate>/p' "$TMP/expanded/PackageInfo" | /usr/bin/grep -q '<bundle'; then
+  echo "package-pkg: $OUT still marks the app relocatable" >&2
+  rm -f "$OUT"
+  exit 70
+fi
 if [ -n "${PKG_SIGN_IDENTITY:-}" ]; then
   /usr/sbin/pkgutil --check-signature "$OUT" | /usr/bin/grep -q 'Developer ID Installer'
 fi
