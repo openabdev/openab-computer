@@ -373,7 +373,9 @@ browser_step() {
   flush_root
   if [ "$ROOT_RAN" = 1 ]; then "$BASE/oab-computer" browser preflight || true; fi
   # Fonts: a server install has none, and pages render as boxes. Printed at the end with the rest.
-  if ! fc-list 2>/dev/null | grep -qiE "dejavu|liberation|noto" && command -v apt-get >/dev/null; then
+  # grep reads to EOF (no -q): fc-list prints one line per font file, and under pipefail a -q grep
+  # that exits on the first match can hand fc-list a SIGPIPE (141), the same flake as #197.
+  if ! fc-list 2>/dev/null | grep -iE "dejavu|liberation|noto" >/dev/null && command -v apt-get >/dev/null; then
     want_root "sudo apt-get install -y fonts-dejavu-core fonts-liberation fonts-noto-cjk fonts-noto-color-emoji" "this node has no fonts, and pages would render as boxes"
   fi
   rc=0; "$BASE/oab-computer" browser install || rc=$?
