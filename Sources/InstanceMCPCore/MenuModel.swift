@@ -167,6 +167,12 @@ public struct NetworkBrowser: Equatable, Sendable {
         }
     }
 
+    /// True when the managed child failed too often and waits for Retry.
+    public var offersRetry: Bool {
+        guard let e = playwright else { return false }
+        return e.mode == "managed" && e.state == "unavailable" && e.errorClass == "playwright_unavailable"
+    }
+
     /// For the external row: ` · Playwright external (node (uid 501))` once an owner is known.
     public var externalSuffix: String? {
         guard let e = playwright, e.mode == "external", let o = e.ownerSummary else { return nil }

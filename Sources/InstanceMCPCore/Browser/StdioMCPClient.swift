@@ -26,6 +26,9 @@ public actor StdioMCPClient {
     private var reader: Task<Void, Never>?
     /// Lines that were not JSON. Counted, never logged.
     public private(set) var droppedLines = 0
+    /// Timeout timers still sleeping; for tests.
+    private(set) var liveTimers = 0
+    private var timers: [Int: Task<Void, Never>] = [:]
 
     public init(channel: any StdioChannel) {
         self.channel = channel
@@ -88,14 +91,19 @@ public actor StdioMCPClient {
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<JSONValue, Error>) in
             pending[id] = cont
             channel.send(line)
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                await self?.timedOut(id)
+            liveTimers += 1
+            timers[id] = Task { [weak self] in
+                let slept: Bool = (try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))) != nil
+                await self?.timerEnded()
+                if slept { await self?.timedOut(id) }
             }
         }
     }
 
+    private func timerEnded() { liveTimers -= 1 }
+
     private func timedOut(_ id: Int) {
+        timers[id] = nil
         guard let cont = pending.removeValue(forKey: id) else { return }
         try? sendLine(["jsonrpc": "2.0", "method": "notifications/cancelled",
                        "params": ["requestId": .number(Double(id)), "reason": "timeout"]])
@@ -151,6 +159,7 @@ public actor StdioMCPClient {
             return
         }
         guard hasID, let id = v["id"]?.intValue, let cont = pending.removeValue(forKey: id) else { return }
+        timers.removeValue(forKey: id)?.cancel()
         if v["error"] != nil { cont.resume(throwing: PlaywrightTransportError(errorClass: "playwright_rpc_error")) }
         else { cont.resume(returning: v["result"] ?? .null) }
     }
@@ -158,6 +167,8 @@ public actor StdioMCPClient {
     private func channelEnded(_ error: PlaywrightTransportError) {
         if closedError == nil { closedError = error }
         let all = pending; pending = [:]
+        for (_, t) in timers { t.cancel() }
+        timers = [:]
         for (_, c) in all { c.resume(throwing: closedError ?? error) }
     }
 }

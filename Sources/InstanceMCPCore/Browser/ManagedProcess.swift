@@ -79,19 +79,19 @@ public final class ManagedChildRegistry: @unchecked Sendable {
     public func terminateAllSync() {
         let gs = lock.withLock { groups }
         guard !gs.isEmpty else { return }
-        var tree = ProcessTree.descendants(of: gs)
+        var tree = ProcessTree.descendantIdentities(of: gs)
         for g in gs { killpg(g, SIGTERM) }
         ProcessTree.signal(tree, SIGTERM)
         func settled() -> Bool {
-            lock.withLock({ groups.isEmpty }) && !tree.contains(where: ProcessTree.isAlive)
+            lock.withLock({ groups.isEmpty }) && !tree.contains(where: { ProcessTree.isAlive($0) })
         }
         for _ in 0..<40 {
             if settled() { return }
-            tree.formUnion(ProcessTree.descendants(of: lock.withLock { groups }))
+            tree.formUnion(ProcessTree.descendantIdentities(of: lock.withLock { groups }))
             usleep(50_000)
         }
         let live = lock.withLock { groups }
-        tree.formUnion(ProcessTree.descendants(of: live))
+        tree.formUnion(ProcessTree.descendantIdentities(of: live))
         for g in live { killpg(g, SIGKILL) }
         ProcessTree.signal(tree, SIGKILL)
         for _ in 0..<20 {
@@ -104,57 +104,81 @@ public final class ManagedChildRegistry: @unchecked Sendable {
 /// Process-tree helpers over libproc. Detached children (own session, own group) are found by
 /// walking parent pids, because a process group cannot reach them.
 enum ProcessTree {
-    static func parentMap() -> [pid_t: pid_t] {
+    /// A process as it was when seen: the pid alone can be reused once the process is gone, the
+    /// start time cannot match a different process.
+    struct Identity: Hashable {
+        let pid: pid_t
+        let start: UInt64   // microseconds since the epoch, from proc_bsdinfo
+    }
+
+    private static func bsdInfo(_ pid: pid_t) -> proc_bsdinfo? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        return info
+    }
+
+    private static func startTime(_ info: proc_bsdinfo) -> UInt64 { info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec }
+
+    static func identity(of pid: pid_t) -> Identity? { bsdInfo(pid).map { Identity(pid: pid, start: startTime($0)) } }
+
+    static func table() -> [pid_t: (ppid: pid_t, id: Identity)] {
         let n = proc_listallpids(nil, 0)
         guard n > 0 else { return [:] }
         var pids = [pid_t](repeating: 0, count: Int(n) + 64)
         let got = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
         guard got > 0 else { return [:] }
-        var map: [pid_t: pid_t] = [:]
+        var map: [pid_t: (ppid: pid_t, id: Identity)] = [:]
         for pid in pids.prefix(Int(got)) where pid > 0 {
-            var info = proc_bsdinfo()
-            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-            if proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size { map[pid] = pid_t(info.pbi_ppid) }
+            if let info = bsdInfo(pid) { map[pid] = (pid_t(info.pbi_ppid), Identity(pid: pid, start: startTime(info))) }
         }
         return map
     }
 
-    /// Every transitive child of `roots`, not the roots themselves.
-    static func descendants(of roots: Set<pid_t>) -> Set<pid_t> {
-        let parents = parentMap()
+    /// Every transitive child of `roots`, not the roots themselves, with the start time seen now.
+    static func descendantIdentities(of roots: Set<pid_t>) -> Set<Identity> {
+        let t = table()
         var children: [pid_t: [pid_t]] = [:]
-        for (pid, ppid) in parents { children[ppid, default: []].append(pid) }
+        for (pid, e) in t { children[e.ppid, default: []].append(pid) }
         var out = Set<pid_t>(), queue = Array(roots)
         while let p = queue.popLast() {
             for c in children[p] ?? [] where !out.contains(c) && !roots.contains(c) { out.insert(c); queue.append(c) }
         }
-        return out
+        return Set(out.compactMap { t[$0]?.id })
     }
+
+    /// Every transitive child of `roots`, not the roots themselves.
+    static func descendants(of roots: Set<pid_t>) -> Set<pid_t> { Set(descendantIdentities(of: roots).map(\.pid)) }
 
     /// Alive and not a zombie.
     static func isAlive(_ pid: pid_t) -> Bool {
-        var info = proc_bsdinfo()
-        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return false }
+        guard let info = bsdInfo(pid) else { return false }
         return info.pbi_status != 5   // SZOMB
     }
 
-    static func signal(_ pids: Set<pid_t>, _ sig: Int32) {
+    /// Alive, not a zombie, and still the process that was seen.
+    static func isAlive(_ id: Identity) -> Bool {
+        guard let info = bsdInfo(id.pid) else { return false }
+        return info.pbi_status != 5 && startTime(info) == id.start
+    }
+
+    static func signal(_ ids: Set<Identity>, _ sig: Int32) {
         let me = getpid()
-        for p in pids where p > 1 && p != me { kill(p, sig) }
+        // The start time is read again right before the signal: a pid that now belongs to another process is skipped.
+        for i in ids where i.pid > 1 && i.pid != me && isAlive(i) { kill(i.pid, sig) }
     }
 
     /// TERM the survivors, wait up to 1 s, then KILL.
-    static func sweep(_ pids: Set<pid_t>) async {
-        var live = pids.filter(isAlive)
+    static func sweep(_ ids: Set<Identity>) async {
+        var live = ids.filter { isAlive($0) }
         guard !live.isEmpty else { return }
         signal(live, SIGTERM)
         for _ in 0..<50 {
-            live = live.filter(isAlive)
+            live = live.filter { isAlive($0) }
             if live.isEmpty { return }
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
-        signal(live.filter(isAlive), SIGKILL)
+        signal(live.filter { isAlive($0) }, SIGKILL)
     }
 }
 
@@ -301,16 +325,16 @@ public final class ManagedProcess: StdioChannel, @unchecked Sendable {
     /// Close stdin and wait 1 s, then SIGTERM the group and the descendants and wait 3 s, then
     /// SIGKILL. Descendants that outlive the child (a detached Chromium) are swept afterwards.
     public func terminate() async {
-        var tree = ProcessTree.descendants(of: [pid])
+        var tree = ProcessTree.descendantIdentities(of: [pid])
         closeStdin()
         var done = await waitExit(1)
         if !done {
-            tree.formUnion(ProcessTree.descendants(of: [pid]))
+            tree.formUnion(ProcessTree.descendantIdentities(of: [pid]))
             killpg(pid, SIGTERM); ProcessTree.signal(tree, SIGTERM)
             done = await waitExit(3)
         }
         if !done {
-            tree.formUnion(ProcessTree.descendants(of: [pid]))
+            tree.formUnion(ProcessTree.descendantIdentities(of: [pid]))
             killpg(pid, SIGKILL); ProcessTree.signal(tree, SIGKILL)
             _ = await waitExit(2)
         }

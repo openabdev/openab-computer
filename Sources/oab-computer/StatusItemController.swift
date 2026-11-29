@@ -77,6 +77,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     /// Last known browser state. Refreshed from `peekStatus` (never starts the child) when the menu opens.
     private var browserState: NetworkBrowser?
     private var browserRowItem: NSMenuItem?
+    private var browserRetryItem: NSMenuItem?
+    /// Clears the managed child's failure latch (Retry). Nil when there is no managed browser.
+    private let browserRetry: (@Sendable () async -> Void)?
     /// Install, update, remove and sign-in for the managed Playwright. Nil when Playwright is external (operator flag).
     private let browserTools: BrowserToolsController?
     private var grantRowItems: [NSMenuItem] = []
@@ -99,6 +102,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
          upstreams: [NetworkUpstream] = [], attachEnabled: Bool = true,
          browserReport: (@Sendable () async -> BrowserReport)? = nil,
          browserTools: BrowserToolsController? = nil,
+         browserRetry: (@Sendable () async -> Void)? = nil,
          environment: [String: String] = ProcessInfo.processInfo.environment) {
         self.exposure = exposure
         self.bindHost = bindHost
@@ -108,6 +112,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         self.attachEnabled = attachEnabled
         self.browserReport = browserReport
         self.browserTools = browserTools
+        self.browserRetry = browserRetry
         self.launchdJobLabel = LaunchdJob.jobLabel(environment: environment)
         self.version = version
         self.url = url
@@ -472,7 +477,24 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             }
             menu.addItem(label(entry.title, action: action, tip: entry.tip))
         }
+        // Shown only while the managed child is latched as unavailable; kept hidden otherwise so a state refresh can reveal it.
+        browserRetryItem = nil
+        if browserRetry != nil {
+            let r = label(WizardCopy.browserRetryMenu, action: #selector(retryPlaywright),
+                          tip: "The browser child failed repeatedly and was stopped; start it again")
+            r.isHidden = !(browserState?.offersRetry ?? false)
+            menu.addItem(r)
+            browserRetryItem = r
+        }
         menu.addItem(.separator())
+    }
+
+    @objc private func retryPlaywright() {
+        guard let browserRetry else { return }
+        Task { [weak self] in
+            await browserRetry()
+            await MainActor.run { self?.refreshBrowserState() }
+        }
     }
 
     @objc private func showBrowserSetup() { openPermissionSetup(page: .browser) }
@@ -722,6 +744,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             default: break
             }
         }
+        browserRetryItem?.isHidden = !(browserState?.offersRetry ?? false)
     }
 
     @objc private func configureSwitchboard() {

@@ -126,6 +126,27 @@ public struct ProcessChildLauncher: ChildLauncher {
     }
 }
 
+/// Keeps the newest managed transport so a Retry action can reach it. The backend builds its transports
+/// through `make`, which is passed as its `makeTransport`.
+public final class ManagedTransportRetryHandle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: ManagedPlaywrightTransport?
+    private let launcher: any ChildLauncher
+    private let clock: @Sendable () -> Date
+    public init(launcher: any ChildLauncher = ProcessChildLauncher(), clock: @escaping @Sendable () -> Date = { Date() }) {
+        self.launcher = launcher; self.clock = clock
+    }
+
+    public func make(_ spec: ManagedLaunchSpec, _ log: @escaping @Sendable (String) -> Void) -> any PlaywrightTransport {
+        let t = ManagedPlaywrightTransport(spec: spec, launcher: launcher, clock: clock, log: log)
+        lock.withLock { current = t }
+        return t
+    }
+
+    /// Clears the latch of the current transport; the next browser call starts a child again.
+    public func retry() async { let t = lock.withLock { current }; await t?.retry() }
+}
+
 /// The managed Playwright transport: starts the child on demand, speaks stdio MCP to it and
 /// restarts it lazily, with backoff, after an unexpected exit. There is no timer: a child that
 /// died is started again by the next call, never by itself.
@@ -133,6 +154,8 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
     public static let backoff: [TimeInterval] = [1, 2, 4, 8, 16, 30]
     public static let failureWindow: TimeInterval = 120
     public static let failureLimit = 5
+    /// A child must run this long before its failure restarts the backoff at 1 s.
+    public static let stableRun: TimeInterval = 60
 
     private let spec: ManagedLaunchSpec
     private let launcher: any ChildLauncher
@@ -147,6 +170,12 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
     private var starting: Task<Void, Error>?
     private var failures: [Date] = []
     private var step = 0
+    /// When the current child finished its initialize; nil while none runs.
+    private var startedAt: Date?
+    /// Set by `shutdown()`; a closed transport never starts a child again.
+    private var closed = false
+    /// The child launched by an in-flight `start()`, so `shutdown()` can end it before it is adopted.
+    private var launching: (any ManagedChild)?
     private var notBefore: Date?
     public private(set) var latched = false
 
@@ -165,13 +194,16 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
     public var isLatched: Bool { latched }
 
     public func retry() {
-        latched = false; failures = []; step = 0; notBefore = nil
+        latched = false; failures = []; step = 0; notBefore = nil; startedAt = nil
     }
 
     public func shutdown() async {
-        let c = child
+        closed = true
+        let c = child, starting = self.starting, launched = launching
         child = nil; client = nil
         await c?.terminate()
+        await launched?.terminate()   // its initialize ends at once instead of after the timeout
+        _ = try? await starting?.value
     }
 
     // MARK: PlaywrightTransport
@@ -179,8 +211,8 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
     public func healthCheck() async throws {
         let fresh = child == nil
         try await ensureRunning()
-        if fresh { resetBackoff(); return }
-        do { try await client!.ping(timeout: healthTimeout); resetBackoff() }
+        if fresh { return }
+        do { try await client!.ping(timeout: healthTimeout) }
         catch { await noteFailure(error); throw error }
     }
 
@@ -203,16 +235,17 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
 
     public func callTool(_ name: String, arguments: JSONValue) async throws -> JSONValue {
         try await ensureRunning()
-        do { let r = try await client!.callTool(name, arguments: arguments, timeout: callTimeout); resetBackoff(); return r }
+        do { return try await client!.callTool(name, arguments: arguments, timeout: callTimeout) }
         catch { await noteFailure(error); throw error }
     }
 
     // MARK: supervision
 
-    private func resetBackoff() { step = 0 }
-
     private func recordFailure() {
         let now = clock()
+        // Only a child that ran for `stableRun` restarts the backoff; one that dies soon after a good init does not.
+        if let s = startedAt, now.timeIntervalSince(s) >= Self.stableRun { step = 0 }
+        startedAt = nil
         failures = failures.filter { now.timeIntervalSince($0) < Self.failureWindow } + [now]
         notBefore = now.addingTimeInterval(Self.backoff[min(step, Self.backoff.count - 1)])
         step += 1
@@ -249,12 +282,14 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
     }
 
     private func ensureRunning() async throws {
+        if closed { throw PlaywrightTransportError(errorClass: "playwright_closed") }
         if latched { throw PlaywrightTransportError(errorClass: "playwright_unavailable") }
         if let t = starting { try await t.value; return }
         await noteFailureIfDead()
         if latched { throw PlaywrightTransportError(errorClass: "playwright_unavailable") }
         if child != nil { return }
         if let nb = notBefore, clock() < nb { throw PlaywrightTransportError(errorClass: "playwright_restarting") }
+        if closed { throw PlaywrightTransportError(errorClass: "playwright_closed") }
         let t = Task { try await self.start() }
         starting = t
         defer { starting = nil }
@@ -262,13 +297,17 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
     }
 
     private func start() async throws {
+        if closed { throw PlaywrightTransportError(errorClass: "playwright_closed") }
         let c: any ManagedChild
         do { c = try launcher.launch(spec) }
         catch { recordFailure(); throw PlaywrightTransportError(errorClass: "playwright_spawn_failed") }
+        launching = c
+        defer { launching = nil }
         let cl = StdioMCPClient(channel: c.channel)
         do {
             try await cl.initialize(timeout: initTimeout)
         } catch {
+            if closed { await cl.close(); await c.terminate(); throw PlaywrightTransportError(errorClass: "playwright_closed") }
             let cls = c.stderrClass
             log("browser: playwright_start_failed class=\(cls?.rawValue ?? "none") \(c.exitInfo?.summary ?? "status=running")")
             await cl.close()
@@ -277,6 +316,8 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
             if let cls { throw PlaywrightTransportError(errorClass: cls.rawValue) }
             throw (error as? PlaywrightTransportError) ?? PlaywrightTransportError(errorClass: "playwright_exited")
         }
+        if closed { await cl.close(); await c.terminate(); throw PlaywrightTransportError(errorClass: "playwright_closed") }
         child = c; client = cl
+        startedAt = clock()
     }
 }

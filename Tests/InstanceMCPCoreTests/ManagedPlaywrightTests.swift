@@ -23,7 +23,7 @@ final class FakeChild: ManagedChild, @unchecked Sendable {
 }
 
 final class FakeLauncher: ChildLauncher, @unchecked Sendable {
-    enum Behavior { case healthy, dieAtStart }
+    enum Behavior { case healthy, dieAtStart, silent }
     private let lock = NSLock()
     private var _launches = 0
     private var _behavior: Behavior
@@ -38,6 +38,7 @@ final class FakeLauncher: ChildLauncher, @unchecked Sendable {
         switch behavior {
         case .healthy: c.healthy()
         case .dieAtStart: c.die(1)
+        case .silent: break   // never answers initialize
         }
         return c
     }
@@ -46,7 +47,7 @@ final class FakeLauncher: ChildLauncher, @unchecked Sendable {
 private let dummySpec = ManagedLaunchSpec(executable: "/bin/false", arguments: [], environment: [:], workingDirectory: "/tmp")
 
 final class ManagedPlaywrightSupervisionTests: XCTestCase {
-    private func klass(_ t: ManagedPlaywrightTransport) async -> String {
+    private func klass(_ t: any PlaywrightTransport) async -> String {
         do { try await t.healthCheck(); return "ok" }
         catch let e as PlaywrightTransportError { return e.errorClass }
         catch { return "other" }
@@ -137,6 +138,74 @@ final class ManagedPlaywrightSupervisionTests: XCTestCase {
         l.behavior = .healthy
         await t.retry()
         let ok = await klass(t); XCTAssertEqual(ok, "ok")
+    }
+
+    func testQuickCrashAfterInitDoesNotResetTheBackoff() async throws {
+        let clock = TestClock()
+        let l = FakeLauncher(.healthy)
+        let t = ManagedPlaywrightTransport(spec: dummySpec, launcher: l, initializeTimeout: 2, clock: { clock.date() })
+        try await t.healthCheck()
+        l.last?.die(1)
+        let g1 = await klass(t); XCTAssertEqual(g1, "playwright_restarting")   // failure 1: gate 1 s
+        clock.advance(1.01)
+        let up = await klass(t); XCTAssertEqual(up, "ok")                       // init succeeds again
+        l.last?.die(1)
+        let g2 = await klass(t); XCTAssertEqual(g2, "playwright_restarting")   // failure 2: gate 2 s
+        clock.advance(1.01)
+        let still = await klass(t)
+        XCTAssertEqual(still, "playwright_restarting", "a successful init is not a stable run; the gate stays at 2 s")
+        clock.advance(1.0)
+        let back = await klass(t); XCTAssertEqual(back, "ok")
+    }
+
+    func testBackoffResetsAfterAStableRun() async throws {
+        let clock = TestClock()
+        let l = FakeLauncher(.healthy)
+        let t = ManagedPlaywrightTransport(spec: dummySpec, launcher: l, initializeTimeout: 2, clock: { clock.date() })
+        try await t.healthCheck()
+        l.last?.die(1)
+        _ = await klass(t)             // failure 1
+        clock.advance(1.01)
+        let up = await klass(t); XCTAssertEqual(up, "ok")
+        clock.advance(ManagedPlaywrightTransport.stableRun + 1)
+        l.last?.die(1)
+        let gated = await klass(t); XCTAssertEqual(gated, "playwright_restarting")
+        clock.advance(1.01)           // back to the 1 s step, not 2 s
+        let back = await klass(t); XCTAssertEqual(back, "ok")
+    }
+
+    func testShutdownDuringStartTerminatesTheChildAndNothingRestarts() async throws {
+        let l = FakeLauncher(.silent)
+        let t = ManagedPlaywrightTransport(spec: dummySpec, launcher: l, initializeTimeout: 3)
+        let call = Task { await self.klass(t) }
+        for _ in 0..<100 where l.launches == 0 { try await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertEqual(l.launches, 1)
+        let began = Date()
+        await t.shutdown()
+        XCTAssertLessThan(Date().timeIntervalSince(began), 2, "shutdown does not wait for the initialize timeout")
+        XCTAssertTrue(l.last?.hasExited == true, "the child that was still starting is terminated")
+        l.behavior = .healthy
+        let after = await klass(t)
+        XCTAssertEqual(after, "playwright_closed")
+        XCTAssertEqual(l.launches, 1, "a shut-down transport does not start another child")
+        _ = await call.value
+    }
+
+    func testRetryHandleClearsTheLatchOfTheCurrentTransport() async throws {
+        let clock = TestClock()
+        let l = FakeLauncher(.dieAtStart)
+        let handle = ManagedTransportRetryHandle(launcher: l, clock: { clock.date() })
+        let t = handle.make(dummySpec) { _ in }
+        for d in [1.0, 2, 4, 8] { _ = await klass(t); clock.advance(d + 0.01) }
+        _ = await klass(t)
+        let latched = await t.isLatched
+        XCTAssertTrue(latched)
+        l.behavior = .healthy
+        await handle.retry()
+        let after = await t.isLatched
+        XCTAssertFalse(after)
+        let ok = await klass(t); XCTAssertEqual(ok, "ok")
+        await t.shutdown()
     }
 
     func testFailuresOutsideTheWindowDoNotLatch() async throws {
