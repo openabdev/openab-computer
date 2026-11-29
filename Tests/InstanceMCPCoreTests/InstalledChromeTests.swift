@@ -469,6 +469,30 @@ final class InstalledChromeStartCheckTests: XCTestCase {
         XCTAssertEqual(v.calls.value, 2, "shutdown dropped the pass")
     }
 
+    func testALaunchTimeCheckFailureBehavesLikeALocateFailureThroughTheBackend() async throws {
+        let v = StubChromeVerifier()
+        let (tree, chrome, locator) = try setup(v)
+        defer { withExtendedLifetime(tree) {} }
+        XCTAssertNil(launch(locator))   // a pass for this identity
+        let logs = MutableBox<[String]>([])
+        let backend = PlaywrightBackend(managed: locator, makeTransport: { spec, gate, log in
+            ManagedPlaywrightTransport(spec: spec, launcher: FakeLauncher(.healthy), initializeTimeout: 2, log: log, launchGate: gate)
+        }, log: { logs.value += [$0] })
+        v.result.value = false   // identity unchanged: locate() passes on the pass, the launch gate fails
+        let status = await backend.status()
+        XCTAssertEqual(status, .needsSetup("chrome_invalid_signature"))
+        XCTAssertEqual(logs.value, ["browser: chrome_check_failed class=chrome_invalid_signature"])
+        // The same through call(): setupLost, and the line is logged again.
+        v.result.value = true
+        XCTAssertNil(launch(locator))
+        v.result.value = false
+        do { _ = try await backend.call("browser_navigate", arguments: .object([:])); XCTFail("must throw") }
+        catch let e as BrowserBackendError { XCTAssertEqual(e, BrowserBackendError("chrome_invalid_signature", setupLost: true)) }
+        XCTAssertEqual(logs.value.count, 2)
+        XCTAssertEqual(logs.value.last, "browser: chrome_check_failed class=chrome_invalid_signature")
+        XCTAssertFalse(logs.value.joined().contains(chrome.app.path), "no path in a log line")
+    }
+
     func testTheFailureIsLoggedAndReturnedByTheBackendOnARecheck() async throws {
         let v = StubChromeVerifier()
         let (tree, chrome, locator) = try setup(v)

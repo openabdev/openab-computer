@@ -120,7 +120,8 @@ Cancel leaves the page as it was.
   to initialize leaves no pass. If the bundle changes during the launch check, the check runs once more;
   if it changes again the launch is refused (`chrome_changed_during_check`) and the next call retries. An edit deep inside Chrome's nested frameworks that leaves those files
   and their change time untouched is not seen by that comparison; the full check at the next child launch
-  catches it.
+  catches it. The managed Playwright server can also start Chrome again by itself without a new child launch
+  (it has an idle timeout), so in a long run the next launch can be far off.
 - The choice is stored in `install.json`, so it survives a restart. The menu then shows
   **Browser: your installed Google Chrome <version> (not pinned, no digest checked)**, and `sys_info`
   shows `chrome: system <version>` for the backend. **Use the downloaded Chromium instead…** downloads

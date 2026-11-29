@@ -42,7 +42,8 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
     /// The result of a full check made by `locate()`: not reusable by `locate()`, only by the launch gate, once,
     /// while fresh and while the identity is unchanged, so the first launch costs one full check.
     private var pending: (appPath: String, identity: ChromeIdentity, executable: String, at: Date)?
-    /// A launch-time pass waiting for the child's initialize to succeed.
+    /// A launch-time pass waiting for the child's initialize to succeed. One slot for all transports: a stale
+    /// `.succeeded` may promote another transport's pass, which is harmless because `last` only serves `locate()`.
     private var staged: (appPath: String, identity: ChromeIdentity, executable: String)?
 
     public init(root: URL, chrome: any InstalledChromeChecking = InstalledChromeChecker(),
@@ -96,9 +97,9 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
         guard let choice = recordedChrome() else { forgetChromeCheck(); return nil }
         lock.withLock { staged = nil }
         for attempt in 0..<2 {
-            guard let before = ChromeIdentity.read(appPath: choice.appPath) else { break }
+            let before = ChromeIdentity.read(appPath: choice.appPath)   // nil: the full check below names the real class
             let executable: String
-            if attempt == 0, let p = takePending(appPath: choice.appPath, identity: before) {
+            if attempt == 0, let before, let p = takePending(appPath: choice.appPath, identity: before) {
                 executable = p
             } else {
                 switch chrome.check(appPath: choice.appPath) {
@@ -108,7 +109,7 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
                     return .init(errorClass: problem.errorClass)
                 }
             }
-            if ChromeIdentity.read(appPath: choice.appPath) == before {
+            if let before, ChromeIdentity.read(appPath: choice.appPath) == before {
                 lock.withLock { last = nil; pending = nil; staged = (choice.appPath, before, executable) }
                 return nil
             }

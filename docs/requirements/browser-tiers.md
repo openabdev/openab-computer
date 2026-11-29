@@ -519,7 +519,8 @@ Applies from the next release after 0.12.0. Decided answers: Q3 and Q5 of the AD
   never remembered as a pass. The pass is dropped when the backend is shut down, when a check fails, and
   when the install no longer names the user's Chrome (an engine switch). Known limit: an edit deep
   inside a nested framework that leaves those files and their ctime untouched is not seen between
-  launches; the full check at the next launch covers it. A Chrome that is missing, replaced, unsigned
+  launches; the full check at the next launch covers it. The Playwright server may start Chrome again
+  without a new child launch, so that next launch can be far off. A Chrome that is missing, replaced, unsigned
   or older than the floor stops the browser tools with the classes `chrome_missing`,
   `chrome_not_google`, `chrome_invalid_signature`, `chrome_too_old` or `chrome_unreadable`. There is no
   fall back to using it unchecked. The check happens just before the launch, so a swap between the
