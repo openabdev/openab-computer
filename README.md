@@ -1,10 +1,26 @@
 # OpenAB Computer (`oab-computer`)
 
+<p align="center"><img src="docs/images/oab-computer-hero.png" alt="Diagram: an AI agent on the left reaches a Mac or a Linux computer such as a Raspberry Pi on the right over MCP, either directly or through a switchboard, to see the screen, operate the desktop and run commands, under an Observe (read-only) or Owner (full control) profile." width="720"></p>
+<p align="center"><em>Lend your own computer to a remote AI agent: see the screen, operate the desktop, run commands, under an Observe (read-only) or Owner (full control) profile.</em></p>
+
 > **Name.** The product is OpenAB Computer (repository `openabdev/openab-computer`, tracked in
 > [#63](https://github.com/openabdev/openab-computer/issues/63)). Since 0.12.0 the executable, bundle
 > id (`dev.openab.computer`), LaunchAgent, systemd units, directories and release assets are all named
 > `oab-computer`. It was `oab-instance-mcp` up to 0.11; see
 > [Upgrading from 0.11 or earlier](#upgrading-from-011-or-earlier). Commands in this README use the new names.
+
+## Features
+
+- **Screen and desktop:** `screenshot`, `mouse` and `key` on macOS and Linux, plus `osascript` (AppleScript and JXA) on macOS. See [Tools](#tools).
+- **Accessibility tree (macOS):** `ui_snapshot` reads a native window's controls, and `ui_action` acts on them by ref without moving the pointer. Linux is deferred ([#102](https://github.com/openabdev/openab-computer/issues/102)). See [Tools](#tools).
+- **Shell and background jobs:** `exec` on macOS, `bash` on Linux, and `exec_start` / `exec_poll` / `exec_list` / `exec_cancel` for long builds that keep running if the connection drops. See [Tools](#tools).
+- **Browser tools:** 32 `browser_*` tools from a managed Playwright that the app installs and runs (on Linux, in releases after 0.12.0), or from an external one via `--upstream`. See [Browser tools](#browser-tools).
+- **Auth:** a direct caller must present an allow-listed Tailscale login, stamped by `tailscale serve`, and a bearer token. See [Auth](#auth).
+- **Profiles:** `observe` is read-only (`sys_info` and `screenshot`), and `owner` is full control (every local and browser tool). Only `observe` is a security boundary. See [`docs/tool-profiles.md`](docs/tool-profiles.md).
+- **Reverse attach:** lend the machine to a sandboxed agent session with a time-limited grant that can be revoked; the machine dials the session. See [Reverse attach](#lending-this-mac-to-a-sandboxed-agent-reverse-attach).
+- **Switchboard mode:** the machine dials out to an openab-sb switchboard, so callers reach it without an inbound port on the machine, each with its own bearer token and an optional tool allowlist. See [Switchboard](#serving-a-switchboard---switchboard).
+- **macOS app:** a signed, notarized `.pkg` with a permissions wizard and a menu bar item. See [Download and install](#download-and-install) and [Menu bar](#menu-bar).
+- **Linux hands nodes:** a Raspberry Pi or a mini PC on arm64 or amd64, set up with `install-linux.sh`. See [Platforms](#platforms) and [`docs/linux-setup.md`](docs/linux-setup.md).
 
 The "hands and feet" half of [openabdev/openab#1544](https://github.com/openabdev/openab/issues/1544):
 a thin daemon that lives in a Mac's logged-in desktop session and exposes the machine to a
@@ -84,7 +100,7 @@ the macOS app. The Linux node is described in [`docs/linux-setup.md`](docs/linux
 
 ## Contents
 
-- [Goal](#goal) · [Features](#features) · [Status and known limits](#status-and-known-limits) · [Quick start](#quick-start) · [Platforms](#platforms)
+- [Features](#features) · [Goal](#goal) · [Status and known limits](#status-and-known-limits) · [Quick start](#quick-start) · [Platforms](#platforms)
 - [Tools](#tools) · [Auth](#auth) · [Network interfaces and ports](#network-interfaces-and-ports)
 - [Reverse attach](#lending-this-mac-to-a-sandboxed-agent-reverse-attach) · [Switchboard](#serving-a-switchboard---switchboard) · [Browser tools](#browser-tools)
 - Deploy & operate: [Download and install](#download-and-install) · [Upgrading from 0.11](#upgrading-from-011-or-earlier) · [Build & test](#build--test-on-the-build-mac-the-laptop-never-compiles-swift) · [Deploy](#deploy-run-on-the-target) · [Menu bar](#menu-bar) · [Operate](#operate)
@@ -108,20 +124,6 @@ and run everyday tasks. Each grant is per agent and can be revoked. The `observe
 read-only access (screenshot and system info), and `owner` gives full control. On macOS the full
 tool set is available, including the accessibility-tree tools. On Linux the browser, shell,
 screenshot, mouse and key tools are available, but the accessibility-tree tools are not yet
-([#102](https://github.com/openabdev/openab-computer/issues/102)).
-
-## Features
-
-- **Browser:** a Playwright-driven Chromium on the machine. `browser_snapshot` returns the page as an accessibility tree. The `browser_*` tools need the `owner` profile.
-- **Shell, build and test:** `bash` on Linux, `exec` on macOS. Background jobs (`exec_start`, `exec_poll`, `exec_list`, `exec_cancel`) run long builds, and they keep running if the connection drops.
-- **Desktop control:** screenshots, mouse and keyboard. AppleScript (`osascript`) is macOS only.
-- **Accessibility tree (macOS):** `ui_snapshot` reads a window's controls with refs. `ui_action` presses or sets them by ref without moving the pointer.
-- **Access control:** a bearer token per caller. A caller gets the `observe` profile (read-only: `sys_info` and `screenshot`) or `owner` (full control). A switchboard can also keep a per-caller tool allowlist.
-- **Reverse attach:** lend a machine to a sandboxed agent session with a time-limited grant that can be revoked.
-- **Switchboard:** the machine dials out to a relay, so callers reach it without an inbound port on the machine.
-- **Platforms:** macOS (signed, notarized `.pkg`) and Linux nodes such as a Raspberry Pi or a mini PC, installed with an installer script.
-
-The accessibility-tree tools are macOS only for now; Linux is deferred
 ([#102](https://github.com/openabdev/openab-computer/issues/102)).
 
 ## Status and known limits
