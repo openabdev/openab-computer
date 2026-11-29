@@ -390,6 +390,12 @@ version fields are shared. Each Chromium artifact records its source: Chrome for
 hosts the pinned version, else the pinned Playwright CDN build. Linux artifacts also record `minGlibc`,
 `needed` (shared libraries linked at build time that the host must provide; libraries a program loads at run time are not listed, so the headless health check at install is the final test) and `packageHints` (Debian package names, advice only).
 
+The pins `id` is `mcp<mcp version>-node<node version>-cr<chromium revision>-<first 8 hex of the lockfile SHA-256>`.
+It does not include artifact URLs or digests, so re-pinning one platform's source or digest without
+changing a version, the revision or the lockfile leaves the `id` unchanged. The Linux installer does not
+rely on the `id` alone: it also compares the recorded digests (`pins_match` in `install.rs`, reported by
+`browser status`), so a re-pin under the same `id` is seen as a change there.
+
 The release job runs `scripts/playwright-pins.py verify --offline` and `verify --online`. The online
 check re-downloads every platform artifact and compares size and SHA-256, checks Node's digest against
 `SHASUMS256.txt`, recomputes `minGlibc`, `needed` and the hints from the downloaded binaries, and fails
