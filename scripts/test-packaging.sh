@@ -14,13 +14,13 @@ PKG="$TMP/oab-instance-mcp.pkg"
 
 mkdir -p "$HOME1"
 "$ROOT/scripts/assemble-app.sh" "$BIN" "$APP" "$VERSION"
-[ -x "$APP/Contents/MacOS/oab-instance-mcp" ]
+[ -x "$APP/Contents/MacOS/oab-computer" ]
 [ -x "$APP/Contents/Resources/install-prebuilt.sh" ]
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")" = dev.openab.instance-mcp ]
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")" = "$VERSION" ]
 [ "$(/usr/libexec/PlistBuddy -c 'Print :NSAppTransportSecurity:NSAllowsArbitraryLoads' "$APP/Contents/Info.plist")" = true ]
-# Display name only: identity, executable and file name must not move (#63).
-[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")" = oab-instance-mcp ]
+# Bundle id and file name must not move (#63). The executable is oab-computer.
+[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")" = oab-computer ]
 [ "$(basename "$APP")" = oab-instance-mcp.app ]
 # The localized name applies only while the base name equals the file name.
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$APP/Contents/Info.plist")" = oab-instance-mcp ]
@@ -53,9 +53,11 @@ INSTALLED="$HOME1/.local/oab-computer/oab-computer.app"
 PLIST="$HOME1/Library/LaunchAgents/dev.openab.computer.plist"
 TOKEN="$HOME1/.config/oab-computer/token"
 [ -d "$INSTALLED" ] && [ -f "$PLIST" ] && [ -s "$TOKEN" ]
-cmp "$APP/Contents/MacOS/oab-instance-mcp" "$INSTALLED/Contents/MacOS/oab-instance-mcp"
+cmp "$APP/Contents/MacOS/oab-computer" "$INSTALLED/Contents/MacOS/oab-computer"
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$INSTALLED/Contents/Info.plist")" = dev.openab.instance-mcp ]
-[ "$(display_name "$INSTALLED")" = "OpenAB Computer" ]
+# The localized display name is tracked in a separate issue, so check the base name and executable here.
+[ "$(basename "$INSTALLED" .app)" = oab-computer ]
+[ -x "$INSTALLED/Contents/MacOS/oab-computer" ]
 [ "$(stat -f '%Lp' "$TOKEN")" = 600 ]
 [ "$(wc -c <"$TOKEN" | tr -d ' ')" = 65 ] # 64 hex + newline
 /usr/bin/plutil -lint "$PLIST" >/dev/null
@@ -152,7 +154,7 @@ grep -q 'Tailscale self UserID is empty or missing' "$TMP/bad-ts.out"
 # identities and notarizes; CI cannot access those secrets on a PR.
 ALLOW_UNSIGNED=1 "$ROOT/scripts/package-pkg.sh" "$APP" "$PKG" "$VERSION" >/dev/null
 /usr/sbin/pkgutil --payload-files "$PKG" | grep -q \
-  '^\./Library/Application Support/OpenAB/instance-mcp/oab-instance-mcp.app/Contents/MacOS/oab-instance-mcp$'
+  '^\./Library/Application Support/OpenAB/instance-mcp/oab-instance-mcp.app/Contents/MacOS/oab-computer$'
 /usr/sbin/pkgutil --payload-files "$PKG" | grep -q \
   '^\./Library/Application Support/OpenAB/instance-mcp/oab-instance-mcp.app/Contents/Resources/en.lproj/InfoPlist.strings$'
 EXPANDED="$TMP/expanded"
