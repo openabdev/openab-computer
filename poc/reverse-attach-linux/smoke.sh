@@ -284,7 +284,7 @@ check "--no-desktop keeps sys_info and bash" "grep -q '\"name\":\"sys_info\"' $T
 SIF="$GRANTS_DIR/sys-info.json"
 eval $C -o "$SIF" $AUTH -X POST $FB/mcp -d "'{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"sys_info\",\"arguments\":{}}}'"
 # The result is JSON inside a text string, so its quotes are backslash-escaped in the reply.
-no_display() { grep -Fq 'displays\":[]' "$1"; }
+no_display() { grep -Eq 'displays.{0,3}: *\[\]' "$1"; }
 check "--no-desktop: sys_info reports no display" "no_display $SIF"
 r=$(eval $C $AUTH -X POST $FB/mcp -d "'{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"key\",\"arguments\":{\"action\":\"type\",\"text\":\"$TYPED\"}}}'")
 check "a call to a hidden desktop tool is an unknown tool" "[[ '$r' == *'unknown tool: key'* ]]"
