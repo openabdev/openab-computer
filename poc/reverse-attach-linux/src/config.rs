@@ -45,9 +45,19 @@ pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
     fn value<'a>(it: &mut std::slice::Iter<'a, String>, flag: &str) -> Result<&'a String, String> {
         it.next().ok_or_else(|| format!("missing value for {flag}"))
     }
+    // A blank `--allow-login`, `--host` or `--token-file` is a usage error, never "unset": a blank
+    // `--allow-login` would otherwise replace `MCP_ALLOW_LOGIN` with an empty list and start the
+    // server with fewer restrictions than the environment set.
+    fn nonblank(it: &mut std::slice::Iter<'_, String>, flag: &str) -> Result<String, String> {
+        let v = value(it, flag)?;
+        if v.trim().is_empty() {
+            return Err(format!("{flag} must not be empty"));
+        }
+        Ok(v.clone())
+    }
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--host" => f.host = Some(value(&mut it, "--host")?.clone()),
+            "--host" => f.host = Some(nonblank(&mut it, "--host")?),
             "--port" => {
                 let v = value(&mut it, "--port")?;
                 f.port = Some(
@@ -55,10 +65,8 @@ pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
                         .map_err(|_| "--port wants a number from 0 to 65535".to_string())?,
                 );
             }
-            "--allow-login" => f
-                .allow_logins
-                .push(value(&mut it, "--allow-login")?.clone()),
-            "--token-file" => f.token_file = Some(value(&mut it, "--token-file")?.clone()),
+            "--allow-login" => f.allow_logins.push(nonblank(&mut it, "--allow-login")?),
+            "--token-file" => f.token_file = Some(nonblank(&mut it, "--token-file")?),
             "--insecure-local" => f.insecure_local = true,
             "--no-attach" => f.no_attach = true,
             "--no-desktop" => f.no_desktop = true,
@@ -83,13 +91,7 @@ pub(crate) fn bind_addr(host: Option<&str>, port: Option<u16>, env_bind: Option<
             .unwrap_or(&format!("{DEFAULT_HOST}:{DEFAULT_PORT}"))
             .to_string();
     }
-    let (env_host, env_port) = match env_bind.and_then(|b| b.rsplit_once(':')) {
-        Some((h, p)) => (
-            Some(h.trim_start_matches('[').trim_end_matches(']').to_string()),
-            p.parse::<u16>().ok(),
-        ),
-        None => (None, None),
-    };
+    let (env_host, env_port) = env_bind.map(split_bind).unwrap_or((None, None));
     let host = host
         .map(str::to_string)
         .or(env_host)
@@ -99,6 +101,28 @@ pub(crate) fn bind_addr(host: Option<&str>, port: Option<u16>, env_bind: Option<
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
+    }
+}
+
+/// `BIND` as host and port: `host:port`, `[v6]:port`, a bare host, or a bare IPv6 address such as
+/// `::1` (no port: more than one colon outside brackets).
+fn split_bind(b: &str) -> (Option<String>, Option<u16>) {
+    if let Some(rest) = b.strip_prefix('[') {
+        return match rest.split_once(']') {
+            Some((h, tail)) => (
+                Some(h.to_string()),
+                tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()),
+            ),
+            None => (None, None),
+        };
+    }
+    match b.matches(':').count() {
+        0 => (Some(b.to_string()), None),
+        1 => {
+            let (h, p) = b.split_once(':').unwrap_or((b, ""));
+            (Some(h.to_string()), p.parse::<u16>().ok())
+        }
+        _ => (Some(b.to_string()), None),
     }
 }
 
@@ -195,48 +219,57 @@ pub(crate) fn deny_line(
     )
 }
 
+/// What the request log reads about one answered `/mcp` request. It is built in `mcp_route` from
+/// the request it already parsed and from the answer, so the log never parses a body again. It
+/// holds no argument and no result.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct LogMeta {
+    pub(crate) method: String,
+    /// `params.name` of a `tools/call`.
+    pub(crate) tool: Option<String>,
+    /// `params.clientInfo.name` of an `initialize`.
+    pub(crate) client: Option<String>,
+    /// A JSON-RPC `error`, or a result with `isError: true`.
+    pub(crate) errored: bool,
+}
+
+impl LogMeta {
+    pub(crate) fn from_request(req: &crate::mcp::Request, errored: bool) -> LogMeta {
+        let text = |v: Option<&serde_json::Value>| {
+            v.and_then(serde_json::Value::as_str).map(str::to_string)
+        };
+        LogMeta {
+            method: req.method.clone(),
+            tool: text(req.params.get("name")),
+            client: text(req.params.get("clientInfo").and_then(|c| c.get("name"))),
+            errored,
+        }
+    }
+}
+
 /// The Swift-shape line for one answered `/mcp` request, or `None` when it has none:
 /// `session <id> opened by <principal> (<client>)` for an `initialize` that issued a session,
-/// `<principal> tools/call <name>[ -> rpc error]` for a `tools/call`. Only these fields are read;
-/// the arguments and the result are never looked at.
+/// `<principal> tools/call <name>[ -> error]` for a `tools/call`.
 pub(crate) fn mcp_line(
     principal: &str,
-    body: &[u8],
-    reply_body: &str,
+    meta: &LogMeta,
     issued_session: Option<&str>,
 ) -> Option<String> {
-    let req = crate::mcp::parse_request_bytes(body).ok()?;
     let principal = sanitize(principal);
-    match req.method.as_str() {
+    match meta.method.as_str() {
         "initialize" => {
             let sid = issued_session?;
-            let client = req
-                .params
-                .get("clientInfo")
-                .and_then(|c| c.get("name"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("?");
             Some(format!(
                 "session {} opened by {principal} ({})",
                 sanitize(sid),
-                sanitize(client)
+                sanitize(meta.client.as_deref().unwrap_or("?"))
             ))
         }
-        "tools/call" => {
-            let name = req
-                .params
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("?");
-            let errored = serde_json::from_str::<serde_json::Value>(reply_body)
-                .ok()
-                .is_some_and(|v| v.get("error").is_some());
-            Some(format!(
-                "{principal} tools/call {}{}",
-                sanitize(name),
-                if errored { " -> rpc error" } else { "" }
-            ))
-        }
+        "tools/call" => Some(format!(
+            "{principal} tools/call {}{}",
+            sanitize(meta.tool.as_deref().unwrap_or("?")),
+            if meta.errored { " -> error" } else { "" }
+        )),
         _ => None,
     }
 }
@@ -398,58 +431,132 @@ mod tests {
         assert!(!l.contains('\n'), "{l:?}");
     }
 
-    const INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"connect"}}}"#;
-    const OK_REPLY: &str = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
-    const ERR_REPLY: &str = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"x"}}"#;
-
-    #[test]
-    fn session_open_line() {
-        assert_eq!(
-            mcp_line("token", INIT.as_bytes(), OK_REPLY, Some("abc-123")).as_deref(),
-            Some("session abc-123 opened by token (connect)")
-        );
-        let no_name = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
-        assert_eq!(
-            mcp_line("local", no_name.as_bytes(), OK_REPLY, Some("s1")).as_deref(),
-            Some("session s1 opened by local (?)")
-        );
-    }
-
-    #[test]
-    fn tools_call_line_names_the_tool_and_flags_an_rpc_error() {
-        let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"key","arguments":{"action":"type","text":"hunter2"}}}"#;
-        assert_eq!(
-            mcp_line("a@example.com", call.as_bytes(), OK_REPLY, None).as_deref(),
-            Some("a@example.com tools/call key")
-        );
-        assert_eq!(
-            mcp_line("a@example.com", call.as_bytes(), ERR_REPLY, None).as_deref(),
-            Some("a@example.com tools/call key -> rpc error")
-        );
-    }
-
-    #[test]
-    fn a_log_line_never_carries_arguments_or_results() {
-        let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ui_action","arguments":{"action":"set_value","value":"SECRETVALUE","text":"TYPEDTEXT","command":"CMD"}}}"#;
-        let reply = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"RESULTTEXT"}]}}"#;
-        let l = mcp_line("token", call.as_bytes(), reply, None).unwrap();
-        for s in ["SECRETVALUE", "TYPEDTEXT", "CMD", "RESULTTEXT", "arguments"] {
-            assert!(!l.contains(s), "{s} leaked into {l}");
+    fn meta(method: &str, tool: Option<&str>, client: Option<&str>, errored: bool) -> LogMeta {
+        LogMeta {
+            method: method.into(),
+            tool: tool.map(str::to_string),
+            client: client.map(str::to_string),
+            errored,
         }
     }
 
     #[test]
+    fn log_meta_is_read_from_the_parsed_request() {
+        let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"key","arguments":{"action":"type","text":"hunter2"}}}"#;
+        let req = crate::mcp::parse_request_bytes(call.as_bytes()).unwrap();
+        assert_eq!(
+            LogMeta::from_request(&req, true),
+            meta("tools/call", Some("key"), None, true)
+        );
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"connect"}}}"#;
+        let req = crate::mcp::parse_request_bytes(init.as_bytes()).unwrap();
+        assert_eq!(
+            LogMeta::from_request(&req, false),
+            meta("initialize", None, Some("connect"), false)
+        );
+    }
+
+    #[test]
+    fn session_open_line() {
+        assert_eq!(
+            mcp_line(
+                "token",
+                &meta("initialize", None, Some("connect"), false),
+                Some("abc-123")
+            )
+            .as_deref(),
+            Some("session abc-123 opened by token (connect)")
+        );
+        assert_eq!(
+            mcp_line(
+                "local",
+                &meta("initialize", None, None, false),
+                Some("s1")
+            )
+            .as_deref(),
+            Some("session s1 opened by local (?)")
+        );
+        // No session issued, no line.
+        assert_eq!(
+            mcp_line("local", &meta("initialize", None, None, false), None),
+            None
+        );
+    }
+
+    #[test]
+    fn tools_call_line_names_the_tool_and_flags_an_error() {
+        assert_eq!(
+            mcp_line(
+                "a@example.com",
+                &meta("tools/call", Some("key"), None, false),
+                None
+            )
+            .as_deref(),
+            Some("a@example.com tools/call key")
+        );
+        assert_eq!(
+            mcp_line(
+                "a@example.com",
+                &meta("tools/call", Some("key"), None, true),
+                None
+            )
+            .as_deref(),
+            Some("a@example.com tools/call key -> error")
+        );
+    }
+
+    #[test]
     fn other_requests_have_no_line() {
-        let list = r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#;
-        assert_eq!(mcp_line("token", list.as_bytes(), OK_REPLY, None), None);
-        assert_eq!(mcp_line("token", b"not json", OK_REPLY, None), None);
+        assert_eq!(
+            mcp_line("token", &meta("tools/list", None, None, false), None),
+            None
+        );
     }
 
     #[test]
     fn tool_and_client_names_are_sanitised_in_the_line() {
-        let call = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"a\\nb\"}}";
-        let l = mcp_line("t", call.as_bytes(), OK_REPLY, None).unwrap();
+        let l = mcp_line(
+            "t",
+            &meta("tools/call", Some("a\nb"), None, false),
+            None,
+        )
+        .unwrap();
         assert!(!l.contains('\n'), "{l:?}");
+    }
+
+    #[test]
+    fn blank_values_are_usage_errors_that_name_the_flag() {
+        for flag in ["--allow-login", "--host", "--token-file"] {
+            for blank in ["", "   ", "\t"] {
+                let e = parse(&a(&[flag, blank])).expect_err(&format!("{flag} {blank:?}"));
+                assert!(e.contains(flag) && e.contains("empty"), "{flag} {blank:?}: {e}");
+            }
+        }
+        // A blank value among good ones still fails; nothing is silently dropped.
+        assert!(parse(&a(&["--allow-login", "a@example.com", "--allow-login", ""])).is_err());
+    }
+
+    #[test]
+    fn a_blank_allow_login_never_loosens_mcp_allow_login() {
+        // The environment restricts to one login. A blank flag must stop the start (parse error),
+        // never replace that list with an empty one.
+        let env = |k: &str| (k == "MCP_ALLOW_LOGIN").then(|| "only@example.com".to_string());
+        assert!(parse(&a(&["--allow-login", ""])).is_err());
+        let flags = run(&["--allow-login", "only@example.com"]);
+        assert!(crate::auth::AuthPolicy::from_inputs(&flags, &env).is_ok());
+        // Without the flag the variable still applies.
+        let p = crate::auth::AuthPolicy::from_inputs(&Flags::default(), &env).unwrap();
+        assert!(p.describe().contains("only@example.com"), "{}", p.describe());
+    }
+
+    #[test]
+    fn a_portless_ipv6_bind_keeps_its_host() {
+        assert_eq!(bind_addr(None, Some(9001), Some("::1")), "[::1]:9001");
+        assert_eq!(bind_addr(None, Some(9001), Some("[::1]")), "[::1]:9001");
+        assert_eq!(bind_addr(None, Some(9001), Some("fe80::1")), "[fe80::1]:9001");
+        assert_eq!(bind_addr(None, Some(9001), Some("localhost")), "localhost:9001");
+        assert_eq!(bind_addr(Some("::2"), None, Some("[::1]:8795")), "[::2]:8795");
+        assert_eq!(bind_addr(None, Some(9001), Some("[::1]:8795")), "[::1]:9001");
     }
 
     #[test]

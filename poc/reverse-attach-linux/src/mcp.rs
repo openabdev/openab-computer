@@ -450,6 +450,17 @@ pub(crate) fn answer_request(
     profile: &str,
     cancel: Option<&AtomicBool>,
 ) -> Option<String> {
+    answer_request_flagged(req, profile, cancel).map(|(body, _)| body)
+}
+
+/// `answer_request` plus whether the reply is an error: a JSON-RPC `error`, or a result with
+/// `isError: true` (a failed tool call). The request log reads this flag instead of parsing the
+/// reply again (#32 item 8).
+pub(crate) fn answer_request_flagged(
+    req: &Request,
+    profile: &str,
+    cancel: Option<&AtomicBool>,
+) -> Option<(String, bool)> {
     let id = req.id.as_ref()?;
     let params = &req.params;
 
@@ -481,8 +492,14 @@ pub(crate) fn answer_request(
     };
 
     Some(match result {
-        Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }).to_string(),
-        Err((code, message)) => error_response(id, code, &message),
+        Ok(res) => {
+            let errored = res.get("isError").and_then(Value::as_bool) == Some(true);
+            (
+                json!({ "jsonrpc": "2.0", "id": id, "result": res }).to_string(),
+                errored,
+            )
+        }
+        Err((code, message)) => (error_response(id, code, &message), true),
     })
 }
 
@@ -502,8 +519,19 @@ const UI_ORDER_NOTICE: &str = "Tool calls run concurrently: issue `mouse` and `k
     a time and wait for each result before sending the next.";
 
 pub(crate) fn instructions(profile: &str) -> String {
-    if local_tool_allowed("exec_start", profile) {
-        format!("{UI_ORDER_NOTICE}\n\n{LONG_CALL_NOTICE} {LONG_WORK_JOBS_NOTICE}")
+    instructions_with(profile, crate::config::no_desktop())
+}
+
+/// `instructions` with `--no-desktop` given explicitly (tests). With no desktop the notice about
+/// `mouse` and `key` steps is left out: those tools are not served.
+pub(crate) fn instructions_with(profile: &str, no_desktop: bool) -> String {
+    let jobs = format!("{LONG_CALL_NOTICE} {LONG_WORK_JOBS_NOTICE}");
+    if local_tool_allowed_with("exec_start", profile, no_desktop) {
+        if no_desktop {
+            jobs
+        } else {
+            format!("{UI_ORDER_NOTICE}\n\n{jobs}")
+        }
     } else {
         LONG_CALL_NOTICE.to_string()
     }
@@ -731,6 +759,17 @@ mod profile_tests {
         assert!(local_tool_allowed_with("sys_info", "observe", true));
         assert!(local_tool_allowed_with("bash", "owner", true));
         assert!(local_tool_allowed_with("exec_start", "owner", true));
+    }
+
+    #[test]
+    fn no_desktop_instructions_do_not_mention_mouse_or_key() {
+        for profile in PROFILES {
+            let i = instructions_with(profile, true);
+            assert!(!i.contains("mouse") && !i.contains("`key`"), "{profile}: {i}");
+        }
+        // The job notice stays; with a desktop the UI notice is still there.
+        assert!(instructions_with("owner", true).contains("exec_start"));
+        assert!(instructions_with("owner", false).contains("`mouse`"));
     }
 
     #[test]

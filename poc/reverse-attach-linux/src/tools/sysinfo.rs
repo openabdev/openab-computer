@@ -22,6 +22,12 @@ fn read_file_trim(path: &str) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
+/// Whether `sys_info` reports a display. With `--no-desktop` the probe is not run at all: the
+/// node serves no display tool, so it must not touch the display.
+fn display_ok_with(no_desktop: bool, probe: impl FnOnce() -> bool) -> bool {
+    !no_desktop && probe()
+}
+
 pub fn tool_sys_info() -> Value {
     let pretty_name = std::fs::read_to_string("/etc/os-release")
         .ok()
@@ -49,7 +55,9 @@ pub fn tool_sys_info() -> Value {
     let hostname =
         read_file_trim("/proc/sys/kernel/hostname").unwrap_or_else(|| "unknown".to_string());
 
-    let display_ok = platform::desktop().display_ok();
+    let display_ok = display_ok_with(crate::config::no_desktop(), || {
+        platform::desktop().display_ok()
+    });
     json!({
         "host": hostname,
         "hostname": hostname,
@@ -63,4 +71,16 @@ pub fn tool_sys_info() -> Value {
         // Which Playwright serves `browser_*` and whether it may start: fixed fields only (R4.1).
         "browser": crate::backend::sys_info_field()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::display_ok_with;
+
+    #[test]
+    fn no_desktop_reports_no_display_and_never_runs_the_probe() {
+        assert!(!display_ok_with(true, || panic!("the display was probed")));
+        assert!(display_ok_with(false, || true));
+        assert!(!display_ok_with(false, || false));
+    }
 }

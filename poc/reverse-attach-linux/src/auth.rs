@@ -275,10 +275,12 @@ mod flag_tests {
     }
 
     fn tmp_token(contents: &str) -> String {
+        // A counter, not the length: two tests with same-sized contents must not share a file.
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let p = std::env::temp_dir().join(format!(
             "oac-flag-token-{}-{}",
             std::process::id(),
-            contents.len()
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::write(&p, contents).unwrap();
         p.to_string_lossy().into_owned()

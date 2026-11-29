@@ -240,7 +240,25 @@ printf '%s\n' "$FTOK" > "$GRANTS_DIR/flag.token"
 FLOG=/tmp/oab-computer-flags-smoke.log; rm -f "$FLOG"
 FB=127.0.0.1:8791
 check "--bogus is a usage error (exit 64)" "$BIN --bogus >/dev/null 2>&1; [[ \$? == 64 ]]"
-check "--token is refused (exit 64) and never echoed" "[[ \$($BIN --token $FTOK 2>&1 | grep -c $FTOK) == 0 ]]"
+# Exit codes are read with $? straight after the command, never through a pipe (a pipe reports grep).
+OUTF="$GRANTS_DIR/token-refusal.out"
+$BIN --token $FTOK >"$OUTF" 2>&1; rc=$?
+check "--token is refused with exit 64" "[[ $rc == 64 ]]"
+check "--token never echoes the value" "! grep -q -e $FTOK $OUTF"
+$BIN --token=$FTOK >"$OUTF" 2>&1; rc=$?
+check "--token=<v> is refused with exit 64" "[[ $rc == 64 ]]"
+check "--token=<v> never echoes the value" "! grep -q -e $FTOK $OUTF"
+# A blank value is a usage error. With MCP_ALLOW_LOGIN set, a blank --allow-login must not start a
+# server with fewer restrictions: exit 64 and nothing listens on the port.
+for blank in '' '   '; do
+  MCP_ALLOW_LOGIN=only@example.com timeout 5 $BIN --port 8793 --allow-login "$blank" >/dev/null 2>&1; rc=$?
+  check "blank --allow-login '$blank' is a usage error (exit 64)" "[[ $rc == 64 ]]"
+  check "blank --allow-login '$blank' starts no server" "[[ \$($C -o /dev/null -w '%{http_code}' 127.0.0.1:8793/healthz) == 000 ]]"
+  MCP_INSECURE_LOCAL=1 timeout 5 $BIN --port 8793 --host "$blank" >/dev/null 2>&1; rc=$?
+  check "blank --host '$blank' is a usage error (exit 64)" "[[ $rc == 64 ]]"
+  MCP_INSECURE_LOCAL=1 timeout 5 $BIN --port 8793 --token-file "$blank" >/dev/null 2>&1; rc=$?
+  check "blank --token-file '$blank' is a usage error (exit 64)" "[[ $rc == 64 ]]"
+done
 check "--help lists the flags (exit 0)" "$BIN --help | grep -q -- '--log-requests'"
 check "no auth configured still refuses to start (exit 2)" "env -i PATH=\"\$PATH\" HOME=\"\$HOME\" MCP_GRANTS_FILE=\"$MCP_GRANTS_FILE\" MCP_AUDIT_FILE=\"$MCP_AUDIT_FILE\" timeout 5 $BIN --port 8792 >/dev/null 2>&1; [[ \$? == 2 ]]"
 # BIND and MCP_TOKEN are set but the flags win: --port beats BIND, --token-file beats MCP_TOKEN.
@@ -263,7 +281,11 @@ TL="$GRANTS_DIR/tools-list.json"
 eval $C -o "$TL" $AUTH -X POST $FB/mcp -d "'{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}'"
 check "--no-desktop hides screenshot, mouse and key" "! grep -Eq '\"name\":\"(screenshot|mouse|key)\"' $TL"
 check "--no-desktop keeps sys_info and bash" "grep -q '\"name\":\"sys_info\"' $TL && grep -q '\"name\":\"bash\"' $TL"
-eval $C -o /dev/null $AUTH -X POST $FB/mcp -d "'{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"sys_info\",\"arguments\":{}}}'"
+SIF="$GRANTS_DIR/sys-info.json"
+eval $C -o "$SIF" $AUTH -X POST $FB/mcp -d "'{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"sys_info\",\"arguments\":{}}}'"
+# The result is JSON inside a text string, so its quotes are backslash-escaped in the reply.
+no_display() { grep -Fq 'displays\":[]' "$1"; }
+check "--no-desktop: sys_info reports no display" "no_display $SIF"
 r=$(eval $C $AUTH -X POST $FB/mcp -d "'{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"key\",\"arguments\":{\"action\":\"type\",\"text\":\"$TYPED\"}}}'")
 check "a call to a hidden desktop tool is an unknown tool" "[[ '$r' == *'unknown tool: key'* ]]"
 check "--no-attach: /attach is 404 without auth" "[[ \$(code $FB/attach) == 404 ]]"
@@ -272,7 +294,7 @@ check "--no-attach: POST /attach is 404" "[[ \$(code $AUTH -X POST $FB/attach -d
 sleep 0.3
 check "log: a session-open line with principal and client" "grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z session [0-9a-f-]+ opened by flag@example.com \\(smoke\\)\$' $FLOG"
 check "log: a tools/call line" "grep -Eq 'Z flag@example.com tools/call sys_info\$' $FLOG"
-check "log: a rejected call is marked rpc error" "grep -Eq 'Z flag@example.com tools/call key -> rpc error\$' $FLOG"
+check "log: a rejected call is marked error" "grep -Eq 'Z flag@example.com tools/call key -> error\$' $FLOG"
 check "log: a deny line in the Swift shape" "grep -Eq 'Z deny POST /mcp from local: (bad token|no Tailscale identity on request)\$' $FLOG"
 check "log: no token appears" "! grep -q -e '$FTOK' -e '$ETOK' $FLOG"
 check "log: no typed text appears" "! grep -q '$TYPED' $FLOG"

@@ -159,48 +159,29 @@ impl Desktop for Wlroots {
     }
 
     fn key_press(&self, combo: &Combo) -> Result<(), DesktopError> {
-        seat::ensure_keyboard(seat_command)?;
-        key_press_with(combo, &mut |args| run_seat("wtype", args))
-    }
-}
-
-/// The `wtype` arguments for one combo: modifiers down (`-M`), the key (`-k`), modifiers up (`-m`).
-fn key_press_args(combo: &Combo) -> Vec<String> {
-    let mut args: Vec<String> = Vec::new();
-    for m in &combo.modifiers {
-        args.push("-M".into());
-        args.push(m.clone());
-    }
-    if !combo.modifiers.is_empty() {
-        // wtype's own keyboard arrives with a fresh keymap; give the client a moment to
-        // apply it and the modifier state before the key, or shortcuts land as plain keys.
-        args.push("-s".into());
-        args.push("40".into());
-    }
-    args.push("-k".into());
-    args.push(combo.key.clone());
-    for m in combo.modifiers.iter().rev() {
-        args.push("-m".into());
-        args.push(m.clone());
-    }
-    args
-}
-
-/// Runs the combo through `run` (one `wtype` call). If that call fails after modifiers went
-/// down, the compositor could be left holding them, so each held modifier gets a best-effort
-/// `wtype -m <modifier>` (#32 item 10). The release result is ignored: the caller always sees
-/// the original error.
-fn key_press_with(
-    combo: &Combo,
-    run: &mut dyn FnMut(&[String]) -> Result<(), DesktopError>,
-) -> Result<(), DesktopError> {
-    let result = run(&key_press_args(combo));
-    if result.is_err() {
-        for m in combo.modifiers.iter().rev() {
-            let _ = run(&["-m".to_string(), m.clone()]);
+        let mut args: Vec<String> = Vec::new();
+        for m in &combo.modifiers {
+            args.push("-M".into());
+            args.push(m.clone());
         }
+        if !combo.modifiers.is_empty() {
+            // wtype's own keyboard arrives with a fresh keymap; give the client a moment to
+            // apply it and the modifier state before the key, or shortcuts land as plain keys.
+            args.push("-s".into());
+            args.push("40".into());
+        }
+        args.push("-k".into());
+        args.push(combo.key.clone());
+        for m in combo.modifiers.iter().rev() {
+            args.push("-m".into());
+            args.push(m.clone());
+        }
+        seat::ensure_keyboard(seat_command)?;
+        // One wtype call holds and releases the modifiers. If it dies mid-way nothing stays
+        // stuck: wtype releases the keys it holds when its process exits (upstream README), so
+        // no release fallback is needed (#32 item 10).
+        run_seat("wtype", &args)
     }
-    result
 }
 
 #[cfg(test)]
@@ -221,68 +202,5 @@ mod tests {
         let cmd = grim_command(1.0, None, "png");
         let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
         assert_eq!(args, ["-s", "1", "-t", "png", "-"]);
-    }
-
-    fn combo(mods: &[&str], key: &str) -> Combo {
-        Combo {
-            modifiers: mods.iter().map(|m| m.to_string()).collect(),
-            key: key.to_string(),
-        }
-    }
-
-    /// Runs `key_press_with` against a fake seat; `fail_first` makes the combo call fail,
-    /// `fail_release` makes every release call fail. Returns the result and the calls seen.
-    fn drive(
-        c: &Combo,
-        fail_first: bool,
-        fail_release: bool,
-    ) -> (Result<(), DesktopError>, Vec<Vec<String>>) {
-        let mut calls: Vec<Vec<String>> = Vec::new();
-        let r = key_press_with(c, &mut |args| {
-            calls.push(args.to_vec());
-            let first = calls.len() == 1;
-            if (first && fail_first) || (!first && fail_release) {
-                Err(format!("fake wtype failure {}", calls.len()))
-            } else {
-                Ok(())
-            }
-        });
-        (r, calls)
-    }
-
-    #[test]
-    fn failed_key_press_releases_each_held_modifier_in_reverse() {
-        let (r, calls) = drive(&combo(&["ctrl", "shift"], "t"), true, false);
-        assert_eq!(r, Err("fake wtype failure 1".to_string()));
-        assert_eq!(calls.len(), 3, "{calls:?}");
-        assert_eq!(calls[1], ["-m", "shift"]);
-        assert_eq!(calls[2], ["-m", "ctrl"]);
-    }
-
-    #[test]
-    fn failed_release_never_masks_the_original_error() {
-        let (r, calls) = drive(&combo(&["alt"], "Tab"), true, true);
-        assert_eq!(r, Err("fake wtype failure 1".to_string()));
-        assert_eq!(calls.len(), 2, "{calls:?}");
-        assert_eq!(calls[1], ["-m", "alt"]);
-    }
-
-    #[test]
-    fn successful_key_press_runs_wtype_once_with_no_release() {
-        let (r, calls) = drive(&combo(&["ctrl"], "c"), false, false);
-        assert_eq!(r, Ok(()));
-        assert_eq!(calls.len(), 1, "{calls:?}");
-        assert_eq!(
-            calls[0],
-            ["-M", "ctrl", "-s", "40", "-k", "c", "-m", "ctrl"]
-        );
-    }
-
-    #[test]
-    fn failed_key_press_without_modifiers_has_nothing_to_release() {
-        let (r, calls) = drive(&combo(&[], "Return"), true, false);
-        assert!(r.is_err());
-        assert_eq!(calls.len(), 1, "{calls:?}");
-        assert_eq!(calls[0], ["-k", "Return"]);
     }
 }

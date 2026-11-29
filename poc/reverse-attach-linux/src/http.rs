@@ -17,7 +17,7 @@ use crate::attach::{
     grant_json, new_grant_id, now_epoch_secs, valid_session, GrantInfo, Registry, GRANT_COUNTER,
 };
 use crate::auth::AuthPolicy;
-use crate::mcp::{answer_request, error_response, parse_request_bytes, UPSTREAMS};
+use crate::mcp::{answer_request_flagged, error_response, parse_request_bytes, UPSTREAMS};
 
 // ---------------------------------------------------------------------------
 // HTTP control server
@@ -310,6 +310,9 @@ pub(crate) struct McpReply {
     pub(crate) body: String,
     /// `Mcp-Session-Id` to send, set only on `initialize`.
     pub(crate) session_id: Option<String>,
+    /// What the request log needs, taken from the parsed request and the answer. `None` for a
+    /// reply that has no log line.
+    pub(crate) log: Option<crate::config::LogMeta>,
 }
 
 impl McpReply {
@@ -319,6 +322,7 @@ impl McpReply {
             content_type: "text/plain",
             body: body.to_string(),
             session_id: None,
+            log: None,
         }
     }
 }
@@ -368,6 +372,7 @@ pub(crate) fn mcp_route(
                 content_type: "application/json",
                 body: error_response(&Value::Null, code, &message),
                 session_id: None,
+                log: None,
             }
         }
     };
@@ -379,12 +384,13 @@ pub(crate) fn mcp_route(
             return McpReply::text(404, "unknown session\n");
         }
     }
-    match answer_request(&req, "owner", None) {
-        Some(reply) => McpReply {
+    match answer_request_flagged(&req, "owner", None) {
+        Some((reply, errored)) => McpReply {
             status: 200,
             content_type: "application/json",
             body: reply,
             session_id: issued,
+            log: Some(crate::config::LogMeta::from_request(&req, errored)),
         },
         None => McpReply {
             session_id: issued,
@@ -402,12 +408,9 @@ fn handle_mcp(stream: &mut TcpStream, req: &HttpRequest, sessions: &McpSessions,
         sessions,
     );
     if crate::config::log_requests() && req.method == "POST" && reply.status == 200 {
-        if let Some(line) = crate::config::mcp_line(
-            principal,
-            &req.body_bytes,
-            &reply.body,
-            reply.session_id.as_deref(),
-        ) {
+        if let Some(line) = reply.log.as_ref().and_then(|meta| {
+            crate::config::mcp_line(principal, meta, reply.session_id.as_deref())
+        }) {
             crate::config::emit(&line);
         }
     }
