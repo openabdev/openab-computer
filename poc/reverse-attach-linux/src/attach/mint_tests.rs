@@ -618,7 +618,8 @@ fn a_malformed_or_smuggling_percent_escape_in_the_runtime_is_refused() {
 
 fn non_2xx_error(status: &str, body: Vec<u8>) -> String {
     let p = pki();
-    let server = fake(Some(&p), move |_| http(status, "", &body));
+    let status = status.to_string();
+    let server = fake(Some(&p), move |_| http(&status, "", &body));
     mint_with(
         &trust_for(&p),
         &format!("wss://127.0.0.1:{}", server.port),
