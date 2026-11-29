@@ -584,7 +584,7 @@ fn kill_all_names_the_unit_and_never_a_pid_or_a_non_unit_name() {
     assert!(sys.kill_all("oab-l4-test-selftest-ab-p.service"));
     let log = std::fs::read_to_string(t.path.join("systemctl.log")).unwrap();
     assert!(
-        log.contains("kill --kill-whom=all --signal=SIGKILL oab-l4-test-selftest-ab-p.service"),
+        log.contains("kill --kill-who=all --signal=SIGKILL oab-l4-test-selftest-ab-p.service"),
         "{log}"
     );
     for bad in ["123", "--help", "../x.service", "a b.service", ""] {
@@ -592,6 +592,21 @@ fn kill_all_names_the_unit_and_never_a_pid_or_a_non_unit_name() {
     }
     let after = std::fs::read_to_string(t.path.join("systemctl.log")).unwrap();
     assert_eq!(after, log, "a refused name reached systemctl");
+}
+
+/// systemd 249 (Ubuntu 22.04) only knows `--kill-who=`; `--kill-whom=` came later and makes
+/// `systemctl kill` exit 1, which fails the self-test. No spelling of the long form may remain.
+#[test]
+fn no_systemctl_call_uses_the_newer_kill_whom_spelling() {
+    let code = include_str!("containment.rs");
+    let needle = concat!("--kill-", "whom");
+    let hits: Vec<_> = code
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//!") && l.contains(needle))
+        .collect();
+    assert!(hits.is_empty(), "{hits:?}");
+    assert!(code.contains("\"--kill-who=main\""));
+    assert!(code.contains("\"--kill-who=all\""));
 }
 
 /// A fake `systemctl` that answers every `show` with `state` and fails every `kill`.

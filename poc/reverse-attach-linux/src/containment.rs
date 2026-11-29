@@ -30,7 +30,7 @@
 //! that the parent's straggler is still alive. It then watches the parent restart and requires that
 //! the child is not revived (V4).
 //!
-//! Cleanup proves itself. Child first, each unit gets `kill --kill-whom=all` (needed because
+//! Cleanup proves itself. Child first, each unit gets `kill --kill-who=all` (needed because
 //! `KillMode=process` leaves stragglers; unit-scoped, never a numeric pid), then `stop` and
 //! `reset-failed`, and the test fails unless every unit reads `inactive` or `failed`, no unit with the
 //! fixture's name is listed, and no recorded process (by pid and start time) exists. Units left by a
@@ -286,7 +286,7 @@ impl Sys {
             return false;
         }
         self.systemctl(
-            &["kill", "--kill-whom=all", "--signal=SIGKILL", unit],
+            &["kill", "--kill-who=all", "--signal=SIGKILL", unit],
             Duration::from_secs(10),
         )
         .is_some_and(|(ok, _)| ok)
@@ -699,7 +699,7 @@ impl Fixture<'_> {
         // SIGKILL of the parent's main process: no handler runs, as with a daemon `kill -9`.
         if !s
             .systemctl(
-                &["kill", "--kill-whom=main", "--signal=SIGKILL", &parent_u],
+                &["kill", "--kill-who=main", "--signal=SIGKILL", &parent_u],
                 Duration::from_secs(10),
             )
             .is_some_and(|(ok, _)| ok)
