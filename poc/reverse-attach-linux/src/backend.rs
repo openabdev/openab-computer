@@ -46,7 +46,7 @@ pub struct BackendStatus {
     pub reason: String,
     pub containment: String,
     /// The hardening properties the probes did not confirm (`kernel_tunables,control_groups,...`),
-    /// `none`, `not_checked` or `not_applicable`: fixed vocabulary, as in `browser status`.
+    /// `none`, `unverified` (the check failed), `not_checked` or `not_applicable`: fixed vocabulary, as in `browser status`.
     pub hardening: String,
     pub display: &'static str,
 }

@@ -177,7 +177,7 @@ browser's user can write the cgroup files it owns and move itself out of the uni
 `MemoryMax`, `TasksMax` and the kill on stop; `ProtectKernelModules=yes` hides the module paths and
 adds the `@module` seccomp filter. Why that is acceptable here: the probed list still gives
 `NoNewPrivs: 1` and `CapEff` and `CapPrm` without `CAP_SYS_MODULE` (checked, fail closed), the unit
-holds no capabilities (`CapEff=0`), the user manager is unprivileged, the child has a private 0700
+holds no capabilities (measured `CapEff=0` in the unit's own namespace; the check itself is for `CAP_SYS_MODULE` only, and Chromium's zygote holds `CAP_SYS_ADMIN` inside its own child user namespace), the user manager is unprivileged, the child has a private 0700
 `TMPDIR`, killing the main process takes the child with it, and it opens no TCP or UDP listener
 (measured on Ubuntu 24.04). `status` shows the three as unverified. The Chromium sandbox stays on (no
 `--no-sandbox`) and the printed profile is still required. An opt-in host-wide alternative for the

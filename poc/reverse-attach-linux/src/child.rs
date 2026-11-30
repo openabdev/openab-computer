@@ -467,7 +467,8 @@ impl Supervisor {
     pub fn hardening(&self) -> String {
         match self.avail.peek() {
             Some(Ok(m)) => m.tiers.unverified_text(),
-            _ => "not_checked".to_string(),
+            Some(Err(_)) => "unverified".to_string(),
+            None => "not_checked".to_string(),
         }
     }
 

@@ -476,7 +476,7 @@ tunables read-only; `ProtectControlGroups` made the cgroup tree read-only (witho
 as the browser's user could move itself out of the unit's cgroup, so out of `MemoryMax`, `TasksMax`
 and the kill on stop); `ProtectKernelModules` hid the module paths and added the `@module` seccomp
 filter. This is acceptable here because the unit still has `NoNewPrivileges` (verified `NoNewPrivs: 1`),
-`CapEff=0` and no capabilities, runs under an unprivileged user manager, has a private 0700 `TMPDIR`,
+no capabilities in the unit's own namespace (measured `CapEff=0`; the check enforces only that `CAP_SYS_MODULE` is clear, and Chromium's zygote has `CAP_SYS_ADMIN` inside its own child user namespace), runs under an unprivileged user manager, has a private 0700 `TMPDIR`,
 is killed with its main process and opens no TCP or UDP listener; `browser status` shows the three as
 unverified. A host-wide profile for `/usr/lib/systemd/systemd` that allows `userns,` would keep the
 full list, but it widens the restriction for every user manager on the host, so it is not done by

@@ -282,6 +282,16 @@ fn status_names_the_hardening_the_probes_did_not_confirm() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_failed_verification_is_reported_as_unverified_not_not_checked() {
+    let fx = Fx::new(GOOD);
+    let (m, _s) = managed(&fx, Err("containment_unverified"));
+    assert_eq!(m.status().hardening, "not_checked");
+    m.supervisor().verify_now();
+    assert_eq!(m.status().hardening, "unverified");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_tool_outside_the_catalog_is_never_forwarded_to_the_child() {
     let fx = Fx::new(GOOD);
     let (m, s) = managed(&fx, Ok(SYSTEMD));
