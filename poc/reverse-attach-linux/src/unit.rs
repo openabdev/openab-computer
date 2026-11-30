@@ -109,6 +109,7 @@ fn unit_path_ok(p: &Path) -> bool {
 /// The properties of the base tier: everything the ADR sets on every unit, whatever the host.
 /// The hardening probes build their units from this same list (a diagnostic uses the rule of the
 /// shipping code).
+#[cfg(test)]
 pub fn base_props(memory_max: u64, tasks_max: u32) -> Vec<String> {
     base_props_for(memory_max, tasks_max, true)
 }
