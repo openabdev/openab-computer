@@ -4,11 +4,12 @@
 //! memory controller delegated accepts `MemoryMax` and enforces nothing, and a host that cannot give
 //! a user unit a mount namespace accepts `PrivateTmp` and fails the start. So each tier is
 //! checked by its effect, from inside a transient unit that carries exactly the property list the
-//! managed child carries for that tier (the lists come from `unit::base_props` and
+//! managed child carries for that tier (the lists come from `unit::base_props_for` and
 //! `unit::mount_props`, the same functions `run_args` uses).
 //!
-//! - **base tier**: every property the ADR always sets. Applied on every host. Individual results
-//!   never stop a start; they are reported.
+//! - **base tier**: every property the ADR always sets, except that on systemd older than 250 a
+//!   user manager that refused `ProtectKernelModules=yes` (exit 218) gets the list without it
+//!   (`Mode.kernel_modules`). Individual results never stop a start; they are reported.
 //! - **mount tier**: `PrivateTmp`, `ProtectHome=read-only`, `ProtectSystem=full` and
 //!   `ReadWritePaths` (the data root and the child's `TMPDIR`), applied where the probe shows the
 //!   child can write what it needs (`rw_paths`) and `ProtectHome=read-only` is not shown to be
@@ -324,25 +325,41 @@ fn to_array<const N: usize>(v: Vec<Val>) -> Option<[Val; N]> {
     v.try_into().ok()
 }
 
+/// The exit status systemd gives a service whose capability change was refused (`218/CAPABILITIES`).
+const CAPABILITIES_EXIT: i32 = 218;
+
+/// Why a probe unit gave no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeFail {
+    /// The unit exited 218 and was shown to be gone.
+    Capabilities,
+    /// Anything else: not started, timed out, another exit, a signal, not shown to be gone.
+    Other,
+}
+
 /// Starts one probe unit, returns its stdout, and stops it and checks it is gone, on every path.
-/// `None` when the unit did not start, did not finish in time, failed, or could not be shown to be
-/// gone afterwards.
+/// `Err` when the unit did not start, did not finish in time, failed, or could not be shown to be
+/// gone afterwards; `Capabilities` only for the 218 refusal.
 fn run_probe(
     sys: &Sys,
     prefix: &str,
     props: &[String],
     script: &str,
     args: &[String],
-) -> Option<String> {
+) -> Result<String, ProbeFail> {
     let name = format!("{prefix}-probe-{}", crate::state::random_hex(4));
-    let argv = probe_argv(&name, props, script, args)?;
+    let argv = probe_argv(&name, props, script, args).ok_or(ProbeFail::Other)?;
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let ran = sys.run("systemd-run", &refs, Duration::from_secs(15));
+    let ran = sys.run_code("systemd-run", &refs, Duration::from_secs(15));
     // Whatever happened, the unit must not outlive the probe.
     let gone = sys.stop(&format!("{name}.service"));
     match ran {
-        Some((true, text)) if gone => Some(text),
-        _ => None,
+        Some((Some(0), text)) if gone => Ok(text),
+        // `--pipe` waits and exits with the unit's status: 218 is `CAPABILITIES`, which a user
+        // manager without `CAP_SETPCAP` gives for `ProtectKernelModules=yes`. Only when the unit
+        // is also shown to be gone.
+        Some((Some(CAPABILITIES_EXIT), _)) if gone => Err(ProbeFail::Capabilities),
+        _ => Err(ProbeFail::Other),
     }
 }
 
@@ -353,7 +370,7 @@ pub fn probe_base(
     props: &[String],
     memory_max: u64,
     tasks_max: u32,
-) -> Option<BaseVals> {
+) -> Result<BaseVals, ProbeFail> {
     let modules = ["/usr/lib/modules", "/lib/modules"]
         .into_iter()
         .map(PathBuf::from)
@@ -370,7 +387,9 @@ pub fn probe_base(
             .to_string(),
     ];
     let out = run_probe(sys, prefix, props, BASE_SCRIPT, &args)?;
-    to_array(parse(&out, &BASE_TOKENS)?)
+    parse(&out, &BASE_TOKENS)
+        .and_then(to_array)
+        .ok_or(ProbeFail::Other)
 }
 
 /// Runs the mount-tier probe with `props` (the production base and mount lists) and the paths the
@@ -391,7 +410,7 @@ pub fn probe_mount(sys: &Sys, prefix: &str, props: &[String], rw: &[PathBuf]) ->
         if etc_ro { "1" } else { "0" }.to_string(),
     ];
     args.extend(rw.iter().map(|p| p.display().to_string()));
-    let out = run_probe(sys, prefix, props, MOUNT_SCRIPT, &args)?;
+    let out = run_probe(sys, prefix, props, MOUNT_SCRIPT, &args).ok()?;
     to_array(parse(&out, &MOUNT_TOKENS)?)
 }
 

@@ -248,7 +248,7 @@ fn props_is_the_single_source_of_the_property_list() {
     assert!(with.iter().any(|p| p == "PrivateTmp=yes"));
     assert!(with.iter().any(|p| p == "ReadWritePaths=/data/x"));
     // The helpers the probes use are the same lists.
-    let base = base_props(2 << 30, 4096);
+    let base = base_props_for(2 << 30, 4096, true);
     assert!(super::props(&managed()).starts_with(&base));
     assert_eq!(&with[with.len() - 4..], mount_props(&m.mount_rw).as_slice());
     for never in NEVER {
@@ -290,9 +290,5 @@ fn the_kernel_modules_property_is_carried_only_when_the_probe_kept_it() {
             .iter()
             .map(String::as_str)
             .collect::<Vec<_>>()
-    );
-    assert_eq!(
-        base_props_for(2 << 30, 4096, true),
-        base_props(2 << 30, 4096)
     );
 }

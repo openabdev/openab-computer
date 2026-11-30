@@ -106,21 +106,15 @@ fn unit_path_ok(p: &Path) -> bool {
     })
 }
 
-/// The properties of the base tier: everything the ADR sets on every unit, whatever the host.
-/// The hardening probes build their units from this same list (a diagnostic uses the rule of the
-/// shipping code).
-#[cfg(test)]
-pub fn base_props(memory_max: u64, tasks_max: u32) -> Vec<String> {
-    base_props_for(memory_max, tasks_max, true)
-}
-
 /// The one property a host's user manager may refuse on its own: on systemd 249 a user manager
 /// holds no `CAP_SETPCAP`, so it cannot drop `CAP_SYS_MODULE` and the unit dies with 218. It is
 /// hardening, not process containment. `verify` drops it only after the full list failed to start
 /// and the list without it started.
 pub const KERNEL_MODULES_PROP: &str = "ProtectKernelModules=yes";
 
-/// The base list, with or without `ProtectKernelModules=yes`.
+/// The properties of the base tier: everything the ADR sets on every unit, with or without
+/// `ProtectKernelModules=yes` (see `KERNEL_MODULES_PROP`). The hardening probes build their units
+/// from this same function (a diagnostic uses the rule of the shipping code).
 pub fn base_props_for(memory_max: u64, tasks_max: u32, kernel_modules: bool) -> Vec<String> {
     let mut v: Vec<String> = COMMON_PROPS
         .iter()

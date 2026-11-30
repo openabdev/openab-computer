@@ -368,7 +368,7 @@ fn the_base_probe_reports_every_token_it_can_observe_and_prints_a_transcript() {
             eprintln!("note: the gate refuses here; probing without ProtectKernelModules");
             let props = unit::base_props_for(1 << 30, 4096, false);
             let Some(base) =
-                hardening::probe_base(&s.sys, &selftest_prefix(), &props, 1 << 30, 4096)
+                hardening::probe_base(&s.sys, &selftest_prefix(), &props, 1 << 30, 4096).ok()
             else {
                 assert_eq!(s.verify(), Err(UNVERIFIED));
                 return;
@@ -500,7 +500,7 @@ fn a_probe_unit_that_fails_to_start_is_not_a_result_and_leaves_nothing() {
     }
     let sys = Sys::from_env();
     let bad = vec!["NoSuchPropertyAtAll=1".to_string()];
-    assert!(crate::hardening::probe_base(&sys, &selftest_prefix(), &bad, 1 << 30, 4096).is_none());
+    assert!(crate::hardening::probe_base(&sys, &selftest_prefix(), &bad, 1 << 30, 4096).is_err());
     assert_eq!(leftovers(&sys), Vec::<String>::new());
     // The gate: a base probe that cannot start makes the whole answer unverified.
     let mut broken = sys.clone();
@@ -740,63 +740,125 @@ fn vals() -> hardening::BaseVals {
     [hardening::Val::One; 8]
 }
 
+const NO_KM: &str = "ProtectKernelModules=yes";
+use hardening::ProbeFail::{Capabilities, Other};
+
 #[test]
-fn the_base_list_is_retried_once_without_only_protect_kernel_modules() {
+fn a_218_refusal_retries_once_without_only_protect_kernel_modules() {
     let mut seen: Vec<Vec<String>> = Vec::new();
-    let got = probe_base_list(1 << 30, 4096, true, |p| {
-        seen.push(p.to_vec());
-        (!p.iter().any(|x| x == "ProtectKernelModules=yes")).then(vals)
-    })
+    let got = probe_base_list(
+        1 << 30,
+        4096,
+        || true,
+        |p| {
+            seen.push(p.to_vec());
+            if p.iter().any(|x| x == NO_KM) {
+                Err(Capabilities)
+            } else {
+                Ok(vals())
+            }
+        },
+    )
     .expect("the reduced list starts");
     assert!(!got.0);
     assert_eq!(seen.len(), 2);
-    assert_eq!(seen[0], unit::base_props(1 << 30, 4096));
-    let expect: Vec<String> = seen[0]
-        .iter()
-        .filter(|p| *p != "ProtectKernelModules=yes")
-        .cloned()
-        .collect();
+    assert_eq!(seen[0], unit::base_props_for(1 << 30, 4096, true));
+    let expect: Vec<String> = seen[0].iter().filter(|p| *p != NO_KM).cloned().collect();
     assert_eq!(seen[1], expect);
     assert_eq!(seen[0].len(), seen[1].len() + 1);
     assert_eq!(got.1, expect);
 }
 
 #[test]
-fn a_host_that_starts_the_full_list_keeps_the_property_and_probes_once() {
+fn a_host_that_starts_the_full_list_keeps_the_property_probes_once_and_never_asks_the_gate() {
     let mut n = 0;
-    let got = probe_base_list(1 << 30, 4096, true, |_| {
-        n += 1;
-        Some(vals())
-    })
+    let got = probe_base_list(
+        1 << 30,
+        4096,
+        || panic!("the version gate must not run when the full list starts"),
+        |_| {
+            n += 1;
+            Ok(vals())
+        },
+    )
     .unwrap();
     assert!(got.0);
     assert_eq!(n, 1);
 }
 
 #[test]
-fn any_other_refusal_stays_unverified() {
-    // Fails with and without the property: some other property is the problem.
+fn a_timeout_or_any_non_218_failure_does_not_retry_and_never_asks_the_gate() {
     let mut n = 0;
-    let r = probe_base_list(1 << 30, 4096, true, |_| {
-        n += 1;
-        None
-    });
+    let r = probe_base_list(
+        1 << 30,
+        4096,
+        || panic!("not a 218 refusal: no gate"),
+        |_| {
+            n += 1;
+            Err(Other)
+        },
+    );
+    assert_eq!(r.err(), Some(UNVERIFIED));
+    assert_eq!(n, 1);
+}
+
+#[test]
+fn a_218_refusal_where_the_gate_says_no_is_unverified_after_one_probe() {
+    let mut n = 0;
+    let r = probe_base_list(
+        1 << 30,
+        4096,
+        || false,
+        |_| {
+            n += 1;
+            Err(Capabilities)
+        },
+    );
+    assert_eq!(r.err(), Some(UNVERIFIED));
+    assert_eq!(n, 1);
+}
+
+#[test]
+fn a_refused_retry_stays_unverified() {
+    let mut n = 0;
+    let r = probe_base_list(
+        1 << 30,
+        4096,
+        || true,
+        |_| {
+            n += 1;
+            Err(Capabilities)
+        },
+    );
     assert_eq!(r.err(), Some(UNVERIFIED));
     assert_eq!(n, 2);
-    // A list that fails for another property even without this one.
-    let r = probe_base_list(1 << 30, 4096, true, |p| {
-        (!p.iter().any(|x| x == "NoNewPrivileges=yes")).then(vals)
-    });
+    // The reduced list fails for another reason (a timeout): no mode is latched.
+    let r = probe_base_list(
+        1 << 30,
+        4096,
+        || true,
+        |p| {
+            if p.iter().any(|x| x == NO_KM) {
+                Err(Capabilities)
+            } else {
+                Err(Other)
+            }
+        },
+    );
     assert_eq!(r.err(), Some(UNVERIFIED));
 }
 
 #[test]
-fn the_retry_is_gated_by_the_systemd_version_and_fails_closed_on_garbage() {
+fn the_systemd_version_parser_fails_closed_on_garbage_and_zero() {
     let major = |t: &str| systemd_major(t).is_some_and(kernel_modules_retry_allowed);
     assert!(major("systemd 249 (249.11-0ubuntu3.12)\n+PAM +AUDIT"));
     assert!(major("systemd 219 (219)\n"));
+    assert!(major("systemd 1\n"));
     assert!(!major("systemd 250 (250.3)\n"));
     assert!(!major("systemd 255 (255.4-1ubuntu8)\n"));
+    assert!(!kernel_modules_retry_allowed(0));
+    assert_eq!(systemd_major("systemd 0"), None);
+    assert_eq!(systemd_major("systemd 000"), None);
     for bad in [
         "",
         "garbage",
@@ -811,15 +873,93 @@ fn the_retry_is_gated_by_the_systemd_version_and_fails_closed_on_garbage() {
     }
 }
 
+/// A fake `systemctl` that prints `stdout` and exits `code`.
+fn fake_systemctl(t: &TempDir, stdout: &str, code: i32) -> Systemd {
+    let bin = t.path.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    write_exec(
+        &bin.join("systemctl"),
+        format!("#!/bin/sh\nprintf '%s\\n' '{stdout}'\nexit {code}\n").as_bytes(),
+    );
+    systemd_with(Sys {
+        path: vec![bin],
+        runtime_dir: Some(t.path.clone()),
+        bus: None,
+    })
+}
+
 #[test]
-fn without_the_retry_a_refused_full_list_is_unverified_after_one_probe() {
-    let mut n = 0;
-    let r = probe_base_list(1 << 30, 4096, false, |p| {
-        n += 1;
-        (!p.iter().any(|x| x == "ProtectKernelModules=yes")).then(vals)
-    });
-    assert_eq!(r.err(), Some(UNVERIFIED));
-    assert_eq!(n, 1);
+fn may_drop_kernel_modules_reads_systemctl_and_fails_closed() {
+    for (out, code, want) in [
+        ("systemd 249 (249.11-0ubuntu3.12)", 0, true),
+        ("systemd 250 (250.3)", 0, false),
+        ("systemd 255 (255.4)", 0, false),
+        ("systemd 0", 0, false),
+        ("garbage", 0, false),
+        ("", 0, false),
+        ("systemd 249 (249.11)", 1, false),
+    ] {
+        let t = TempDir::new();
+        let s = fake_systemctl(&t, out, code);
+        assert_eq!(s.may_drop_kernel_modules(), want, "{out:?} exit {code}");
+    }
+    // No systemctl at all.
+    assert!(!systemd_with(blank_sys()).may_drop_kernel_modules());
+}
+
+#[test]
+fn spawn_forwards_the_modes_kernel_modules_into_the_unit_properties() {
+    for kernel_modules in [true, false] {
+        let t = TempDir::new();
+        let bin = t.path.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_exec(
+            &bin.join("systemd-run"),
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {}/run.log\nexit 0\n",
+                t.path.display()
+            )
+            .as_bytes(),
+        );
+        write_exec(&bin.join("systemctl"), b"#!/bin/sh\nexit 0\n");
+        let s = systemd_with(Sys {
+            path: vec![bin],
+            runtime_dir: Some(t.path.clone()),
+            bus: None,
+        });
+        let l = Launch {
+            exe: PathBuf::from("/bin/true"),
+            args: vec![],
+            env: vec![],
+            cwd: PathBuf::from("/"),
+            scope: PathBuf::from("/"),
+            line_cap: 1024,
+            rw_paths: vec![],
+            memory_max: 1 << 30,
+            tasks_max: 100,
+        };
+        let mode = Mode {
+            kernel_modules,
+            ..SYSTEMD
+        };
+        let spawned = s
+            .spawn(
+                mode,
+                SpawnKind::Cli {
+                    runtime_max: Duration::from_secs(5),
+                },
+                &l,
+            )
+            .expect("the fake systemd-run starts");
+        let log = t.path.join("run.log");
+        let end = Instant::now() + Duration::from_secs(10);
+        while !log.exists() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let text = std::fs::read_to_string(&log).expect("systemd-run was run");
+        assert_eq!(text.contains(NO_KM), kernel_modules, "{text}");
+        drop(spawned);
+    }
 }
 
 #[test]

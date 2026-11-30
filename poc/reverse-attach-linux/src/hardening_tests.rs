@@ -48,7 +48,7 @@ fn a_percent_in_any_piece_means_no_probe_is_started() {
 
 #[test]
 fn the_probe_command_is_env_i_sh_c_and_host_values_are_only_positional() {
-    let props = unit::base_props(1 << 30, 100);
+    let props = unit::base_props_for(1 << 30, 100, true);
     let a = probe_argv(
         "oab-x-probe-0",
         &props,

@@ -230,6 +230,18 @@ impl Sys {
         args: &[&str],
         timeout: Duration,
     ) -> Option<(bool, String)> {
+        self.run_code(program, args, timeout)
+            .map(|(code, text)| (code == Some(0), text))
+    }
+
+    /// As `run`, with the exit code instead of a success flag (`None` for a process ended by a
+    /// signal).
+    pub(crate) fn run_code(
+        &self,
+        program: &str,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Option<(Option<i32>, String)> {
         let exe = self.find(program)?;
         let mut cmd = Command::new(exe);
         cmd.args(args)
@@ -261,7 +273,7 @@ impl Sys {
             }
         };
         let text = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
-        Some((status.success(), text))
+        Some((status.code(), text))
     }
 
     pub(crate) fn systemctl(&self, args: &[&str], timeout: Duration) -> Option<(bool, String)> {
@@ -503,9 +515,11 @@ impl Systemd {
     fn probe_tiers(&self) -> Result<Mode, &'static str> {
         let memory_max = crate::child::memory_max_for(crate::child::host_memory_kib());
         let tasks_max = crate::child::TASKS_MAX;
-        let retry = self.may_drop_kernel_modules();
-        let (kernel_modules, base_props, base) =
-            probe_base_list(memory_max, tasks_max, retry, |props| {
+        let (kernel_modules, base_props, base) = probe_base_list(
+            memory_max,
+            tasks_max,
+            || self.may_drop_kernel_modules(),
+            |props| {
                 hardening::probe_base(
                     &self.sys,
                     &self.selftest_prefix,
@@ -513,7 +527,8 @@ impl Systemd {
                     memory_max,
                     tasks_max,
                 )
-            })?;
+            },
+        )?;
         if !kernel_modules {
             eprintln!(
                 "note: this host's user manager cannot apply ProtectKernelModules=yes; \
@@ -532,9 +547,10 @@ impl Systemd {
         Ok(mode)
     }
 
-    /// May the base probe retry without `ProtectKernelModules=yes`? Only on systemd older than
-    /// 250, whose user manager has no `CAP_SETPCAP`. An unreadable version says no.
-    fn may_drop_kernel_modules(&self) -> bool {
+    /// May the base probe retry without `ProtectKernelModules=yes`? Only on systemd 1 to 249,
+    /// whose user manager has no `CAP_SETPCAP`. A failed `systemctl`, an unreadable version and a
+    /// major of 0 say no. Asked only after the full list was refused with 218.
+    pub(crate) fn may_drop_kernel_modules(&self) -> bool {
         self.sys
             .run("systemctl", &["--version"], Duration::from_secs(5))
             .filter(|(ok, _)| *ok)
@@ -569,6 +585,7 @@ impl Systemd {
 }
 
 /// The major version in the first line of `systemctl --version` (`systemd 249 (249.11-...)`).
+/// `None` unless that line starts `systemd <N>` with N a number of 1 to 5 digits and at least 1.
 pub(crate) fn systemd_major(text: &str) -> Option<u32> {
     let mut words = text.lines().next()?.split_whitespace();
     if words.next()? != "systemd" {
@@ -578,32 +595,43 @@ pub(crate) fn systemd_major(text: &str) -> Option<u32> {
     if n.len() > 5 || !n.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    n.parse().ok()
+    n.parse().ok().filter(|m| *m >= 1)
 }
 
-/// systemd 250 and newer stay fail-closed on a refused `ProtectKernelModules`.
+/// systemd 250 and newer stay fail-closed on a refused `ProtectKernelModules`; so does 0.
 pub(crate) fn kernel_modules_retry_allowed(major: u32) -> bool {
-    major < 250
+    (1..250).contains(&major)
 }
 
-/// Probes the full base list; if its unit does not start and `retry` allows it, retries once
-/// without `ProtectKernelModules=yes` and nothing else. Any other refusal fails the retry too, so the
-/// answer stays `containment_unverified`. Returns whether that property is kept, the list that
-/// was probed, and what the probe found.
+/// Probes the full base list. Only when its unit was refused with exit 218 (`CAPABILITIES`) and
+/// `gate` (asked lazily, only then) allows it does it retry once without `ProtectKernelModules=yes`
+/// and nothing else. A timeout, a failed stop, malformed output or any other exit stays
+/// `containment_unverified` at once, and so does a refused retry. Returns whether that property is
+/// kept, the list that was probed, and what the probe found.
 fn probe_base_list(
     memory_max: u64,
     tasks_max: u32,
-    retry: bool,
-    mut probe: impl FnMut(&[String]) -> Option<hardening::BaseVals>,
+    gate: impl FnOnce() -> bool,
+    mut probe: impl FnMut(&[String]) -> Result<hardening::BaseVals, hardening::ProbeFail>,
 ) -> Result<(bool, Vec<String>, hardening::BaseVals), &'static str> {
-    let tries: &[bool] = if retry { &[true, false] } else { &[true] };
-    for &kernel_modules in tries {
-        let props = unit::base_props_for(memory_max, tasks_max, kernel_modules);
-        if let Some(base) = probe(&props) {
-            return Ok((kernel_modules, props, base));
-        }
+    let full = unit::base_props_for(memory_max, tasks_max, true);
+    match probe(&full) {
+        Ok(base) => return Ok((true, full, base)),
+        Err(hardening::ProbeFail::Capabilities) => {}
+        Err(hardening::ProbeFail::Other) => return Err(UNVERIFIED),
     }
-    Err(UNVERIFIED)
+    if !gate() {
+        return Err(UNVERIFIED);
+    }
+    eprintln!(
+        "note: the base probe unit exited 218 (CAPABILITIES) with the full list on systemd older \
+         than 250; retrying once without ProtectKernelModules=yes"
+    );
+    let reduced = unit::base_props_for(memory_max, tasks_max, false);
+    match probe(&reduced) {
+        Ok(base) => Ok((false, reduced, base)),
+        Err(_) => Err(UNVERIFIED),
+    }
 }
 
 /// The mode the probes' findings make: the mount tier is in force exactly when it was applied.
