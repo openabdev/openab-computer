@@ -9,7 +9,9 @@
 //!
 //! - **base tier**: every property the ADR always sets, except that a
 //!   user manager that refused `ProtectKernelModules=yes` (exit 218) gets the list without it
-//!   (`Mode.kernel_modules`). Individual results never stop a start; they are reported.
+//!   (`Mode.kernel_modules`), and a unit that lands in AppArmor's `unprivileged_userns` profile
+//!   gets the list without the three mount-namespace properties (`Mode.tunables_cgroups`, #222).
+//!   Individual results never stop a start; they are reported.
 //! - **mount tier**: `PrivateTmp`, `ProtectHome=read-only`, `ProtectSystem=full` and
 //!   `ReadWritePaths` (the data root and the child's `TMPDIR`), applied where the probe shows the
 //!   child can write what it needs (`rw_paths`) and `ProtectHome=read-only` is not shown to be
@@ -165,7 +167,12 @@ fn unverified(names: &[&'static str], v: &[Val]) -> Vec<&'static str> {
 /// modules directory that is traversable on the host, or `-` when there is none, `$5` `1` when the
 /// list lacks `ProtectKernelModules=yes` (then the unit must show `NoNewPrivs: 1` and `CAP_SYS_MODULE`
 /// (bit 16) clear in both `CapEff` and `CapPrm`, else the script prints `cap_sys_module=1` and exits
-/// 1), `$6` the status file to read (`/proc/self/status` in production; a file in the tests).
+/// 1), `$6` the status file to read (`/proc/self/status` in production; a file in the tests), `$7`
+/// `1` when the list carries `ProtectKernelTunables=yes` (then the script reads the AppArmor label
+/// from `$8` and exits 77 when it contains `unprivileged_userns`, #222; a label that cannot be
+/// read exits 1 unless the AppArmor module directory `$9` is absent, because a kernel without
+/// AppArmor has no such label), `$8` the label file (`/proc/self/attr/current`), `$9`
+/// `/sys/module/apparmor`.
 pub const BASE_SCRIPT: &str = r#"
 p() { echo "$1=$2"; }
 umask_v=$(umask)
@@ -200,6 +207,14 @@ if [ -r "$1" ]; then
       /sys/fs/cgroup) case ",$opts," in *,ro,*) cgm=1;; *) cgm=0;; esac;;
     esac
   done < "$1"
+fi
+if [ "$7" = 1 ]; then
+  label=
+  if [ -r "$8" ]; then read -r label < "$8"; fi
+  case "$label" in
+    *unprivileged_userns*) exit 77;;
+    '') if [ -e "$9" ]; then exit 1; fi;;
+  esac
 fi
 if [ "$5" = 1 ]; then
   no() { echo cap_sys_module=1; exit 1; }
@@ -342,11 +357,17 @@ fn to_array<const N: usize>(v: Vec<Val>) -> Option<[Val; N]> {
 /// The exit status systemd gives a service whose capability change was refused (`218/CAPABILITIES`).
 const CAPABILITIES_EXIT: i32 = 218;
 
+/// The exit status `BASE_SCRIPT` gives when its unit's label contains `unprivileged_userns`.
+const USERNS_EXIT: i32 = 77;
+
 /// Why a probe unit gave no answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeFail {
     /// The unit exited 218 and was shown to be gone.
     Capabilities,
+    /// The unit's AppArmor label contains `unprivileged_userns` while the list still carries
+    /// `ProtectKernelTunables=yes` (the script exits `USERNS_EXIT`), #222.
+    Userns,
     /// Anything else: not started, timed out, another exit, a signal, not shown to be gone.
     Other,
 }
@@ -386,13 +407,15 @@ fn run_probe_within(
         // `CAP_SETPCAP`, or an AppArmor user-namespace restriction, #215). Only when the unit is
         // also shown to be gone.
         Some((Some(CAPABILITIES_EXIT), _)) if gone => Err(ProbeFail::Capabilities),
+        Some((Some(USERNS_EXIT), _)) if gone => Err(ProbeFail::Userns),
         _ => Err(ProbeFail::Other),
     }
 }
 
 /// Runs the base-tier probe. The unit carries the production base list with the given limits.
 /// `reduced` is true when `props` lacks `ProtectKernelModules=yes`: the probe then also checks that
-/// the unit holds no `CAP_SYS_MODULE`.
+/// the unit holds no `CAP_SYS_MODULE`. A list that still carries `ProtectKernelTunables=yes` is
+/// also probed for the `unprivileged_userns` label (`ProbeFail::Userns`).
 pub fn probe_base(
     sys: &Sys,
     prefix: &str,
@@ -418,6 +441,15 @@ pub fn probe_base(
         // The reduced list is probed with the capability check.
         if reduced { "1" } else { "0" }.to_string(),
         "/proc/self/status".to_string(),
+        // A list that still carries `ProtectKernelTunables=yes` is probed with the label check.
+        if props.iter().any(|p| p == "ProtectKernelTunables=yes") {
+            "1"
+        } else {
+            "0"
+        }
+        .to_string(),
+        "/proc/self/attr/current".to_string(),
+        "/sys/module/apparmor".to_string(),
     ];
     let out = run_probe(sys, prefix, props, BASE_SCRIPT, &args)?;
     parse(&out, &BASE_TOKENS)

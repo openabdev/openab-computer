@@ -150,9 +150,27 @@ the unit holds no capabilities (`CapEff=0`), and units are started by an unprivi
 218 comes from `ProtectKernelModules=yes`. If another base property causes it, the reduced probe is
 refused in the same way and the answer stays `containment_unverified`.
 
-Known limitation (#222): on Ubuntu 24.04 with the AppArmor unprivileged-userns restriction on, the
-retry fires after exactly 218 and the containment check passes, but the managed browser still fails
-its headless health check on install. This ADR change does not fix that.
+Ubuntu 24.04 with `kernel.apparmor_restrict_unprivileged_userns=1` (#222). A user manager that makes
+a mount namespace for a unit creates an unprivileged user namespace, and on that host the kernel then
+puts the unit in AppArmor's `unprivileged_userns` profile. That profile stacks over the Chromium
+profile that `browser preflight --root-actions` prints (`allow pix /** -> &unprivileged_userns`) and
+denies Chromium's sandbox setup: the health check died with `No usable sandbox!` although the
+containment check passed. Measured on Ubuntu 24.04.3 (systemd 255): each of `ProtectKernelTunables`,
+`ProtectControlGroups`, `PrivateTmp`, `ProtectHome` and `ProtectSystem` alone gives the label;
+`NoNewPrivileges`, `UMask`, `MemoryMax` and `TasksMax` do not. So the base probe unit also reads
+`/proc/self/attr/current`. If the label contains `unprivileged_userns` while the list still carries
+`ProtectKernelTunables=yes`, the probe is refused with a distinct exit (77) and the last step drops
+`ProtectKernelTunables=yes`, `ProtectControlGroups=yes` and `ProtectKernelModules=yes`, with the
+same capability check as the 218 retry. The decision follows the label, not a version number and not
+"the first attempt failed", so Debian 12 still drops only `ProtectKernelModules=yes`. A label that
+cannot be read fails closed where the kernel has AppArmor (`/sys/module/apparmor` exists); a kernel
+without AppArmor has no such label. The mount tier is already dropped on that host. The spawned unit
+carries exactly the probed list, and `status` names `kernel_tunables,control_groups,kernel_modules`
+as unverified. What is lost: read-only `/proc/sys` and cgroup tree and the module-path hiding, on top
+of `NoNewPrivileges`, `CapEff=0` and no capabilities at all. The Chromium sandbox stays on (no
+`--no-sandbox`) and the printed profile is still required. An opt-in host-wide alternative for the
+future is a profile for `/usr/lib/systemd/systemd` with `userns,`, which keeps the full list but
+widens the restriction for every user manager on the host (rejected for now).
 
 Removal trigger: remove the retry (the reduced list and the capability check) when the mount-tier
 redesign in #214 lands.

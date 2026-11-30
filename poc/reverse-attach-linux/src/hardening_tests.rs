@@ -48,7 +48,7 @@ fn a_percent_in_any_piece_means_no_probe_is_started() {
 
 #[test]
 fn the_probe_command_is_env_i_sh_c_and_host_values_are_only_positional() {
-    let props = unit::base_props_for(1 << 30, 100, true);
+    let props = unit::base_props_for(1 << 30, 100, true, true);
     let a = probe_argv(
         "oab-x-probe-0",
         &props,
@@ -473,6 +473,109 @@ fn the_reduced_list_probe_refuses_unless_cap_sys_module_is_clear_and_no_new_priv
     assert_eq!(run_reduced(&t, None, "0").0, 0);
 }
 
+/// The base script with the label gate on: `(exit code, stdout)`. `label` is the content of the
+/// label file (`None`: no such file), `apparmor` whether the module directory exists.
+fn run_label(
+    t: &crate::state::tests::TempDir,
+    label: Option<&str>,
+    apparmor: bool,
+    gate: &str,
+) -> (i32, String) {
+    let at = t.path.join("attr");
+    if let Some(text) = label {
+        std::fs::write(&at, text).unwrap();
+    }
+    let module = t.path.join("apparmor");
+    if apparmor {
+        std::fs::create_dir_all(&module).unwrap();
+    }
+    let status = t.path.join("status");
+    std::fs::write(
+        &status,
+        "NoNewPrivs:\t1\nCapEff:\t0000000000000000\nCapPrm:\t0000000000000000\n",
+    )
+    .unwrap();
+    let out = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(BASE_SCRIPT)
+        .arg("sh")
+        .args([NO_MOUNTINFO, "100", "100", "-", "1"])
+        .arg(&status)
+        .arg(gate)
+        .arg(&at)
+        .arg(&module)
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap(),
+        String::from_utf8(out.stdout).unwrap(),
+    )
+}
+
+#[test]
+fn a_label_with_unprivileged_userns_exits_77_and_any_other_label_does_not() {
+    for (label, code) in [
+        ("unprivileged_userns (enforce)\n", 77),
+        (
+            "oab-computer-chromium-b14d4180//&unprivileged_userns (mixed)\n",
+            77,
+        ),
+        ("unconfined\n", 0),
+        ("oab-computer-chromium-b14d4180 (unconfined)\n", 0),
+        ("/usr/bin/foo (enforce)\n", 0),
+    ] {
+        let t = crate::state::tests::TempDir::new();
+        let (got, out) = run_label(&t, Some(label), true, "1");
+        assert_eq!(got, code, "{label:?}: {out}");
+        if code == 0 {
+            assert!(parse(&out, &BASE_TOKENS).is_some(), "{label:?}");
+        } else {
+            assert!(parse(&out, &BASE_TOKENS).is_none(), "{label:?}");
+        }
+        // A list without ProtectKernelTunables is not gated on the label.
+        let (got, _) = run_label(&t, Some(label), true, "0");
+        assert_eq!(got, 0, "{label:?} not gated");
+    }
+}
+
+#[test]
+fn a_label_that_cannot_be_read_fails_closed_where_apparmor_is_present() {
+    let t = crate::state::tests::TempDir::new();
+    // No label file, or an empty one, on a kernel with AppArmor: refused, never read as fine.
+    assert_eq!(run_label(&t, None, true, "1").0, 1);
+    assert_eq!(run_label(&t, Some(""), true, "1").0, 1);
+    assert_eq!(run_label(&t, Some("\n"), true, "1").0, 1);
+    // A kernel without AppArmor has no such label: the gate has nothing to read.
+    let t = crate::state::tests::TempDir::new();
+    assert_eq!(run_label(&t, None, false, "1").0, 0);
+}
+
+#[test]
+fn the_capability_check_still_applies_after_the_label_gate() {
+    let t = crate::state::tests::TempDir::new();
+    let at = t.path.join("attr");
+    std::fs::write(&at, "unconfined\n").unwrap();
+    let status = t.path.join("status");
+    std::fs::write(
+        &status,
+        "NoNewPrivs:\t1\nCapEff:\t0000000000010000\nCapPrm:\t0\n",
+    )
+    .unwrap();
+    let out = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(BASE_SCRIPT)
+        .arg("sh")
+        .args([NO_MOUNTINFO, "100", "100", "-", "1"])
+        .arg(&status)
+        .arg("1")
+        .arg(&at)
+        .arg(t.path.join("apparmor"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("cap_sys_module=1"));
+}
+
 // ---- run_probe: which exits select the reduced list (#215) ------------------------------------
 
 /// A directory with a fake `systemd-run` that runs `run_body` and a fake `systemctl` that answers
@@ -523,6 +626,14 @@ fn an_exit_218_with_the_unit_gone_is_the_capabilities_refusal() {
 #[test]
 fn an_exit_218_with_the_unit_not_shown_gone_is_not_a_retry() {
     let r = probe_with("exit 218", "active", Duration::from_secs(5));
+    assert_eq!(r, Err(ProbeFail::Other));
+}
+
+#[test]
+fn an_exit_77_with_the_unit_gone_is_the_label_refusal_and_otherwise_nothing() {
+    let r = probe_with("exit 77", "inactive", Duration::from_secs(5));
+    assert_eq!(r, Err(ProbeFail::Userns));
+    let r = probe_with("exit 77", "active", Duration::from_secs(5));
     assert_eq!(r, Err(ProbeFail::Other));
 }
 

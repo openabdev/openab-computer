@@ -366,7 +366,7 @@ fn the_base_probe_reports_every_token_it_can_observe_and_prints_a_transcript() {
             // itself stays refused.
             assert_eq!(e, UNVERIFIED);
             eprintln!("note: the gate refuses here; probing without ProtectKernelModules");
-            let props = unit::base_props_for(1 << 30, 4096, false);
+            let props = unit::base_props_for(1 << 30, 4096, false, true);
             let Some(base) =
                 hardening::probe_base(&s.sys, &selftest_prefix(), &props, true, 1 << 30, 4096).ok()
             else {
@@ -385,6 +385,7 @@ fn the_base_probe_reports_every_token_it_can_observe_and_prints_a_transcript() {
                     mount,
                 },
                 false,
+                true,
             )
         }
     };
@@ -476,7 +477,7 @@ fn the_mount_tier_is_dropped_when_the_data_root_is_missing_and_reported_not_appl
         return;
     }
     let mut s = systemd_with(Sys::from_env());
-    let base = unit::base_props_for(1 << 30, 4096, false);
+    let base = unit::base_props_for(1 << 30, 4096, false, true);
     // No install root yet: not applicable, nothing probed, no unit started.
     s.data_root = None;
     assert_eq!(s.probe_mount_tier(&base), MountTier::NotApplicable);
@@ -730,7 +731,7 @@ fn the_mode_follows_what_the_mount_probe_applied() {
             "partial",
         ),
     ] {
-        let m = mode_for(Tiers { base, mount }, true);
+        let m = mode_for(Tiers { base, mount }, true, true);
         assert_eq!(
             (m.name, m.mount_tier, m.tiers.mount_state()),
             (name, on, state)
@@ -743,7 +744,7 @@ fn vals() -> hardening::BaseVals {
 }
 
 const NO_KM: &str = "ProtectKernelModules=yes";
-use hardening::ProbeFail::{Capabilities, Other};
+use hardening::ProbeFail::{Capabilities, Other, Userns};
 
 #[test]
 fn a_218_refusal_retries_once_without_only_protect_kernel_modules() {
@@ -759,14 +760,14 @@ fn a_218_refusal_retries_once_without_only_protect_kernel_modules() {
         }
     })
     .expect("the reduced list starts");
-    assert!(!got.0);
+    assert!(!got.0 && got.1, "only ProtectKernelModules is dropped");
     assert_eq!(seen.len(), 2);
     assert_eq!(flags, [false, true]);
-    assert_eq!(seen[0], unit::base_props_for(1 << 30, 4096, true));
+    assert_eq!(seen[0], unit::base_props_for(1 << 30, 4096, true, true));
     let expect: Vec<String> = seen[0].iter().filter(|p| *p != NO_KM).cloned().collect();
     assert_eq!(seen[1], expect);
     assert_eq!(seen[0].len(), seen[1].len() + 1);
-    assert_eq!(got.1, expect);
+    assert_eq!(got.2, expect);
 }
 
 #[test]
@@ -777,7 +778,7 @@ fn a_host_that_starts_the_full_list_keeps_the_property_and_probes_once() {
         Ok(vals())
     })
     .unwrap();
-    assert!(got.0);
+    assert!(got.0 && got.1);
     assert_eq!(n, 1);
 }
 
@@ -812,9 +813,106 @@ fn a_refused_retry_stays_unverified() {
     assert_eq!(r.err(), Some(UNVERIFIED));
 }
 
+const NO_TUNABLES: [&str; 2] = ["ProtectKernelTunables=yes", "ProtectControlGroups=yes"];
+
+fn has(p: &[String], names: &[&str]) -> bool {
+    names.iter().all(|n| p.iter().any(|x| x == n))
+}
+
+#[test]
+fn a_host_whose_probe_unit_lands_in_unprivileged_userns_drops_the_three_properties() {
+    // Ubuntu 24.04: the full list is refused with 218, the list without ProtectKernelModules runs
+    // in `unprivileged_userns`, the list without all three starts.
+    let mut seen: Vec<Vec<String>> = Vec::new();
+    let got = probe_base_list(1 << 30, 4096, |p, reduced| {
+        seen.push(p.to_vec());
+        assert_eq!(reduced, !has(p, &[NO_KM]));
+        if has(p, &[NO_KM]) {
+            Err(Capabilities)
+        } else if has(p, &NO_TUNABLES) {
+            Err(Userns)
+        } else {
+            Ok(vals())
+        }
+    })
+    .expect("the list without the three properties starts");
+    assert_eq!((got.0, got.1), (false, false));
+    assert_eq!(seen.len(), 3);
+    let least = unit::base_props_for(1 << 30, 4096, false, false);
+    assert_eq!(seen[2], least);
+    assert_eq!(got.2, least);
+    // Exactly the three properties are gone, nothing else.
+    let full = unit::base_props_for(1 << 30, 4096, true, true);
+    let mut gone: Vec<&str> = full
+        .iter()
+        .filter(|p| !least.contains(p))
+        .map(String::as_str)
+        .collect();
+    gone.sort_unstable();
+    let mut want = [NO_KM, NO_TUNABLES[0], NO_TUNABLES[1]];
+    want.sort_unstable();
+    assert_eq!(gone, want);
+
+    // A host whose full list starts but lands in the label goes straight to the least list.
+    let mut n = 0;
+    let got = probe_base_list(1 << 30, 4096, |p, _| {
+        n += 1;
+        if has(p, &NO_TUNABLES) {
+            Err(Userns)
+        } else {
+            Ok(vals())
+        }
+    })
+    .unwrap();
+    assert_eq!((got.0, got.1, n), (false, false, 2));
+}
+
+#[test]
+fn any_other_label_never_reduces_more_than_protect_kernel_modules() {
+    // The probe reports a label problem only as `Userns`; a host that gets any other answer keeps
+    // ProtectKernelTunables and ProtectControlGroups.
+    let got = probe_base_list(1 << 30, 4096, |p, _| {
+        if has(p, &[NO_KM]) {
+            Err(Capabilities)
+        } else {
+            Ok(vals())
+        }
+    })
+    .unwrap();
+    assert!(!got.0 && got.1 && has(&got.2, &NO_TUNABLES));
+    let got = probe_base_list(1 << 30, 4096, |_, _| Ok(vals())).unwrap();
+    assert!(got.0 && got.1);
+}
+
+#[test]
+fn a_refused_least_list_or_another_failure_after_the_label_stays_unverified() {
+    for fail in [Other, Capabilities, Userns] {
+        let r = probe_base_list(1 << 30, 4096, |p, _| {
+            if has(p, &NO_TUNABLES) {
+                Err(Userns)
+            } else {
+                Err(fail)
+            }
+        });
+        assert_eq!(r.err(), Some(UNVERIFIED), "{fail:?}");
+    }
+    // A refusal other than the label on the 218 retry does not reduce further.
+    let mut n = 0;
+    let r = probe_base_list(1 << 30, 4096, |p, _| {
+        n += 1;
+        if has(p, &[NO_KM]) {
+            Err(Capabilities)
+        } else {
+            Err(Other)
+        }
+    });
+    assert_eq!(r.err(), Some(UNVERIFIED));
+    assert_eq!(n, 2);
+}
+
 #[test]
 fn spawn_forwards_the_modes_kernel_modules_into_the_unit_properties() {
-    for kernel_modules in [true, false] {
+    for (kernel_modules, tunables_cgroups) in [(true, true), (false, true), (false, false)] {
         let t = TempDir::new();
         let bin = t.path.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -846,6 +944,7 @@ fn spawn_forwards_the_modes_kernel_modules_into_the_unit_properties() {
         };
         let mode = Mode {
             kernel_modules,
+            tunables_cgroups,
             ..SYSTEMD
         };
         let spawned = s
@@ -870,6 +969,13 @@ fn spawn_forwards_the_modes_kernel_modules_into_the_unit_properties() {
         }
         assert!(text.ends_with('\n'), "systemd-run was not run: {text:?}");
         assert_eq!(text.contains(NO_KM), kernel_modules, "{text}");
+        for p in unit::TUNABLES_CGROUPS_PROPS {
+            assert_eq!(text.contains(p), tunables_cgroups, "{p}: {text}");
+        }
+        // The spawned list is the probed list: the same function builds both.
+        for p in unit::base_props_for(1 << 30, 100, kernel_modules, tunables_cgroups) {
+            assert!(text.contains(&p), "{p}: {text}");
+        }
         drop(spawned);
     }
 }
@@ -887,10 +993,12 @@ fn the_mode_records_the_probed_list_and_status_names_the_unverified_token() {
             mount: MountTier::NotApplicable,
         },
         false,
+        false,
     );
-    assert!(!m.kernel_modules);
+    assert!(!m.kernel_modules && !m.tunables_cgroups);
     assert!(m.tiers.log_line().contains("kernel_modules"));
-    assert!(mode_for(Tiers::NONE, true).kernel_modules);
+    let m = mode_for(Tiers::NONE, true, true);
+    assert!(m.kernel_modules && m.tunables_cgroups);
 }
 
 // ---- Sys::run_code: the deadline kills the child and returns at once ---------------------------

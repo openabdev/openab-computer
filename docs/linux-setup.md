@@ -460,10 +460,21 @@ the check stays `unverified`.
 
 On a systemd 250+ host that used to fail closed on 218, the unit now runs without
 `ProtectKernelModules=yes`: it loses the module-path hiding and the `@module` seccomp filter, and
-nothing else. Known limitation (#222): on Ubuntu 24.04 with
-`kernel.apparmor_restrict_unprivileged_userns=1` the retry fires and the containment check passes,
-but the managed browser still fails its headless health check on `browser install`, so it cannot be
-installed there yet.
+nothing else.
+
+On Ubuntu 24.04 with `kernel.apparmor_restrict_unprivileged_userns=1` (the default, #222) the managed
+browser works with three properties dropped: `ProtectKernelTunables`, `ProtectControlGroups` and
+`ProtectKernelModules`. The reason, measured: a mount-namespace property makes the user manager
+create a user namespace, the kernel then runs the unit in AppArmor's `unprivileged_userns` profile,
+and that profile stacks over the Chromium profile that `browser preflight` prints and denies
+Chromium's sandbox setup (`No usable sandbox!`). The probe unit reads its own AppArmor label; when it
+contains `unprivileged_userns`, those three properties are not requested (the capability check above
+still gates the list), and `hardening_unverified` names `kernel_tunables,control_groups,kernel_modules`.
+Load the printed profile as before; the Chromium sandbox stays on. What is lost is the read-only
+`/proc/sys` and cgroup tree and the module-path hiding; the unit still has `NoNewPrivileges` and no
+capabilities. A host-wide profile for `/usr/lib/systemd/systemd` that allows `userns,` would keep the
+full list, but it widens the restriction for every user manager on the host, so it is not done by
+default.
 
 Three more fields list what the old external setup left behind. They exist from the first release
 that contains L5, and they only read: `status` never stops, moves or deletes any of it (D10).
