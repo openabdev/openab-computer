@@ -932,7 +932,8 @@ fn spawn_forwards_the_modes_kernel_modules_into_the_unit_properties() {
             args: vec![],
             env: vec![],
             cwd: PathBuf::from("/"),
-            scope: PathBuf::from("/"),
+            // Never "/": the child sweep kills every process under the scope.
+            scope: t.path.clone(),
             line_cap: 1024,
             rw_paths: vec![],
             memory_max: 1 << 30,
