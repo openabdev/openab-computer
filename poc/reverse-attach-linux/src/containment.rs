@@ -524,6 +524,7 @@ impl Systemd {
                     &self.sys,
                     &self.selftest_prefix,
                     props,
+                    !props.iter().any(|p| p == unit::KERNEL_MODULES_PROP),
                     memory_max,
                     tasks_max,
                 )

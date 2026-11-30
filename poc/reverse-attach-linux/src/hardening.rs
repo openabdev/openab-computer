@@ -378,10 +378,13 @@ fn run_probe(
 }
 
 /// Runs the base-tier probe. The unit carries the production base list with the given limits.
+/// `reduced` is true when `props` lacks `ProtectKernelModules=yes`: the probe then also checks that
+/// the unit holds no `CAP_SYS_MODULE`.
 pub fn probe_base(
     sys: &Sys,
     prefix: &str,
     props: &[String],
+    reduced: bool,
     memory_max: u64,
     tasks_max: u32,
 ) -> Result<BaseVals, ProbeFail> {
@@ -400,12 +403,7 @@ pub fn probe_base(
             .unwrap_or("-")
             .to_string(),
         // The reduced list is probed with the capability check.
-        if props.iter().any(|p| p == unit::KERNEL_MODULES_PROP) {
-            "0"
-        } else {
-            "1"
-        }
-        .to_string(),
+        if reduced { "1" } else { "0" }.to_string(),
         "/proc/self/status".to_string(),
     ];
     let out = run_probe(sys, prefix, props, BASE_SCRIPT, &args)?;

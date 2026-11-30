@@ -368,7 +368,7 @@ fn the_base_probe_reports_every_token_it_can_observe_and_prints_a_transcript() {
             eprintln!("note: the gate refuses here; probing without ProtectKernelModules");
             let props = unit::base_props_for(1 << 30, 4096, false);
             let Some(base) =
-                hardening::probe_base(&s.sys, &selftest_prefix(), &props, 1 << 30, 4096).ok()
+                hardening::probe_base(&s.sys, &selftest_prefix(), &props, true, 1 << 30, 4096).ok()
             else {
                 assert_eq!(s.verify(), Err(UNVERIFIED));
                 return;
@@ -427,7 +427,7 @@ fn a_probe_with_no_properties_reports_the_effects_absent() {
     let sys = Sys::from_env();
     let prefix = selftest_prefix();
     // Negative control: the same probe in a unit without the properties must not read `1`.
-    let b = probe_base(&sys, &prefix, &[], 1 << 30, 4096).expect("a bare unit starts");
+    let b = probe_base(&sys, &prefix, &[], false, 1 << 30, 4096).expect("a bare unit starts");
     show_tiers(
         "no properties, base",
         &Tiers {
@@ -500,7 +500,9 @@ fn a_probe_unit_that_fails_to_start_is_not_a_result_and_leaves_nothing() {
     }
     let sys = Sys::from_env();
     let bad = vec!["NoSuchPropertyAtAll=1".to_string()];
-    assert!(crate::hardening::probe_base(&sys, &selftest_prefix(), &bad, 1 << 30, 4096).is_err());
+    assert!(
+        crate::hardening::probe_base(&sys, &selftest_prefix(), &bad, false, 1 << 30, 4096).is_err()
+    );
     assert_eq!(leftovers(&sys), Vec::<String>::new());
     // The gate: a base probe that cannot start makes the whole answer unverified.
     let mut broken = sys.clone();
