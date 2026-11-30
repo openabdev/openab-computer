@@ -266,7 +266,9 @@ fn props_of(a: &[String]) -> Vec<String> {
 #[test]
 fn the_kernel_modules_property_is_carried_only_when_the_probe_kept_it() {
     let mut r = managed();
-    assert!(super::props(&r).iter().any(|p| p == "ProtectKernelModules=yes"));
+    assert!(super::props(&r)
+        .iter()
+        .any(|p| p == "ProtectKernelModules=yes"));
     r.kernel_modules = false;
     let off = super::props(&r);
     assert!(!off.iter().any(|p| p.starts_with("ProtectKernelModules")));
@@ -282,6 +284,15 @@ fn the_kernel_modules_property_is_carried_only_when_the_probe_kept_it() {
     r.kernel_modules = false;
     let argv = run_args(&r).unwrap();
     assert!(!argv.iter().any(|a| a.starts_with("ProtectKernelModules")));
-    assert_eq!(props(&argv), super::props(&r).iter().map(String::as_str).collect::<Vec<_>>());
-    assert_eq!(base_props_for(2 << 30, 4096, true), base_props(2 << 30, 4096));
+    assert_eq!(
+        props(&argv),
+        super::props(&r)
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        base_props_for(2 << 30, 4096, true),
+        base_props(2 << 30, 4096)
+    );
 }

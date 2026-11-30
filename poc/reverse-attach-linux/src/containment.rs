@@ -506,7 +506,13 @@ impl Systemd {
         let retry = self.may_drop_kernel_modules();
         let (kernel_modules, base_props, base) =
             probe_base_list(memory_max, tasks_max, retry, |props| {
-                hardening::probe_base(&self.sys, &self.selftest_prefix, props, memory_max, tasks_max)
+                hardening::probe_base(
+                    &self.sys,
+                    &self.selftest_prefix,
+                    props,
+                    memory_max,
+                    tasks_max,
+                )
             })?;
         if !kernel_modules {
             eprintln!(

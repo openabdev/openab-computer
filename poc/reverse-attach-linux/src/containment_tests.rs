@@ -354,7 +354,10 @@ fn the_base_probe_reports_every_token_it_can_observe_and_prints_a_transcript() {
     // old host's user manager refuses that one property.
     let mode = match s.probe_tiers() {
         Ok(mode) => {
-            assert_eq!(s.verify().map(|m| m.kernel_modules), Ok(mode.kernel_modules));
+            assert_eq!(
+                s.verify().map(|m| m.kernel_modules),
+                Ok(mode.kernel_modules)
+            );
             mode
         }
         Err(e) => {
@@ -376,7 +379,13 @@ fn the_base_probe_reports_every_token_it_can_observe_and_prints_a_transcript() {
                 Err(UNVERIFIED),
                 "a base tier that cannot start gates the answer"
             );
-            mode_for(Tiers { base: Some(base), mount }, false)
+            mode_for(
+                Tiers {
+                    base: Some(base),
+                    mount,
+                },
+                false,
+            )
         }
     };
     show_tiers("production lists", &mode.tiers);
@@ -788,7 +797,16 @@ fn the_retry_is_gated_by_the_systemd_version_and_fails_closed_on_garbage() {
     assert!(major("systemd 219 (219)\n"));
     assert!(!major("systemd 250 (250.3)\n"));
     assert!(!major("systemd 255 (255.4-1ubuntu8)\n"));
-    for bad in ["", "garbage", "systemd", "systemd abc", "systemd -1", "systemd 24x9", "systemd 99999999999", "other 249"] {
+    for bad in [
+        "",
+        "garbage",
+        "systemd",
+        "systemd abc",
+        "systemd -1",
+        "systemd 24x9",
+        "systemd 99999999999",
+        "other 249",
+    ] {
         assert_eq!(systemd_major(bad), None, "{bad:?}");
     }
 }
@@ -807,9 +825,17 @@ fn without_the_retry_a_refused_full_list_is_unverified_after_one_probe() {
 #[test]
 fn the_mode_records_the_probed_list_and_status_names_the_unverified_token() {
     let mut base = vals();
-    base[hardening::BASE_TOKENS.iter().position(|t| *t == "kernel_modules").unwrap()] =
-        hardening::Val::Zero;
-    let m = mode_for(Tiers { base: Some(base), mount: MountTier::NotApplicable }, false);
+    base[hardening::BASE_TOKENS
+        .iter()
+        .position(|t| *t == "kernel_modules")
+        .unwrap()] = hardening::Val::Zero;
+    let m = mode_for(
+        Tiers {
+            base: Some(base),
+            mount: MountTier::NotApplicable,
+        },
+        false,
+    );
     assert!(!m.kernel_modules);
     assert!(m.tiers.log_line().contains("kernel_modules"));
     assert!(mode_for(Tiers::NONE, true).kernel_modules);
