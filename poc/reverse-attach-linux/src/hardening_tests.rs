@@ -424,5 +424,8 @@ fn the_reduced_list_probe_refuses_a_unit_that_holds_cap_sys_module() {
     // The reduced list: an unknown token (so no parse) exactly when bit 16 is set.
     let reduced = run("1");
     assert_eq!(reduced.contains("cap_sys_module=1"), holds_cap_sys_module());
-    assert_eq!(parse(&reduced, &BASE_TOKENS).is_none(), holds_cap_sys_module());
+    assert_eq!(
+        parse(&reduced, &BASE_TOKENS).is_none(),
+        holds_cap_sys_module()
+    );
 }

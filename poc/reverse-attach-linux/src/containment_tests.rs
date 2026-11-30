@@ -944,7 +944,7 @@ fn a_manager_that_does_not_answer_in_time_is_not_a_yes() {
     // Succeeds with a 249 after the 5 s budget.
     write_exec(
         &bin.join("systemctl"),
-        b"#!/bin/sh\nsleep 7\necho 249\n",
+        b"#!/bin/sh\n/bin/sleep 7\necho 249\n",
     );
     let s = systemd_with(Sys {
         path: vec![bin],
