@@ -469,7 +469,8 @@ create a user namespace, the kernel then runs the unit in AppArmor's `unprivileg
 and that profile stacks over the Chromium profile that `browser preflight` prints and denies
 Chromium's sandbox setup (`No usable sandbox!`). The probe unit reads its own AppArmor label; when it
 is the `unprivileged_userns` profile, those three properties are not requested (the capability check above
-still gates the list), and `hardening_unverified` names `kernel_tunables,control_groups,kernel_modules`.
+still gates the list), and `hardening_unverified` (in `browser status`) and `sys_info` (`browser.hardening`) name
+`kernel_tunables,control_groups,kernel_modules`. The mount tier is not applied on that host either (it needs the same mount namespace).
 Load the printed profile as before; the Chromium sandbox stays on. What is lost, per property: `ProtectKernelTunables` made `/proc/sys` and kernel
 tunables read-only; `ProtectControlGroups` made the cgroup tree read-only (without it code running
 as the browser's user could move itself out of the unit's cgroup, so out of `MemoryMax`, `TasksMax`

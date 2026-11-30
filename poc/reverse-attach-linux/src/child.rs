@@ -462,6 +462,15 @@ impl Supervisor {
         }
     }
 
+    /// The hardening properties the probes did not confirm, for `sys_info`: `not_checked` until
+    /// the mode verified.
+    pub fn hardening(&self) -> String {
+        match self.avail.peek() {
+            Some(Ok(m)) => m.tiers.unverified_text(),
+            _ => "not_checked".to_string(),
+        }
+    }
+
     fn root(&self) -> Result<Root, &'static str> {
         Root::open(&self.cfg.base, false)
             .map_err(|_| "state_unavailable")?

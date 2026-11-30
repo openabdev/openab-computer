@@ -153,21 +153,23 @@ refused in the same way and the answer stays `containment_unverified`.
 Ubuntu 24.04 with `kernel.apparmor_restrict_unprivileged_userns=1` (#222). A user manager that makes
 a mount namespace for a unit creates an unprivileged user namespace, and on that host the kernel then
 puts the unit in AppArmor's `unprivileged_userns` profile. That profile stacks over the Chromium
-profile that `browser preflight --root-actions` prints (`allow pix /** -> &unprivileged_userns`) and
+profile that `browser preflight --root-actions` prints (the packaged `unprivileged_userns` profile
+has `allow pix /** -> &unprivileged_userns`, which stacks it over a profile that attaches) and
 denies Chromium's sandbox setup: the health check died with `No usable sandbox!` although the
 containment check passed. Measured on Ubuntu 24.04.3 (systemd 255): each of `ProtectKernelTunables`,
 `ProtectControlGroups`, `PrivateTmp`, `ProtectHome` and `ProtectSystem` alone gives the label;
 `NoNewPrivileges`, `UMask`, `MemoryMax` and `TasksMax` do not. So the base probe unit also reads
 `/proc/self/attr/current`, on every list it probes. If the label is the `unprivileged_userns` profile
-(exactly that name, alone or stacked after `&`), the probe prints `userns=1` and exits 77; only that
+(exactly that profile name, alone or in a stack, and not in `complain` mode, which denies nothing), the probe prints `userns=1` and exits 77; only that
 pair is read as the label refusal. The next step drops `ProtectKernelTunables=yes`,
 `ProtectControlGroups=yes` and `ProtectKernelModules=yes`, with the same capability check as the 218
 retry, and that list is probed for the label too: one that is still in `unprivileged_userns` stays
 `containment_unverified`. The decision follows the label, not a version number and not "the first
 attempt failed", so Debian 12 still drops only `ProtectKernelModules=yes`. A label that cannot be
 read fails closed where the kernel has AppArmor (`/sys/module/apparmor` exists); a kernel without
-AppArmor has no such label. The mount tier is already dropped on that host. The spawned unit
-carries exactly the probed list, and `status` names `kernel_tunables,control_groups,kernel_modules`
+AppArmor has no such label. The mount tier needs the same mount namespace, so a host that reduced
+for the label does not probe or get it (`MountTier::Dropped`). The spawned unit
+carries exactly the probed list, and `status` and `sys_info` (`browser.hardening`) name `kernel_tunables,control_groups,kernel_modules`
 as unverified, whatever the host's own mounts look like. What each dropped property would have
 given: `ProtectKernelTunables=yes` makes `/proc/sys` and the kernel tunables read-only;
 `ProtectControlGroups=yes` makes the cgroup tree read-only, so without it code running as the

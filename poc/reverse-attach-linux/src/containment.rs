@@ -542,7 +542,13 @@ impl Systemd {
                 }
             );
         }
-        let mount = self.probe_mount_tier(&base_props);
+        // The mount tier needs the same mount namespace that put the probe unit in
+        // `unprivileged_userns`, so a host that reduced for the label does not get it.
+        let mount = if tunables_cgroups {
+            self.probe_mount_tier(&base_props)
+        } else {
+            MountTier::Dropped
+        };
         let mode = mode_for(
             Tiers {
                 base: Some(base),

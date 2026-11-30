@@ -170,7 +170,7 @@ fn unverified(names: &[&'static str], v: &[Val]) -> Vec<&'static str> {
 /// 1), `$6` the status file to read (`/proc/self/status` in production; a file in the tests), `$7`
 /// the AppArmor label file (`/proc/self/attr/current`) and `$8` `/sys/module/apparmor`. Every list
 /// is probed for the label: when the unit runs in `unprivileged_userns` the script prints
-/// `userns=1` and exits 77 (#222); a label that cannot be read exits 1 unless the AppArmor module
+/// `userns=1` and exits 77 (#222; a `(complain)` label denies nothing and is not matched); a label that cannot be read exits 1 unless the AppArmor module
 /// directory is absent, because a kernel without AppArmor has no such label.
 pub const BASE_SCRIPT: &str = r#"
 p() { echo "$1=$2"; }
@@ -210,7 +210,8 @@ fi
 label=
 if [ -r "$7" ]; then read -r label < "$7"; fi
 case "$label" in
-  unprivileged_userns|'unprivileged_userns '*|*'&unprivileged_userns'|*'&unprivileged_userns '*) echo userns=1; exit 77;;
+  *'(complain)') ;;
+  unprivileged_userns|'unprivileged_userns '*|'unprivileged_userns//'*|*'&unprivileged_userns'|*'&unprivileged_userns '*|*'&unprivileged_userns//'*) echo userns=1; exit 77;;
   '') if [ -e "$8" ]; then exit 1; fi;;
 esac
 if [ "$5" = 1 ]; then

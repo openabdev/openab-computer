@@ -518,6 +518,12 @@ fn a_label_with_unprivileged_userns_exits_77_and_any_other_label_does_not() {
             "oab-computer-chromium-b14d4180//&unprivileged_userns (mixed)\n",
             77,
         ),
+        (
+            "unprivileged_userns//&oab-computer-chromium-b14d4180 (enforce)\n",
+            77,
+        ),
+        // A complain-mode label denies nothing: no reduction.
+        ("unprivileged_userns (complain)\n", 0),
         ("unconfined\n", 0),
         ("oab-computer-chromium-b14d4180 (unconfined)\n", 0),
         ("/usr/bin/foo (enforce)\n", 0),

@@ -45,6 +45,9 @@ pub struct BackendStatus {
     pub backend: &'static str,
     pub reason: String,
     pub containment: String,
+    /// The hardening properties the probes did not confirm (`kernel_tunables,control_groups,...`),
+    /// `none`, `not_checked` or `not_applicable`: fixed vocabulary, as in `browser status`.
+    pub hardening: String,
     pub display: &'static str,
 }
 
@@ -87,6 +90,7 @@ impl Upstream for External {
             backend: "external",
             reason: if last.is_empty() { "ok".into() } else { last },
             containment: "not_applicable".into(),
+            hardening: "not_applicable".into(),
             display: "not_applicable",
         }
     }
@@ -215,6 +219,7 @@ impl Upstream for Managed {
             backend,
             reason,
             containment,
+            hardening: self.sup.hardening(),
             display: self.sup.display(),
         }
     }
@@ -354,6 +359,7 @@ pub fn sys_info_field() -> Value {
                 backend: "unavailable",
                 reason: "not_started".into(),
                 containment: "unverified".into(),
+                hardening: "not_checked".into(),
                 display: "not_applicable",
             },
             false,
@@ -365,18 +371,21 @@ pub fn sys_info_field() -> Value {
                     backend: "off",
                     reason: "off".into(),
                     containment: "not_applicable".into(),
+                    hardening: "not_applicable".into(),
                     display: "not_applicable",
                 },
                 (None, Choice::Unavailable(why)) => BackendStatus {
                     backend: "unavailable",
                     reason: why.into(),
                     containment: "not_applicable".into(),
+                    hardening: "not_applicable".into(),
                     display: "not_applicable",
                 },
                 (None, _) => BackendStatus {
                     backend: "unavailable",
                     reason: "not_started".into(),
                     containment: "not_applicable".into(),
+                    hardening: "not_applicable".into(),
                     display: "not_applicable",
                 },
             },
@@ -387,6 +396,7 @@ pub fn sys_info_field() -> Value {
         "backend": st.backend,
         "reason": st.reason,
         "containment": st.containment,
+        "hardening": st.hardening,
         "display": st.display,
         "external_upstream_ignored": ignored,
     })

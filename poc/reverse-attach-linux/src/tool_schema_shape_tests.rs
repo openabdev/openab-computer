@@ -261,6 +261,7 @@ impl Upstream for RecordedUpstream {
             backend: "managed",
             reason: String::new(),
             containment: String::new(),
+            hardening: String::new(),
             display: "",
         }
     }
@@ -486,6 +487,7 @@ impl Upstream for CountingUpstream {
             backend: "managed",
             reason: String::new(),
             containment: String::new(),
+            hardening: String::new(),
             display: "",
         }
     }
