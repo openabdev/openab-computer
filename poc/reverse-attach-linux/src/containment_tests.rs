@@ -361,8 +361,8 @@ fn the_base_probe_reports_every_token_it_can_observe_and_prints_a_transcript() {
             mode
         }
         Err(e) => {
-            // The gate refuses (a host on systemd 250 or newer whose user manager refuses a
-            // property). Diagnose with the list minus that one property, as before: `verify`
+            // The gate refuses (the user manager refuses a property other than the one the
+            // retry drops, or the reduced list fails too). Diagnose with the list minus that one property, as before: `verify`
             // itself stays refused.
             assert_eq!(e, UNVERIFIED);
             eprintln!("note: the gate refuses here; probing without ProtectKernelModules");
@@ -748,19 +748,14 @@ use hardening::ProbeFail::{Capabilities, Other};
 #[test]
 fn a_218_refusal_retries_once_without_only_protect_kernel_modules() {
     let mut seen: Vec<Vec<String>> = Vec::new();
-    let got = probe_base_list(
-        1 << 30,
-        4096,
-        || true,
-        |p| {
-            seen.push(p.to_vec());
-            if p.iter().any(|x| x == NO_KM) {
-                Err(Capabilities)
-            } else {
-                Ok(vals())
-            }
-        },
-    )
+    let got = probe_base_list(1 << 30, 4096, |p| {
+        seen.push(p.to_vec());
+        if p.iter().any(|x| x == NO_KM) {
+            Err(Capabilities)
+        } else {
+            Ok(vals())
+        }
+    })
     .expect("the reduced list starts");
     assert!(!got.0);
     assert_eq!(seen.len(), 2);
@@ -772,50 +767,24 @@ fn a_218_refusal_retries_once_without_only_protect_kernel_modules() {
 }
 
 #[test]
-fn a_host_that_starts_the_full_list_keeps_the_property_probes_once_and_never_asks_the_gate() {
+fn a_host_that_starts_the_full_list_keeps_the_property_and_probes_once() {
     let mut n = 0;
-    let got = probe_base_list(
-        1 << 30,
-        4096,
-        || panic!("the version gate must not run when the full list starts"),
-        |_| {
-            n += 1;
-            Ok(vals())
-        },
-    )
+    let got = probe_base_list(1 << 30, 4096, |_| {
+        n += 1;
+        Ok(vals())
+    })
     .unwrap();
     assert!(got.0);
     assert_eq!(n, 1);
 }
 
 #[test]
-fn a_timeout_or_any_non_218_failure_does_not_retry_and_never_asks_the_gate() {
+fn a_timeout_dbus_error_or_any_non_218_failure_does_not_retry() {
     let mut n = 0;
-    let r = probe_base_list(
-        1 << 30,
-        4096,
-        || panic!("not a 218 refusal: no gate"),
-        |_| {
-            n += 1;
-            Err(Other)
-        },
-    );
-    assert_eq!(r.err(), Some(UNVERIFIED));
-    assert_eq!(n, 1);
-}
-
-#[test]
-fn a_218_refusal_where_the_gate_says_no_is_unverified_after_one_probe() {
-    let mut n = 0;
-    let r = probe_base_list(
-        1 << 30,
-        4096,
-        || false,
-        |_| {
-            n += 1;
-            Err(Capabilities)
-        },
-    );
+    let r = probe_base_list(1 << 30, 4096, |_| {
+        n += 1;
+        Err(Other)
+    });
     assert_eq!(r.err(), Some(UNVERIFIED));
     assert_eq!(n, 1);
 }
@@ -823,134 +792,21 @@ fn a_218_refusal_where_the_gate_says_no_is_unverified_after_one_probe() {
 #[test]
 fn a_refused_retry_stays_unverified() {
     let mut n = 0;
-    let r = probe_base_list(
-        1 << 30,
-        4096,
-        || true,
-        |_| {
-            n += 1;
-            Err(Capabilities)
-        },
-    );
+    let r = probe_base_list(1 << 30, 4096, |_| {
+        n += 1;
+        Err(Capabilities)
+    });
     assert_eq!(r.err(), Some(UNVERIFIED));
     assert_eq!(n, 2);
     // The reduced list fails for another reason (a timeout): no mode is latched.
-    let r = probe_base_list(
-        1 << 30,
-        4096,
-        || true,
-        |p| {
-            if p.iter().any(|x| x == NO_KM) {
-                Err(Capabilities)
-            } else {
-                Err(Other)
-            }
-        },
-    );
-    assert_eq!(r.err(), Some(UNVERIFIED));
-}
-
-#[test]
-fn the_systemd_version_parser_fails_closed_on_garbage_and_zero() {
-    let major = |t: &str| systemd_major(t).is_some_and(kernel_modules_retry_allowed);
-    assert!(major("249\n"));
-    assert!(major("249.11"));
-    assert!(major("249-rc1"));
-    assert!(major("249.11-0ubuntu3.12\n"));
-    assert!(major("219"));
-    assert!(major("1"));
-    assert!(!major("250"));
-    assert!(!major("250.3"));
-    assert!(!major("255.4-1ubuntu8\n"));
-    assert!(!kernel_modules_retry_allowed(0));
-    assert_eq!(systemd_major("0"), None);
-    assert_eq!(systemd_major("000"), None);
-    assert_eq!(systemd_major("249.11-0ubuntu3.12\n"), Some(249));
-    for bad in [
-        "",
-        "\n",
-        "garbage",
-        "systemd 249",
-        "systemd 249 (249.11)",
-        "v249",
-        "-1",
-        "24x9",
-        "249x",
-        "249.",
-        "249-",
-        "249 (249.11)",
-        "249.1 2",
-        "249;id",
-        "99999999999",
-        "100000",
-    ] {
-        assert_eq!(systemd_major(bad), None, "{bad:?}");
-    }
-}
-
-/// A fake `systemctl`: `--version` (the client) prints `client`; `--user show` (the manager) prints
-/// `manager` and exits `code`.
-fn fake_systemctl(t: &TempDir, client: &str, manager: &str, code: i32) -> Systemd {
-    let bin = t.path.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    write_exec(
-        &bin.join("systemctl"),
-        format!(
-            "#!/bin/sh\ncase \"$*\" in\n  \"--version\") printf '%s\\n' '{client}'; exit 0;;\n  \
-             *\"show --property=Version --value\") printf '%s\\n' '{manager}'; exit {code};;\n\
-             esac\nexit 9\n"
-        )
-        .as_bytes(),
-    );
-    systemd_with(Sys {
-        path: vec![bin],
-        runtime_dir: Some(t.path.clone()),
-        bus: None,
-    })
-}
-
-#[test]
-fn may_drop_kernel_modules_reads_the_manager_not_the_client_and_fails_closed() {
-    for (client, manager, code, want) in [
-        // The manager says 249: allowed, whatever the client says.
-        ("systemd 249 (249.11)", "249.11-0ubuntu3.12", 0, true),
-        ("systemd 255 (255.4)", "249.11-0ubuntu3.12", 0, true),
-        // The client says 249, the manager is newer: not allowed.
-        ("systemd 249 (249.11)", "255.4-1ubuntu8", 0, false),
-        ("systemd 249 (249.11)", "250.3", 0, false),
-        // The manager's version cannot be read or is garbage: not allowed, and the client's
-        // answer is never a fallback.
-        ("systemd 249 (249.11)", "249.11", 1, false),
-        ("systemd 249 (249.11)", "", 0, false),
-        ("systemd 249 (249.11)", "garbage", 0, false),
-        ("systemd 249 (249.11)", "0", 0, false),
-        ("systemd 249 (249.11)", "systemd 249", 0, false),
-    ] {
-        let t = TempDir::new();
-        let s = fake_systemctl(&t, client, manager, code);
-        assert_eq!(
-            s.may_drop_kernel_modules(),
-            want,
-            "client {client:?} manager {manager:?} exit {code}"
-        );
-    }
-    // No systemctl at all.
-    assert!(!systemd_with(blank_sys()).may_drop_kernel_modules());
-}
-
-#[test]
-fn a_manager_that_does_not_answer_in_time_is_not_a_yes() {
-    let t = TempDir::new();
-    let bin = t.path.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    // Would answer only after the 5 s budget.
-    write_exec(&bin.join("systemctl"), b"#!/bin/sh\nexec /bin/sleep 7\n");
-    let s = systemd_with(Sys {
-        path: vec![bin],
-        runtime_dir: Some(t.path.clone()),
-        bus: None,
+    let r = probe_base_list(1 << 30, 4096, |p| {
+        if p.iter().any(|x| x == NO_KM) {
+            Err(Capabilities)
+        } else {
+            Err(Other)
+        }
     });
-    assert!(!s.may_drop_kernel_modules());
+    assert_eq!(r.err(), Some(UNVERIFIED));
 }
 
 #[test]

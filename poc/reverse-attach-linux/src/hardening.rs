@@ -7,7 +7,7 @@
 //! managed child carries for that tier (the lists come from `unit::base_props_for` and
 //! `unit::mount_props`, the same functions `run_args` uses).
 //!
-//! - **base tier**: every property the ADR always sets, except that on systemd older than 250 a
+//! - **base tier**: every property the ADR always sets, except that a
 //!   user manager that refused `ProtectKernelModules=yes` (exit 218) gets the list without it
 //!   (`Mode.kernel_modules`). Individual results never stop a start; they are reported.
 //! - **mount tier**: `PrivateTmp`, `ProtectHome=read-only`, `ProtectSystem=full` and

@@ -112,34 +112,38 @@ leaves alone what another live run record claims.
 
 The browser unit sets `KillMode=control-group`, `SendSIGKILL=yes`, `TimeoutStopSec=10`,
 `NoNewPrivileges`, `RestrictSUIDSGID`, `LockPersonality`, `RestrictRealtime`,
-`ProtectKernelTunables`, `ProtectKernelModules`, `ProtectControlGroups` and `UMask=0077`. On systemd older
-than 250 only, a user manager that cannot apply `ProtectKernelModules` (249 has no `CAP_SETPCAP`
-there) makes the base probe retry once, and only after that probe unit exited exactly 218, without that
-one property; the browser then runs without it and `status` names `kernel_modules` as unverified.
-The version is the running user manager's (`systemctl --user show --property=Version --value`), not
-the `systemctl` client's. The reduced probe also reads `/proc/self/status` in the unit and refuses the
-reduced list unless `NoNewPrivs` is 1 and `CAP_SYS_MODULE` (bit 16) is clear in both `CapEff` and
-`CapPrm`; a missing, truncated or non-hex line is a refusal. `CapBnd` is not required: the 249 user
-manager cannot drop capabilities from the bounding set (that is the 218), so bit 16 is normally set
-there, and with `NoNewPrivs: 1` a bounding bit cannot be turned into a held capability by `execve`
-or `capset(2)` without it also being in the permitted set. On 250 and newer, on an unreadable or unparseable
-manager version, with `CAP_SYS_MODULE` held, and for any other refusal, the answer stays
+`ProtectKernelTunables`, `ProtectKernelModules`, `ProtectControlGroups` and `UMask=0077`. On any
+systemd version, a user manager that cannot apply `ProtectKernelModules` makes the base probe retry
+once, and only after that probe unit exited exactly 218 (`CAPABILITIES`), without that one property;
+the browser then runs without it and `status` names `kernel_modules` as unverified. Measured
+refusals: Ubuntu 22.04 (systemd 249, the user manager has no `CAP_SETPCAP`), Debian 12 (systemd 252)
+and Ubuntu 24.04 with the AppArmor unprivileged-userns restriction (systemd 255). The reduced probe
+also reads `/proc/self/status` in the unit and refuses the reduced list unless `NoNewPrivs` is 1 and
+`CAP_SYS_MODULE` (bit 16) is clear in both `CapEff` and `CapPrm`; a missing, truncated or non-hex line
+is a refusal. `CapBnd` is not required: these user managers cannot drop capabilities from the
+bounding set (that is the 218), so bit 16 is normally set there, and with `NoNewPrivs: 1` a bounding
+bit cannot be turned into a held capability by `execve` or `capset(2)` without it also being in the
+permitted set. A timeout, a D-Bus error, a failed stop, malformed output, `CAP_SYS_MODULE` held and
+any other refusal never retry and never select the reduced mode: the answer stays
 `containment_unverified`.
 
-Alternatives considered for the 249 refusal:
+Alternatives considered for the 218 refusal:
 
-- *Raise the floor to systemd 250.* Keeps the original fail-closed posture with no version-specific
-  code, but drops Ubuntu 22.04, which is supported until April 2027.
-- *Drop `ProtectKernelModules` on user units for good.* About 15 lines, and it would also cover
-  250+ hosts that refuse the property, but it weakens every host, including those that apply it.
+- *Raise the floor to systemd 250.* Keeps the original fail-closed posture, but drops Ubuntu 22.04,
+  which is supported until April 2027, and does not help Debian 12 or Ubuntu 24.04 hosts that hit
+  the same 218.
+- *Gate the retry on the manager's version (systemd below 250).* Shipped first (#210). It left the
+  newer hosts above unable to start the browser (#215), although their units hold no capabilities,
+  which the probe measures. Replaced by the 218-only rule.
+- *Drop `ProtectKernelModules` on user units for good.* About 15 lines, but it weakens every host,
+  including those that apply it.
 - *Move the property into the mount tier (`unit::mount_props`, dropped with `MountTier::Dropped`).*
-  Also fixes 24.04 hosts with restricted user namespaces, but changes what the base tier
-  guarantees. Left as a follow-up.
+  Changes what the base tier guarantees. Recorded as the redesign in #214.
 
-Removal trigger: delete the systemd < 250 path (the gate, the reduced list and the capability
-check) when the supported floor is systemd 250 or when Ubuntu 22.04 leaves standard support.
+Removal trigger: remove the retry (the reduced list and the capability check) when the mount-tier
+redesign in #214 lands.
 
-The version-gated retry was chosen because 22.04 stays supported, the containment of every host that
+The 218-only retry was chosen because the containment of every host that
 can apply the property is unchanged, and a user unit holds no capabilities (`CapEff=0`,
 `NoNewPrivileges=yes`, started by an unprivileged user manager), which the reduced probe now
 measures. Where a

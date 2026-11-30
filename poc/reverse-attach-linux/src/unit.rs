@@ -106,7 +106,7 @@ fn unit_path_ok(p: &Path) -> bool {
     })
 }
 
-/// The one property a host's user manager may refuse on its own: on systemd 249 a user manager
+/// The one property a host's user manager may refuse on its own: a user manager that
 /// holds no `CAP_SETPCAP`, so it cannot drop `CAP_SYS_MODULE` and the unit dies with 218. It is
 /// hardening, not process containment. `verify` drops it only after the full list failed to start
 /// and the list without it started.
