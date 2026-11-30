@@ -487,7 +487,8 @@ Applies from the next release after 0.12.0. Decided answers: Q3 and Q5 of the AD
 - R7.3.1.2 **Consent.** Choosing it checks Chrome read-only and shows a text that says: Playwright
   drives the user's Chrome program with this app's own profile folder (`playwright/profile`), never the
   user's Chrome profile; **this app does not pin Chrome's version and checks no digest of it**; what is
-  checked at install and on every start; that Node.js and the MCP server are downloaded and checked
+  checked at install and at or just before each launch of the browser (a full check made at most 10 s
+  earlier on the same identity may be reused), with an identity comparison between launches; that Node.js and the MCP server are downloaded and checked
   against the built-in values and Chromium is not; that the app never copies, changes or deletes
   Chrome. Nothing is installed, launched or recorded until the user confirms. Cancel returns to
   the failure state unchanged. If the check fails, the reason is shown instead and there is no consent step.
@@ -503,12 +504,36 @@ Applies from the next release after 0.12.0. Decided answers: Q3 and Q5 of the AD
   program headlessly, and `install.json` gets a `systemChrome` setting (path, version at consent,
   time) and no Chromium revision or digest. The marker, ownership and compare-and-swap rules of R7.7
   do not change.
-- R7.3.1.5 **Every start.** `locate()` runs the same check again before the child is launched
-  (every time, with the full signature validation, no result is reused), so a Chrome update is picked
-  up when the managed child next starts, and a Chrome that is missing, replaced, unsigned or older than
-  the floor stops the browser tools with the classes `chrome_missing`, `chrome_not_google`, `chrome_invalid_signature`, `chrome_too_old` or
-  `chrome_unreadable`. There is no fall back to using it unchecked. The check happens just before the
-  launch, so a swap between the check and the program start cannot be excluded.
+- R7.3.1.5 **Every child launch.** The full signature validation runs at or just before every
+  launch of the managed child (`launcher.launch`): the first start, a start after the install changed,
+  and a restart after a crash. The one exception is the check of the `locate()` call just before the
+  launch, described below, which the launch may reuse. A Chrome update is picked up at that launch. Only a launch-time check
+  can make a pass reusable, and only once the child's initialize has succeeded; a failed spawn or
+  initialize leaves no pass. The identity is read before and after the check; if it differs the check
+  runs once more, and if it still differs the launch is refused with the retryable class
+  `chrome_changed_during_check`. A full check made by the `locate()` call that precedes a launch
+  (at most 10 s earlier, bound to the same identity) is reused by that launch, once, so the first launch
+  costs one full check; the launch makes no further check of its own in that case. A call
+  that starts no child (status, the startup probe) never makes a pass reusable: `locate()` uses the pass
+  of the last successful launch while the identity is unchanged and otherwise runs the full check, for
+  that call only. The check at app start is such a call, so it costs about a second once. Exception:
+  while the pass of a successful launch of the same bundle stands, a full check by `locate()` that
+  passes on a changed identity (Chrome updated itself while the child runs) replaces that pass, so an
+  update costs one full check, not one per call; the launch gate never reuses the pass of an earlier launch. The launch check
+  verifies the Chrome the launch spec names (`chromeAppPath`), never re-reading `install.json`, so a
+  record changed after `locate()` can neither skip the check nor point it at another bundle. The identity holds device, inode, size, mode, mtime
+  and ctime (nanoseconds) of the app bundle folder, `Contents/MacOS/Google Chrome`,
+  `Contents/Info.plist` and, when present, `Contents/_CodeSignature/CodeResources`. A failed check is
+  never remembered as a pass. The pass is dropped when the backend is shut down, when a check fails, and
+  when the install no longer names the user's Chrome (an engine switch). Known limits: a swap of the bundle
+  inside the window between a reused `locate()` check and the launch (at most 10 s), and an edit deep
+  inside a nested framework that leaves those files and their ctime untouched, are not seen by the
+  identity comparison; the next full check (at the next launch) covers them. The Playwright server may start Chrome again
+  without a new child launch, so that next launch can be far off. A Chrome that is missing, replaced, unsigned
+  or older than the floor stops the browser tools with the classes `chrome_missing`,
+  `chrome_not_google`, `chrome_invalid_signature`, `chrome_too_old` or `chrome_unreadable`. There is no
+  fall back to using it unchecked. The check happens just before the launch, so a swap between the
+  check and the program start cannot be excluded.
 - R7.3.1.6 **Launch vector.** The child gets `--browser chromium --executable-path <Chrome program>`
   and `--user-data-dir <root>/profile`, the same vector as the downloaded Chromium with another
   executable. The user's Chrome profile never appears in it.
@@ -520,7 +545,8 @@ Applies from the next release after 0.12.0. Decided answers: Q3 and Q5 of the AD
   profile and its bundle are never copied, moved, changed or deleted by the app, and
   `com.apple.quarantine` is never set or removed.
 - R7.3.1.9 **Logs.** `browser: chrome_consent_shown`, `chrome_consent_cancelled`,
-  `chrome_consent_confirmed`, `chrome_check_failed class=<chrome class>`, `chrome_switch_back` and
+  `chrome_consent_confirmed`, `chrome_check_failed class=<chrome class>`,
+  `chrome_check_retry class=chrome_changed_during_check`, `chrome_switch_back` and
   `playwright_install_engine engine=installed_chrome`. No paths or URLs.
 
 #### R7.4 Running it

@@ -195,7 +195,7 @@ final class ManagedPlaywrightSupervisionTests: XCTestCase {
         let clock = TestClock()
         let l = FakeLauncher(.dieAtStart)
         let handle = ManagedTransportRetryHandle(launcher: l, clock: { clock.date() })
-        let t = handle.make(dummySpec) { _ in }
+        let t = handle.make(dummySpec, nil) { _ in }
         for d in [1.0, 2, 4, 8] { _ = await klass(t); clock.advance(d + 0.01) }
         _ = await klass(t)
         let latched = await t.isLatched
@@ -452,7 +452,7 @@ final class ManagedInstallChangeTests: XCTestCase {
         let t = try InstallTree()
         let events = EventLog()
         let n = NSLock(); var count = 0
-        let backend = PlaywrightBackend(managed: t.locator, makeTransport: { _, _ in
+        let backend = PlaywrightBackend(managed: t.locator, makeTransport: { _, _, _ in
             let i = n.withLock { count += 1; return count }
             return RecordingTransport("t\(i)", events)
         })
