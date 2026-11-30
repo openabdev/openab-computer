@@ -117,8 +117,12 @@ than 250 only, a user manager that cannot apply `ProtectKernelModules` (249 has 
 there) makes the base probe retry once, and only after that probe unit exited exactly 218, without that
 one property; the browser then runs without it and `status` names `kernel_modules` as unverified.
 The version is the running user manager's (`systemctl --user show --property=Version --value`), not
-the `systemctl` client's. The reduced probe also reads `CapEff` in the unit and refuses the reduced
-list when `CAP_SYS_MODULE` (bit 16) is set. On 250 and newer, on an unreadable or unparseable
+the `systemctl` client's. The reduced probe also reads `/proc/self/status` in the unit and refuses the
+reduced list unless `NoNewPrivs` is 1 and `CAP_SYS_MODULE` (bit 16) is clear in both `CapEff` and
+`CapPrm`; a missing, truncated or non-hex line is a refusal. `CapBnd` is not required: the 249 user
+manager cannot drop capabilities from the bounding set (that is the 218), so bit 16 is normally set
+there, and with `NoNewPrivs: 1` a bounding bit cannot be turned into a held capability by `execve`
+or `capset(2)` without it also being in the permitted set. On 250 and newer, on an unreadable or unparseable
 manager version, with `CAP_SYS_MODULE` held, and for any other refusal, the answer stays
 `containment_unverified`.
 
@@ -131,6 +135,9 @@ Alternatives considered for the 249 refusal:
 - *Move the property into the mount tier (`unit::mount_props`, dropped with `MountTier::Dropped`).*
   Also fixes 24.04 hosts with restricted user namespaces, but changes what the base tier
   guarantees. Left as a follow-up.
+
+Removal trigger: delete the systemd < 250 path (the gate, the reduced list and the capability
+check) when the supported floor is systemd 250 or when Ubuntu 22.04 leaves standard support.
 
 The version-gated retry was chosen because 22.04 stays supported, the containment of every host that
 can apply the property is unchanged, and a user unit holds no capabilities (`CapEff=0`,

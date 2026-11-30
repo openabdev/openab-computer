@@ -163,16 +163,21 @@ fn unverified(names: &[&'static str], v: &[Val]) -> Vec<&'static str> {
 
 /// `$1` the mountinfo file to read, `$2` memory bytes requested, `$3` tasks requested, `$4` a
 /// modules directory that is traversable on the host, or `-` when there is none, `$5` `1` when the
-/// list lacks `ProtectKernelModules=yes` (then `CapEff` must not include `CAP_SYS_MODULE`).
+/// list lacks `ProtectKernelModules=yes` (then the unit must show `NoNewPrivs: 1` and `CAP_SYS_MODULE`
+/// (bit 16) clear in both `CapEff` and `CapPrm`, else the script prints `cap_sys_module=1` and exits
+/// 1), `$6` the status file to read (`/proc/self/status` in production; a file in the tests).
 pub const BASE_SCRIPT: &str = r#"
 p() { echo "$1=$2"; }
 umask_v=$(umask)
 nnp=na
 sec=na
-if [ -r /proc/self/status ]; then
+capeff=
+capprm=
+st=${6:-/proc/self/status}
+if [ -r "$st" ]; then
   while read -r k v; do
-    case "$k" in NoNewPrivs:) nnp=$v;; Seccomp:) sec=$v;; esac
-  done < /proc/self/status
+    case "$k" in NoNewPrivs:) nnp=$v;; Seccomp:) sec=$v;; CapEff:) capeff=$v;; CapPrm:) capprm=$v;; esac
+  done < "$st"
 fi
 cg=
 if [ -r /proc/self/cgroup ]; then
@@ -197,16 +202,12 @@ if [ -r "$1" ]; then
   done < "$1"
 fi
 if [ "$5" = 1 ]; then
-  capeff=
-  if [ -r /proc/self/status ]; then
-    while read -r k v; do
-      case "$k" in CapEff:) capeff=$v;; esac
-    done < /proc/self/status
-  fi
-  case "$capeff" in
-    ???????????[02468aAcCeE]????) ;;
-    *) echo cap_sys_module=1;;
-  esac
+  no() { echo cap_sys_module=1; exit 1; }
+  [ "$nnp" = 1 ] || no
+  for c in "$capeff" "$capprm"; do
+    case "$c" in *[!0-9a-fA-F]*) no;; esac
+    case "$c" in ???????????[02468aAcCeE]????) ;; *) no;; esac
+  done
 fi
 km=na
 if [ "$4" != - ]; then
@@ -399,12 +400,13 @@ pub fn probe_base(
             .unwrap_or("-")
             .to_string(),
         // The reduced list is probed with the capability check.
-        if props.iter().any(|p| p == "ProtectKernelModules=yes") {
+        if props.iter().any(|p| p == unit::KERNEL_MODULES_PROP) {
             "0"
         } else {
             "1"
         }
         .to_string(),
+        "/proc/self/status".to_string(),
     ];
     let out = run_probe(sys, prefix, props, BASE_SCRIPT, &args)?;
     parse(&out, &BASE_TOKENS)

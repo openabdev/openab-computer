@@ -553,9 +553,8 @@ impl Systemd {
     /// no. Asked only after the full list was refused with 218.
     pub(crate) fn may_drop_kernel_modules(&self) -> bool {
         self.sys
-            .run(
-                "systemctl",
-                &["--user", "show", "--property=Version", "--value"],
+            .systemctl(
+                &["show", "--property=Version", "--value"],
                 Duration::from_secs(5),
             )
             .filter(|(ok, _)| *ok)
@@ -610,6 +609,8 @@ pub(crate) fn systemd_major(text: &str) -> Option<u32> {
 }
 
 /// systemd 250 and newer stay fail-closed on a refused `ProtectKernelModules`; so does 0.
+/// Removal trigger: delete this gate, the reduced list and the capability check when the supported
+/// floor is systemd 250 or when Ubuntu 22.04 leaves standard support.
 pub(crate) fn kernel_modules_retry_allowed(major: u32) -> bool {
     (1..250).contains(&major)
 }

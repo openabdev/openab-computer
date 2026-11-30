@@ -895,7 +895,7 @@ fn fake_systemctl(t: &TempDir, client: &str, manager: &str, code: i32) -> System
         &bin.join("systemctl"),
         format!(
             "#!/bin/sh\ncase \"$*\" in\n  \"--version\") printf '%s\\n' '{client}'; exit 0;;\n  \
-             \"--user show --property=Version --value\") printf '%s\\n' '{manager}'; exit {code};;\n\
+             *\"show --property=Version --value\") printf '%s\\n' '{manager}'; exit {code};;\n\
              esac\nexit 9\n"
         )
         .as_bytes(),
@@ -941,11 +941,8 @@ fn a_manager_that_does_not_answer_in_time_is_not_a_yes() {
     let t = TempDir::new();
     let bin = t.path.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    // Succeeds with a 249 after the 5 s budget.
-    write_exec(
-        &bin.join("systemctl"),
-        b"#!/bin/sh\n/bin/sleep 7\necho 249\n",
-    );
+    // Would answer only after the 5 s budget.
+    write_exec(&bin.join("systemctl"), b"#!/bin/sh\nexec /bin/sleep 7\n");
     let s = systemd_with(Sys {
         path: vec![bin],
         runtime_dir: Some(t.path.clone()),
