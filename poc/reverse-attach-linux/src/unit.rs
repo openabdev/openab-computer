@@ -74,6 +74,8 @@ pub struct Req {
     pub mount_rw: Vec<PathBuf>,
     pub memory_max: u64,
     pub tasks_max: u32,
+    /// Carry `ProtectKernelModules=yes`: exactly what the base probe found this host can start.
+    pub kernel_modules: bool,
 }
 
 pub const INVALID: &str = "unit_request_invalid";
@@ -104,11 +106,21 @@ fn unit_path_ok(p: &Path) -> bool {
     })
 }
 
-/// The properties of the base tier: everything the ADR sets on every unit, whatever the host.
-/// The hardening probes build their units from this same list (a diagnostic uses the rule of the
-/// shipping code).
-pub fn base_props(memory_max: u64, tasks_max: u32) -> Vec<String> {
-    let mut v: Vec<String> = COMMON_PROPS.iter().map(|p| p.to_string()).collect();
+/// The one property a host's user manager may refuse on its own: on systemd 249 a user manager
+/// holds no `CAP_SETPCAP`, so it cannot drop `CAP_SYS_MODULE` and the unit dies with 218. It is
+/// hardening, not process containment. `verify` drops it only after the full list failed to start
+/// and the list without it started.
+pub const KERNEL_MODULES_PROP: &str = "ProtectKernelModules=yes";
+
+/// The properties of the base tier: everything the ADR sets on every unit, with or without
+/// `ProtectKernelModules=yes` (see `KERNEL_MODULES_PROP`). The hardening probes build their units
+/// from this same function (a diagnostic uses the rule of the shipping code).
+pub fn base_props_for(memory_max: u64, tasks_max: u32, kernel_modules: bool) -> Vec<String> {
+    let mut v: Vec<String> = COMMON_PROPS
+        .iter()
+        .filter(|p| kernel_modules || **p != KERNEL_MODULES_PROP)
+        .map(|p| p.to_string())
+        .collect();
     v.push("UMask=0077".into());
     v.push(format!("MemoryMax={memory_max}"));
     v.push(format!("TasksMax={tasks_max}"));
@@ -136,7 +148,7 @@ pub fn path_ok(p: &Path) -> bool {
 /// `After` the daemon, or a runtime bound), then the mount tier when `mount_rw` is non-empty. The
 /// request must already have passed `run_args`'s checks.
 pub fn props(r: &Req) -> Vec<String> {
-    let mut v = base_props(r.memory_max, r.tasks_max);
+    let mut v = base_props_for(r.memory_max, r.tasks_max, r.kernel_modules);
     match &r.kind {
         Kind::Managed { daemon_unit } => {
             v.push(format!("BindsTo={daemon_unit}"));

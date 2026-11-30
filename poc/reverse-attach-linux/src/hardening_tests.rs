@@ -48,7 +48,7 @@ fn a_percent_in_any_piece_means_no_probe_is_started() {
 
 #[test]
 fn the_probe_command_is_env_i_sh_c_and_host_values_are_only_positional() {
-    let props = unit::base_props(1 << 30, 100);
+    let props = unit::base_props_for(1 << 30, 100, true);
     let a = probe_argv(
         "oab-x-probe-0",
         &props,
@@ -393,4 +393,82 @@ fn the_mount_tier_applies_only_where_the_child_can_write_and_protect_home_is_not
     for rw in [Zero, Na] {
         assert!(!mount_applies(&[One, One, One, rw]));
     }
+}
+
+/// The reduced-list probe on a status file: `(exit code, stdout)` of the real script.
+fn run_reduced(
+    t: &crate::state::tests::TempDir,
+    status: Option<&str>,
+    reduced: &str,
+) -> (i32, String) {
+    let file = t.path.join("status");
+    if let Some(text) = status {
+        std::fs::write(&file, text).unwrap();
+    }
+    let out = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(BASE_SCRIPT)
+        .arg("sh")
+        .args([NO_MOUNTINFO, "100", "100", "-", reduced])
+        .arg(&file)
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap(),
+        String::from_utf8(out.stdout).unwrap(),
+    )
+}
+
+#[test]
+fn the_reduced_list_probe_refuses_unless_cap_sys_module_is_clear_and_no_new_privs_is_set() {
+    let st = |nnp: &str, eff: &str, prm: &str| {
+        let mut s = String::from("Name:\tx\n");
+        for (k, v) in [("NoNewPrivs", nnp), ("CapPrm", prm), ("CapEff", eff)] {
+            if !v.is_empty() {
+                s += &format!("{k}:\t{v}\n");
+            }
+        }
+        s
+    };
+    let zero = "0000000000000000";
+    let clear_neighbours = "000001fffffeffff"; // bit 16 clear, every other low bit set
+    for (name, text, ok) in [
+        ("all clear", st("1", zero, zero), true),
+        (
+            "neighbours set, bit 16 clear",
+            st("1", clear_neighbours, clear_neighbours),
+            true,
+        ),
+        ("CapEff bit 16", st("1", "0000000000010000", zero), false),
+        ("CapEff all bits", st("1", "000001ffffffffff", zero), false),
+        ("CapPrm only", st("1", zero, "0000000000010000"), false),
+        ("NoNewPrivs 0", st("0", zero, zero), false),
+        ("NoNewPrivs missing", st("", zero, zero), false),
+        ("CapEff missing", st("1", "", zero), false),
+        ("CapPrm missing", st("1", zero, ""), false),
+        ("CapEff truncated", st("1", "0000", zero), false),
+        ("CapEff too long", st("1", "00000000000000000", zero), false),
+        ("CapEff garbage", st("1", "zzzzzzzzzzzz0zzzz", zero), false),
+        ("CapPrm garbage", st("1", zero, "not-hex"), false),
+    ] {
+        let t = crate::state::tests::TempDir::new();
+        let (code, out) = run_reduced(&t, Some(&text), "1");
+        if ok {
+            assert_eq!(code, 0, "{name}: {out}");
+            assert!(!out.contains("cap_sys_module"), "{name}");
+            assert!(parse(&out, &BASE_TOKENS).is_some(), "{name}");
+        } else {
+            assert_eq!(code, 1, "{name}: {out}");
+            assert!(out.contains("cap_sys_module=1"), "{name}");
+            assert!(parse(&out, &BASE_TOKENS).is_none(), "{name}");
+        }
+        // The full list never reads the capabilities.
+        let (code, out) = run_reduced(&t, Some(&text), "0");
+        assert_eq!(code, 0, "{name} full list");
+        assert!(!out.contains("cap_sys_module"), "{name} full list");
+    }
+    // An unreadable status file is a refusal for the reduced list only.
+    let t = crate::state::tests::TempDir::new();
+    assert_eq!(run_reduced(&t, None, "1").0, 1);
+    assert_eq!(run_reduced(&t, None, "0").0, 0);
 }
