@@ -2,7 +2,7 @@
 
 - **Status:** Accepted. Partly implemented in 0.12.0.
   - **Shipped in 0.12.0:** the macOS router (`BrowserRouter`, `OAB-Browser-Backend` header) and the managed Playwright (on-demand install, supervision, removal, wizard page, menu items; #121, #123, #126, #127).
-  - **After 0.12.0:** the "use my installed Chrome" fallback ([#128](https://github.com/openabdev/openab-computer/issues/128)): offered only after macOS refuses the downloaded Chromium, with a consent step, a check of Google LLC's signature at every launch of the browser, and no version pin or digest (Q3, Q5). It applies from the next release.
+  - **After 0.12.0:** the "use my installed Chrome" fallback ([#128](https://github.com/openabdev/openab-computer/issues/128)): offered only after macOS refuses the downloaded Chromium, with a consent step, a check of Google LLC's signature when it starts the browser, and no version pin or digest (Q3, Q5). It applies from the next release.
   - **Not implemented:** the Apple Events tier (Tier A), the CDP tier (Tier C) and the menu preference pin. The router has only the Playwright slot, so `appleEvents` answers "not set up".
 - **Issue:** [#118](https://github.com/openabdev/openab-computer/issues/118)
 - **Requirement:** [`docs/requirements/browser-tiers.md`](../requirements/browser-tiers.md) (tool-to-tier table, wizard states, install flows, test plan)

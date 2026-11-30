@@ -103,21 +103,22 @@ Cancel leaves the page as it was.
   installed is what agents drive, including after Chrome updates itself.
 - Only Node.js and the Playwright MCP server are downloaded, checked against the values built into the
   app as for a normal install. Chromium is not downloaded.
-- At install and at every launch of the managed child the app checks that it is `Google Chrome.app` in
+- At install and when it launches the managed child the app checks that it is `Google Chrome.app` in
   `/Applications` or `~/Applications` (not a link, not Chromium, Chrome Beta or another fork), signed by
   Google LLC (a Developer ID Application certificate with team `EQHXZ8M8AV`, checked with the Security
   framework, nested code included), and version 120 or newer. A failed check stops the browser tools and
   the menu says why (`chrome_missing`, `chrome_not_google`, `chrome_invalid_signature`, `chrome_too_old`,
-  `chrome_unreadable`); they work again once Chrome passes. The full check (about a second) runs right
-  before each launch of the child: the first start, a start after the install changed, and a restart after
-  a crash. A Chrome update is picked up then. Between launches a browser call compares only an identity
+  `chrome_unreadable`); they work again once Chrome passes. The full check (about a second) runs at or
+  just before each launch of the child: the first start, a start after the install changed, and a restart
+  after a crash (a check made by the call just before a launch, at most 10 seconds earlier and on the
+  same identity, may be reused by that launch). A Chrome update is picked up then. Between launches a browser call compares only an identity
   of the Chrome bundle folder, its main program, `Contents/Info.plist` and
   `Contents/_CodeSignature/CodeResources` (device, inode, size, mode, modification time and change time)
   with the last check made at a launch, and runs the full check again when it differs. If Chrome updates
   itself while the child runs, that full check becomes the new reference, so an update costs one full
   check, not one per call. The launch check verifies the Chrome the child is launched with, not whatever
-  `install.json` names at that moment. The check of the call
-  that immediately precedes a launch is taken over, so the first launch costs one full check. A call that
+  `install.json` names at that moment. The first launch
+  therefore costs one full check. A call that
   starts no child never makes a pass reusable, so until a launch has succeeded each such call (a status
   refresh, the check at app start) runs the full check, about a second. A launch that fails to spawn or
   to initialize leaves no pass. If the bundle changes during the launch check, the check runs once more;

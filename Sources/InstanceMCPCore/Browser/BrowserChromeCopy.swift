@@ -19,7 +19,7 @@ extension WizardCopy {
         "macOS would not run the downloaded Chromium. Instead, Playwright can drive your own Google Chrome (version \(chrome.version), \(displayPath(chrome.appPath, home: home))). "
             + "Playwright then starts your Chrome program, but with this app's own separate browser profile in \(displayPath(plan.installPath, home: home))/profile. Your Chrome profile, bookmarks and sign-ins are never used or changed. "
             + "This app does not pin the version of your Chrome and does not check a digest of it. Whatever version is installed is what agents drive, including after Chrome updates itself. "
-            + "Each time it launches the browser, the app checks that it is Google Chrome in /Applications or ~/Applications, signed by Google LLC, and version \(InstalledChromePolicy.minimumMajor) or newer. If a check fails, the browser tools stop until it passes. "
+            + "When it starts the browser, the app checks that it is Google Chrome in /Applications or ~/Applications, signed by Google LLC, and version \(InstalledChromePolicy.minimumMajor) or newer, and in between it compares a quick fingerprint of the Chrome files and checks again if that changed. If a check fails, the browser tools stop until it passes. "
             + "Downloads about \(megabytes(plan.chromeDownloadBytes)): Node.js and the Playwright MCP server, from \(joinNames(plan.chromeHosts)), checked against values built into this app. Chromium is not downloaded. "
             + "The app never copies, changes or deletes Chrome. Nothing is installed until you press the button below. You can switch back to the downloaded Chromium from the menu."
     }

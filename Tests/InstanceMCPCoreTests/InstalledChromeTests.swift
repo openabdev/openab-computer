@@ -545,6 +545,13 @@ final class InstalledChromeStartCheckTests: XCTestCase {
         XCTAssertEqual(launcher.launches, 1)
     }
 
+    func testTheIdentityOfOneBundleIsTheSameForEverySpellingOfItsPath() throws {
+        let chrome = try FakeChromeBundle()
+        let odd = chrome.applications.path + "/./../Applications/Google Chrome.app/"
+        let plain = try XCTUnwrap(ChromeIdentity.read(appPath: chrome.app.path))
+        XCTAssertEqual(ChromeIdentity.read(appPath: odd), plain)
+    }
+
     func testOneBundleHasOneKeyWhateverTheSpellingInInstallJson() throws {
         let v = StubChromeVerifier()
         let (tree, chrome, locator) = try setup(v)

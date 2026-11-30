@@ -119,7 +119,7 @@ public final class PlaywrightInstaller: @unchecked Sendable {
     /// A Google Chrome.app exists in /Applications or ~/Applications (no signature check).
     public func installedChromeDetected() -> Bool { chromeChecker.isInstalled() }
 
-    /// The full check the install and every launch of the browser run: location, bundle identity, Google LLC signature, minimum version.
+    /// The full check the install and each launch of the browser run (a launch may reuse the check made just before it): location, bundle identity, Google LLC signature, minimum version.
     public func checkInstalledChrome() -> Result<InstalledChrome, InstalledChromeProblem> { chromeChecker.check() }
 
     /// The version in the Chrome bundle now (no signature check), for a status line.

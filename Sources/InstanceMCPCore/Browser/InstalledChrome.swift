@@ -5,7 +5,7 @@ import Darwin
 /// The "use my installed Google Chrome" route (ADR Q3 and Q5, R7.3). Everything here only reads: the app never
 /// copies, moves, edits or deletes the Chrome bundle, never touches its profile and never sets or removes
 /// `com.apple.quarantine`. The version of this Chrome is not pinned and no digest of it is checked; what is
-/// checked is that it is Google's own signed build, in an Applications folder, in full at each managed child launch
+/// checked is that it is Google's own signed build, in an Applications folder, in full at or just before each managed child launch
 /// and by `ChromeIdentity` on calls between launches (#169).
 public struct InstalledChrome: Equatable, Sendable {
     public let appPath: String
@@ -95,7 +95,8 @@ public struct ChromeIdentity: Equatable, Sendable {
     let codeResources: Node?
 
     /// nil when the bundle, the program or Info.plist cannot be read; a nil identity never matches, so the full check runs.
-    public static func read(appPath: String) -> ChromeIdentity? {
+    public static func read(appPath rawPath: String) -> ChromeIdentity? {
+        let appPath = URL(fileURLWithPath: rawPath, isDirectory: true).standardizedFileURL.path
         let contents = appPath + "/Contents"
         guard let b = node(appPath), let e = node(contents + "/MacOS/\(InstalledChromePolicy.executableName)"),
               let p = node(contents + "/Info.plist") else { return nil }

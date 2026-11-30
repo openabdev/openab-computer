@@ -395,7 +395,7 @@ unpacked size. It is not the 593 MB figure: that is what remains afterwards.
   server are downloaded and checked as above; **Chromium is not downloaded, and your Chrome is not
   version-pinned and no digest of it is checked by the app**, so whatever version you have is what
   agents drive, including after Chrome updates itself. What the app does check, at install and
-  again at every launch of the browser: the app is `Google Chrome.app` in `/Applications` or
+  again when it starts the browser: the app is `Google Chrome.app` in `/Applications` or
   `~/Applications` (not a link, not Chromium, Chrome Beta or another fork), it carries Google LLC's code signature
   (requirement `identifier "com.google.Chrome"`, an Apple-rooted chain, a Developer ID Application
   leaf and team `EQHXZ8M8AV`), and its major version is 120 or newer. If a check fails the browser tools stop

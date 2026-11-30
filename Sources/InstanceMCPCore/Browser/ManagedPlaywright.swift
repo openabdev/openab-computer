@@ -157,7 +157,7 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
     /// launch. It leaves the result as a short-lived pending check that only the launch right after it may take over.
     /// One exception: while the pass of a successful launch of the same bundle stands, a full check that passes on a
     /// changed identity (Chrome updated itself while the child runs) replaces that pass, so the running child does
-    /// not pay the full check on every call. The launch gate never reads `last`: every launch still checks in full.
+    /// not pay the full check on every call. The launch gate never reads `last`; it checks in full, or reuses the fresh pending check of the `locate()` just before it.
     public func locate() -> Result<ManagedLaunchSpec, PlaywrightTransportError> {
         let r = locateInstall()
         if case .failure = r { forgetChromeCheck() }
