@@ -162,7 +162,8 @@ fn unverified(names: &[&'static str], v: &[Val]) -> Vec<&'static str> {
 // for `private_tmp`. Every value comes in as a positional parameter.
 
 /// `$1` the mountinfo file to read, `$2` memory bytes requested, `$3` tasks requested, `$4` a
-/// modules directory that is traversable on the host, or `-` when there is none.
+/// modules directory that is traversable on the host, or `-` when there is none, `$5` `1` when the
+/// list lacks `ProtectKernelModules=yes` (then `CapEff` must not include `CAP_SYS_MODULE`).
 pub const BASE_SCRIPT: &str = r#"
 p() { echo "$1=$2"; }
 umask_v=$(umask)
@@ -194,6 +195,18 @@ if [ -r "$1" ]; then
       /sys/fs/cgroup) case ",$opts," in *,ro,*) cgm=1;; *) cgm=0;; esac;;
     esac
   done < "$1"
+fi
+if [ "$5" = 1 ]; then
+  capeff=
+  if [ -r /proc/self/status ]; then
+    while read -r k v; do
+      case "$k" in CapEff:) capeff=$v;; esac
+    done < /proc/self/status
+  fi
+  case "$capeff" in
+    ???????????[02468aAcCeE]????) ;;
+    *) echo cap_sys_module=1;;
+  esac
 fi
 km=na
 if [ "$4" != - ]; then
@@ -385,6 +398,13 @@ pub fn probe_base(
             .filter(|p| unit::path_ok(Path::new(p)))
             .unwrap_or("-")
             .to_string(),
+        // The reduced list is probed with the capability check.
+        if props.iter().any(|p| p == "ProtectKernelModules=yes") {
+            "0"
+        } else {
+            "1"
+        }
+        .to_string(),
     ];
     let out = run_probe(sys, prefix, props, BASE_SCRIPT, &args)?;
     parse(&out, &BASE_TOKENS)

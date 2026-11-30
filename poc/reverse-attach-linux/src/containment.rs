@@ -547,12 +547,17 @@ impl Systemd {
         Ok(mode)
     }
 
-    /// May the base probe retry without `ProtectKernelModules=yes`? Only on systemd 1 to 249,
-    /// whose user manager has no `CAP_SETPCAP`. A failed `systemctl`, an unreadable version and a
-    /// major of 0 say no. Asked only after the full list was refused with 218.
+    /// May the base probe retry without `ProtectKernelModules=yes`? Only when the running user
+    /// manager (not the `systemctl` client on `PATH`) reports systemd 1 to 249, whose user manager
+    /// has no `CAP_SETPCAP`. A failed read, a timeout, an unparseable version and a major of 0 say
+    /// no. Asked only after the full list was refused with 218.
     pub(crate) fn may_drop_kernel_modules(&self) -> bool {
         self.sys
-            .run("systemctl", &["--version"], Duration::from_secs(5))
+            .run(
+                "systemctl",
+                &["--user", "show", "--property=Version", "--value"],
+                Duration::from_secs(5),
+            )
             .filter(|(ok, _)| *ok)
             .and_then(|(_, text)| systemd_major(&text))
             .is_some_and(kernel_modules_retry_allowed)
@@ -584,16 +589,22 @@ impl Systemd {
     }
 }
 
-/// The major version in the first line of `systemctl --version` (`systemd 249 (249.11-...)`).
-/// `None` unless that line starts `systemd <N>` with N a number of 1 to 5 digits and at least 1.
+/// The major version in the manager's `Version` property (`249`, `249.11`, `249-rc1` or
+/// `249.11-0ubuntu3.12`). `None` unless the first line is a number N of 1 to 5 digits and at least
+/// 1, then nothing, or `.` or `-` followed by version characters only.
 pub(crate) fn systemd_major(text: &str) -> Option<u32> {
-    let mut words = text.lines().next()?.split_whitespace();
-    if words.next()? != "systemd" {
+    let line = text.lines().next()?.trim_end();
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 || digits > 5 {
         return None;
     }
-    let n = words.next()?;
-    if n.len() > 5 || !n.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+    let (n, rest) = line.split_at(digits);
+    if !rest.is_empty() {
+        let tail = rest.strip_prefix('.').or_else(|| rest.strip_prefix('-'))?;
+        let ok = |b: u8| b.is_ascii_alphanumeric() || b"+~_.-".contains(&b);
+        if tail.is_empty() || !tail.bytes().all(ok) {
+            return None;
+        }
     }
     n.parse().ok().filter(|m| *m >= 1)
 }

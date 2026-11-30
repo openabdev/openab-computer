@@ -851,35 +851,54 @@ fn a_refused_retry_stays_unverified() {
 #[test]
 fn the_systemd_version_parser_fails_closed_on_garbage_and_zero() {
     let major = |t: &str| systemd_major(t).is_some_and(kernel_modules_retry_allowed);
-    assert!(major("systemd 249 (249.11-0ubuntu3.12)\n+PAM +AUDIT"));
-    assert!(major("systemd 219 (219)\n"));
-    assert!(major("systemd 1\n"));
-    assert!(!major("systemd 250 (250.3)\n"));
-    assert!(!major("systemd 255 (255.4-1ubuntu8)\n"));
+    assert!(major("249\n"));
+    assert!(major("249.11"));
+    assert!(major("249-rc1"));
+    assert!(major("249.11-0ubuntu3.12\n"));
+    assert!(major("219"));
+    assert!(major("1"));
+    assert!(!major("250"));
+    assert!(!major("250.3"));
+    assert!(!major("255.4-1ubuntu8\n"));
     assert!(!kernel_modules_retry_allowed(0));
-    assert_eq!(systemd_major("systemd 0"), None);
-    assert_eq!(systemd_major("systemd 000"), None);
+    assert_eq!(systemd_major("0"), None);
+    assert_eq!(systemd_major("000"), None);
+    assert_eq!(systemd_major("249.11-0ubuntu3.12\n"), Some(249));
     for bad in [
         "",
+        "\n",
         "garbage",
-        "systemd",
-        "systemd abc",
-        "systemd -1",
-        "systemd 24x9",
-        "systemd 99999999999",
-        "other 249",
+        "systemd 249",
+        "systemd 249 (249.11)",
+        "v249",
+        "-1",
+        "24x9",
+        "249x",
+        "249.",
+        "249-",
+        "249 (249.11)",
+        "249.1 2",
+        "249;id",
+        "99999999999",
+        "100000",
     ] {
         assert_eq!(systemd_major(bad), None, "{bad:?}");
     }
 }
 
-/// A fake `systemctl` that prints `stdout` and exits `code`.
-fn fake_systemctl(t: &TempDir, stdout: &str, code: i32) -> Systemd {
+/// A fake `systemctl`: `--version` (the client) prints `client`; `--user show` (the manager) prints
+/// `manager` and exits `code`.
+fn fake_systemctl(t: &TempDir, client: &str, manager: &str, code: i32) -> Systemd {
     let bin = t.path.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     write_exec(
         &bin.join("systemctl"),
-        format!("#!/bin/sh\nprintf '%s\\n' '{stdout}'\nexit {code}\n").as_bytes(),
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  \"--version\") printf '%s\\n' '{client}'; exit 0;;\n  \
+             \"--user show --property=Version --value\") printf '%s\\n' '{manager}'; exit {code};;\n\
+             esac\nexit 9\n"
+        )
+        .as_bytes(),
     );
     systemd_with(Sys {
         path: vec![bin],
@@ -889,22 +908,50 @@ fn fake_systemctl(t: &TempDir, stdout: &str, code: i32) -> Systemd {
 }
 
 #[test]
-fn may_drop_kernel_modules_reads_systemctl_and_fails_closed() {
-    for (out, code, want) in [
-        ("systemd 249 (249.11-0ubuntu3.12)", 0, true),
-        ("systemd 250 (250.3)", 0, false),
-        ("systemd 255 (255.4)", 0, false),
-        ("systemd 0", 0, false),
-        ("garbage", 0, false),
-        ("", 0, false),
-        ("systemd 249 (249.11)", 1, false),
+fn may_drop_kernel_modules_reads_the_manager_not_the_client_and_fails_closed() {
+    for (client, manager, code, want) in [
+        // The manager says 249: allowed, whatever the client says.
+        ("systemd 249 (249.11)", "249.11-0ubuntu3.12", 0, true),
+        ("systemd 255 (255.4)", "249.11-0ubuntu3.12", 0, true),
+        // The client says 249, the manager is newer: not allowed.
+        ("systemd 249 (249.11)", "255.4-1ubuntu8", 0, false),
+        ("systemd 249 (249.11)", "250.3", 0, false),
+        // The manager's version cannot be read or is garbage: not allowed, and the client's
+        // answer is never a fallback.
+        ("systemd 249 (249.11)", "249.11", 1, false),
+        ("systemd 249 (249.11)", "", 0, false),
+        ("systemd 249 (249.11)", "garbage", 0, false),
+        ("systemd 249 (249.11)", "0", 0, false),
+        ("systemd 249 (249.11)", "systemd 249", 0, false),
     ] {
         let t = TempDir::new();
-        let s = fake_systemctl(&t, out, code);
-        assert_eq!(s.may_drop_kernel_modules(), want, "{out:?} exit {code}");
+        let s = fake_systemctl(&t, client, manager, code);
+        assert_eq!(
+            s.may_drop_kernel_modules(),
+            want,
+            "client {client:?} manager {manager:?} exit {code}"
+        );
     }
     // No systemctl at all.
     assert!(!systemd_with(blank_sys()).may_drop_kernel_modules());
+}
+
+#[test]
+fn a_manager_that_does_not_answer_in_time_is_not_a_yes() {
+    let t = TempDir::new();
+    let bin = t.path.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // Succeeds with a 249 after the 5 s budget.
+    write_exec(
+        &bin.join("systemctl"),
+        b"#!/bin/sh\nsleep 7\necho 249\n",
+    );
+    let s = systemd_with(Sys {
+        path: vec![bin],
+        runtime_dir: Some(t.path.clone()),
+        bus: None,
+    });
+    assert!(!s.may_drop_kernel_modules());
 }
 
 #[test]
@@ -953,11 +1000,17 @@ fn spawn_forwards_the_modes_kernel_modules_into_the_unit_properties() {
             )
             .expect("the fake systemd-run starts");
         let log = t.path.join("run.log");
+        // The shell creates the file before `echo` writes: wait for the finished line.
         let end = Instant::now() + Duration::from_secs(10);
-        while !log.exists() && Instant::now() < end {
+        let mut text = String::new();
+        while Instant::now() < end {
+            text = std::fs::read_to_string(&log).unwrap_or_default();
+            if text.ends_with('\n') {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
-        let text = std::fs::read_to_string(&log).expect("systemd-run was run");
+        assert!(text.ends_with('\n'), "systemd-run was not run: {text:?}");
         assert_eq!(text.contains(NO_KM), kernel_modules, "{text}");
         drop(spawned);
     }

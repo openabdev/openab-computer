@@ -114,9 +114,28 @@ The browser unit sets `KillMode=control-group`, `SendSIGKILL=yes`, `TimeoutStopS
 `NoNewPrivileges`, `RestrictSUIDSGID`, `LockPersonality`, `RestrictRealtime`,
 `ProtectKernelTunables`, `ProtectKernelModules`, `ProtectControlGroups` and `UMask=0077`. On systemd older
 than 250 only, a user manager that cannot apply `ProtectKernelModules` (249 has no `CAP_SETPCAP`
-there) makes the base probe retry once without that one property; the browser then runs without it
-and `status` names `kernel_modules` as unverified. On 250 and newer, and on an unreadable version,
-and for any other refusal, the answer stays `containment_unverified`. Where a
+there) makes the base probe retry once, and only after that probe unit exited exactly 218, without that
+one property; the browser then runs without it and `status` names `kernel_modules` as unverified.
+The version is the running user manager's (`systemctl --user show --property=Version --value`), not
+the `systemctl` client's. The reduced probe also reads `CapEff` in the unit and refuses the reduced
+list when `CAP_SYS_MODULE` (bit 16) is set. On 250 and newer, on an unreadable or unparseable
+manager version, with `CAP_SYS_MODULE` held, and for any other refusal, the answer stays
+`containment_unverified`.
+
+Alternatives considered for the 249 refusal:
+
+- *Raise the floor to systemd 250.* Keeps the original fail-closed posture with no version-specific
+  code, but drops Ubuntu 22.04, which is supported until April 2027.
+- *Drop `ProtectKernelModules` on user units for good.* About 15 lines, and it would also cover
+  250+ hosts that refuse the property, but it weakens every host, including those that apply it.
+- *Move the property into the mount tier (`unit::mount_props`, dropped with `MountTier::Dropped`).*
+  Also fixes 24.04 hosts with restricted user namespaces, but changes what the base tier
+  guarantees. Left as a follow-up.
+
+The version-gated retry was chosen because 22.04 stays supported, the containment of every host that
+can apply the property is unchanged, and a user unit holds no capabilities (`CapEff=0`,
+`NoNewPrivileges=yes`, started by an unprivileged user manager), which the reduced probe now
+measures. Where a
 mount namespace is available it adds `PrivateTmp`, `ProtectHome=read-only`, `ProtectSystem=full` and
 `ReadWritePaths=<data root>`. It sets `MemoryMax` and `TasksMax` (Chromium counts threads as
 tasks, so `TasksMax` stays generous). It never sets `RestrictNamespaces`,

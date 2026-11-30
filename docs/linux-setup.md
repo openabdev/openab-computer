@@ -446,7 +446,9 @@ managed browser is unavailable until that is fixed (for example a user manager t
 property). One exception exists: on systemd older than 250 (Ubuntu 22.04 ships 249), the check
 retries once without `ProtectKernelModules` and nothing else. The 249 user manager cannot apply that
 property without `CAP_SETPCAP` (the unit dies with status 218), and the units hold no capabilities
-(`CapEff=0`). The browser then runs without it, the log says so, and `hardening_unverified` names
+(`CapEff=0`; the reduced probe reads `CapEff` and refuses the reduced list if `CAP_SYS_MODULE` is set).
+The version is the user manager's, read with `systemctl --user show --property=Version --value`; if that
+fails, the check stays `unverified`. The browser then runs without it, the log says so, and `hardening_unverified` names
 `kernel_modules`. On systemd 250 and newer, including Ubuntu 24.04 hosts with restricted user
 namespaces, a refused `ProtectKernelModules` stays fail-closed. So does an unreadable systemd version.
 

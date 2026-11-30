@@ -394,3 +394,35 @@ fn the_mount_tier_applies_only_where_the_child_can_write_and_protect_home_is_not
         assert!(!mount_applies(&[One, One, One, rw]));
     }
 }
+
+/// Whether this process (and so a `sh` child of it) holds `CAP_SYS_MODULE`, read in Rust.
+fn holds_cap_sys_module() -> bool {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let hex = status
+        .lines()
+        .find_map(|l| l.strip_prefix("CapEff:"))
+        .unwrap()
+        .trim();
+    u64::from_str_radix(hex, 16).unwrap() & (1 << 16) != 0
+}
+
+#[test]
+fn the_reduced_list_probe_refuses_a_unit_that_holds_cap_sys_module() {
+    let run = |reduced: &str| {
+        let out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(BASE_SCRIPT)
+            .arg("sh")
+            .args([NO_MOUNTINFO, "100", "100", "-", reduced])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // The full list never reads the capability.
+    assert!(!run("0").contains("cap_sys_module"));
+    assert!(parse(&run("0"), &BASE_TOKENS).is_some());
+    // The reduced list: an unknown token (so no parse) exactly when bit 16 is set.
+    let reduced = run("1");
+    assert_eq!(reduced.contains("cap_sys_module=1"), holds_cap_sys_module());
+    assert_eq!(parse(&reduced, &BASE_TOKENS).is_none(), holds_cap_sys_module());
+}
