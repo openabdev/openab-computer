@@ -100,7 +100,7 @@ public actor PlaywrightBackend: BrowserBackend {
     }
 
     /// The retryable launch refusal (`chrome_changed_during_check`): logged, and never `setupLost`, because the next
-    /// call runs the full check again. The cached tool list is kept: a listed tool runs nothing, and every call still
+    /// call runs the full check again. The cached tool list is kept: a listed tool runs nothing, and every launch still
     /// passes the launch gate. Returns true when `error` was such a refusal.
     private func chromeChangedAtLaunch(_ error: Error) -> Bool {
         guard managed != nil, let e = error as? PlaywrightTransportError,

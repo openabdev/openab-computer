@@ -487,7 +487,8 @@ Applies from the next release after 0.12.0. Decided answers: Q3 and Q5 of the AD
 - R7.3.1.2 **Consent.** Choosing it checks Chrome read-only and shows a text that says: Playwright
   drives the user's Chrome program with this app's own profile folder (`playwright/profile`), never the
   user's Chrome profile; **this app does not pin Chrome's version and checks no digest of it**; what is
-  checked at install and at every launch of the browser; that Node.js and the MCP server are downloaded and checked
+  checked at install and at or just before each launch of the browser (a full check made at most 10 s
+  earlier on the same identity may be reused), with an identity comparison between launches; that Node.js and the MCP server are downloaded and checked
   against the built-in values and Chromium is not; that the app never copies, changes or deletes
   Chrome. Nothing is installed, launched or recorded until the user confirms. Cancel returns to
   the failure state unchanged. If the check fails, the reason is shown instead and there is no consent step.

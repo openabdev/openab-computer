@@ -95,8 +95,7 @@ public struct ChromeIdentity: Equatable, Sendable {
     let codeResources: Node?
 
     /// nil when the bundle, the program or Info.plist cannot be read; a nil identity never matches, so the full check runs.
-    public static func read(appPath rawPath: String) -> ChromeIdentity? {
-        let appPath = URL(fileURLWithPath: rawPath, isDirectory: true).standardizedFileURL.path
+    public static func read(appPath: String) -> ChromeIdentity? {
         let contents = appPath + "/Contents"
         guard let b = node(appPath), let e = node(contents + "/MacOS/\(InstalledChromePolicy.executableName)"),
               let p = node(contents + "/Info.plist") else { return nil }
@@ -213,7 +212,7 @@ public enum BrowserEngine: Equatable, Sendable {
 /// The stored choice, written into the install record only after consent and a successful health check.
 struct SystemChromeRecord: Codable, Equatable {
     var appPath: String
-    /// The version when the user consented; the live version is read from the bundle at every launch.
+    /// The version when the user consented; the live version is read from the bundle when it is shown or checked.
     var versionAtConsent: String
     var consentedAt: String?
 }
