@@ -468,11 +468,16 @@ browser works with three properties dropped: `ProtectKernelTunables`, `ProtectCo
 create a user namespace, the kernel then runs the unit in AppArmor's `unprivileged_userns` profile,
 and that profile stacks over the Chromium profile that `browser preflight` prints and denies
 Chromium's sandbox setup (`No usable sandbox!`). The probe unit reads its own AppArmor label; when it
-contains `unprivileged_userns`, those three properties are not requested (the capability check above
+is the `unprivileged_userns` profile, those three properties are not requested (the capability check above
 still gates the list), and `hardening_unverified` names `kernel_tunables,control_groups,kernel_modules`.
-Load the printed profile as before; the Chromium sandbox stays on. What is lost is the read-only
-`/proc/sys` and cgroup tree and the module-path hiding; the unit still has `NoNewPrivileges` and no
-capabilities. A host-wide profile for `/usr/lib/systemd/systemd` that allows `userns,` would keep the
+Load the printed profile as before; the Chromium sandbox stays on. What is lost, per property: `ProtectKernelTunables` made `/proc/sys` and kernel
+tunables read-only; `ProtectControlGroups` made the cgroup tree read-only (without it code running
+as the browser's user could move itself out of the unit's cgroup, so out of `MemoryMax`, `TasksMax`
+and the kill on stop); `ProtectKernelModules` hid the module paths and added the `@module` seccomp
+filter. This is acceptable here because the unit still has `NoNewPrivileges` (verified `NoNewPrivs: 1`),
+`CapEff=0` and no capabilities, runs under an unprivileged user manager, has a private 0700 `TMPDIR`,
+is killed with its main process and opens no TCP or UDP listener; `browser status` shows the three as
+unverified. A host-wide profile for `/usr/lib/systemd/systemd` that allows `userns,` would keep the
 full list, but it widens the restriction for every user manager on the host, so it is not done by
 default.
 

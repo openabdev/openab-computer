@@ -594,16 +594,20 @@ impl Systemd {
 /// once, and so does a refused last step. A host that needs neither reduction keeps the full list
 /// (Debian 12 drops only `ProtectKernelModules=yes`). Returns whether `ProtectKernelModules=yes`
 /// and whether the tunables and cgroups properties are kept, the list that was probed, and what the
-/// probe found. The probe is called with the list and with whether it lacks
-/// `ProtectKernelModules=yes` (then it also checks the capabilities); it reads the label itself
-/// whenever the list still carries `ProtectKernelTunables=yes`.
+/// probe found, where a property the list omits always reads not verified (a host whose own mounts
+/// happen to be read-only must not show it as verified). The probe is called with the list and with
+/// whether it lacks `ProtectKernelModules=yes` (then it also checks the capabilities); it reads the
+/// label on every list, so a last step that is still in `unprivileged_userns` stays unverified.
 ///
-/// Accepted downgrade: the reduced lists lose the module-path hiding and `@module` seccomp filter
-/// of `ProtectKernelModules=yes`, and on Ubuntu 24.04 also the read-only `/proc/sys` and cgroup
-/// tree. They are probed with `NoNewPrivs: 1` and `CapEff` and `CapPrm` without `CAP_SYS_MODULE`,
-/// the unit holds no capabilities, and units are started by an unprivileged user manager. `browser
-/// status --retry` reports the dropped properties as unverified. Removal trigger: delete the
-/// reductions and the capability check when the mount-tier redesign (#214) lands.
+/// Accepted downgrade, per dropped property: `ProtectKernelTunables=yes` (read-only `/proc/sys` and
+/// kernel tunables), `ProtectControlGroups=yes` (read-only cgroup tree: without it the browser's
+/// user can move itself out of the unit's cgroup and its `MemoryMax`, `TasksMax` and kill on stop)
+/// and `ProtectKernelModules=yes` (module-path hiding and the `@module` seccomp filter). Acceptable
+/// because the reduced lists are probed with `NoNewPrivs: 1` and `CapEff` and `CapPrm` without
+/// `CAP_SYS_MODULE` (so the unit holds no capabilities), units are started by an unprivileged user
+/// manager, the child has a private 0700 `TMPDIR`, and `status` reports the dropped properties as
+/// unverified. Removal trigger: delete the reductions and the capability check when the mount-tier
+/// redesign (#214) lands.
 fn probe_base_list(
     memory_max: u64,
     tasks_max: u32,
@@ -619,7 +623,14 @@ fn probe_base_list(
             );
             let no_modules = unit::base_props_for(memory_max, tasks_max, false, true);
             match probe(&no_modules, true) {
-                Ok(base) => return Ok((false, true, no_modules, base)),
+                Ok(base) => {
+                    return Ok((
+                        false,
+                        true,
+                        no_modules,
+                        omitted_unverified(base, false, true),
+                    ))
+                }
                 Err(Userns) => {}
                 Err(_) => return Err(UNVERIFIED),
             }
@@ -632,9 +643,28 @@ fn probe_base_list(
     );
     let least = unit::base_props_for(memory_max, tasks_max, false, false);
     match probe(&least, true) {
-        Ok(base) => Ok((false, false, least, base)),
+        Ok(base) => Ok((false, false, least, omitted_unverified(base, false, false))),
         Err(_) => Err(UNVERIFIED),
     }
+}
+
+/// `base` with the token of every property the probed list left out set to `Zero`.
+fn omitted_unverified(
+    mut base: hardening::BaseVals,
+    kernel_modules: bool,
+    tunables_cgroups: bool,
+) -> hardening::BaseVals {
+    for (i, t) in hardening::BASE_TOKENS.iter().enumerate() {
+        let omitted = match *t {
+            "kernel_modules" => !kernel_modules,
+            "kernel_tunables" | "control_groups" => !tunables_cgroups,
+            _ => false,
+        };
+        if omitted {
+            base[i] = hardening::Val::Zero;
+        }
+    }
+    base
 }
 
 /// The mode the probes' findings make: the mount tier is in force exactly when it was applied.

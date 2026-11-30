@@ -479,7 +479,6 @@ fn run_label(
     t: &crate::state::tests::TempDir,
     label: Option<&str>,
     apparmor: bool,
-    gate: &str,
 ) -> (i32, String) {
     let at = t.path.join("attr");
     if let Some(text) = label {
@@ -501,7 +500,6 @@ fn run_label(
         .arg("sh")
         .args([NO_MOUNTINFO, "100", "100", "-", "1"])
         .arg(&status)
-        .arg(gate)
         .arg(&at)
         .arg(&module)
         .output()
@@ -523,18 +521,16 @@ fn a_label_with_unprivileged_userns_exits_77_and_any_other_label_does_not() {
         ("unconfined\n", 0),
         ("oab-computer-chromium-b14d4180 (unconfined)\n", 0),
         ("/usr/bin/foo (enforce)\n", 0),
+        ("/opt/unprivileged_userns_tools/x (enforce)\n", 0),
     ] {
         let t = crate::state::tests::TempDir::new();
-        let (got, out) = run_label(&t, Some(label), true, "1");
+        let (got, out) = run_label(&t, Some(label), true);
         assert_eq!(got, code, "{label:?}: {out}");
         if code == 0 {
             assert!(parse(&out, &BASE_TOKENS).is_some(), "{label:?}");
         } else {
-            assert!(parse(&out, &BASE_TOKENS).is_none(), "{label:?}");
+            assert_eq!(out, "userns=1\n", "{label:?}");
         }
-        // A list without ProtectKernelTunables is not gated on the label.
-        let (got, _) = run_label(&t, Some(label), true, "0");
-        assert_eq!(got, 0, "{label:?} not gated");
     }
 }
 
@@ -542,12 +538,12 @@ fn a_label_with_unprivileged_userns_exits_77_and_any_other_label_does_not() {
 fn a_label_that_cannot_be_read_fails_closed_where_apparmor_is_present() {
     let t = crate::state::tests::TempDir::new();
     // No label file, or an empty one, on a kernel with AppArmor: refused, never read as fine.
-    assert_eq!(run_label(&t, None, true, "1").0, 1);
-    assert_eq!(run_label(&t, Some(""), true, "1").0, 1);
-    assert_eq!(run_label(&t, Some("\n"), true, "1").0, 1);
+    assert_eq!(run_label(&t, None, true).0, 1);
+    assert_eq!(run_label(&t, Some(""), true).0, 1);
+    assert_eq!(run_label(&t, Some("\n"), true).0, 1);
     // A kernel without AppArmor has no such label: the gate has nothing to read.
     let t = crate::state::tests::TempDir::new();
-    assert_eq!(run_label(&t, None, false, "1").0, 0);
+    assert_eq!(run_label(&t, None, false).0, 0);
 }
 
 #[test]
@@ -567,7 +563,6 @@ fn the_capability_check_still_applies_after_the_label_gate() {
         .arg("sh")
         .args([NO_MOUNTINFO, "100", "100", "-", "1"])
         .arg(&status)
-        .arg("1")
         .arg(&at)
         .arg(t.path.join("apparmor"))
         .output()
@@ -630,10 +625,13 @@ fn an_exit_218_with_the_unit_not_shown_gone_is_not_a_retry() {
 }
 
 #[test]
-fn an_exit_77_with_the_unit_gone_is_the_label_refusal_and_otherwise_nothing() {
-    let r = probe_with("exit 77", "inactive", Duration::from_secs(5));
+fn an_exit_77_with_the_token_and_the_unit_gone_is_the_label_refusal_and_otherwise_nothing() {
+    let r = probe_with("echo userns=1; exit 77", "inactive", Duration::from_secs(5));
     assert_eq!(r, Err(ProbeFail::Userns));
-    let r = probe_with("exit 77", "active", Duration::from_secs(5));
+    // A bare 77 without the token is no answer.
+    let r = probe_with("exit 77", "inactive", Duration::from_secs(5));
+    assert_eq!(r, Err(ProbeFail::Other));
+    let r = probe_with("echo userns=1; exit 77", "active", Duration::from_secs(5));
     assert_eq!(r, Err(ProbeFail::Other));
 }
 

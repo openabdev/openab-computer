@@ -158,16 +158,26 @@ denies Chromium's sandbox setup: the health check died with `No usable sandbox!`
 containment check passed. Measured on Ubuntu 24.04.3 (systemd 255): each of `ProtectKernelTunables`,
 `ProtectControlGroups`, `PrivateTmp`, `ProtectHome` and `ProtectSystem` alone gives the label;
 `NoNewPrivileges`, `UMask`, `MemoryMax` and `TasksMax` do not. So the base probe unit also reads
-`/proc/self/attr/current`. If the label contains `unprivileged_userns` while the list still carries
-`ProtectKernelTunables=yes`, the probe is refused with a distinct exit (77) and the last step drops
-`ProtectKernelTunables=yes`, `ProtectControlGroups=yes` and `ProtectKernelModules=yes`, with the
-same capability check as the 218 retry. The decision follows the label, not a version number and not
-"the first attempt failed", so Debian 12 still drops only `ProtectKernelModules=yes`. A label that
-cannot be read fails closed where the kernel has AppArmor (`/sys/module/apparmor` exists); a kernel
-without AppArmor has no such label. The mount tier is already dropped on that host. The spawned unit
+`/proc/self/attr/current`, on every list it probes. If the label is the `unprivileged_userns` profile
+(exactly that name, alone or stacked after `&`), the probe prints `userns=1` and exits 77; only that
+pair is read as the label refusal. The next step drops `ProtectKernelTunables=yes`,
+`ProtectControlGroups=yes` and `ProtectKernelModules=yes`, with the same capability check as the 218
+retry, and that list is probed for the label too: one that is still in `unprivileged_userns` stays
+`containment_unverified`. The decision follows the label, not a version number and not "the first
+attempt failed", so Debian 12 still drops only `ProtectKernelModules=yes`. A label that cannot be
+read fails closed where the kernel has AppArmor (`/sys/module/apparmor` exists); a kernel without
+AppArmor has no such label. The mount tier is already dropped on that host. The spawned unit
 carries exactly the probed list, and `status` names `kernel_tunables,control_groups,kernel_modules`
-as unverified. What is lost: read-only `/proc/sys` and cgroup tree and the module-path hiding, on top
-of `NoNewPrivileges`, `CapEff=0` and no capabilities at all. The Chromium sandbox stays on (no
+as unverified, whatever the host's own mounts look like. What each dropped property would have
+given: `ProtectKernelTunables=yes` makes `/proc/sys` and the kernel tunables read-only;
+`ProtectControlGroups=yes` makes the cgroup tree read-only, so without it code running as the
+browser's user can write the cgroup files it owns and move itself out of the unit's cgroup, out of
+`MemoryMax`, `TasksMax` and the kill on stop; `ProtectKernelModules=yes` hides the module paths and
+adds the `@module` seccomp filter. Why that is acceptable here: the probed list still gives
+`NoNewPrivs: 1` and `CapEff` and `CapPrm` without `CAP_SYS_MODULE` (checked, fail closed), the unit
+holds no capabilities (`CapEff=0`), the user manager is unprivileged, the child has a private 0700
+`TMPDIR`, killing the main process takes the child with it, and it opens no TCP or UDP listener
+(measured on Ubuntu 24.04). `status` shows the three as unverified. The Chromium sandbox stays on (no
 `--no-sandbox`) and the printed profile is still required. An opt-in host-wide alternative for the
 future is a profile for `/usr/lib/systemd/systemd` with `userns,`, which keeps the full list but
 widens the restriction for every user manager on the host (rejected for now).

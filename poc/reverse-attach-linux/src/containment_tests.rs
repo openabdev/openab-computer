@@ -1034,3 +1034,35 @@ fn a_command_that_outlives_its_deadline_is_killed_and_gives_no_answer() {
     let alive = std::path::Path::new(&format!("/proc/{pid}")).exists();
     assert!(!alive, "the timed-out child is still there");
 }
+
+#[test]
+fn a_property_the_probed_list_omits_is_never_reported_verified() {
+    use hardening::{Val, BASE_TOKENS};
+    let at =
+        |v: &hardening::BaseVals, t: &str| v[BASE_TOKENS.iter().position(|x| *x == t).unwrap()];
+    // A host whose own mounts are read-only makes the probe read every token as 1.
+    let all_one = [Val::One; BASE_TOKENS.len()];
+    let got = probe_base_list(1 << 30, 4096, |p, _| {
+        if has(p, &NO_TUNABLES) {
+            Err(Userns)
+        } else {
+            Ok(all_one)
+        }
+    })
+    .unwrap();
+    for t in ["kernel_tunables", "control_groups", "kernel_modules"] {
+        assert_eq!(at(&got.3, t), Val::Zero, "{t}");
+    }
+    assert_eq!(at(&got.3, "no_new_privs"), Val::One);
+    // The 218 retry omits only ProtectKernelModules.
+    let got = probe_base_list(1 << 30, 4096, |p, _| {
+        if has(p, &[NO_KM]) {
+            Err(Capabilities)
+        } else {
+            Ok(all_one)
+        }
+    })
+    .unwrap();
+    assert_eq!(at(&got.3, "kernel_modules"), Val::Zero);
+    assert_eq!(at(&got.3, "kernel_tunables"), Val::One);
+}
