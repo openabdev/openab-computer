@@ -45,6 +45,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: ShellCheck
         run: shellcheck scripts/check-release-workflow-guards.sh scripts/test-check-release-workflow-guards.sh
+      - name: PyYAML for the guard check
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends python3-yaml
       - name: release.yml passes, and each throwaway copy with one violation fails
         # A candidate run (workflow_dispatch, candidate=true) may reach no gh, git push, git tag or
         # API call, and every publishing job keeps its tag-only guard (docs/releasing.md "Release candidate").

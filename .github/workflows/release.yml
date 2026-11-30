@@ -6,13 +6,14 @@ on:
   workflow_dispatch:
     # Two modes, told apart by `candidate` and checked by the `mode` job:
     #  - Retry (candidate false): dispatch ON THE TAG REF
-    #    (`gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z`). The `release` environment
-    #    allows v* refs only, so a dispatch from main is rejected.
-    #  - Candidate (candidate true): dispatch on a branch, normally main
+    #    (`gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z`). The `mode` job fails any other
+    #    ref, and `smoke` (so `release` and `linux`) needs `mode`.
+    #  - Candidate (candidate true): dispatch on main
     #    (`gh workflow run release.yml --ref main -f candidate=true -f version=X.Y.Z`). Builds, signs and
     #    notarizes the macOS pkg and app zip and uploads them as a workflow artifact. Publishes nothing:
-    #    no tag, no release, no release asset. It needs `main` allowed on the `release` environment
-    #    (docs/releasing.md "Release candidate").
+    #    no tag, no release, no release asset. It needs `main` added to the `release` environment's
+    #    deployment branches (docs/releasing.md "Release candidate"); until the owner does that, GitHub
+    #    rejects the candidate job.
     inputs:
       tag:
         description: "Existing v* tag to release (retry only; leave empty for a candidate)"
@@ -43,14 +44,17 @@ permissions:
   contents: read
 
 concurrency:
-  group: oab-computer-release-${{ github.ref }}
+  # A candidate waiting for approval must not queue behind, or cancel, a release on the same ref.
+  # For a tag push or a retry the group is the string it always was.
+  group: oab-computer-release-${{ github.ref }}${{ inputs.candidate == true && '-candidate' || '' }}
   cancel-in-progress: false
 
 jobs:
   mode:
     # Fails the run unless it was started in one of the three valid ways. This replaces the
-    # `required: true` that `inputs.tag` had before candidates existed. No secret, no environment,
-    # no checkout, and no permission. Inputs reach the script through env, never through the text.
+    # `required: true` that `inputs.tag` had before candidates existed. `smoke` needs it, so a run
+    # that fails here publishes nothing (`release` and `linux` need `smoke`), and so does `candidate`.
+    # No secret, no environment, no checkout, and no permission. Inputs reach the script through env, never through the text.
     name: Check how this run was started
     runs-on: ubuntu-latest
     permissions: {}
@@ -62,7 +66,7 @@ jobs:
       IN_CANDIDATE: ${{ inputs.candidate }}
       IN_VERSION: ${{ inputs.version }}
     steps:
-      - name: Tag push, retry on a tag ref, or candidate on a branch
+      - name: Tag push, retry on a tag ref, or candidate on main
         shell: bash
         run: |
           set -euo pipefail
@@ -75,6 +79,7 @@ jobs:
             workflow_dispatch)
               if [ "$IN_CANDIDATE" = true ]; then
                 [ "$REF_TYPE" != tag ] || fail "a candidate is dispatched on a branch, never on a tag"
+                [ "$REF" = refs/heads/main ] || fail "a candidate is dispatched on main (--ref main)"
                 [ -z "$IN_TAG" ] || fail "a candidate takes no tag input"
                 [ -z "$IN_VERSION" ] || [[ "$IN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "version must be MAJOR.MINOR.PATCH"
               else
@@ -92,6 +97,7 @@ jobs:
     # gate stops both jobs below before anything is signed or published. No environment and no
     # secret here, so it starts on the tag push and does not wait for the reviewer approval.
     name: Linux release gates
+    needs: mode
     if: ${{ github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') && inputs.candidate != true }}
     uses: ./.github/workflows/linux-release-smoke.yml
     permissions:
@@ -350,6 +356,7 @@ jobs:
         # verify` (docs/releasing.md "Verifying a Linux tarball"). The attestation says this
         # repository's workflow built the file from a stated commit; it does not make a download safe.
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: ${{ github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') && inputs.candidate != true }}
         with:
           subject-path: ${{ env.ASSET }}
       - name: Upload to the release
@@ -378,10 +385,12 @@ jobs:
     # Nothing here tags, pushes, comments, or calls `gh`; the only upload is upload-artifact.
     # The `release` environment still needs a reviewer's approval, and needs `main` allowed in its
     # deployment-branch policy (docs/releasing.md "Release candidate"). Until it is, GitHub rejects
-    # the dispatch before any job starts. Keep the signing steps in step with the `release` job.
+    # this job before any step runs. The signing steps below are the `release` job's, and
+    # scripts/check-release-workflow-guards.sh fails when they drift apart. The signing secrets are
+    # step-level env on the steps that use them, never job-level.
     name: Release candidate, signed and notarized, not published
     needs: mode
-    if: ${{ inputs.candidate == true && github.ref_type != 'tag' }}
+    if: ${{ inputs.candidate == true && github.ref == 'refs/heads/main' && github.ref_type != 'tag' }}
     permissions:
       contents: read
     runs-on: macos-15
@@ -391,15 +400,6 @@ jobs:
       EXPECTED_TEAM_ID: 6LPQNY95AQ
       IS_CANDIDATE: ${{ inputs.candidate }}
       VERSION_INPUT: ${{ inputs.version }}
-      APP_CERT_P12_B64: ${{ secrets.MACOS_APP_CERT_P12_BASE64 }}
-      APP_CERT_PASSWORD: ${{ secrets.MACOS_APP_CERT_PASSWORD }}
-      APP_SIGN_IDENTITY: ${{ secrets.MACOS_APP_SIGN_IDENTITY }}
-      INSTALLER_CERT_P12_B64: ${{ secrets.MACOS_INSTALLER_CERT_P12_BASE64 }}
-      INSTALLER_CERT_PASSWORD: ${{ secrets.MACOS_INSTALLER_CERT_PASSWORD }}
-      INSTALLER_SIGN_IDENTITY: ${{ secrets.MACOS_INSTALLER_SIGN_IDENTITY }}
-      NOTARY_KEY_P8_B64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
-      NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
-      NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
     steps:
       - name: Assert this is a candidate on a branch, not a tag
         shell: bash
@@ -407,6 +407,7 @@ jobs:
           set -euo pipefail
           [ "$IS_CANDIDATE" = true ] || { echo "candidate: inputs.candidate is not true" >&2; exit 70; }
           [ "$GITHUB_REF_TYPE" != tag ] || { echo "candidate: a candidate is never a tag ($GITHUB_REF)" >&2; exit 70; }
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "candidate: a candidate runs on main only ($GITHUB_REF)" >&2; exit 70; }
           case "$GITHUB_REF" in refs/tags/*) echo "candidate: a candidate is never a tag ($GITHUB_REF)" >&2; exit 70;; esac
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -416,6 +417,16 @@ jobs:
 
       - name: Validate release secrets and choose the candidate version
         shell: bash
+        env:
+          APP_CERT_P12_B64: ${{ secrets.MACOS_APP_CERT_P12_BASE64 }}
+          APP_CERT_PASSWORD: ${{ secrets.MACOS_APP_CERT_PASSWORD }}
+          APP_SIGN_IDENTITY: ${{ secrets.MACOS_APP_SIGN_IDENTITY }}
+          INSTALLER_CERT_P12_B64: ${{ secrets.MACOS_INSTALLER_CERT_P12_BASE64 }}
+          INSTALLER_CERT_PASSWORD: ${{ secrets.MACOS_INSTALLER_CERT_PASSWORD }}
+          INSTALLER_SIGN_IDENTITY: ${{ secrets.MACOS_INSTALLER_SIGN_IDENTITY }}
+          NOTARY_KEY_P8_B64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: |
           set -euo pipefail
           [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ] || { echo "checked-out commit is not $GITHUB_SHA" >&2; exit 65; }
@@ -430,7 +441,7 @@ jobs:
           # because it is written into the file name and into main.swift below.
           CURRENT=$(scripts/release-version.sh)
           VERSION="${VERSION_INPUT:-$CURRENT}"
-          printf '%s\n' "$VERSION" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' >/dev/null || { echo "version must be MAJOR.MINOR.PATCH" >&2; exit 64; }
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version must be MAJOR.MINOR.PATCH" >&2; exit 64; }
           SHORT=$(git rev-parse --short=7 HEAD)
           {
             echo "CURRENT=$CURRENT"
@@ -446,6 +457,18 @@ jobs:
             echo "- version: \`$VERSION\` (main.swift has \`$CURRENT\`)"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Stamp the candidate version into the build
+        # Only the throwaway checkout on this runner changes; nothing is committed or pushed. It makes
+        # the binary, `sys_info` and the app bundle report the version the candidate is for. It runs
+        # before the tests, so the source that is tested is the source that is signed.
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$VERSION" != "$CURRENT" ]; then
+            /usr/bin/sed -i '' -E 's/^let version = "[^"]*"$/let version = "'"$VERSION"'"/' Sources/oab-computer/main.swift
+          fi
+          [ "$(scripts/release-version.sh)" = "$VERSION" ]
+
       - name: Test
         run: swift test --skip OsascriptToolTests
 
@@ -455,17 +478,6 @@ jobs:
           set -euo pipefail
           python3 scripts/playwright-pins.py verify --offline
           python3 scripts/playwright-pins.py verify --online
-
-      - name: Stamp the candidate version into the build
-        # Only the throwaway checkout on this runner changes; nothing is committed or pushed. It makes
-        # the binary, `sys_info` and the app bundle report the version the candidate is for.
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ "$VERSION" != "$CURRENT" ]; then
-            /usr/bin/sed -i '' -E 's/^let version = "[^"]*"$/let version = "'"$VERSION"'"/' Sources/oab-computer/main.swift
-          fi
-          [ "$(scripts/release-version.sh)" = "$VERSION" ]
 
       - name: Build universal release binary
         shell: bash
@@ -485,6 +497,11 @@ jobs:
 
       - name: Import Developer ID certificates
         shell: bash
+        env:
+          APP_CERT_P12_B64: ${{ secrets.MACOS_APP_CERT_P12_BASE64 }}
+          APP_CERT_PASSWORD: ${{ secrets.MACOS_APP_CERT_PASSWORD }}
+          INSTALLER_CERT_P12_B64: ${{ secrets.MACOS_INSTALLER_CERT_P12_BASE64 }}
+          INSTALLER_CERT_PASSWORD: ${{ secrets.MACOS_INSTALLER_CERT_PASSWORD }}
         run: |
           set -euo pipefail
           KEYCHAIN="$RUNNER_TEMP/release-signing.keychain-db"
@@ -510,6 +527,11 @@ jobs:
 
       - name: Sign and notarize app
         shell: bash
+        env:
+          APP_SIGN_IDENTITY: ${{ secrets.MACOS_APP_SIGN_IDENTITY }}
+          NOTARY_KEY_P8_B64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: |
           set -euo pipefail
           APP="$DIST/oab-computer.app"
@@ -529,6 +551,10 @@ jobs:
 
       - name: Build, sign, and notarize installer pkg
         shell: bash
+        env:
+          INSTALLER_SIGN_IDENTITY: ${{ secrets.MACOS_INSTALLER_SIGN_IDENTITY }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: |
           set -euo pipefail
           PKG="$DIST/$STEM.pkg"
