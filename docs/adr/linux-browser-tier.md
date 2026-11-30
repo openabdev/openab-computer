@@ -150,6 +150,10 @@ the unit holds no capabilities (`CapEff=0`), and units are started by an unprivi
 218 comes from `ProtectKernelModules=yes`. If another base property causes it, the reduced probe is
 refused in the same way and the answer stays `containment_unverified`.
 
+Known limitation (#222): on Ubuntu 24.04 with the AppArmor unprivileged-userns restriction on, the
+retry fires after exactly 218 and the containment check passes, but the managed browser still fails
+its headless health check on install. This ADR change does not fix that.
+
 Removal trigger: remove the retry (the reduced list and the capability check) when the mount-tier
 redesign in #214 lands.
 

@@ -458,6 +458,13 @@ The browser then runs without the property, the log says so, and `hardening_unve
 `kernel_modules`. A timeout, a D-Bus error or any other failure of the first probe never retries, and
 the check stays `unverified`.
 
+On a systemd 250+ host that used to fail closed on 218, the unit now runs without
+`ProtectKernelModules=yes`: it loses the module-path hiding and the `@module` seccomp filter, and
+nothing else. Known limitation (#222): on Ubuntu 24.04 with
+`kernel.apparmor_restrict_unprivileged_userns=1` the retry fires and the containment check passes,
+but the managed browser still fails its headless health check on `browser install`, so it cannot be
+installed there yet.
+
 Three more fields list what the old external setup left behind. They exist from the first release
 that contains L5, and they only read: `status` never stops, moves or deletes any of it (D10).
 `legacy_units` is `none` or a comma list of `oab-pw-mcp.service`, `oab-computer-pw-mcp.service`
