@@ -361,17 +361,30 @@ fn run_probe(
     script: &str,
     args: &[String],
 ) -> Result<String, ProbeFail> {
+    run_probe_within(sys, prefix, props, script, args, Duration::from_secs(15))
+}
+
+/// `run_probe` with the deadline for `systemd-run` given (a test shortens it).
+fn run_probe_within(
+    sys: &Sys,
+    prefix: &str,
+    props: &[String],
+    script: &str,
+    args: &[String],
+    deadline: Duration,
+) -> Result<String, ProbeFail> {
     let name = format!("{prefix}-probe-{}", crate::state::random_hex(4));
     let argv = probe_argv(&name, props, script, args).ok_or(ProbeFail::Other)?;
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let ran = sys.run_code("systemd-run", &refs, Duration::from_secs(15));
+    let ran = sys.run_code("systemd-run", &refs, deadline);
     // Whatever happened, the unit must not outlive the probe.
     let gone = sys.stop(&format!("{name}.service"));
     match ran {
         Some((Some(0), text)) if gone => Ok(text),
         // `--pipe` waits and exits with the unit's status: 218 is `CAPABILITIES`, which a user
-        // manager without `CAP_SETPCAP` gives for `ProtectKernelModules=yes`. Only when the unit
-        // is also shown to be gone.
+        // manager that cannot drop a capability gives for `ProtectKernelModules=yes` (no
+        // `CAP_SETPCAP`, or an AppArmor user-namespace restriction, #215). Only when the unit is
+        // also shown to be gone.
         Some((Some(CAPABILITIES_EXIT), _)) if gone => Err(ProbeFail::Capabilities),
         _ => Err(ProbeFail::Other),
     }

@@ -515,16 +515,17 @@ impl Systemd {
     fn probe_tiers(&self) -> Result<Mode, &'static str> {
         let memory_max = crate::child::memory_max_for(crate::child::host_memory_kib());
         let tasks_max = crate::child::TASKS_MAX;
-        let (kernel_modules, base_props, base) = probe_base_list(memory_max, tasks_max, |props| {
-            hardening::probe_base(
-                &self.sys,
-                &self.selftest_prefix,
-                props,
-                !props.iter().any(|p| p == unit::KERNEL_MODULES_PROP),
-                memory_max,
-                tasks_max,
-            )
-        })?;
+        let (kernel_modules, base_props, base) =
+            probe_base_list(memory_max, tasks_max, |props, reduced| {
+                hardening::probe_base(
+                    &self.sys,
+                    &self.selftest_prefix,
+                    props,
+                    reduced,
+                    memory_max,
+                    tasks_max,
+                )
+            })?;
         if !kernel_modules {
             eprintln!(
                 "note: this host's user manager cannot apply ProtectKernelModules=yes; \
@@ -573,15 +574,25 @@ impl Systemd {
 /// does it retry once without `ProtectKernelModules=yes` and nothing else, on any systemd version
 /// (#215). A timeout, a failed stop, malformed output or any other exit stays
 /// `containment_unverified` at once, and so does a refused retry. Returns whether that property is
-/// kept, the list that was probed, and what the probe found. Removal trigger: delete the retry, the
+/// kept, the list that was probed, and what the probe found. The probe is called with the list and
+/// with whether that list is the reduced one.
+///
+/// Accepted downgrade: on a systemd 250+ host that used to fail closed on 218, the unit now runs
+/// with the reduced list. It loses the module-path hiding and the `@module` seccomp filter that
+/// `ProtectKernelModules=yes` gives, and nothing else. That is acceptable because the reduced probe
+/// verifies the property it replaces (`NoNewPrivs=1`, `CapEff` and `CapPrm` without
+/// `CAP_SYS_MODULE`), the unit holds no capabilities, and units are started by an unprivileged user
+/// manager. `browser status --retry` reports `kernel_modules` as unverified. The retry assumes the
+/// 218 comes from `ProtectKernelModules=yes`: if another base property causes it, the reduced probe
+/// fails the same way and the result stays unverified. Removal trigger: delete the retry, the
 /// reduced list and the capability check when the mount-tier redesign (#214) lands.
 fn probe_base_list(
     memory_max: u64,
     tasks_max: u32,
-    mut probe: impl FnMut(&[String]) -> Result<hardening::BaseVals, hardening::ProbeFail>,
+    mut probe: impl FnMut(&[String], bool) -> Result<hardening::BaseVals, hardening::ProbeFail>,
 ) -> Result<(bool, Vec<String>, hardening::BaseVals), &'static str> {
     let full = unit::base_props_for(memory_max, tasks_max, true);
-    match probe(&full) {
+    match probe(&full, false) {
         Ok(base) => return Ok((true, full, base)),
         Err(hardening::ProbeFail::Capabilities) => {}
         Err(hardening::ProbeFail::Other) => return Err(UNVERIFIED),
@@ -590,7 +601,7 @@ fn probe_base_list(
         "note: the base probe unit exited 218 (CAPABILITIES) with the full list; retrying once without ProtectKernelModules=yes"
     );
     let reduced = unit::base_props_for(memory_max, tasks_max, false);
-    match probe(&reduced) {
+    match probe(&reduced, true) {
         Ok(base) => Ok((false, reduced, base)),
         Err(_) => Err(UNVERIFIED),
     }

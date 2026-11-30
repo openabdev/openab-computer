@@ -140,6 +140,16 @@ Alternatives considered for the 218 refusal:
 - *Move the property into the mount tier (`unit::mount_props`, dropped with `MountTier::Dropped`).*
   Changes what the base tier guarantees. Recorded as the redesign in #214.
 
+Accepted downgrade. On a systemd 250+ host that used to fail closed on 218 (it ran the version gate
+of #210 and stayed `containment_unverified`), the unit now runs with the reduced list: without
+`ProtectKernelModules=yes` it loses the module-path hiding (`/lib/modules`, `/usr/lib/modules`) and
+the `@module` seccomp filter, and nothing else. This is acceptable because the reduced probe
+verifies the property it replaces (`NoNewPrivs=1`, `CapEff` and `CapPrm` without `CAP_SYS_MODULE`),
+the unit holds no capabilities (`CapEff=0`), and units are started by an unprivileged user manager.
+`browser status --retry` shows it as `kernel_modules` unverified. The retry also assumes that the
+218 comes from `ProtectKernelModules=yes`. If another base property causes it, the reduced probe is
+refused in the same way and the answer stays `containment_unverified`.
+
 Removal trigger: remove the retry (the reduced list and the capability check) when the mount-tier
 redesign in #214 lands.
 

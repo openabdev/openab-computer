@@ -106,10 +106,11 @@ fn unit_path_ok(p: &Path) -> bool {
     })
 }
 
-/// The one property a host's user manager may refuse on its own: a user manager that
-/// holds no `CAP_SETPCAP`, so it cannot drop `CAP_SYS_MODULE` and the unit dies with 218. It is
-/// hardening, not process containment. `verify` drops it only after the full list failed to start
-/// and the list without it started.
+/// The one property a host's user manager may refuse on its own: a user manager that cannot drop
+/// `CAP_SYS_MODULE` (no `CAP_SETPCAP`, or an AppArmor user-namespace restriction, #215) makes the
+/// unit die with exit 218. It is hardening, not process containment. `verify` drops it only after
+/// the full list was refused with exactly exit 218 and the list without it started, on any systemd
+/// version.
 pub const KERNEL_MODULES_PROP: &str = "ProtectKernelModules=yes";
 
 /// The properties of the base tier: everything the ADR sets on every unit, with or without

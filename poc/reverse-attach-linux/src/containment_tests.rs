@@ -351,7 +351,7 @@ fn the_base_probe_reports_every_token_it_can_observe_and_prints_a_transcript() {
     let mut s = systemd_with(Sys::from_env());
     s.data_root = Some(root.0.clone());
     // The real gate: the full list, or the list without `ProtectKernelModules=yes` where this
-    // old host's user manager refuses that one property.
+    // host's user manager refused the full list with exit 218.
     let mode = match s.probe_tiers() {
         Ok(mode) => {
             assert_eq!(
@@ -748,8 +748,10 @@ use hardening::ProbeFail::{Capabilities, Other};
 #[test]
 fn a_218_refusal_retries_once_without_only_protect_kernel_modules() {
     let mut seen: Vec<Vec<String>> = Vec::new();
-    let got = probe_base_list(1 << 30, 4096, |p| {
+    let mut flags: Vec<bool> = Vec::new();
+    let got = probe_base_list(1 << 30, 4096, |p, reduced| {
         seen.push(p.to_vec());
+        flags.push(reduced);
         if p.iter().any(|x| x == NO_KM) {
             Err(Capabilities)
         } else {
@@ -759,6 +761,7 @@ fn a_218_refusal_retries_once_without_only_protect_kernel_modules() {
     .expect("the reduced list starts");
     assert!(!got.0);
     assert_eq!(seen.len(), 2);
+    assert_eq!(flags, [false, true]);
     assert_eq!(seen[0], unit::base_props_for(1 << 30, 4096, true));
     let expect: Vec<String> = seen[0].iter().filter(|p| *p != NO_KM).cloned().collect();
     assert_eq!(seen[1], expect);
@@ -769,7 +772,7 @@ fn a_218_refusal_retries_once_without_only_protect_kernel_modules() {
 #[test]
 fn a_host_that_starts_the_full_list_keeps_the_property_and_probes_once() {
     let mut n = 0;
-    let got = probe_base_list(1 << 30, 4096, |_| {
+    let got = probe_base_list(1 << 30, 4096, |_, _| {
         n += 1;
         Ok(vals())
     })
@@ -779,9 +782,9 @@ fn a_host_that_starts_the_full_list_keeps_the_property_and_probes_once() {
 }
 
 #[test]
-fn a_timeout_dbus_error_or_any_non_218_failure_does_not_retry() {
+fn any_non_218_failure_does_not_retry() {
     let mut n = 0;
-    let r = probe_base_list(1 << 30, 4096, |_| {
+    let r = probe_base_list(1 << 30, 4096, |_, _| {
         n += 1;
         Err(Other)
     });
@@ -792,14 +795,14 @@ fn a_timeout_dbus_error_or_any_non_218_failure_does_not_retry() {
 #[test]
 fn a_refused_retry_stays_unverified() {
     let mut n = 0;
-    let r = probe_base_list(1 << 30, 4096, |_| {
+    let r = probe_base_list(1 << 30, 4096, |_, _| {
         n += 1;
         Err(Capabilities)
     });
     assert_eq!(r.err(), Some(UNVERIFIED));
     assert_eq!(n, 2);
     // The reduced list fails for another reason (a timeout): no mode is latched.
-    let r = probe_base_list(1 << 30, 4096, |p| {
+    let r = probe_base_list(1 << 30, 4096, |p, _| {
         if p.iter().any(|x| x == NO_KM) {
             Err(Capabilities)
         } else {
@@ -888,4 +891,38 @@ fn the_mode_records_the_probed_list_and_status_names_the_unverified_token() {
     assert!(!m.kernel_modules);
     assert!(m.tiers.log_line().contains("kernel_modules"));
     assert!(mode_for(Tiers::NONE, true).kernel_modules);
+}
+
+// ---- Sys::run_code: the deadline kills the child and returns at once ---------------------------
+
+#[test]
+fn a_command_that_outlives_its_deadline_is_killed_and_gives_no_answer() {
+    let t = TempDir::new();
+    let bin = t.path.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // The fake records its pid, then sleeps far longer than the deadline.
+    write_exec(
+        &bin.join("slow"),
+        format!(
+            "#!/bin/sh\necho $$ > {}/pid\nexec /bin/sleep 30\n",
+            t.path.display()
+        )
+        .as_bytes(),
+    );
+    let sys = Sys {
+        path: vec![bin],
+        runtime_dir: Some(t.path.clone()),
+        bus: None,
+    };
+    let t0 = Instant::now();
+    assert_eq!(sys.run_code("slow", &[], Duration::from_millis(500)), None);
+    assert!(t0.elapsed() < Duration::from_secs(5), "the call waited");
+    // The child (the shell became `sleep` through `exec`) is gone, not left behind.
+    let pid: i32 = std::fs::read_to_string(t.path.join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let alive = std::path::Path::new(&format!("/proc/{pid}")).exists();
+    assert!(!alive, "the timed-out child is still there");
 }
