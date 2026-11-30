@@ -448,8 +448,8 @@ fn the_reduced_list_probe_refuses_unless_cap_sys_module_is_clear_and_no_new_priv
         ("CapPrm missing", st("1", zero, ""), false),
         ("CapEff truncated", st("1", "0000", zero), false),
         ("CapEff too long", st("1", "00000000000000000", zero), false),
-        ("CapEff garbage", st("1", "zzzzzzzzzzzz0zzzz", zero), false),
-        ("CapPrm garbage", st("1", zero, "not-hex"), false),
+        ("CapEff garbage", st("1", "zzzzzzzzzzz0zzzz", zero), false),
+        ("CapPrm garbage", st("1", zero, "not-hex-at-all-x"), false),
     ] {
         let t = crate::state::tests::TempDir::new();
         let (code, out) = run_reduced(&t, Some(&text), "1");
@@ -471,4 +471,90 @@ fn the_reduced_list_probe_refuses_unless_cap_sys_module_is_clear_and_no_new_priv
     let t = crate::state::tests::TempDir::new();
     assert_eq!(run_reduced(&t, None, "1").0, 1);
     assert_eq!(run_reduced(&t, None, "0").0, 0);
+}
+
+// ---- run_probe: which exits select the reduced list (#215) ------------------------------------
+
+/// A directory with a fake `systemd-run` that runs `run_body` and a fake `systemctl` that answers
+/// `show` with `state` and succeeds for every other call. Returns the `Sys` that finds them.
+fn fake_probe_tools(t: &crate::state::tests::TempDir, run_body: &str, state: &str) -> Sys {
+    let bin = t.path.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    crate::test_exec::write_exec(
+        &bin.join("systemd-run"),
+        format!("#!/bin/sh\n{run_body}\n").as_bytes(),
+    );
+    crate::test_exec::write_exec(
+        &bin.join("systemctl"),
+        format!(
+            "#!/bin/sh\ncase \" $* \" in\n  *\" show \"*) echo {state}; exit 0;;\n  *) exit 0;;\nesac\n"
+        )
+        .as_bytes(),
+    );
+    Sys {
+        path: vec![bin],
+        runtime_dir: Some(t.path.clone()),
+        bus: None,
+    }
+}
+
+fn probe_with(run_body: &str, state: &str, deadline: Duration) -> Result<String, ProbeFail> {
+    let t = crate::state::tests::TempDir::new();
+    let sys = fake_probe_tools(&t, run_body, state);
+    run_probe_within(
+        &sys,
+        crate::test_exec::TEST_UNIT_PREFIX,
+        &[],
+        "echo ok",
+        &[],
+        deadline,
+    )
+}
+
+#[test]
+fn an_exit_218_with_the_unit_gone_is_the_capabilities_refusal() {
+    let r = probe_with("exit 218", "inactive", Duration::from_secs(5));
+    assert_eq!(r, Err(ProbeFail::Capabilities));
+    // `failed` counts as gone as well.
+    let r = probe_with("exit 218", "failed", Duration::from_secs(5));
+    assert_eq!(r, Err(ProbeFail::Capabilities));
+}
+
+#[test]
+fn an_exit_218_with_the_unit_not_shown_gone_is_not_a_retry() {
+    let r = probe_with("exit 218", "active", Duration::from_secs(5));
+    assert_eq!(r, Err(ProbeFail::Other));
+}
+
+#[test]
+fn any_other_exit_a_signal_or_a_timeout_is_not_the_capabilities_refusal() {
+    for (what, body) in [
+        ("exit 1", "exit 1"),
+        ("exit 217", "exit 217"),
+        ("exit 219", "exit 219"),
+        ("a signal", "kill -9 $$"),
+    ] {
+        let r = probe_with(body, "inactive", Duration::from_secs(5));
+        assert_eq!(r, Err(ProbeFail::Other), "{what}");
+    }
+    let t0 = std::time::Instant::now();
+    let r = probe_with("exec /bin/sleep 5", "inactive", Duration::from_millis(200));
+    assert_eq!(r, Err(ProbeFail::Other), "a timeout");
+    assert!(t0.elapsed() < Duration::from_secs(4), "the probe waited");
+}
+
+#[test]
+fn an_exit_0_is_an_answer_only_when_the_unit_is_shown_gone() {
+    let r = probe_with(
+        "echo no_new_privs=1; exit 0",
+        "inactive",
+        Duration::from_secs(5),
+    );
+    assert_eq!(r.as_deref(), Ok("no_new_privs=1\n"));
+    let r = probe_with(
+        "echo no_new_privs=1; exit 0",
+        "active",
+        Duration::from_secs(5),
+    );
+    assert_eq!(r, Err(ProbeFail::Other));
 }

@@ -326,14 +326,13 @@ Design: `docs/adr/linux-browser-tier.md` ("Process containment", V4, V11) and
   property. The **base tier** is the ADR list (`NoNewPrivileges`, `RestrictSUIDSGID`,
   `LockPersonality`, `RestrictRealtime`, `ProtectKernelTunables`, `ProtectKernelModules`,
   `ProtectControlGroups`, `UMask=0077`, `MemoryMax`, `TasksMax`), always applied, except that a host
-  on systemd older than 250 whose user manager refuses `ProtectKernelModules` (249) runs without that one property
+  whose user manager refuses `ProtectKernelModules` with exit 218 (any systemd version) runs without that one property
   (retry in `containment.rs`, reported as `kernel_modules` unverified). The **mount tier**
   (`PrivateTmp`, `ProtectHome=read-only`, `ProtectSystem=full`, `ReadWritePaths` of the data root and
   the child's `TMPDIR`) is applied only where its probe shows that the child can write what it needs
   and that `ProtectHome=read-only` is not without effect (V11). The probes run in a transient unit
   that carries the production property list (`unit::base_props_for` and `unit::mount_props`, the same
-  functions `run_args` uses; the base list omits `ProtectKernelModules=yes` only on the gated
-  systemd 1 to 249 path) and print `token=1|0|na`:
+  functions `run_args` uses; the base list omits `ProtectKernelModules=yes` only on the 218 retry path) and print `token=1|0|na`:
 
   | Tier | Token | What the probe observes |
   | --- | --- | --- |

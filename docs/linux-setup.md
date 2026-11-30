@@ -443,19 +443,27 @@ without that tier), `not_applicable` (nothing is installed yet) or `not_checked`
 mount tier still runs without the protection the probes did not confirm. The base tier is
 different: where the full base list cannot start, the containment check reports `unverified` and the
 managed browser is unavailable until that is fixed (for example a user manager that refuses a
-property). One exception exists: on systemd older than 250 (Ubuntu 22.04 ships 249), the check
-retries once without `ProtectKernelModules` and nothing else. The 249 user manager cannot apply that
-property without `CAP_SETPCAP` (the unit dies with status 218), and the units hold no capabilities
-(`CapEff=0`).
-The reduced probe measures it: it reads `NoNewPrivs`, `CapEff` and `CapPrm` from the unit's own
+property). One exception exists: when the user manager cannot apply `ProtectKernelModules` and the base probe unit
+exits with exactly 218 (`CAPABILITIES`), the check retries once without that property and nothing
+else. This applies to any systemd version. The reasons: Ubuntu 22.04 (systemd 249), Debian 12
+(systemd 252) and Ubuntu 24.04 with the AppArmor unprivileged-userns restriction (systemd 255) all hit
+218, because their user manager cannot drop `CAP_SYS_MODULE`, and the units hold no capabilities
+(`CapEff=0`, `NoNewPrivs=yes`).
+The reduced probe measures that: it reads `NoNewPrivs`, `CapEff` and `CapPrm` from the unit's own
 `/proc/self/status` and keeps the check `unverified` unless `NoNewPrivs` is 1 and `CAP_SYS_MODULE` is
 clear in both capability sets, or if any of those lines is missing or unreadable. It does not read
-`CapBnd`, which is full on 249 (that is why the property is refused); with `NoNewPrivs` set, the
-bounding set cannot add to what the unit holds.
-The version is the user manager's, read with `systemctl --user show --property=Version --value`; if that
-fails, the check stays `unverified`. The browser then runs without it, the log says so, and `hardening_unverified` names
-`kernel_modules`. On systemd 250 and newer, including Ubuntu 24.04 hosts with restricted user
-namespaces, a refused `ProtectKernelModules` stays fail-closed. So does an unreadable systemd version.
+`CapBnd`, which is full on these managers (that is why the property is refused); with `NoNewPrivs`
+set, the bounding set cannot add to what the unit holds.
+The browser then runs without the property, the log says so, and `hardening_unverified` names
+`kernel_modules`. A timeout, a D-Bus error or any other failure of the first probe never retries, and
+the check stays `unverified`.
+
+On a systemd 250+ host that used to fail closed on 218, the unit now runs without
+`ProtectKernelModules=yes`: it loses the module-path hiding and the `@module` seccomp filter, and
+nothing else. Known limitation (#222): on Ubuntu 24.04 with
+`kernel.apparmor_restrict_unprivileged_userns=1` the retry fires and the containment check passes,
+but the managed browser still fails its headless health check on `browser install`, so it cannot be
+installed there yet.
 
 Three more fields list what the old external setup left behind. They exist from the first release
 that contains L5, and they only read: `status` never stops, moves or deletes any of it (D10).
