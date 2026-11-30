@@ -288,9 +288,9 @@ fn sigkill_of_the_cli_leaves_the_grandchild_and_the_next_start_sweeps_it() {
 
 // ---- the same, with a real transient unit (`OAB_L2_SYSTEMD=1 cargo test sigstop -- --ignored`) ----
 
-/// Whether this host starts the full base-list probe unit. Where it does not (a runner whose user
-/// manager refuses a property such as `ProtectKernelModules`), `verify` fails closed and a CLI child
-/// runs plain, which the containment tests assert; a unit-mode test has nothing to observe there.
+/// Whether `verify` succeeds here (the full base list, or the list without `ProtectKernelModules`).
+/// Where it does not, `verify` fails closed and a CLI child runs plain, which the containment tests
+/// assert; a unit-mode test has nothing to observe there.
 #[cfg(target_os = "linux")]
 fn host_starts_the_base_probe() -> bool {
     let ok = test_systemd().verify().is_ok();

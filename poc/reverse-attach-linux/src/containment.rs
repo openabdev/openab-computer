@@ -63,6 +63,9 @@ pub struct Mode {
     pub name: &'static str,
     /// The mount namespace tier (`PrivateTmp`, `ProtectHome`, `ProtectSystem`) works on this host.
     pub mount_tier: bool,
+    /// `ProtectKernelModules=yes` is on the child's units. False only where the full base list
+    /// would not start here and the list without that one property did.
+    pub kernel_modules: bool,
     /// What the hardening probes found. `Tiers::NONE` when they did not run.
     pub tiers: Tiers,
 }
@@ -73,12 +76,14 @@ pub struct Mode {
 pub const SYSTEMD: Mode = Mode {
     name: "systemd",
     mount_tier: false,
+    kernel_modules: true,
     tiers: Tiers::NONE,
 };
 #[cfg(test)]
 pub const SYSTEMD_MOUNT: Mode = Mode {
     name: "systemd+mount",
     mount_tier: true,
+    kernel_modules: true,
     tiers: Tiers::NONE,
 };
 
@@ -498,23 +503,37 @@ impl Systemd {
     fn probe_tiers(&self) -> Result<Mode, &'static str> {
         let memory_max = crate::child::memory_max_for(crate::child::host_memory_kib());
         let tasks_max = crate::child::TASKS_MAX;
-        let base_props = unit::base_props(memory_max, tasks_max);
-        let Some(base) = hardening::probe_base(
-            &self.sys,
-            &self.selftest_prefix,
-            &base_props,
-            memory_max,
-            tasks_max,
-        ) else {
-            return Err(UNVERIFIED);
-        };
+        let retry = self.may_drop_kernel_modules();
+        let (kernel_modules, base_props, base) =
+            probe_base_list(memory_max, tasks_max, retry, |props| {
+                hardening::probe_base(&self.sys, &self.selftest_prefix, props, memory_max, tasks_max)
+            })?;
+        if !kernel_modules {
+            eprintln!(
+                "note: this host's user manager cannot apply ProtectKernelModules=yes; \
+                 the child runs without it (kernel_modules unverified)"
+            );
+        }
         let mount = self.probe_mount_tier(&base_props);
-        let mode = mode_for(Tiers {
-            base: Some(base),
-            mount,
-        });
+        let mode = mode_for(
+            Tiers {
+                base: Some(base),
+                mount,
+            },
+            kernel_modules,
+        );
         eprintln!("{}", mode.tiers.log_line());
         Ok(mode)
+    }
+
+    /// May the base probe retry without `ProtectKernelModules=yes`? Only on systemd older than
+    /// 250, whose user manager has no `CAP_SETPCAP`. An unreadable version says no.
+    fn may_drop_kernel_modules(&self) -> bool {
+        self.sys
+            .run("systemctl", &["--version"], Duration::from_secs(5))
+            .filter(|(ok, _)| *ok)
+            .and_then(|(_, text)| systemd_major(&text))
+            .is_some_and(kernel_modules_retry_allowed)
     }
 
     /// Does the mount namespace tier work for a transient user unit here, for the paths the child
@@ -543,12 +562,51 @@ impl Systemd {
     }
 }
 
+/// The major version in the first line of `systemctl --version` (`systemd 249 (249.11-...)`).
+pub(crate) fn systemd_major(text: &str) -> Option<u32> {
+    let mut words = text.lines().next()?.split_whitespace();
+    if words.next()? != "systemd" {
+        return None;
+    }
+    let n = words.next()?;
+    if n.len() > 5 || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    n.parse().ok()
+}
+
+/// systemd 250 and newer stay fail-closed on a refused `ProtectKernelModules`.
+pub(crate) fn kernel_modules_retry_allowed(major: u32) -> bool {
+    major < 250
+}
+
+/// Probes the full base list; if its unit does not start and `retry` allows it, retries once
+/// without `ProtectKernelModules=yes` and nothing else. Any other refusal fails the retry too, so the
+/// answer stays `containment_unverified`. Returns whether that property is kept, the list that
+/// was probed, and what the probe found.
+fn probe_base_list(
+    memory_max: u64,
+    tasks_max: u32,
+    retry: bool,
+    mut probe: impl FnMut(&[String]) -> Option<hardening::BaseVals>,
+) -> Result<(bool, Vec<String>, hardening::BaseVals), &'static str> {
+    let tries: &[bool] = if retry { &[true, false] } else { &[true] };
+    for &kernel_modules in tries {
+        let props = unit::base_props_for(memory_max, tasks_max, kernel_modules);
+        if let Some(base) = probe(&props) {
+            return Ok((kernel_modules, props, base));
+        }
+    }
+    Err(UNVERIFIED)
+}
+
 /// The mode the probes' findings make: the mount tier is in force exactly when it was applied.
-fn mode_for(tiers: Tiers) -> Mode {
+fn mode_for(tiers: Tiers, kernel_modules: bool) -> Mode {
     let applied = matches!(tiers.mount, MountTier::Applied(_));
     Mode {
         name: if applied { "systemd+mount" } else { "systemd" },
         mount_tier: applied,
+        kernel_modules,
         tiers,
     }
 }
@@ -836,6 +894,7 @@ impl Mechanism for Systemd {
             },
             memory_max: l.memory_max,
             tasks_max: l.tasks_max,
+            kernel_modules: mode.kernel_modules,
         };
         let args = unit::run_args(&req).map_err(other)?;
         let spec = Spec {

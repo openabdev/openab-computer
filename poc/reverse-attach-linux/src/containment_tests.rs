@@ -340,24 +340,6 @@ impl Drop for DataRoot {
     }
 }
 
-/// The production base list when this host's systemd can start a unit with it. Some hosts cannot
-/// (a user manager that refuses `ProtectKernelModules=yes` with exit 218): the diagnostic runs then
-/// use the list without that one property and say so. `verify` itself never does this: on such a
-/// host the base probe fails and the answer is `containment_unverified`.
-#[cfg(target_os = "linux")]
-fn workable_base_props(sys: &Sys) -> Vec<String> {
-    let full = unit::base_props(1 << 30, 4096);
-    if hardening::probe_base(sys, &selftest_prefix(), &full, 1 << 30, 4096).is_some() {
-        return full;
-    }
-    eprintln!(
-        "note: this host cannot start the full base list; probing without ProtectKernelModules"
-    );
-    full.into_iter()
-        .filter(|p| p != "ProtectKernelModules=yes")
-        .collect()
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "needs a systemd user manager; OAB_L2_SYSTEMD=1"]
@@ -368,30 +350,11 @@ fn the_base_probe_reports_every_token_it_can_observe_and_prints_a_transcript() {
     let root = DataRoot::new();
     let mut s = systemd_with(Sys::from_env());
     s.data_root = Some(root.0.clone());
-    let props = workable_base_props(&s.sys);
-    let Some(base) = hardening::probe_base(&s.sys, &selftest_prefix(), &props, 1 << 30, 4096)
-    else {
-        // Not even the reduced list starts: the gate must then refuse, never report.
-        assert_eq!(s.verify(), Err(UNVERIFIED));
-        return;
-    };
-    let mount = s.probe_mount_tier(&props);
-    let mode = mode_for(Tiers {
-        base: Some(base),
-        mount,
-    });
+    // The real gate: the full list, or the list without `ProtectKernelModules=yes` where this
+    // host's user manager refuses that one property.
+    let mode = s.probe_tiers().expect("a base probe unit starts");
     show_tiers("production lists", &mode.tiers);
-    if props.len() == unit::base_props(1 << 30, 4096).len() {
-        // The full list starts here, so `verify` agrees with what was just measured.
-        let real = s.probe_tiers().expect("the base probe unit starts");
-        assert_eq!(real.name, mode.name);
-    } else {
-        assert_eq!(
-            s.verify(),
-            Err(UNVERIFIED),
-            "a base tier that cannot start gates the answer"
-        );
-    }
+    assert_eq!(s.verify().map(|m| m.kernel_modules), Ok(mode.kernel_modules));
     let b = mode.tiers.base.expect("base probed");
     // What the property lists guarantee wherever the probe unit starts at all.
     assert_eq!(b[0], hardening::Val::One, "no_new_privs");
@@ -479,7 +442,7 @@ fn the_mount_tier_is_dropped_when_the_data_root_is_missing_and_reported_not_appl
         return;
     }
     let mut s = systemd_with(Sys::from_env());
-    let base = workable_base_props(&s.sys);
+    let base = unit::base_props_for(1 << 30, 4096, false);
     // No install root yet: not applicable, nothing probed, no unit started.
     s.data_root = None;
     assert_eq!(s.probe_mount_tier(&base), MountTier::NotApplicable);
@@ -731,10 +694,98 @@ fn the_mode_follows_what_the_mount_probe_applied() {
             "partial",
         ),
     ] {
-        let m = mode_for(Tiers { base, mount });
+        let m = mode_for(Tiers { base, mount }, true);
         assert_eq!(
             (m.name, m.mount_tier, m.tiers.mount_state()),
             (name, on, state)
         );
     }
+}
+
+fn vals() -> hardening::BaseVals {
+    [hardening::Val::One; 8]
+}
+
+#[test]
+fn the_base_list_is_retried_once_without_only_protect_kernel_modules() {
+    let mut seen: Vec<Vec<String>> = Vec::new();
+    let got = probe_base_list(1 << 30, 4096, true, |p| {
+        seen.push(p.to_vec());
+        (!p.iter().any(|x| x == "ProtectKernelModules=yes")).then(vals)
+    })
+    .expect("the reduced list starts");
+    assert!(!got.0);
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0], unit::base_props(1 << 30, 4096));
+    let expect: Vec<String> = seen[0]
+        .iter()
+        .filter(|p| *p != "ProtectKernelModules=yes")
+        .cloned()
+        .collect();
+    assert_eq!(seen[1], expect);
+    assert_eq!(seen[0].len(), seen[1].len() + 1);
+    assert_eq!(got.1, expect);
+}
+
+#[test]
+fn a_host_that_starts_the_full_list_keeps_the_property_and_probes_once() {
+    let mut n = 0;
+    let got = probe_base_list(1 << 30, 4096, true, |_| {
+        n += 1;
+        Some(vals())
+    })
+    .unwrap();
+    assert!(got.0);
+    assert_eq!(n, 1);
+}
+
+#[test]
+fn any_other_refusal_stays_unverified() {
+    // Fails with and without the property: some other property is the problem.
+    let mut n = 0;
+    let r = probe_base_list(1 << 30, 4096, true, |_| {
+        n += 1;
+        None
+    });
+    assert_eq!(r.err(), Some(UNVERIFIED));
+    assert_eq!(n, 2);
+    // A list that fails for another property even without this one.
+    let r = probe_base_list(1 << 30, 4096, true, |p| {
+        (!p.iter().any(|x| x == "NoNewPrivileges=yes")).then(vals)
+    });
+    assert_eq!(r.err(), Some(UNVERIFIED));
+}
+
+#[test]
+fn the_retry_is_gated_by_the_systemd_version_and_fails_closed_on_garbage() {
+    let major = |t: &str| systemd_major(t).is_some_and(kernel_modules_retry_allowed);
+    assert!(major("systemd 249 (249.11-0ubuntu3.12)\n+PAM +AUDIT"));
+    assert!(major("systemd 219 (219)\n"));
+    assert!(!major("systemd 250 (250.3)\n"));
+    assert!(!major("systemd 255 (255.4-1ubuntu8)\n"));
+    for bad in ["", "garbage", "systemd", "systemd abc", "systemd -1", "systemd 24x9", "systemd 99999999999", "other 249"] {
+        assert_eq!(systemd_major(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn without_the_retry_a_refused_full_list_is_unverified_after_one_probe() {
+    let mut n = 0;
+    let r = probe_base_list(1 << 30, 4096, false, |p| {
+        n += 1;
+        (!p.iter().any(|x| x == "ProtectKernelModules=yes")).then(vals)
+    });
+    assert_eq!(r.err(), Some(UNVERIFIED));
+    assert_eq!(n, 1);
+}
+
+#[test]
+fn the_mode_records_the_probed_list_and_status_names_the_unverified_token() {
+    let mut base = vals();
+    base[hardening::BASE_TOKENS.iter().position(|t| *t == "kernel_modules").unwrap()] =
+        hardening::Val::Zero;
+    let m = mode_for(Tiers { base: Some(base), mount: MountTier::NotApplicable }, false);
+    assert!(!m.kernel_modules);
+    assert!(m.tiers.log_line().contains("kernel_modules"));
+    assert!(mode_for(Tiers::NONE, true).kernel_modules);
 }

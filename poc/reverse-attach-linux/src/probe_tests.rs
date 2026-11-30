@@ -141,6 +141,7 @@ fn mode_with(tiers: Tiers) -> Mode {
     Mode {
         name: "systemd+mount",
         mount_tier: true,
+        kernel_modules: true,
         tiers,
     }
 }

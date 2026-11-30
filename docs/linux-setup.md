@@ -441,9 +441,14 @@ without that tier), `not_applicable` (nothing is installed yet) or `not_checked`
 (`none` when all did). `run_records` is `ok`, `full` (a managed start would be refused with
 `run_records_full`) or `unavailable`. A tier that is `partial` or `dropped` is reported, not hidden: the
 mount tier still runs without the protection the probes did not confirm. The base tier is
-different: where the full base list cannot start at all (a user manager that refuses a property such
-as `ProtectKernelModules`, as on some Ubuntu 24.04 hosts with restricted user namespaces), the
-containment check reports `unverified` and the managed browser is unavailable until that is fixed.
+different: where the full base list cannot start, the containment check reports `unverified` and the
+managed browser is unavailable until that is fixed (for example a user manager that refuses a
+property). One exception exists: on systemd older than 250 (Ubuntu 22.04 ships 249), the check
+retries once without `ProtectKernelModules` and nothing else. The 249 user manager cannot apply that
+property without `CAP_SETPCAP` (the unit dies with status 218), and the units hold no capabilities
+(`CapEff=0`). The browser then runs without it, the log says so, and `hardening_unverified` names
+`kernel_modules`. On systemd 250 and newer, including Ubuntu 24.04 hosts with restricted user
+namespaces, a refused `ProtectKernelModules` stays fail-closed. So does an unreadable systemd version.
 
 Three more fields list what the old external setup left behind. They exist from the first release
 that contains L5, and they only read: `status` never stops, moves or deletes any of it (D10).

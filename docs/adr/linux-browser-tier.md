@@ -112,7 +112,11 @@ leaves alone what another live run record claims.
 
 The browser unit sets `KillMode=control-group`, `SendSIGKILL=yes`, `TimeoutStopSec=10`,
 `NoNewPrivileges`, `RestrictSUIDSGID`, `LockPersonality`, `RestrictRealtime`,
-`ProtectKernelTunables`, `ProtectKernelModules`, `ProtectControlGroups` and `UMask=0077`. Where a
+`ProtectKernelTunables`, `ProtectKernelModules`, `ProtectControlGroups` and `UMask=0077`. On systemd older
+than 250 only, a user manager that cannot apply `ProtectKernelModules` (249 has no `CAP_SETPCAP`
+there) makes the base probe retry once without that one property; the browser then runs without it
+and `status` names `kernel_modules` as unverified. On 250 and newer, and on an unreadable version,
+and for any other refusal, the answer stays `containment_unverified`. Where a
 mount namespace is available it adds `PrivateTmp`, `ProtectHome=read-only`, `ProtectSystem=full` and
 `ReadWritePaths=<data root>`. It sets `MemoryMax` and `TasksMax` (Chromium counts threads as
 tasks, so `TasksMax` stays generous). It never sets `RestrictNamespaces`,
