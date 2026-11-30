@@ -38,6 +38,20 @@ jobs:
           bash scripts/check-no-private-identifiers.sh
           bash scripts/test-check-no-private-identifiers.sh
 
+  release-workflow-guards:
+    name: Release candidate cannot publish (release.yml guards)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: ShellCheck
+        run: shellcheck scripts/check-release-workflow-guards.sh scripts/test-check-release-workflow-guards.sh
+      - name: release.yml passes, and each throwaway copy with one violation fails
+        # A candidate run (workflow_dispatch, candidate=true) may reach no gh, git push, git tag or
+        # API call, and every publishing job keeps its tag-only guard (docs/releasing.md "Release candidate").
+        run: |
+          bash scripts/check-release-workflow-guards.sh
+          bash scripts/test-check-release-workflow-guards.sh
+
   playwright-pins-offline:
     name: Playwright pins (offline check, #118 Q4)
     runs-on: ubuntu-latest

@@ -173,6 +173,8 @@ flowchart TB
    gh workflow run release.yml --ref v0.12.0 -f tag=v0.12.0
    ```
 
+   To test a signed build before tagging, see [Release candidate](#release-candidate-signed-not-published).
+
 5. Download both artifacts and verify before installing:
 
    ```sh
@@ -193,6 +195,75 @@ must carry the upgrade table and the operator steps from
 [`tool-profiles.md` → Upgrading from 0.8.x](tool-profiles.md#upgrading-from-08x-59): what
 happens to `desktop` requests, to stored `desktop` grants and to a `switchboard.profile` of
 `desktop`, and how to grant `owner` again.
+
+## Release candidate (signed, not published)
+
+A candidate is the macOS universal app and pkg, built, Developer-ID-signed and notarized by the same
+steps as a release, from a branch (normally `main`), and handed back as a workflow artifact. It lets
+you install a validly signed build on a real Mac before you tag. It publishes nothing: no tag, no
+GitHub Release, no release asset, no push, no comment. The signing secrets stay in the `release`
+environment; a reviewer approves each run.
+
+### One-time GitHub setting (repository owner, UI only)
+
+The `release` environment allows `v*` refs only, so a dispatch on `main` is rejected before any job
+starts ("Branch main is not allowed to deploy to release"). Until this is changed, a candidate
+dispatch fails that way. To allow candidates:
+
+1. Settings, Environments, `release`, Deployment branches and tags.
+2. Add a rule for the branch `main` (keep the `v*` tag rule, and keep Required reviewers on).
+
+What it means: after this change, **any workflow run on `main` that uses `environment: release` can
+read the signing secrets once a reviewer approves it**, not only this one. Read what you approve: open
+the run, check which workflow file and which commit it is, and approve only a run you expect. The
+`candidate` job has `contents: read`, no `GH_TOKEN`, and no step that publishes; a merged change to
+`release.yml` could alter that, so changes to this file need the same review as changes to the secrets.
+
+### Run a candidate
+
+If `let version` in `Sources/oab-computer/main.swift` is still the previous release, pass `version`
+so the candidate reports the next one (it is used for the file names, the app bundle, the pkg and
+`sys_info`; the stamp is applied to the runner's checkout only and is never committed):
+
+```sh
+gh workflow run release.yml --repo openabdev/openab-computer --ref main -f candidate=true -f version=0.13.0
+gh run list --repo openabdev/openab-computer --workflow release.yml --limit 3
+```
+
+Open the run and approve the `release` environment. The jobs that run are `mode` (checks how the run
+was started) and `candidate`. The Linux gates (`smoke`), the Linux tarballs and the release job are
+skipped, so no `docs/release-records/linux-VERSION.md` is needed.
+
+### Where the artifact is, and how to download it
+
+On the run page under Artifacts, named `oab-computer-candidate-VERSION-SHORTSHA`, kept for 3 days. It holds
+`oab-computer-VERSION-candidate-SHORTSHA-universal.pkg`, `oab-computer-VERSION-candidate-SHORTSHA-universal.app.zip`
+and `SHA256SUMS`. From a terminal:
+
+```sh
+gh run download RUN_ID --repo openabdev/openab-computer -n oab-computer-candidate-0.13.0-SHORTSHA
+cd oab-computer-candidate-0.13.0-SHORTSHA   # only if gh made a directory
+shasum -a 256 -c SHA256SUMS
+scripts/verify-release.sh oab-computer-0.13.0-candidate-SHORTSHA-universal.app.zip oab-computer-0.13.0-candidate-SHORTSHA-universal.pkg
+```
+
+Install the pkg on a test Mac like a release (see step 6 under [Cut a release](#cut-a-release)). Its
+signature is the real Developer ID one, so the TCC grants of the installed release carry over.
+
+### Why a candidate cannot publish
+
+- It is a separate job, `candidate`, that runs only when `inputs.candidate == true` and the ref is not a
+  tag. It has `permissions: contents: read`, no `GH_TOKEN`, and its first step fails on a tag ref. It
+  uses only `actions/checkout` and `actions/upload-artifact`.
+- Each job that can publish (`smoke`, `release`, `linux`) has the job-level condition
+  `github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') && inputs.candidate != true`, and so
+  do the two publishing steps. Both publishing jobs also start with a step that fails when
+  `inputs.candidate` is true.
+- The `mode` job fails a run that is not a tag push, a retry on a tag ref, or a candidate on a branch.
+- `scripts/check-release-workflow-guards.sh` runs in PR CI. It fails if `gh`, `git push`, `git tag`, an
+  API call or a new action is reachable by a candidate run, if a publishing job loses its guard, if the
+  `candidate` job gains a permission, or if a trigger other than `push` and `workflow_dispatch` appears.
+  `scripts/test-check-release-workflow-guards.sh` checks that it fails on each of those.
 
 ## Linux release gates
 
