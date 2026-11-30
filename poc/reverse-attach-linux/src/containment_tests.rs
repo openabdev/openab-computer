@@ -351,10 +351,35 @@ fn the_base_probe_reports_every_token_it_can_observe_and_prints_a_transcript() {
     let mut s = systemd_with(Sys::from_env());
     s.data_root = Some(root.0.clone());
     // The real gate: the full list, or the list without `ProtectKernelModules=yes` where this
-    // host's user manager refuses that one property.
-    let mode = s.probe_tiers().expect("a base probe unit starts");
+    // old host's user manager refuses that one property.
+    let mode = match s.probe_tiers() {
+        Ok(mode) => {
+            assert_eq!(s.verify().map(|m| m.kernel_modules), Ok(mode.kernel_modules));
+            mode
+        }
+        Err(e) => {
+            // The gate refuses (a host on systemd 250 or newer whose user manager refuses a
+            // property). Diagnose with the list minus that one property, as before: `verify`
+            // itself stays refused.
+            assert_eq!(e, UNVERIFIED);
+            eprintln!("note: the gate refuses here; probing without ProtectKernelModules");
+            let props = unit::base_props_for(1 << 30, 4096, false);
+            let Some(base) =
+                hardening::probe_base(&s.sys, &selftest_prefix(), &props, 1 << 30, 4096)
+            else {
+                assert_eq!(s.verify(), Err(UNVERIFIED));
+                return;
+            };
+            let mount = s.probe_mount_tier(&props);
+            assert_eq!(
+                s.verify(),
+                Err(UNVERIFIED),
+                "a base tier that cannot start gates the answer"
+            );
+            mode_for(Tiers { base: Some(base), mount }, false)
+        }
+    };
     show_tiers("production lists", &mode.tiers);
-    assert_eq!(s.verify().map(|m| m.kernel_modules), Ok(mode.kernel_modules));
     let b = mode.tiers.base.expect("base probed");
     // What the property lists guarantee wherever the probe unit starts at all.
     assert_eq!(b[0], hardening::Val::One, "no_new_privs");
