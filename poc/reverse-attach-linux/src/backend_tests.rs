@@ -168,6 +168,7 @@ fn sys_info_before_the_router_exists_reports_nothing_available() {
             "containment",
             "display",
             "external_upstream_ignored",
+            "hardening",
             "reason"
         ]
     );
@@ -250,6 +251,43 @@ fn managed_lists_exactly_the_catalog_names_the_child_serves_and_owner_sees_them_
     assert_eq!(m.status().backend, "managed");
     assert_eq!(m.status().containment, "systemd");
     m.supervisor().stop();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn status_names_the_hardening_the_probes_did_not_confirm() {
+    use crate::hardening::{BaseVals, MountTier, Tiers, Val, BASE_TOKENS};
+    let mut mode = SYSTEMD;
+    let mut base: BaseVals = [Val::One; BASE_TOKENS.len()];
+    for (i, t) in BASE_TOKENS.iter().enumerate() {
+        if matches!(*t, "kernel_tunables" | "control_groups" | "kernel_modules") {
+            base[i] = Val::Zero;
+        }
+    }
+    mode.tiers = Tiers {
+        base: Some(base),
+        mount: MountTier::Dropped,
+    };
+    mode.kernel_modules = false;
+    mode.tunables_cgroups = false;
+    let fx = Fx::new(GOOD);
+    let (m, _s) = managed(&fx, Ok(mode));
+    assert_eq!(m.status().hardening, "not_checked");
+    m.supervisor().verify_now();
+    assert_eq!(
+        m.status().hardening,
+        "kernel_tunables,control_groups,kernel_modules"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_verification_is_reported_as_unverified_not_not_checked() {
+    let fx = Fx::new(GOOD);
+    let (m, _s) = managed(&fx, Err("containment_unverified"));
+    assert_eq!(m.status().hardening, "not_checked");
+    m.supervisor().verify_now();
+    assert_eq!(m.status().hardening, "unverified");
 }
 
 #[cfg(target_os = "linux")]

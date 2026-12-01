@@ -9,7 +9,9 @@
 //!
 //! - **base tier**: every property the ADR always sets, except that a
 //!   user manager that refused `ProtectKernelModules=yes` (exit 218) gets the list without it
-//!   (`Mode.kernel_modules`). Individual results never stop a start; they are reported.
+//!   (`Mode.kernel_modules`), and a unit that lands in AppArmor's `unprivileged_userns` profile
+//!   gets the list without the three mount-namespace properties (`Mode.tunables_cgroups`, #222).
+//!   Individual results never stop a start; they are reported.
 //! - **mount tier**: `PrivateTmp`, `ProtectHome=read-only`, `ProtectSystem=full` and
 //!   `ReadWritePaths` (the data root and the child's `TMPDIR`), applied where the probe shows the
 //!   child can write what it needs (`rw_paths`) and `ProtectHome=read-only` is not shown to be
@@ -165,7 +167,13 @@ fn unverified(names: &[&'static str], v: &[Val]) -> Vec<&'static str> {
 /// modules directory that is traversable on the host, or `-` when there is none, `$5` `1` when the
 /// list lacks `ProtectKernelModules=yes` (then the unit must show `NoNewPrivs: 1` and `CAP_SYS_MODULE`
 /// (bit 16) clear in both `CapEff` and `CapPrm`, else the script prints `cap_sys_module=1` and exits
-/// 1), `$6` the status file to read (`/proc/self/status` in production; a file in the tests).
+/// 1), `$6` the status file to read (`/proc/self/status` in production; a file in the tests), `$7`
+/// the AppArmor label file (`/proc/self/attr/current`) and `$8` `/sys/module/apparmor/parameters/enabled`.
+/// Every list is probed for the label: when the unit runs in `unprivileged_userns` (an `enforce` or
+/// `mixed` label with that name as one of its `//&` components, optionally behind a `:ns:`
+/// prefix) the script prints `userns=1` and exits 77 (#222; a `complain` or `unconfined` mode
+/// denies nothing and is not matched). A label that cannot be read exits 1 unless `$8` is absent
+/// (no AppArmor module) or reads `N` (`apparmor=0` on a kernel with AppArmor built in).
 pub const BASE_SCRIPT: &str = r#"
 p() { echo "$1=$2"; }
 umask_v=$(umask)
@@ -200,6 +208,20 @@ if [ -r "$1" ]; then
       /sys/fs/cgroup) case ",$opts," in *,ro,*) cgm=1;; *) cgm=0;; esac;;
     esac
   done < "$1"
+fi
+label=
+if [ -r "$7" ]; then read -r label < "$7"; fi
+x=${label#:*://}
+case "$label" in
+  *' (enforce)'|*' (mixed)')
+    case "//&$x" in
+      *'//&unprivileged_userns (enforce)'|*'//&unprivileged_userns (mixed)'|*'//&unprivileged_userns//&'*) echo userns=1; exit 77;;
+    esac;;
+esac
+if [ -z "$label" ] && [ -e "$8" ]; then
+  en=
+  read -r en < "$8"
+  [ "$en" = N ] || exit 1
 fi
 if [ "$5" = 1 ]; then
   no() { echo cap_sys_module=1; exit 1; }
@@ -342,11 +364,19 @@ fn to_array<const N: usize>(v: Vec<Val>) -> Option<[Val; N]> {
 /// The exit status systemd gives a service whose capability change was refused (`218/CAPABILITIES`).
 const CAPABILITIES_EXIT: i32 = 218;
 
+/// The exit status `BASE_SCRIPT` gives, with `USERNS_TOKEN` on stdout, when its unit's label is
+/// the `unprivileged_userns` profile.
+const USERNS_EXIT: i32 = 77;
+const USERNS_TOKEN: &str = "userns=1";
+
 /// Why a probe unit gave no answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeFail {
     /// The unit exited 218 and was shown to be gone.
     Capabilities,
+    /// The unit's AppArmor label is `unprivileged_userns` (the script printed `USERNS_TOKEN` and
+    /// exited `USERNS_EXIT`), #222.
+    Userns,
     /// Anything else: not started, timed out, another exit, a signal, not shown to be gone.
     Other,
 }
@@ -386,13 +416,19 @@ fn run_probe_within(
         // `CAP_SETPCAP`, or an AppArmor user-namespace restriction, #215). Only when the unit is
         // also shown to be gone.
         Some((Some(CAPABILITIES_EXIT), _)) if gone => Err(ProbeFail::Capabilities),
+        Some((Some(USERNS_EXIT), text))
+            if gone && text.lines().any(|l| l.trim_end() == USERNS_TOKEN) =>
+        {
+            Err(ProbeFail::Userns)
+        }
         _ => Err(ProbeFail::Other),
     }
 }
 
 /// Runs the base-tier probe. The unit carries the production base list with the given limits.
 /// `reduced` is true when `props` lacks `ProtectKernelModules=yes`: the probe then also checks that
-/// the unit holds no `CAP_SYS_MODULE`.
+/// the unit holds no `CAP_SYS_MODULE`. Every list is also probed for the `unprivileged_userns`
+/// label (`ProbeFail::Userns`).
 pub fn probe_base(
     sys: &Sys,
     prefix: &str,
@@ -418,6 +454,8 @@ pub fn probe_base(
         // The reduced list is probed with the capability check.
         if reduced { "1" } else { "0" }.to_string(),
         "/proc/self/status".to_string(),
+        "/proc/self/attr/current".to_string(),
+        "/sys/module/apparmor/parameters/enabled".to_string(),
     ];
     let out = run_probe(sys, prefix, props, BASE_SCRIPT, &args)?;
     parse(&out, &BASE_TOKENS)

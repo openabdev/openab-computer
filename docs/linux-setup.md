@@ -460,10 +460,28 @@ the check stays `unverified`.
 
 On a systemd 250+ host that used to fail closed on 218, the unit now runs without
 `ProtectKernelModules=yes`: it loses the module-path hiding and the `@module` seccomp filter, and
-nothing else. Known limitation (#222): on Ubuntu 24.04 with
-`kernel.apparmor_restrict_unprivileged_userns=1` the retry fires and the containment check passes,
-but the managed browser still fails its headless health check on `browser install`, so it cannot be
-installed there yet.
+nothing else.
+
+On Ubuntu 24.04 with `kernel.apparmor_restrict_unprivileged_userns=1` (the default, #222) the managed
+browser works with three properties dropped: `ProtectKernelTunables`, `ProtectControlGroups` and
+`ProtectKernelModules`. The reason, measured: a mount-namespace property makes the user manager
+create a user namespace, the kernel then runs the unit in AppArmor's `unprivileged_userns` profile,
+and that profile stacks over the Chromium profile that `browser preflight` prints and denies
+Chromium's sandbox setup (`No usable sandbox!`). The probe unit reads its own AppArmor label; when it
+is the `unprivileged_userns` profile, those three properties are not requested (the capability check above
+still gates the list), and `hardening_unverified` (in `browser status`) and `sys_info` (`browser.hardening`) name
+`kernel_tunables,control_groups,kernel_modules`. The mount tier is not applied on that host either (it needs the same mount namespace).
+Load the printed profile as before; the Chromium sandbox stays on. What is lost, per property: `ProtectKernelTunables` made `/proc/sys` and kernel
+tunables read-only; `ProtectControlGroups` made the cgroup tree read-only (without it code running
+as the browser's user could move itself out of the unit's cgroup, so out of `MemoryMax`, `TasksMax`
+and the kill on stop); `ProtectKernelModules` hid the module paths and added the `@module` seccomp
+filter. This is acceptable here because the unit still has `NoNewPrivileges` (verified `NoNewPrivs: 1`),
+no capabilities in the unit's own namespace (measured `CapEff=0`; the check enforces only that `CAP_SYS_MODULE` is clear, and Chromium's zygote has `CAP_SYS_ADMIN` inside its own child user namespace), runs under an unprivileged user manager, has a private 0700 `TMPDIR`,
+is killed with its main process and opens no TCP or UDP listener; `browser status` shows the three as
+unverified. A host-wide profile that allows `userns,` for the user manager's binary (measured with
+`/usr/lib/systemd/systemd`; not tried for `systemd-executor`) would keep the
+full list, but it widens the restriction for every user manager on the host, so it is not done by
+default.
 
 Three more fields list what the old external setup left behind. They exist from the first release
 that contains L5, and they only read: `status` never stops, moves or deletes any of it (D10).
