@@ -608,12 +608,10 @@ impl Systemd {
 /// Accepted downgrade, per dropped property: `ProtectKernelTunables=yes` (read-only `/proc/sys` and
 /// kernel tunables), `ProtectControlGroups=yes` (read-only cgroup tree: without it the browser's
 /// user can move itself out of the unit's cgroup and its `MemoryMax`, `TasksMax` and kill on stop)
-/// and `ProtectKernelModules=yes` (module-path hiding and the `@module` seccomp filter). Acceptable
-/// because the reduced lists are probed with `NoNewPrivs: 1` and `CapEff` and `CapPrm` without
-/// `CAP_SYS_MODULE` (so the unit holds no capabilities), units are started by an unprivileged user
-/// manager, the child has a private 0700 `TMPDIR`, and `status` reports the dropped properties as
-/// unverified. Removal trigger: delete the reductions and the capability check when the mount-tier
-/// redesign (#214) lands.
+/// and `ProtectKernelModules=yes` (module-path hiding and the `@module` seccomp filter). The reduced
+/// lists are probed with `NoNewPrivs: 1` and `CAP_SYS_MODULE` (bit 16) clear in `CapEff` and
+/// `CapPrm`; that bit is all the check enforces, and `status` reports the dropped properties as
+/// unverified. The rationale and the removal condition are in the ADR (`linux-browser-tier.md`).
 fn probe_base_list(
     memory_max: u64,
     tasks_max: u32,

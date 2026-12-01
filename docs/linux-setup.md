@@ -478,7 +478,8 @@ and the kill on stop); `ProtectKernelModules` hid the module paths and added the
 filter. This is acceptable here because the unit still has `NoNewPrivileges` (verified `NoNewPrivs: 1`),
 no capabilities in the unit's own namespace (measured `CapEff=0`; the check enforces only that `CAP_SYS_MODULE` is clear, and Chromium's zygote has `CAP_SYS_ADMIN` inside its own child user namespace), runs under an unprivileged user manager, has a private 0700 `TMPDIR`,
 is killed with its main process and opens no TCP or UDP listener; `browser status` shows the three as
-unverified. A host-wide profile for `/usr/lib/systemd/systemd` that allows `userns,` would keep the
+unverified. A host-wide profile that allows `userns,` for the user manager's binary (measured with
+`/usr/lib/systemd/systemd`; not tried for `systemd-executor`) would keep the
 full list, but it widens the restriction for every user manager on the host, so it is not done by
 default.
 

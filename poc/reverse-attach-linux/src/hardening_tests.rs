@@ -474,19 +474,20 @@ fn the_reduced_list_probe_refuses_unless_cap_sys_module_is_clear_and_no_new_priv
 }
 
 /// The base script with the label gate on: `(exit code, stdout)`. `label` is the content of the
-/// label file (`None`: no such file), `apparmor` whether the module directory exists.
+/// label file (`None`: no such file), `enabled` the content of the module's `enabled` parameter
+/// file (`None`: no such file, a kernel without AppArmor).
 fn run_label(
     t: &crate::state::tests::TempDir,
     label: Option<&str>,
-    apparmor: bool,
+    enabled: Option<&str>,
 ) -> (i32, String) {
     let at = t.path.join("attr");
     if let Some(text) = label {
         std::fs::write(&at, text).unwrap();
     }
-    let module = t.path.join("apparmor");
-    if apparmor {
-        std::fs::create_dir_all(&module).unwrap();
+    let module = t.path.join("enabled");
+    if let Some(text) = enabled {
+        std::fs::write(&module, text).unwrap();
     }
     let status = t.path.join("status");
     std::fs::write(
@@ -524,13 +525,23 @@ fn a_label_with_unprivileged_userns_exits_77_and_any_other_label_does_not() {
         ),
         // A complain-mode label denies nothing: no reduction.
         ("unprivileged_userns (complain)\n", 0),
+        ("unprivileged_userns (unconfined)\n", 0),
+        (
+            "oab-computer-chromium-b14d4180//&unprivileged_userns (unconfined)\n",
+            0,
+        ),
+        // Another profile's child or look-alike name: not the profile.
+        ("unprivileged_userns//child (enforce)\n", 0),
+        ("my&unprivileged_userns (enforce)\n", 0),
+        // A label inside another AppArmor namespace is still the profile.
+        (":ns://unprivileged_userns (enforce)\n", 77),
         ("unconfined\n", 0),
         ("oab-computer-chromium-b14d4180 (unconfined)\n", 0),
         ("/usr/bin/foo (enforce)\n", 0),
         ("/opt/unprivileged_userns_tools/x (enforce)\n", 0),
     ] {
         let t = crate::state::tests::TempDir::new();
-        let (got, out) = run_label(&t, Some(label), true);
+        let (got, out) = run_label(&t, Some(label), Some("Y\n"));
         assert_eq!(got, code, "{label:?}: {out}");
         if code == 0 {
             assert!(parse(&out, &BASE_TOKENS).is_some(), "{label:?}");
@@ -544,12 +555,19 @@ fn a_label_with_unprivileged_userns_exits_77_and_any_other_label_does_not() {
 fn a_label_that_cannot_be_read_fails_closed_where_apparmor_is_present() {
     let t = crate::state::tests::TempDir::new();
     // No label file, or an empty one, on a kernel with AppArmor: refused, never read as fine.
-    assert_eq!(run_label(&t, None, true).0, 1);
-    assert_eq!(run_label(&t, Some(""), true).0, 1);
-    assert_eq!(run_label(&t, Some("\n"), true).0, 1);
-    // A kernel without AppArmor has no such label: the gate has nothing to read.
+    let y = Some("Y\n");
+    assert_eq!(run_label(&t, None, y).0, 1);
+    assert_eq!(run_label(&t, Some(""), y).0, 1);
+    assert_eq!(run_label(&t, Some("\n"), y).0, 1);
+    // An `enabled` file that is empty or says anything but `N` is not "off".
+    assert_eq!(run_label(&t, None, Some("")).0, 1);
+    assert_eq!(run_label(&t, None, Some("maybe\n")).0, 1);
+    // A kernel without AppArmor has no such label, and `apparmor=0` leaves it unreadable: the
+    // gate has nothing to read.
     let t = crate::state::tests::TempDir::new();
-    assert_eq!(run_label(&t, None, false).0, 0);
+    assert_eq!(run_label(&t, None, None).0, 0);
+    let t = crate::state::tests::TempDir::new();
+    assert_eq!(run_label(&t, None, Some("N\n")).0, 0);
 }
 
 #[test]
@@ -570,7 +588,7 @@ fn the_capability_check_still_applies_after_the_label_gate() {
         .args([NO_MOUNTINFO, "100", "100", "-", "1"])
         .arg(&status)
         .arg(&at)
-        .arg(t.path.join("apparmor"))
+        .arg(t.path.join("enabled"))
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));

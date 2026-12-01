@@ -290,8 +290,9 @@ is outside this control.
 
 `sys_info` gains a `browser` object with fixed fields: `backend` (`managed`, `external`,
 `unavailable`, `off`), `reason` (a fixed class), `containment` (`systemd`, `systemd+mount`,
-`unverified`, `not_applicable`), `display` (`headed`, `headless`, `not_applicable`) and
-`external_upstream_ignored`. It carries no URL, path, token or page data.
+`unverified`, `not_applicable`), `display` (`headed`, `headless`, `not_applicable`),
+`external_upstream_ignored` and `hardening` (`not_checked`, `unverified`, `none` when every checked
+property is verified, `not_applicable`, or a comma list of the unverified properties). It carries no URL, path, token or page data.
 
 V2 (decided): the managed tree opens no TCP or UDP socket, and holds two listening Unix sockets inside its
 private `0700` `TMPDIR` (Playwright's browser socket and Chromium's `SingletonSocket`). The rule: any Unix

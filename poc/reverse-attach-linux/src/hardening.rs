@@ -168,10 +168,12 @@ fn unverified(names: &[&'static str], v: &[Val]) -> Vec<&'static str> {
 /// list lacks `ProtectKernelModules=yes` (then the unit must show `NoNewPrivs: 1` and `CAP_SYS_MODULE`
 /// (bit 16) clear in both `CapEff` and `CapPrm`, else the script prints `cap_sys_module=1` and exits
 /// 1), `$6` the status file to read (`/proc/self/status` in production; a file in the tests), `$7`
-/// the AppArmor label file (`/proc/self/attr/current`) and `$8` `/sys/module/apparmor`. Every list
-/// is probed for the label: when the unit runs in `unprivileged_userns` the script prints
-/// `userns=1` and exits 77 (#222; a `(complain)` label denies nothing and is not matched); a label that cannot be read exits 1 unless the AppArmor module
-/// directory is absent, because a kernel without AppArmor has no such label.
+/// the AppArmor label file (`/proc/self/attr/current`) and `$8` `/sys/module/apparmor/parameters/enabled`.
+/// Every list is probed for the label: when the unit runs in `unprivileged_userns` (an `enforce` or
+/// `mixed` label with that name as one of its `//&` components, optionally behind a `:ns:`
+/// prefix) the script prints `userns=1` and exits 77 (#222; a `complain` or `unconfined` mode
+/// denies nothing and is not matched). A label that cannot be read exits 1 unless `$8` is absent
+/// (no AppArmor module) or reads `N` (`apparmor=0` on a kernel with AppArmor built in).
 pub const BASE_SCRIPT: &str = r#"
 p() { echo "$1=$2"; }
 umask_v=$(umask)
@@ -209,11 +211,18 @@ if [ -r "$1" ]; then
 fi
 label=
 if [ -r "$7" ]; then read -r label < "$7"; fi
+x=${label#:*://}
 case "$label" in
-  *'(complain)') ;;
-  unprivileged_userns|'unprivileged_userns '*|'unprivileged_userns//'*|*'&unprivileged_userns'|*'&unprivileged_userns '*|*'&unprivileged_userns//'*) echo userns=1; exit 77;;
-  '') if [ -e "$8" ]; then exit 1; fi;;
+  *' (enforce)'|*' (mixed)')
+    case "//&$x" in
+      *'//&unprivileged_userns (enforce)'|*'//&unprivileged_userns (mixed)'|*'//&unprivileged_userns//&'*) echo userns=1; exit 77;;
+    esac;;
 esac
+if [ -z "$label" ] && [ -e "$8" ]; then
+  en=
+  read -r en < "$8"
+  [ "$en" = N ] || exit 1
+fi
 if [ "$5" = 1 ]; then
   no() { echo cap_sys_module=1; exit 1; }
   [ "$nnp" = 1 ] || no
@@ -446,7 +455,7 @@ pub fn probe_base(
         if reduced { "1" } else { "0" }.to_string(),
         "/proc/self/status".to_string(),
         "/proc/self/attr/current".to_string(),
-        "/sys/module/apparmor".to_string(),
+        "/sys/module/apparmor/parameters/enabled".to_string(),
     ];
     let out = run_probe(sys, prefix, props, BASE_SCRIPT, &args)?;
     parse(&out, &BASE_TOKENS)

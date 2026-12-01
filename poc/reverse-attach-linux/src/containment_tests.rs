@@ -1066,3 +1066,43 @@ fn a_property_the_probed_list_omits_is_never_reported_verified() {
     assert_eq!(at(&got.3, "kernel_modules"), Val::Zero);
     assert_eq!(at(&got.3, "kernel_tunables"), Val::One);
 }
+
+// ---- no systemd needed: the mount tier is not probed after the label reduction (#222) ---------
+
+#[test]
+fn a_host_that_reduced_for_the_label_does_not_probe_the_mount_tier() {
+    let t = TempDir::new();
+    let bin = t.path.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let tokens: String = hardening::BASE_TOKENS
+        .iter()
+        .map(|n| format!("echo {n}=1\n"))
+        .collect();
+    // The full list: 218. Without ProtectKernelModules: the label. Without the three: fine.
+    write_exec(
+        &bin.join("systemd-run"),
+        format!(
+            "#!/bin/sh\necho \"$*\" >> {log}/run.log\ncase \"$*\" in\n  *ProtectKernelModules*) exit 218;;\n  *ProtectKernelTunables*) echo userns=1; exit 77;;\nesac\n{tokens}",
+            log = t.path.display()
+        )
+        .as_bytes(),
+    );
+    write_exec(
+        &bin.join("systemctl"),
+        b"#!/bin/sh\ncase \" $* \" in\n  *\" show \"*) echo inactive; exit 0;;\n  *) exit 0;;\nesac\n",
+    );
+    let mut s = systemd_with(Sys {
+        path: vec![bin],
+        runtime_dir: Some(t.path.clone()),
+        bus: None,
+    });
+    // A data root that exists: without the label the mount tier would be probed.
+    s.data_root = Some(t.path.clone());
+    let mode = s.probe_tiers().expect("the list without the three starts");
+    assert!(!mode.kernel_modules && !mode.tunables_cgroups);
+    assert_eq!(mode.tiers.mount, MountTier::Dropped);
+    assert!(!mode.mount_tier);
+    let log = std::fs::read_to_string(t.path.join("run.log")).unwrap();
+    assert_eq!(log.matches("--unit=").count(), 3, "{log}");
+    assert!(!log.contains("PrivateTmp"), "{log}");
+}

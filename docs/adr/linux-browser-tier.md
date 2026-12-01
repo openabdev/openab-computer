@@ -160,14 +160,14 @@ containment check passed. Measured on Ubuntu 24.04.3 (systemd 255): each of `Pro
 `ProtectControlGroups`, `PrivateTmp`, `ProtectHome` and `ProtectSystem` alone gives the label;
 `NoNewPrivileges`, `UMask`, `MemoryMax` and `TasksMax` do not. So the base probe unit also reads
 `/proc/self/attr/current`, on every list it probes. If the label is the `unprivileged_userns` profile
-(exactly that profile name, alone or in a stack, and not in `complain` mode, which denies nothing), the probe prints `userns=1` and exits 77; only that
+(exactly that profile name as the whole label or one `//&` component of a stack, in `enforce` or `mixed` mode, optionally behind a `:ns:` namespace prefix; `complain` and `unconfined` deny nothing and do not match), the probe prints `userns=1` and exits 77; only that
 pair is read as the label refusal. The next step drops `ProtectKernelTunables=yes`,
 `ProtectControlGroups=yes` and `ProtectKernelModules=yes`, with the same capability check as the 218
 retry, and that list is probed for the label too: one that is still in `unprivileged_userns` stays
 `containment_unverified`. The decision follows the label, not a version number and not "the first
 attempt failed", so Debian 12 still drops only `ProtectKernelModules=yes`. A label that cannot be
-read fails closed where the kernel has AppArmor (`/sys/module/apparmor` exists); a kernel without
-AppArmor has no such label. The mount tier needs the same mount namespace, so a host that reduced
+read fails closed where the kernel has AppArmor, unless `/sys/module/apparmor/parameters/enabled` is
+absent (no AppArmor) or reads `N` (`apparmor=0`); a host with AppArmor off has no such label. The mount tier needs the same mount namespace, so a host that reduced
 for the label does not probe or get it (`MountTier::Dropped`). The spawned unit
 carries exactly the probed list, and `status` and `sys_info` (`browser.hardening`) name `kernel_tunables,control_groups,kernel_modules`
 as unverified, whatever the host's own mounts look like. What each dropped property would have
@@ -181,11 +181,17 @@ holds no capabilities (measured `CapEff=0` in the unit's own namespace; the chec
 `TMPDIR`, killing the main process takes the child with it, and it opens no TCP or UDP listener
 (measured on Ubuntu 24.04). `status` shows the three as unverified. The Chromium sandbox stays on (no
 `--no-sandbox`) and the printed profile is still required. An opt-in host-wide alternative for the
-future is a profile for `/usr/lib/systemd/systemd` with `userns,`, which keeps the full list but
-widens the restriction for every user manager on the host (rejected for now).
+future is a profile with `userns,` for the user manager's binary (measured on Ubuntu 24.04 with
+`/usr/lib/systemd/systemd`; on systemd 255 the units' namespace setup runs through
+`systemd-executor`, which was not tried), which keeps the full list but widens the restriction for
+every user manager on the host (rejected for now).
 
-Removal trigger: remove the retry (the reduced list and the capability check) when the mount-tier
-redesign in #214 lands.
+Dropping `ProtectControlGroups=yes` was decided by the maintainer (pahud, option 1 on #222): the
+loss above is accepted on these hosts, and `status` reports it as unverified. Removal condition:
+the reduction is permanent for as long as a user manager that needs a mount namespace puts the
+unit in `unprivileged_userns`. It goes away when a host-wide profile like the one above is
+installed (the probe then no longer sees the label and the full list is kept), or when Ubuntu
+stops labelling such units. The mount-tier redesign in #214 does not remove it.
 
 The 218-only retry was chosen because the containment of every host that
 can apply the property is unchanged, and a user unit holds no capabilities (`CapEff=0`,
