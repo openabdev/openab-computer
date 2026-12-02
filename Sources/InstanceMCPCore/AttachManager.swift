@@ -357,20 +357,24 @@ public actor AttachManager {
         while rest.hasSuffix("/") { rest.removeLast() }
 
         let hasBadChar = { (s: String) in
-            s.contains(where: { $0.isWhitespace }) ||
-            s.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) ||
-            s.contains(where: { "@?#\\".contains($0) })
+            s.unicodeScalars.contains { scalar in
+                scalar.properties.isWhitespace
+                    || CharacterSet.controlCharacters.contains(scalar)
+                    || Self.isMintForbidden(scalar)
+            }
         }
         let hostPart = rest.split(separator: "/", omittingEmptySubsequences: false)
             .first.map(String.init) ?? ""
         let decoded = percentDecode(rest)
         let decodedIsBad = decoded.map { d in
-            d.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) ||
-            d.contains(where: { "@?#\\".contains($0) })
+            d.unicodeScalars.contains { scalar in
+                CharacterSet.controlCharacters.contains(scalar)
+                    || Self.isMintForbidden(scalar)
+            }
         } ?? true
         guard !rest.isEmpty,
-              !rest.hasPrefix("/"),
-              !hostPart.contains("%"),
+              rest.utf8.first != UInt8(ascii: "/"),
+              !Self.containsByteSequence(hostPart, "%"),
               !hasBadChar(rest),
               !decodedIsBad else {
             throw Failure.badRequest(mintRuntimeRule)
@@ -379,9 +383,26 @@ public actor AttachManager {
             throw Failure.badRequest("admin credential contains a control character")
         }
         if !credential.isEmpty,
-           runtime.contains(credential) || (decoded?.contains(credential) ?? false) || session.contains(credential) {
+           Self.containsByteSequence(runtime, credential)
+            || (decoded.map { Self.containsByteSequence($0, credential) } ?? false)
+            || Self.containsByteSequence(session, credential) {
             throw Failure.badRequest(mintCredentialInRuntime)
         }
+    }
+
+    private static func isMintForbidden(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x40, 0x3F, 0x23, 0x5C: return true // @ ? # \
+        default: return false
+        }
+    }
+
+    /// Rust searches strings as bytes, while Swift's `String.contains` compares
+    /// grapheme clusters. Match UTF-8 bytes so a following combining mark cannot
+    /// hide a forbidden byte sequence (including the admin credential).
+    private static func containsByteSequence(_ text: String, _ byteSequence: String) -> Bool {
+        guard !byteSequence.isEmpty else { return false }
+        return Data(text.utf8).range(of: Data(byteSequence.utf8)) != nil
     }
 
     /// Decodes `%XX` bytes, returning nil for a malformed escape. Invalid UTF-8
@@ -480,7 +501,7 @@ public actor AttachManager {
         }
         // Check the decoded value: a JSON-escaped echo only appears here, and it
         // must not turn the one-time admin credential into the stored attach secret.
-        if !credential.isEmpty && secret.contains(credential) {
+        if !credential.isEmpty && AttachManager.containsByteSequence(secret, credential) {
             throw Failure.mintResponseInvalid(
                 "mint response carried the admin credential as the attach secret; refused")
         }

@@ -98,15 +98,22 @@ final class MintValidationTests: XCTestCase {
             "ws://127.0.0.1:9/base#frag",
             "ws://127.0.0.1:9/po d",
             "ws://127.0.0.1:9/po\u{0001}d",
+            "ws://127.0.0.1:9/po \u{0301}d",
             "ws://127.0.0.1:9/pod%zz",
             "ws://127.0.0.1:9/pod%2",
             "ws://127.0.0.1%3A9/base",
+            "ws://127.0.0.1%\u{0301}:9/base",
             "ws://127.0.0.1:9/pod%40evil",
             "ws://127.0.0.1:9/pod%3Fq",
             "ws://127.0.0.1:9/pod%23f",
             "ws://127.0.0.1:9/pod%5Cevil",
             "ws://127.0.0.1:9/pod%00",
             "ws://runtime.example\\@other.example/base",
+            "ws://127.0.0.1:9/pod@\u{0301}",
+            "ws://127.0.0.1:9/pod?\u{0301}",
+            "ws://127.0.0.1:9/pod#\u{0301}",
+            "ws://127.0.0.1:9/pod\\\u{0301}",
+            "ws:///\u{0301}path",
         ]
         for raw in badRuntimes {
             let req = AttachManager.Request(
@@ -129,6 +136,22 @@ final class MintValidationTests: XCTestCase {
             }
         }
         XCTAssertEqual(counter.value, 0, "validation must happen before the mint request")
+    }
+
+    func testCombiningMarksCannotHideCredentialBytes() throws {
+        let markedCredential = credential + "\u{0301}"
+        let encoded = credential.replacingOccurrences(of: "-", with: "%2D")
+        let cases = [
+            ("wss://runtime.example/\(markedCredential)", "mac"),
+            ("wss://runtime.example/\(encoded)%CC%81", "mac"),
+            ("wss://runtime.example/base", "mac-\(markedCredential)"),
+        ]
+        for (runtime, session) in cases {
+            XCTAssertThrowsError(
+                try AttachManager.validateMintInputs(
+                    runtime: runtime, session: session, credential: credential),
+                runtime)
+        }
     }
 
     func testCredentialInRawOrDecodedRuntimeOrSessionIsRejectedBeforeAnyRequest() async throws {
@@ -223,7 +246,12 @@ final class MintValidationTests: XCTestCase {
         let decoded = try JSONCoding.decoder.decode(JSONValue.self, from: escaped)
         XCTAssertEqual(decoded["secret"]?.stringValue, credential)
 
-        for body in [plain, escaped] {
+        let marked = try JSONCoding.encoder.encode(JSONValue.object([
+            "secret": .string(credential + "\u{0301}"),
+            "expires_in_secs": .number(60),
+        ]))
+
+        for body in [plain, escaped, marked] {
             let stub = try StubHTTPServer { _ in HTTPResponse(status: 201, body: body) }
             defer { stub.stop() }
             let secrets = InMemorySecretStore()
