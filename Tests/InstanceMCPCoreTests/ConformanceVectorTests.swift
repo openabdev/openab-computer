@@ -84,6 +84,36 @@ final class ConformanceVectorTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(n, 23)
     }
 
+    func testMintValidationVectors() throws {
+        let doc = try load("reverse_attach_vectors.json")
+        let cases = try XCTUnwrap(doc["mint_validation"] as? [[String: Any]])
+        XCTAssertGreaterThanOrEqual(cases.count, 20)
+        for c in cases {
+            let name = c["name"] as? String ?? "?"
+            let runtime = try XCTUnwrap(c["runtime"] as? String, name)
+            let session = try XCTUnwrap(c["session"] as? String, name)
+            let credential = try XCTUnwrap(c["credential"] as? String, name)
+            switch c["expect"] as? String {
+            case "accept":
+                XCTAssertNoThrow(
+                    try AttachManager.validateMintInputs(
+                        runtime: runtime, session: session, credential: credential),
+                    name)
+            case "reject":
+                XCTAssertThrowsError(
+                    try AttachManager.validateMintInputs(
+                        runtime: runtime, session: session, credential: credential),
+                    name
+                ) { error in
+                    let text = (error as? AttachManager.Failure)?.description ?? "\(error)"
+                    XCTAssertFalse(text.contains(credential), "\(name): error echoed credential")
+                }
+            default:
+                XCTFail("\(name): vector has no accept/reject expectation")
+            }
+        }
+    }
+
     /// `profile_vectors.json` (#59): names, default, mapping, rejection, persisted-grant
     /// resolution, membership and classes. The upstream half against a live fake is in
     /// `BrowserProfileTests`.

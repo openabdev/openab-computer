@@ -225,7 +225,26 @@ mod conformance {
                 failures.push(format!("attach_url: got {got}, want {want}"));
             }
         }
-        assert!(n >= 24, "vector file shrank: {n}");
+        for c in doc["mint_validation"].as_array().unwrap() {
+            n += 1;
+            let name = c["name"].as_str().unwrap_or("?");
+            let got = super::client::validate_mint_inputs(
+                c["runtime"].as_str().unwrap(),
+                c["session"].as_str().unwrap(),
+                c["credential"].as_str().unwrap(),
+            );
+            match (c["expect"].as_str(), got) {
+                (Some("accept"), Ok(())) | (Some("reject"), Err(_)) => {}
+                (Some("accept"), Err(e)) => {
+                    failures.push(format!("{name}: expected accept, got {e}"));
+                }
+                (Some("reject"), Ok(())) => {
+                    failures.push(format!("{name}: expected reject, got accept"));
+                }
+                (other, _) => failures.push(format!("{name}: bad expectation {other:?}")),
+            }
+        }
+        assert!(n >= 45, "vector file shrank: {n}");
         assert!(
             failures.is_empty(),
             "drift from Swift oracle:\n{}",
