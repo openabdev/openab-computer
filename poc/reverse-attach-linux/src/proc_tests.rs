@@ -225,6 +225,74 @@ fn a_detached_grandchild_under_the_scope_is_killed_and_a_lookalike_outside_survi
 }
 
 #[cfg(target_os = "linux")]
+fn spawn_detached_sleeper(scope: &Path, cwd: &Path) -> (Child, String) {
+    std::fs::create_dir_all(scope.join("bleeper")).unwrap();
+    crate::test_exec::copy_exec(
+        std::path::Path::new("/bin/sleep"),
+        &scope.join("bleeper").join("sleep"),
+    );
+    let script = format!(
+        "setsid {}/bleeper/sleep 300 & echo $!; sleep 300",
+        scope.display()
+    );
+    let mut c = Child::spawn(&sh(&script, cwd), false, true, 1024, scope).unwrap();
+    let pid = first_line(&mut c);
+    assert!(!gone_quick(&pid), "the detached grandchild started");
+    (c, pid)
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_lookalike(dir: &Path) -> std::process::Child {
+    std::fs::create_dir_all(dir.join("bleeper")).unwrap();
+    crate::test_exec::copy_exec(
+        std::path::Path::new("/bin/sleep"),
+        &dir.join("bleeper").join("sleep"),
+    );
+    std::process::Command::new(dir.join("bleeper/sleep"))
+        .arg("300")
+        .spawn()
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stop_still_sweeps_a_scope_directory_deleted_after_spawn() {
+    let t = TempDir::new();
+    let scope = t.path.join("staging");
+    let (mut c, pid) = spawn_detached_sleeper(&scope, &t.path);
+    let mut look = spawn_lookalike(&t.path.join("outside"));
+    std::fs::remove_dir_all(&scope).unwrap();
+    c.stop();
+    assert!(gone(&pid), "the detached grandchild was not killed");
+    assert!(
+        matches!(look.try_wait(), Ok(None)),
+        "a process outside the deleted scope was killed"
+    );
+    look.kill().unwrap();
+    look.wait().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stop_does_not_follow_a_scope_replaced_by_a_symlink() {
+    let t = TempDir::new();
+    let scope = t.path.join("staging");
+    let outside = t.path.join("outside");
+    let (mut c, pid) = spawn_detached_sleeper(&scope, &t.path);
+    let mut look = spawn_lookalike(&outside);
+    std::fs::remove_dir_all(&scope).unwrap();
+    std::os::unix::fs::symlink(&outside, &scope).unwrap();
+    c.stop();
+    assert!(gone(&pid), "the detached grandchild was not killed");
+    assert!(
+        matches!(look.try_wait(), Ok(None)),
+        "the sweep followed the replacement symlink outside the scope"
+    );
+    look.kill().unwrap();
+    look.wait().unwrap();
+}
+
+#[cfg(target_os = "linux")]
 fn gone_quick(pid: &str) -> bool {
     !std::process::Command::new("kill")
         .args(["-0", pid])
@@ -386,6 +454,46 @@ fn kill_matching_honours_protect_and_the_exe_test() {
     assert!(matches!(b.try_wait(), Ok(None)), "a protected process died");
     b.kill().unwrap();
     b.wait().unwrap();
+}
+
+#[test]
+fn a_filesystem_root_scope_is_refused_before_spawning() {
+    let t = TempDir::new();
+    let spec = sh("exit 0", &t.path);
+    let root_link = t.path.join("root-link");
+    std::os::unix::fs::symlink("/", &root_link).unwrap();
+    for scope in [Path::new("/"), Path::new("/tmp/.."), root_link.as_path()] {
+        match Child::spawn(&spec, false, false, 0, scope) {
+            Ok(child) => {
+                // A regression must not turn the test's own cleanup into a root sweep.
+                std::mem::forget(child);
+                panic!("filesystem root scope was accepted: {}", scope.display());
+            }
+            Err(e) => assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "scope {}",
+                scope.display()
+            ),
+        }
+    }
+}
+
+#[test]
+fn the_sweep_scope_guard_refuses_empty_relative_and_root_paths() {
+    assert!(is_unsafe_sweep_scope(Path::new("")));
+    assert!(is_unsafe_sweep_scope(Path::new("/")));
+    assert!(is_unsafe_sweep_scope(Path::new("//")));
+    assert!(is_unsafe_sweep_scope(Path::new("relative")));
+    assert!(is_unsafe_sweep_scope(Path::new("../up")));
+    let t = TempDir::new();
+    assert!(!is_unsafe_sweep_scope(&t.path));
+    // A stored scope is resolved at spawn and may legitimately be gone by stop time, so the guard
+    // must not require it to exist or resolve a replacement symlink.
+    assert!(!is_unsafe_sweep_scope(&t.path.join("removed")));
+    let link = t.path.join("dir-link");
+    std::os::unix::fs::symlink(t.path.join("elsewhere"), &link).unwrap();
+    assert!(!is_unsafe_sweep_scope(&link));
 }
 
 #[test]
