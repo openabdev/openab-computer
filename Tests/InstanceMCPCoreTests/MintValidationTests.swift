@@ -1,6 +1,72 @@
 import Foundation
+import Network
 import XCTest
 @testable import InstanceMCPCore
+
+/// A loopback server that answers one request with 201 headers, then dribbles the
+/// body one byte every `interval` seconds, so only a total (not idle) timeout can
+/// end the exchange.
+private final class DripServer: @unchecked Sendable {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "drip-http")
+    private let interval: TimeInterval
+    private(set) var port: UInt16 = 0
+
+    init(interval: TimeInterval) throws {
+        self.interval = interval
+        let params = NWParameters.tcp
+        params.requiredInterfaceType = .loopback
+        listener = try NWListener(using: params, on: .any)
+        let sem = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { [weak self] st in
+            if case .ready = st { self?.port = self?.listener.port?.rawValue ?? 0; sem.signal() }
+            if case .failed = st { sem.signal() }
+        }
+        listener.newConnectionHandler = { [weak self] c in self?.accept(c) }
+        listener.start(queue: queue)
+        sem.wait()
+    }
+
+    func stop() { listener.cancel() }
+
+    private func accept(_ conn: NWConnection) {
+        conn.stateUpdateHandler = { [weak self] st in
+            if case .ready = st { self?.read(conn, Data()) }
+        }
+        conn.start(queue: queue)
+    }
+
+    private func read(_ conn: NWConnection, _ buf: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, done, _ in
+            guard let self else { return }
+            var b = buf
+            if let data { b.append(data) }
+            if b.range(of: Data("\r\n\r\n".utf8)) != nil {
+                self.drip(conn)
+            } else if done {
+                conn.cancel()
+            } else {
+                self.read(conn, b)
+            }
+        }
+    }
+
+    private func drip(_ conn: NWConnection) {
+        let head = "HTTP/1.1 201 Created\r\nContent-Length: 1000\r\n\r\n"
+        conn.send(content: Data(head.utf8), completion: .contentProcessed { [weak self] _ in
+            self?.dripByte(conn)
+        })
+    }
+
+    private func dripByte(_ conn: NWConnection) {
+        queue.asyncAfter(deadline: .now() + interval) { [weak self] in
+            guard let self else { return }
+            conn.send(content: Data("x".utf8), completion: .contentProcessed { [weak self] _ in
+                self?.dripByte(conn)
+            })
+        }
+    }
+}
 
 /// #235: the admin-credential path must validate the raw runtime before minting,
 /// bound the mint reply, and never retain the admin credential as the attach secret.
@@ -82,6 +148,7 @@ final class MintValidationTests: XCTestCase {
                 AttachManager.runtimeMintRequest(
                     runtime: url, session: "mac", credential: credential, ttl: 60))
             XCTAssertEqual(req.url?.absoluteString, expected)
+            XCTAssertEqual(req.value(forHTTPHeaderField: "Accept-Encoding"), "identity")
         }
     }
 
@@ -91,7 +158,6 @@ final class MintValidationTests: XCTestCase {
             counter.increment()
             return ("fake-attach-secret", 60)
         }
-        let validURL = try XCTUnwrap(URL(string: "ws://127.0.0.1:9/base"))
         let badRuntimes = [
             "ws://user@127.0.0.1:9/base",
             "ws://127.0.0.1:9/base?x=1",
@@ -116,8 +182,19 @@ final class MintValidationTests: XCTestCase {
             "ws:///\u{0301}path",
         ]
         for raw in badRuntimes {
+            // The HTTP boundary rejects strings `URL(string:)` cannot parse, so
+            // those go straight to the validator. Everything else must reach
+            // `create` with the one matching URL, so the validator — not the
+            // runtime equality guard — is what rejects it.
+            guard let url = URL(string: raw) else {
+                XCTAssertThrowsError(
+                    try AttachManager.validateMintInputs(
+                        runtime: raw, session: "s", credential: credential),
+                    raw)
+                continue
+            }
             let req = AttachManager.Request(
-                runtime: validURL,
+                runtime: url,
                 session: "s",
                 profile: .observe,
                 ttl: 60,
@@ -220,7 +297,8 @@ final class MintValidationTests: XCTestCase {
                     profile: .observe,
                     ttl: 60,
                     secret: nil,
-                    adminCredential: credential),
+                    adminCredential: credential,
+                    runtimeText: "ws://127.0.0.1:\(stub.port)"),
                 principal: "a@example.com")
             XCTFail("expected oversized mint reply to be refused")
         } catch let f as AttachManager.Failure {
@@ -264,7 +342,8 @@ final class MintValidationTests: XCTestCase {
                         profile: .observe,
                         ttl: 60,
                         secret: nil,
-                        adminCredential: credential),
+                        adminCredential: credential,
+                        runtimeText: "ws://127.0.0.1:\(stub.port)"),
                     principal: "a@example.com")
                 XCTFail("expected credential echo to be refused")
             } catch let f as AttachManager.Failure {
@@ -279,5 +358,81 @@ final class MintValidationTests: XCTestCase {
             XCTAssertTrue(grants.isEmpty)
             XCTAssertTrue(secrets.accounts.isEmpty)
         }
+    }
+
+    func testMintRefusesRedirectsWithoutForwardingTheCredential() async throws {
+        let target = try StubHTTPServer { _ in
+            HTTPResponse(status: 201, body: Data(#"{"secret":"fake-attach-secret"}"#.utf8))
+        }
+        defer { target.stop() }
+        for status in [301, 302, 307, 308] {
+            let redirector = try StubHTTPServer { _ in
+                HTTPResponse(
+                    status: status,
+                    headers: [("Location", "http://127.0.0.1:\(target.port)/admin/sessions/s/tools-attach")],
+                    body: Data())
+            }
+            defer { redirector.stop() }
+            let secrets = InMemorySecretStore()
+            let manager = AttachManager(server: fullServer(), store: store(secrets))
+            do {
+                _ = try await manager.create(
+                    .init(
+                        runtime: URL(string: "ws://127.0.0.1:\(redirector.port)")!,
+                        session: "s",
+                        profile: .observe,
+                        ttl: 60,
+                        secret: nil,
+                        adminCredential: credential,
+                        runtimeText: "ws://127.0.0.1:\(redirector.port)"),
+                    principal: "a@example.com")
+                XCTFail("expected redirect refusal for \(status)")
+            } catch let f as AttachManager.Failure {
+                guard case .mintResponseInvalid(let message) = f else {
+                    XCTFail("wrong failure for \(status): \(f)")
+                    continue
+                }
+                XCTAssertTrue(message.contains("redirect"), message)
+                XCTAssertFalse(message.contains(credential))
+            }
+            XCTAssertEqual(redirector.requests.count, 1, "status \(status)")
+            let grants = await manager.list()
+            XCTAssertTrue(grants.isEmpty)
+            XCTAssertTrue(secrets.accounts.isEmpty)
+        }
+        XCTAssertTrue(target.requests.isEmpty, "the redirect target must never be contacted")
+    }
+
+    func testMintTotalTimeoutCutsOffASlowDrip() async throws {
+        // One byte every 5 s keeps the 15 s idle timeout alive; only the 30 s
+        // total resource timeout can end the mint.
+        let drip = try DripServer(interval: 5)
+        defer { drip.stop() }
+        let secrets = InMemorySecretStore()
+        let manager = AttachManager(server: fullServer(), store: store(secrets))
+        let start = Date()
+        do {
+            _ = try await manager.create(
+                .init(
+                    runtime: URL(string: "ws://127.0.0.1:\(drip.port)")!,
+                    session: "s",
+                    profile: .observe,
+                    ttl: 60,
+                    secret: nil,
+                    adminCredential: credential,
+                    runtimeText: "ws://127.0.0.1:\(drip.port)"),
+                principal: "a@example.com")
+            XCTFail("expected the slow drip to hit the total timeout")
+        } catch let f as AttachManager.Failure {
+            guard case .mintFailed(let status) = f, status == 0 else {
+                return XCTFail("wrong failure: \(f)")
+            }
+        }
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertGreaterThanOrEqual(elapsed, AttachManager.mintTotalTimeout - 5)
+        XCTAssertLessThan(elapsed, AttachManager.mintTotalTimeout + 20)
+        let grants = await manager.list()
+        XCTAssertTrue(grants.isEmpty)
+        XCTAssertTrue(secrets.accounts.isEmpty)
     }
 }

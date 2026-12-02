@@ -26,13 +26,6 @@ extension PlaywrightTransport {
     public var isLatched: Bool { get async { false } }
 }
 
-private final class RefuseRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)   // deliver the 3xx as the response; no second request
-    }
-}
-
 /// Streamable-HTTP client for an operator-supplied loopback Playwright MCP (R7.5.3, R7.5.4).
 /// Unlike `UpstreamMCP` it follows no redirects and turns every failure into a fixed class.
 /// Successful tool results are returned verbatim.

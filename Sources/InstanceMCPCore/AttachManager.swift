@@ -39,9 +39,11 @@ public actor AttachManager {
         /// The name the caller sent, when it differs from `profile` (`desktop`, #59).
         /// nil ⇒ `profile.rawValue`.
         public var requestedProfile: String? = nil
-        /// The runtime string exactly as the caller supplied it. `URL` normalizes
-        /// escapes, so the admin-credential checks must run against this raw text.
-        public var runtimeText: String? = nil
+        /// The runtime string exactly as the caller supplied it. Required: the
+        /// admin-credential checks run against this raw text, and `create`
+        /// requires `URL(string: runtimeText) == runtime`, so the validated
+        /// string is provably the URL that gets minted, dialed and persisted.
+        public var runtimeText: String
     }
 
     public enum Failure: Error, Equatable, CustomStringConvertible {
@@ -170,6 +172,12 @@ public actor AttachManager {
 
     @discardableResult
     public func create(_ req: Request, principal: String) async throws -> Grant {
+        // One source of truth: the raw runtime string is what gets validated, and
+        // the URL used for minting, dialing and persistence must be exactly its
+        // parse. A caller cannot validate one representation and use another.
+        guard let rawRuntime = URL(string: req.runtimeText), rawRuntime == req.runtime else {
+            throw Failure.badRequest("runtime must match the supplied runtime URL")
+        }
         guard let scheme = req.runtime.scheme?.lowercased(), scheme == "ws" || scheme == "wss",
               req.runtime.host != nil else {
             throw Failure.badRequest("runtime must be a ws:// or wss:// URL")
@@ -194,7 +202,7 @@ public actor AttachManager {
             secret = s
         case (nil, let cred?) where !cred.isEmpty:
             try Self.validateMintInputs(
-                runtime: req.runtimeText ?? req.runtime.absoluteString,
+                runtime: req.runtimeText,
                 session: req.session,
                 credential: cred)
             let minted: (secret: String, expiresIn: TimeInterval)
@@ -464,10 +472,16 @@ public actor AttachManager {
         req.httpMethod = "POST"
         req.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         req.httpBody = body
         req.timeoutInterval = 15
         return req
     }
+
+    /// Total wall-clock budget for the mint call, matching Linux's 30 s. The
+    /// request's own 15 s timeout is an idle timeout; this bounds the whole
+    /// exchange, so a runtime that dribbles bytes cannot hold the mint open.
+    static let mintTotalTimeout: TimeInterval = 30
 
     /// `POST {runtime as http(s)}/admin/sessions/{session}/tools-attach` with the
     /// admin credential and the lease requested by Connect/Remote. The credential
@@ -481,8 +495,19 @@ public actor AttachManager {
         ) else {
             throw Failure.badRequest("runtime could not be converted into a mint request")
         }
-        let (bytes, resp) = try await URLSession(configuration: .ephemeral).bytes(for: req)
+        // The runtime is caller-chosen: do not inherit the system proxy, do not
+        // follow redirects (a redirect could re-send the admin credential to a
+        // different origin), and bound the whole exchange, not just idle gaps.
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForResource = mintTotalTimeout
+        cfg.connectionProxyDictionary = [:]
+        let urlSession = URLSession(configuration: cfg, delegate: RefuseRedirects(), delegateQueue: nil)
+        defer { urlSession.finishTasksAndInvalidate() }
+        let (bytes, resp) = try await urlSession.bytes(for: req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if (300...399).contains(status) {
+            throw Failure.mintResponseInvalid("runtime redirected the mint request; refused")
+        }
         guard status == 201 else {
             throw Failure.mintFailed(status: status)
         }
