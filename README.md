@@ -572,6 +572,20 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/
   old one; that is renewal. `ttl_secs` is forwarded all the way to the runtime (not just held by
   the Mac): Connect/Remote offer exactly 1/2/4/12/24 hours; OpenAB Computer accepts up to 24h, and a
   runtime with a lower operator ceiling rejects the request rather than silently shortening it.
+- **Optional longer leases (24h stays the default).** The operator of a computer can raise its ceiling
+  with `--max-lease <duration>` (a whole number plus `s`, `m`, `h` or `d`, from `1h` to `365d`, for
+  example `7d`); a value outside that range stops the daemon with exit 64, and with the LaunchAgent's
+  `KeepAlive` it then relaunches in a loop until fixed. For the installed LaunchAgent, write the value
+  to `~/.config/oab-computer/max-lease` (one line); `install-prebuilt.sh` checks it before it stops the
+  running agent and adds the flag, and removing the file returns to 24h. A launch from Finder always
+  uses 24h. `GET /attach` reports the ceiling as `max_lease_secs` (an absent field means 24h). A
+  request above the ceiling is a `400` whose message and `max_ttl_secs` field state the real limit;
+  a lease is never shortened silently. With `admin_credential` the runtime's own ceiling applies as
+  well (`[pty].tools_attach_ttl_ceiling` on the openab-pty runtime, which its operator must raise
+  together with `tools_attach_ttl` and `absolute_session_ttl`); a runtime `400` carrying its
+  `max_ttl_secs` is passed on as this daemon's `400`, and above 24h a runtime that grants less than
+  was asked is refused with nothing stored. A grant keeps the deadline it was given when the ceiling is
+  lowered later; `DELETE /attach/{id}` ends one early.
 - **Redial:** close codes and backoff follow openab-pty
   [CLIENT-CONTRACT §9.2](https://github.com/openabdev/openab-pty/blob/main/runtime/CLIENT-CONTRACT.md).
   Tool lists per profile are in [`docs/tool-profiles.md`](docs/tool-profiles.md).

@@ -1,0 +1,181 @@
+import Foundation
+import XCTest
+@testable import InstanceMCPCore
+
+/// The configurable lease cap: 24 h by default, raised only by `--max-lease` (1 h ... 365 d).
+final class LeaseCapTests: XCTestCase {
+    // MARK: parser (the case matrix is shared with scripts/test-packaging.sh and the Linux `lease_cap::parse`)
+
+    func testParseMatrix() {
+        let cases: [(String, Int?)] = [
+            ("1h", 3600), ("01h", 3600), ("0h", nil), ("59m", nil), ("60m", 3600), ("3600s", 3600), ("3599s", nil),
+            ("8760h", 31_536_000), ("365d", 31_536_000), ("366d", nil), ("8761h", nil),
+            ("7d", 604_800), ("30d", 2_592_000), ("24h", 86_400),
+            (" 7d", nil), ("7d ", nil), ("7D", nil), ("7", nil), ("", nil), ("d", nil), ("7w", nil), ("-7d", nil),
+            ("+7d", nil), ("7.5d", nil), ("99999999999d", nil), ("١d", nil),
+        ]
+        for (text, want) in cases { XCTAssertEqual(LeaseCap.parse(text), want, "'\(text)'") }
+    }
+
+    func testServeOptions() {
+        XCTAssertEqual(ServeOptions.parse(maxLease: nil), .success(ServeOptions(maxLeaseSecs: nil)))
+        XCTAssertEqual(ServeOptions.parse(maxLease: "7d"), .success(ServeOptions(maxLeaseSecs: 604_800)))
+        XCTAssertEqual(ServeOptions.parse(maxLease: "59m"), .failure(.invalidMaxLease("59m")))
+        XCTAssertEqual(ServeOptions.parse(maxLease: "366d"), .failure(.invalidMaxLease("366d")))
+        XCTAssertEqual(ServeOptions.parse(maxLease: ""), .failure(.invalidMaxLease("")))
+        XCTAssertEqual(ServeOptions.ParseError.invalidMaxLease("366d").description, "--max-lease 366d: must be 1h..365d")
+    }
+
+    // MARK: endpoint
+
+    private func endpoint(maxLease: TimeInterval? = nil,
+                          mint: (@Sendable (URL, String, String, TimeInterval) async throws -> (secret: String, expiresIn: TimeInterval))? = nil)
+        -> (MCPHTTPEndpoint, AttachManager) {
+        let mgr = maxLease.map { AttachManager(server: fullServer(), mint: mint, maxLease: $0) }
+            ?? AttachManager(server: fullServer(), mint: mint)
+        return (MCPHTTPEndpoint(server: fullServer(), auth: AuthPolicy(allowedLogins: ["a@b"]), attach: mgr), mgr)
+    }
+
+    private func post(_ ep: MCPHTTPEndpoint, _ body: JSONValue) async -> HTTPResponse {
+        await ep.handle(HTTPRequest(method: "POST", path: "/attach", query: nil,
+                                    headers: ["content-type": "application/json", "tailscale-user-login": "a@b", "x-forwarded-for": "100.1.1.1"],
+                                    body: try! JSONCoding.encoder.encode(body)), remoteIsLoopback: true)
+    }
+
+    private func get(_ ep: MCPHTTPEndpoint) async -> HTTPResponse {
+        await ep.handle(HTTPRequest(method: "GET", path: "/attach", query: nil,
+                                    headers: ["tailscale-user-login": "a@b", "x-forwarded-for": "100.1.1.1"], body: Data()),
+                        remoteIsLoopback: true)
+    }
+
+    private func secretBody(ttl: Int) -> JSONValue {
+        ["runtime": "ws://127.0.0.1:9", "session": "s", "secret": "x", "ttl_secs": .number(Double(ttl))]
+    }
+
+    func testDefaultStaysTwentyFourHoursWithTheOldTextAndTheNewField() async {
+        let (ep, _) = endpoint()
+        for ttl in [86_401, 604_800, 0] {
+            let r = await post(ep, secretBody(ttl: ttl))
+            XCTAssertEqual(r.status, 400, "\(ttl)")
+            let j = decodeJSON(r.body)
+            XCTAssertEqual(j["error"]?.stringValue, "ttl_secs must be 1...86400", "\(ttl)")
+            XCTAssertEqual(j["max_ttl_secs"]?.intValue, 86_400, "\(ttl)")
+        }
+        let ok = await post(ep, secretBody(ttl: 86_400))
+        XCTAssertEqual(ok.status, 202, String(decoding: ok.body, as: UTF8.self))
+    }
+
+    func testGetReportsTheCapAndOldKeysStay() async {
+        let (def, _) = endpoint()
+        let defResp = await get(def)
+        let a = decodeJSON(defResp.body)
+        XCTAssertEqual(a["max_lease_secs"]?.intValue, 86_400)
+        XCTAssertNotNil(a["grants"]?.arrayValue)
+        let (raised, _) = endpoint(maxLease: 2_592_000)
+        let raisedResp = await get(raised)
+        XCTAssertEqual(decodeJSON(raisedResp.body)["max_lease_secs"]?.intValue, 2_592_000)
+    }
+
+    func testConfiguredCapAcceptsUpToTheCapAndRejectsAboveWithTheNewMessage() async {
+        let (ep, mgr) = endpoint(maxLease: 604_800)
+        let ok = await post(ep, secretBody(ttl: 604_800))
+        XCTAssertEqual(ok.status, 202, String(decoding: ok.body, as: UTF8.self))
+        XCTAssertEqual(decodeJSON(ok.body)["expires_in_secs"]?.intValue.map { $0 > 604_790 }, true)
+        let over = await post(ep, secretBody(ttl: 604_801))
+        XCTAssertEqual(over.status, 400)
+        let j = decodeJSON(over.body)
+        XCTAssertEqual(j["error"]?.stringValue, "ttl_secs must be 1...604800")
+        XCTAssertEqual(j["max_ttl_secs"]?.intValue, 604_800)
+        for g in await mgr.list() { await mgr.revoke(g.id) }
+    }
+
+    func testThreeSixtyFiveDaysReachesTheGrantDeadlineAsISO8601() async throws {
+        let (ep, mgr) = endpoint(maxLease: Double(LeaseCap.maxSecs))
+        let r = await post(ep, secretBody(ttl: LeaseCap.maxSecs))
+        XCTAssertEqual(r.status, 202)
+        let j = decodeJSON(r.body)
+        let expires = try XCTUnwrap(ISO8601DateFormatter().date(from: try XCTUnwrap(j["expires_at"]?.stringValue)))
+        XCTAssertEqual(expires.timeIntervalSinceNow, Double(LeaseCap.maxSecs), accuracy: 5)
+        for g in await mgr.list() { await mgr.revoke(g.id) }
+    }
+
+    func testStartupWiringReachesBothRoutes() async {
+        guard case .success(let opts) = ServeOptions.parse(maxLease: "7d") else { return XCTFail("parse") }
+        let mgr = makeAttachManager(options: opts, server: fullServer(), store: nil, audit: nil, log: { _ in })
+        let ep = MCPHTTPEndpoint(server: fullServer(), auth: AuthPolicy(allowedLogins: ["a@b"]), attach: mgr)
+        let listed = await get(ep)
+        XCTAssertEqual(decodeJSON(listed.body)["max_lease_secs"]?.intValue, 604_800)
+        let over = await post(ep, secretBody(ttl: 604_801))
+        XCTAssertEqual(over.status, 400)
+        let exact = await post(ep, secretBody(ttl: 604_800))
+        XCTAssertEqual(exact.status, 202)
+        for g in await mgr.list() { await mgr.revoke(g.id) }
+        let plain = makeAttachManager(options: ServeOptions(maxLeaseSecs: nil), server: fullServer(), store: nil, audit: nil, log: { _ in })
+        XCTAssertEqual(plain.maxLease, 86_400)
+    }
+
+    // MARK: the runtime's answer
+
+    private func adminBody() -> JSONValue {
+        ["runtime": "ws://127.0.0.1:9", "session": "s", "admin_credential": "cred", "ttl_secs": 604_800]
+    }
+
+    func testAShorterLeaseAboveTwentyFourHoursIsRefusedAndNothingIsStored() async {
+        for expires in [604_799, 601_200, 3600] {
+            let (ep, mgr) = endpoint(maxLease: 604_800, mint: { _, _, _, _ in ("sec", TimeInterval(expires)) })
+            let r = await post(ep, adminBody())
+            XCTAssertEqual(r.status, 502, "\(expires)")
+            XCTAssertEqual(decodeJSON(r.body)["error"]?.stringValue, "runtime granted a shorter lease than requested")
+            let n = await mgr.list().count
+            XCTAssertEqual(n, 0, "\(expires)")
+        }
+        let (ep, mgr) = endpoint(maxLease: 604_800, mint: { _, _, _, _ in ("sec", 604_800) })
+        let ok = await post(ep, adminBody())
+        XCTAssertEqual(ok.status, 202, String(decoding: ok.body, as: UTF8.self))
+        for g in await mgr.list() { await mgr.revoke(g.id) }
+    }
+
+    func testALeaseOfTwentyFourHoursOrLessKeepsTheMinRule() async {
+        let (ep, mgr) = endpoint(maxLease: 604_800, mint: { _, _, _, _ in ("sec", 3599) })
+        let r = await post(ep, ["runtime": "ws://127.0.0.1:9", "session": "s", "admin_credential": "cred", "ttl_secs": 86_400])
+        XCTAssertEqual(r.status, 202)
+        XCTAssertEqual(decodeJSON(r.body)["expires_in_secs"]?.intValue.map { $0 <= 3599 }, true)
+        for g in await mgr.list() { await mgr.revoke(g.id) }
+    }
+
+    private func lendThroughRuntime400(_ body: String, ttl: Int = 604_800) async throws -> HTTPResponse {
+        let stub = try StubHTTPServer { _ in HTTPResponse(status: 400, body: Data(body.utf8)) }
+        defer { stub.stop() }
+        let (ep, _) = endpoint(maxLease: 604_800)
+        return await post(ep, ["runtime": .string("ws://127.0.0.1:\(stub.port)"), "session": "s",
+                               "admin_credential": "cred", "ttl_secs": .number(Double(ttl))])
+    }
+
+    func testARuntime400WithItsCapBecomesOurOwn400WithTheField() async throws {
+        let r = try await lendThroughRuntime400(#"{"error":"x","max_ttl_secs":86400}"#)
+        XCTAssertEqual(r.status, 400)
+        let j = decodeJSON(r.body)
+        XCTAssertEqual(j["error"]?.stringValue, "the runtime allows a lease of at most 86400 seconds")
+        XCTAssertEqual(j["max_ttl_secs"]?.intValue, 86_400)
+    }
+
+    func testAnUnusableRuntimeCapKeepsToday502() async throws {
+        let bad = [#"{"max_ttl_secs":"86400"}"#, #"{"max_ttl_secs":-5}"#, #"{"max_ttl_secs":0}"#, #"{"max_ttl_secs":3.5}"#,
+                   #"{"max_ttl_secs":18446744073709551616}"#, #"{"max_ttl_secs":31536001}"#, #"{"max_ttl_secs":604800}"#,
+                   #"{"max_ttl_secs":999999}"#, "not json", ""]
+        for body in bad {
+            let r = try await lendThroughRuntime400(body)
+            XCTAssertEqual(r.status, 502, body)
+            XCTAssertNil(decodeJSON(r.body)["max_ttl_secs"], body)
+            XCTAssertEqual(decodeJSON(r.body)["error"]?.stringValue,
+                           "runtime refused to mint (HTTP 400): the runtime rejected the request; check the session id and the requested lifetime", body)
+        }
+    }
+
+    func testRuntimeCapParserOnlyTakesWholeSecondsInRange() {
+        XCTAssertEqual(AttachManager.runtimeCap(from: Data(#"{"max_ttl_secs":1}"#.utf8)), 1)
+        XCTAssertEqual(AttachManager.runtimeCap(from: Data(#"{"max_ttl_secs":31536000}"#.utf8)), 31_536_000)
+        XCTAssertNil(AttachManager.runtimeCap(from: Data(#"{"max_ttl_secs":31536001}"#.utf8)))
+        XCTAssertNil(AttachManager.runtimeCap(from: Data(#"[1]"#.utf8)))
+    }
+}

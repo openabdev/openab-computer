@@ -1,0 +1,60 @@
+//! The operator's ceiling on one lease (`ttl_secs`): 24 h unless `MCP_MAX_LEASE` raises it (1 h to
+//! 365 d). The macOS daemon has the same grammar (`LeaseCap.parse`, `--max-lease`), and
+//! `scripts/install-prebuilt.sh` checks its `max-lease` file against the same case matrix.
+
+pub(crate) const DEFAULT_SECS: u64 = 24 * 3600;
+const MIN_SECS: u64 = 3600;
+pub(crate) const MAX_SECS: u64 = 365 * 24 * 3600;
+
+/// Whole seconds for `<digits><s|m|h|d>` inside 1 h ..= 365 d, else None. Never clamps. Only ASCII
+/// digits and a lowercase unit: no sign, space, fraction or bare number.
+pub(crate) fn parse(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 2 || bytes.len() > 10 {
+        return None;
+    }
+    let (digits, unit) = bytes.split_at(bytes.len() - 1);
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let per: u64 = match unit[0] {
+        b's' => 1,
+        b'm' => 60,
+        b'h' => 3600,
+        b'd' => 86400,
+        _ => return None,
+    };
+    let n: u64 = std::str::from_utf8(digits).ok()?.parse().ok()?;
+    let secs = n.checked_mul(per)?;
+    (MIN_SECS..=MAX_SECS).contains(&secs).then_some(secs)
+}
+
+/// What the daemon reads from its environment at start.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) struct Config {
+    pub(crate) max_lease_secs: u64,
+}
+
+impl Config {
+    pub(crate) const DEFAULT: Config = Config {
+        max_lease_secs: DEFAULT_SECS,
+    };
+
+    /// `MCP_MAX_LEASE` unset is the 24 h default; set (even empty) it must parse.
+    pub(crate) fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Config, String> {
+        match get("MCP_MAX_LEASE") {
+            None => Ok(Config::DEFAULT),
+            Some(v) => parse(&v)
+                .map(|max_lease_secs| Config { max_lease_secs })
+                .ok_or_else(|| format!("MCP_MAX_LEASE {v}: must be 1h..365d")),
+        }
+    }
+
+    pub(crate) fn from_env() -> Result<Config, String> {
+        Config::from_env_with(|k| std::env::var(k).ok())
+    }
+}
+
+#[cfg(test)]
+#[path = "lease_cap_tests.rs"]
+mod lease_cap_tests;

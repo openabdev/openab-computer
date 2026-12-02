@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::attach::client::{dial_loop, mint, DialGrant, DialTuning};
+use crate::attach::client::{dial_loop, mint_detailed, DialGrant, DialTuning};
 use crate::attach::store;
 use crate::attach::{
     grant_json, new_grant_id, now_epoch_secs, valid_session, GrantInfo, Registry, GRANT_COUNTER,
@@ -24,6 +24,14 @@ use crate::mcp::{answer_request, error_response, parse_request_bytes, UPSTREAMS}
 // ---------------------------------------------------------------------------
 
 pub fn serve() {
+    // The lease ceiling is an operator choice made at start; a bad value stops the daemon before it binds.
+    let lease = match crate::lease_cap::Config::from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(64);
+        }
+    };
     let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:8790".to_string());
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
     match store::init_from_env() {
@@ -66,7 +74,7 @@ pub fn serve() {
                 let pol = policy.clone();
                 let ses = sessions.clone();
                 thread::spawn(move || {
-                    if let Err(e) = handle_conn(s, reg, pol, &ses) {
+                    if let Err(e) = handle_conn(s, reg, pol, &ses, lease) {
                         eprintln!("connection error: {e}");
                     }
                 });
@@ -534,6 +542,7 @@ fn handle_conn(
     registry: Registry,
     policy: Arc<AuthPolicy>,
     sessions: &McpSessions,
+    lease: crate::lease_cap::Config,
 ) -> Result<(), String> {
     let req = read_http_request(&mut stream)?;
 
@@ -564,8 +573,8 @@ fn handle_conn(
             handle_mcp(&mut stream, &req, sessions);
             Ok(())
         }
-        ("POST", "/attach") => handle_attach(&mut stream, &req.body, registry, &principal),
-        ("GET", "/attach") => handle_attachments(&mut stream, registry),
+        ("POST", "/attach") => handle_attach(&mut stream, &req.body, registry, &principal, lease),
+        ("GET", "/attach") => handle_attachments(&mut stream, registry, lease),
         _ if route.starts_with("/attach/") => {
             let grant_id = route.trim_start_matches("/attach/");
             match req.method.as_str() {
@@ -596,6 +605,17 @@ fn bad_request(stream: &mut TcpStream, message: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A lease rejection: the message plus `max_ttl_secs`, the limit of whoever rejected, so a client can show it.
+fn bad_request_with(
+    stream: &mut TcpStream,
+    message: &str,
+    max_ttl_secs: u64,
+) -> Result<(), String> {
+    let body = json!({ "error": message, "max_ttl_secs": max_ttl_secs }).to_string();
+    write_response(stream, 400, "Bad Request", &body);
+    Ok(())
+}
+
 /// The `profile` a `POST /attach` body asks for, before validation. A missing
 /// or non-string field falls back to [`crate::mcp::DEFAULT_PROFILE`] (`observe`),
 /// so a caller that forgets the field never lends a shell (#59).
@@ -620,6 +640,7 @@ fn handle_attach(
     body: &str,
     registry: Registry,
     principal: &str,
+    lease: crate::lease_cap::Config,
 ) -> Result<(), String> {
     let parsed: Value = match serde_json::from_str(body) {
         Ok(v) => v,
@@ -652,8 +673,13 @@ fn handle_attach(
         Err(message) => return bad_request(stream, message),
     };
     let profile = resolved.profile.to_string();
-    if !(1..=86400).contains(&ttl_secs) {
-        return bad_request(stream, "ttl_secs must be in 1..=86400");
+    let max_lease = lease.max_lease_secs;
+    if !(1..=max_lease).contains(&ttl_secs) {
+        return bad_request_with(
+            stream,
+            &format!("ttl_secs must be in 1..={max_lease}"),
+            max_lease,
+        );
     }
     let has_secret = !secret.is_empty();
     let has_admin = !admin_credential.is_empty();
@@ -666,9 +692,29 @@ fn handle_attach(
 
     // Resolve secret + deadline.
     let (effective_secret, expires_in_secs): (String, u64) = if has_admin {
-        match mint(runtime, session, admin_credential, ttl_secs) {
-            Ok((s, expires_in)) => (s, ttl_secs.min(expires_in)),
-            Err(e) => return bad_request(stream, &format!("mint failed: {e}")),
+        match mint_detailed(runtime, session, admin_credential, ttl_secs) {
+            Ok((s, expires_in)) => {
+                // Above 24 h nothing may be shortened: only a runtime whose operator raised its ceiling
+                // answers 201 there, and it reports exactly the lease. Anything less is refused, no grant stored.
+                if ttl_secs > crate::lease_cap::DEFAULT_SECS && expires_in < ttl_secs {
+                    return bad_request_with(
+                        stream,
+                        "runtime granted a shorter lease than requested",
+                        expires_in,
+                    );
+                }
+                (s, ttl_secs.min(expires_in))
+            }
+            Err(f) => match f.max_ttl_secs {
+                Some(n) => {
+                    return bad_request_with(
+                        stream,
+                        &format!("the runtime allows a lease of at most {n} seconds"),
+                        n,
+                    )
+                }
+                None => return bad_request(stream, &format!("mint failed: {}", f.message)),
+            },
         }
     } else {
         (secret.to_string(), ttl_secs)
@@ -752,14 +798,18 @@ fn handle_attach(
     Ok(())
 }
 
-fn handle_attachments(stream: &mut TcpStream, registry: Registry) -> Result<(), String> {
+fn handle_attachments(
+    stream: &mut TcpStream,
+    registry: Registry,
+    lease: crate::lease_cap::Config,
+) -> Result<(), String> {
     let grants: Vec<Value> = {
         let map = registry
             .lock()
             .map_err(|_| "registry poisoned".to_string())?;
         map.values().map(grant_json).collect()
     };
-    let body = json!({ "grants": grants }).to_string();
+    let body = json!({ "grants": grants, "max_lease_secs": lease.max_lease_secs }).to_string();
     write_response(stream, 200, "OK", &body);
     Ok(())
 }
@@ -848,7 +898,13 @@ mod mcp_socket_tests {
         let sessions = Arc::new(McpSessions::default());
         thread::spawn(move || {
             for s in listener.incoming().flatten() {
-                let _ = handle_conn(s, registry.clone(), policy.clone(), &sessions);
+                let _ = handle_conn(
+                    s,
+                    registry.clone(),
+                    policy.clone(),
+                    &sessions,
+                    crate::lease_cap::Config::DEFAULT,
+                );
             }
         });
         let post = "POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json";
@@ -975,5 +1031,176 @@ mod attach_profile_tests {
                 "{p}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod lease_cap_handler_tests {
+    //! `POST /attach` and `GET /attach` over a real socket with a configured lease cap, and the
+    //! admin-credential flow against a fake runtime on loopback.
+    use super::*;
+    use crate::lease_cap::Config;
+
+    fn daemon(max_lease_secs: u64) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let policy = Arc::new(AuthPolicy::new(None, vec![], true).unwrap());
+        let sessions = Arc::new(McpSessions::default());
+        thread::spawn(move || {
+            for s in listener.incoming().flatten() {
+                let _ = handle_conn(
+                    s,
+                    registry.clone(),
+                    policy.clone(),
+                    &sessions,
+                    Config { max_lease_secs },
+                );
+            }
+        });
+        addr
+    }
+
+    fn call(addr: std::net::SocketAddr, method: &str, body: &str) -> (u16, Value) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let req = format!(
+            "{method} /attach HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).unwrap();
+        let (h, b) = raw.split_once("\r\n\r\n").unwrap();
+        let status = h.split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, serde_json::from_str(b).unwrap_or(Value::Null))
+    }
+
+    fn secret_body(ttl: u64) -> String {
+        json!({"runtime": "ws://127.0.0.1:9", "session": "s", "secret": "x", "ttl_secs": ttl})
+            .to_string()
+    }
+
+    #[test]
+    fn default_cap_is_24h_with_the_old_text_and_the_new_field() {
+        let addr = daemon(86_400);
+        for ttl in [86_401u64, 604_800, 0] {
+            let (status, v) = call(addr, "POST", &secret_body(ttl));
+            assert_eq!(status, 400, "{ttl}");
+            assert_eq!(v["error"], "ttl_secs must be in 1..=86400", "{ttl}");
+            assert_eq!(v["max_ttl_secs"], 86_400, "{ttl}");
+        }
+        assert_eq!(call(addr, "POST", &secret_body(86_400)).0, 202);
+        let (status, v) = call(addr, "GET", "");
+        assert_eq!(status, 200);
+        assert_eq!(v["max_lease_secs"], 86_400);
+        assert!(v["grants"].is_array());
+    }
+
+    #[test]
+    fn a_configured_cap_accepts_up_to_it_and_rejects_above_with_the_new_message() {
+        let addr = daemon(604_800);
+        let (status, v) = call(addr, "POST", &secret_body(604_800));
+        assert_eq!(status, 202, "{v}");
+        let (status, v) = call(addr, "POST", &secret_body(604_801));
+        assert_eq!(status, 400);
+        assert_eq!(v["error"], "ttl_secs must be in 1..=604800");
+        assert_eq!(v["max_ttl_secs"], 604_800);
+        assert_eq!(call(addr, "GET", "").1["max_lease_secs"], 604_800);
+    }
+
+    #[test]
+    fn three_hundred_sixty_five_days_round_trips_into_the_deadline() {
+        let addr = daemon(crate::lease_cap::MAX_SECS);
+        let before = now_epoch_secs();
+        let (status, v) = call(addr, "POST", &secret_body(crate::lease_cap::MAX_SECS));
+        assert_eq!(status, 202, "{v}");
+        let left = v["expires_in_secs"].as_u64().unwrap();
+        assert!(left > crate::lease_cap::MAX_SECS - 10, "{v}");
+        assert!(before > 0);
+    }
+
+    /// A fake runtime that answers every request with `status` and `body`.
+    fn runtime(status: &'static str, body: String) -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let out = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(out.as_bytes());
+            }
+        });
+        port
+    }
+
+    fn admin_body(port: u16, ttl: u64) -> String {
+        json!({"runtime": format!("ws://127.0.0.1:{port}"), "session": "s",
+               "admin_credential": "adm-cred-1", "ttl_secs": ttl})
+        .to_string()
+    }
+
+    #[test]
+    fn a_runtime_400_with_its_cap_becomes_our_400_with_the_field() {
+        let addr = daemon(604_800);
+        let port = runtime(
+            "400 Bad Request",
+            r#"{"error":"x","max_ttl_secs":86400}"#.to_string(),
+        );
+        let (status, v) = call(addr, "POST", &admin_body(port, 604_800));
+        assert_eq!(status, 400);
+        assert_eq!(
+            v["error"],
+            "the runtime allows a lease of at most 86400 seconds"
+        );
+        assert_eq!(v["max_ttl_secs"], 86_400);
+    }
+
+    #[test]
+    fn an_old_runtime_400_without_the_field_still_says_mint_failed() {
+        let addr = daemon(604_800);
+        let port = runtime("400 Bad Request", r#"{"error":"nope"}"#.to_string());
+        let (status, v) = call(addr, "POST", &admin_body(port, 604_800));
+        assert_eq!(status, 400);
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("mint failed: mint HTTP 400"),
+            "{v}"
+        );
+        assert!(v.get("max_ttl_secs").is_none(), "{v}");
+    }
+
+    #[test]
+    fn above_24h_a_shorter_lease_is_refused_and_exact_is_accepted() {
+        let addr = daemon(604_800);
+        for expires in [604_799u64, 601_200, 3600] {
+            let port = runtime(
+                "201 Created",
+                json!({"secret": "attach-1", "expires_in_secs": expires}).to_string(),
+            );
+            let (status, v) = call(addr, "POST", &admin_body(port, 604_800));
+            assert_eq!(status, 400, "{expires}");
+            assert_eq!(v["error"], "runtime granted a shorter lease than requested");
+            assert_eq!(v["max_ttl_secs"], expires);
+            assert!(!v["error"].as_str().unwrap().starts_with("ttl_secs must be"));
+        }
+        let port = runtime(
+            "201 Created",
+            json!({"secret": "attach-1", "expires_in_secs": 604_800}).to_string(),
+        );
+        assert_eq!(call(addr, "POST", &admin_body(port, 604_800)).0, 202);
+        // At 24h or less the existing min rule stays.
+        let port = runtime(
+            "201 Created",
+            json!({"secret": "attach-2", "expires_in_secs": 3599}).to_string(),
+        );
+        let (status, v) = call(addr, "POST", &admin_body(port, 86_400));
+        assert_eq!(status, 202, "{v}");
+        assert!(v["expires_in_secs"].as_u64().unwrap() <= 3599);
     }
 }
