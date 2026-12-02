@@ -48,6 +48,9 @@ const SWEEP_WAIT: Duration = Duration::from_secs(10);
 
 pub const PASSWORD_STORE: &str = "--password-store=basic";
 
+/// A Wayland seat has no X server to fall back to, so a headed Chromium must select Ozone/Wayland.
+pub const OZONE_PLATFORM_WAYLAND: &str = "--ozone-platform=wayland";
+
 pub struct Seat {
     pub runtime_dir: PathBuf,
     pub display: String,
@@ -77,9 +80,10 @@ pub struct Vector {
 }
 
 /// The launch vector (D11, R5.1, R5.3). Pure. Headed when a seat socket exists, else headless.
-/// `--password-store=basic` is written into the config's Chromium arguments every time. The server
-/// is started with `--sandbox` (Playwright adds `--no-sandbox` otherwise) and never with a port,
-/// host or allowed-hosts flag.
+/// `--password-store=basic` is written into the config's Chromium arguments every time; a seat adds
+/// `--ozone-platform=wayland` so headed Chromium does not try an X server. The server is started
+/// with `--sandbox` (Playwright adds `--no-sandbox` otherwise) and never with a port, host or
+/// allowed-hosts flag.
 pub fn launch_vector(rec: &InstallRecord, root: &Path, tmp: &Path, seat: Option<&Seat>) -> Vector {
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let ver = root.join(&rec.version);
@@ -109,13 +113,17 @@ pub fn launch_vector(rec: &InstallRecord, root: &Path, tmp: &Path, seat: Option<
     if headless {
         args.push("--headless".into());
     }
+    let mut chromium_args = vec![PASSWORD_STORE];
+    if seat.is_some() {
+        chromium_args.push(OZONE_PLATFORM_WAYLAND);
+    }
     let config = json!({
         "_oabInstallerOwned": true,
         "browser": {
             "browserName": "chromium",
             "launchOptions": {
                 "headless": headless,
-                "args": [PASSWORD_STORE],
+                "args": chromium_args,
             },
         },
     })

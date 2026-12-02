@@ -387,10 +387,11 @@ an old browser unit (unauthenticated, loopback) or by whatever you start yoursel
   prompts are not blocked by a policy file any more (writing it needed root, and whether the
   pinned Chromium reads that directory is not established). A prompt that a page raises needs
   `mouse` to dismiss. This is a known limit.
-- **Display on a headless seat.** The first headed run on a node with only a headless sway seat is
-  the one that has not been verified for this build (Chromium's choice of Wayland or X11 on such a
-  seat). If the window does not open, `browser signin` reports `launch_refused` or `spawn_failed`;
-  please file an issue with the class.
+- **Display on a headless seat.** When the seat's Wayland socket exists, the managed launch is
+  headed and adds `--ozone-platform=wayland` to Chromium's `browser.launchOptions.args` in the
+  generated `pw-config.json`, so Chromium uses Wayland instead of looking for an X server. With no
+  Wayland socket the launch stays headless and does not add that flag. If the window does not open,
+  `browser signin` reports `launch_refused` or `spawn_failed`; please file an issue with the class.
 
 ### Preflight
 
@@ -779,11 +780,10 @@ What a box with no desktop needed beyond the Pi, all handled by `install-linux.s
   AppArmor and Chromium's sandbox aborts with `No usable sandbox!`; `browser preflight` prints the
   profile that grants `userns` to the Chromium under your own data path (the distro-endorsed fix, the
   sandbox stays on; do not reach for `--no-sandbox`), and `install-linux.sh --apply-system-changes`
-  loads it with `sudo`. The launch vector runs headed on the headless seat when its socket exists.
-  Whether this build's Chromium picks Wayland on a seat with no Xwayland ("launched a headed
-  browser without having a XServer" was the old unit's symptom, fixed there with
-  `--ozone-platform=wayland`) is the open display check described under
-  [Browser tools](#4-browser-tools-playwrightmcp).
+  loads it with `sudo`. When the seat's Wayland socket exists, the launch vector runs headed and
+  writes `--ozone-platform=wayland` into the generated `pw-config.json` Chromium arguments, so the
+  pinned Chromium uses the headless seat's Wayland display even when no Xwayland or `DISPLAY` is
+  present. With no Wayland socket, the launch stays headless and the flag is not added.
 - **Fonts and locale**: a server has neither; the first page rendered as tofu boxes, the second
   in Arabic (no `Accept-Language`, so example.com picked one). The installer prints the
   `fonts-dejavu-core`, `fonts-liberation`, `fonts-noto-cjk`, `fonts-noto-color-emoji` install as a
@@ -850,9 +850,11 @@ What a box with no desktop needed beyond the Pi, all handled by `install-linux.s
 - **Chromium `No usable sandbox!` / `Trace/breakpoint trap`** on Ubuntu 24.04+: AppArmor
   userns restriction; see [Headless server notes](#headless-server-notes-ubuntu-2404). The
   managed browser reports it as `sandbox_unavailable` and does not retry.
-- **Headed browser "without having a XServer"** on a headless seat: Chromium picked X11. The old
-  unit's `pw-config.json` added `--ozone-platform=wayland`; the managed launch vector does not, and
-  whether it needs to is the open display check in [Browser tools](#4-browser-tools-playwrightmcp).
+- **Headed browser "without having a XServer"** on a headless seat: the pre-fix managed launch
+  let Chromium choose X11 and failed when no X server existed. The managed launch vector now adds
+  `--ozone-platform=wayland` to `browser.launchOptions.args` whenever the Wayland seat socket
+  exists, so headed Chromium uses Wayland. With no seat, the launch remains headless and the flag
+  is not added.
 
 ## Upgrading from 0.11
 
