@@ -135,13 +135,15 @@ pub(crate) fn mint_with(
         .map_err(|e| redact(&e, admin_credential))
 }
 
-fn mint_inner(
-    trust: &MintTrust,
-    runtime: &str,
-    session: &str,
-    admin_credential: &str,
-    ttl_secs: u64,
-) -> Result<(String, u64), String> {
+struct MintTarget {
+    https: bool,
+    rest: String,
+}
+
+/// Pure validation of the caller-controlled mint inputs, before any request or
+/// persistence. Kept separate so the Swift conformance vectors exercise the same
+/// rules on both implementations.
+fn mint_target(runtime: &str, session: &str, admin_credential: &str) -> Result<MintTarget, String> {
     // Map scheme ws->http, wss->https. Plain http stays what it was: any ws:// runtime.
     let (https, rest) = if let Some(rest) = runtime.strip_prefix("wss://") {
         (true, rest)
@@ -195,7 +197,29 @@ fn mint_inner(
                 .to_string(),
         );
     }
-    let authority = rest.split('/').next().unwrap_or(rest).to_string();
+    Ok(MintTarget {
+        https,
+        rest: rest.to_string(),
+    })
+}
+
+pub(crate) fn validate_mint_inputs(
+    runtime: &str,
+    session: &str,
+    admin_credential: &str,
+) -> Result<(), String> {
+    mint_target(runtime, session, admin_credential).map(|_| ())
+}
+
+fn mint_inner(
+    trust: &MintTrust,
+    runtime: &str,
+    session: &str,
+    admin_credential: &str,
+    ttl_secs: u64,
+) -> Result<(String, u64), String> {
+    let MintTarget { https, rest } = mint_target(runtime, session, admin_credential)?;
+    let authority = rest.split('/').next().unwrap_or(&rest).to_string();
     let url = format!(
         "{}://{}/admin/sessions/{}/tools-attach",
         if https { "https" } else { "http" },

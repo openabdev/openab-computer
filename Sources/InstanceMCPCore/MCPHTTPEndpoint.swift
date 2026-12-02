@@ -125,7 +125,8 @@ extension MCPHTTPEndpoint {
             let request = AttachManager.Request(runtime: runtime, session: session, profile: resolved.profile, ttl: ttl,
                                                 secret: body["secret"]?.stringValue,
                                                 adminCredential: body["admin_credential"]?.stringValue,
-                                                requestedProfile: resolved.requested)
+                                                requestedProfile: resolved.requested,
+                                                runtimeText: runtimeStr)
             do {
                 let grant = try await attach.create(request, principal: principal)
                 return .json(202, grant.json)
@@ -133,6 +134,7 @@ extension MCPHTTPEndpoint {
                 switch f {
                 case .badRequest: return .json(400, JSONValue.object(["error": .string(f.description)]))
                 case .mintFailed: return .json(502, JSONValue.object(["error": .string(f.description)]))
+                case .mintResponseInvalid: return .json(502, JSONValue.object(["error": .string(f.description)]))
                 case .notFound: return .json(404, JSONValue.object(["error": .string(f.description)]))
                 }
             } catch {

@@ -328,12 +328,12 @@ final class AttachEndpointTests: XCTestCase {
     }
 
     func testRuntimeMintRequestForwardsTheRequestedLeaseTTL() throws {
-        let req = AttachManager.runtimeMintRequest(
+        let req = try XCTUnwrap(AttachManager.runtimeMintRequest(
             runtime: URL(string: "wss://pod.tail.example:8090/base/")!,
             session: "mac",
             credential: "admin-secret",
             ttl: 24 * 3600
-        )
+        ))
         XCTAssertEqual(req.url?.absoluteString,
                        "https://pod.tail.example:8090/base/admin/sessions/mac/tools-attach")
         XCTAssertEqual(req.httpMethod, "POST")

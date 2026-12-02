@@ -30,5 +30,30 @@
     {"runtime": "ws://100.64.0.2:8090", "session": "abc", "expect": "ws://100.64.0.2:8090/tools/attach/abc"},
     {"runtime": "wss://pod.tail.ts.net", "session": "s1", "expect": "wss://pod.tail.ts.net/tools/attach/s1"},
     {"runtime": "ws://host:9/base/", "session": "x", "expect": "ws://host:9/base/tools/attach/x"}
+  ],
+  "mint_validation": [
+    {"name": "trailing slash", "runtime": "wss://runtime.example/base/", "session": "mac", "credential": "fake-admin-secret", "expect": "accept"},
+    {"name": "percent-encoded path prefix", "runtime": "wss://runtime.example:8443/pod%20a", "session": "s1", "credential": "fake-admin-secret", "expect": "accept"},
+    {"name": "userinfo", "runtime": "wss://fake-user@runtime.example/base", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
+    {"name": "query", "runtime": "wss://runtime.example/base?token=x", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
+    {"name": "fragment", "runtime": "wss://runtime.example/base#frag", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
+    {"name": "backslash authority", "runtime": "wss://runtime.example\\@other.example/base", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
+    {"name": "whitespace", "runtime": "wss://runtime.example/po d", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
+    {"name": "raw control", "runtime": "wss://runtime.example/pod\u0001", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
+    {"name": "malformed percent", "runtime": "wss://runtime.example/pod%zz", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
+    {"name": "short percent", "runtime": "wss://runtime.example/pod%2", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
+    {"name": "percent in authority", "runtime": "wss://runtime.example%3A8443/base", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
+    {"name": "decoded at sign", "runtime": "wss://runtime.example/pod%40evil", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
+    {"name": "decoded question mark", "runtime": "wss://runtime.example/pod%3Fq", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
+    {"name": "decoded fragment", "runtime": "wss://runtime.example/pod%23f", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
+    {"name": "decoded backslash", "runtime": "wss://runtime.example/pod%5Cevil", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
+    {"name": "decoded control", "runtime": "wss://runtime.example/pod%00", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
+    {"name": "credential in runtime", "runtime": "wss://runtime.example/fake-admin-secret", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
+    {"name": "percent-encoded credential in runtime", "runtime": "wss://runtime.example/fake%2Dadmin%2Dsecret", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
+    {"name": "credential in session", "runtime": "wss://runtime.example/base", "session": "mac-fake-admin-secret", "credential": "fake-admin-secret", "expect": "reject"},
+    {"name": "credential with control", "runtime": "wss://runtime.example/base", "session": "mac", "credential": "fake-admin-secret\r\nX-Evil: 1", "expect": "reject"},
+    {"name": "unsupported scheme", "runtime": "https://runtime.example/base", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
+    {"name": "empty authority", "runtime": "ws://", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
+    {"name": "leading slash after authority", "runtime": "ws:///path", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"}
   ]
 }
