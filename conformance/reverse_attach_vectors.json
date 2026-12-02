@@ -34,7 +34,7 @@
   "mint_validation": [
     {"name": "trailing slash", "runtime": "wss://runtime.example/base/", "session": "mac", "credential": "fake-admin-secret", "expect": "accept"},
     {"name": "percent-encoded path prefix", "runtime": "wss://runtime.example:8443/pod%20a", "session": "s1", "credential": "fake-admin-secret", "expect": "accept"},
-    {"name": "userinfo", "runtime": "wss://fake-user@runtime.example/base", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
+    {"name": "userinfo", "runtime": "wss://fake-user:@runtime.example/base", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
     {"name": "query", "runtime": "wss://runtime.example/base?token=x", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
     {"name": "fragment", "runtime": "wss://runtime.example/base#frag", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
     {"name": "backslash authority", "runtime": "wss://runtime.example\\@other.example/base", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},

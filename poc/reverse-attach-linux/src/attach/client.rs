@@ -203,6 +203,10 @@ fn mint_target(runtime: &str, session: &str, admin_credential: &str) -> Result<M
     })
 }
 
+/// Test-only entry point for the shared conformance vectors. `mint_inner` calls
+/// `mint_target` directly; this wrapper exists so the vectors can assert the
+/// accept/reject decision without a runtime.
+#[cfg(test)]
 pub(crate) fn validate_mint_inputs(
     runtime: &str,
     session: &str,
