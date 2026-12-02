@@ -150,7 +150,8 @@ const LINE_QUEUE: usize = 4;
 
 impl Child {
     /// Starts the child. `scope` is the directory whose files the child executes (staging); it is
-    /// resolved now so the later `/proc` walk compares real paths.
+    /// resolved now so the later `/proc` walk compares real paths, and refused when it resolves to
+    /// the filesystem root. An empty or unresolvable scope fails in `canonicalize` first.
     pub fn spawn(
         spec: &Spec,
         stdin_pipe: bool,
@@ -398,16 +399,18 @@ impl Child {
         if let Some(g) = pgid {
             let _ = rustix::process::kill_process_group(g, Signal::KILL);
         }
-        let scope = self.scope.clone();
-        match &self.others {
-            None => kill_under(&scope),
+        // The scope was resolved at spawn and is matched as-is. Resolving it again here would
+        // skip the sweep when the directory is gone and would follow a replacement symlink to a
+        // different tree.
+        let live = match &self.others {
+            // No sibling protection: an empty claim set leaves every process in scope eligible.
+            None => Some(Vec::new()),
             // Unknown live records: the walk could end a sibling's helpers, so it is skipped. The
             // process group and the unit are already stopped, and the next sweep finds the rest.
-            Some(f) => {
-                if let Some(live) = f() {
-                    kill_under_where(&scope, |pid| crate::sweep::claimed(pid, &live));
-                }
-            }
+            Some(f) => f(),
+        };
+        if let Some(live) = live {
+            kill_under_where(&self.scope, |pid| crate::sweep::claimed(pid, &live));
         }
         let _ = self.child.wait();
     }
@@ -419,38 +422,29 @@ impl Drop for Child {
     }
 }
 
-/// Kills every process of this user, other than this one, whose executable is below `scope`.
-/// A scope that is empty or resolves to the filesystem root is refused: every absolute executable
-/// is below it. The scope is resolved once, so the path checked is the path matched.
-pub fn kill_under(scope: &Path) {
-    kill_under_where(scope, |_| false);
-}
-
-/// [`kill_under`] for callers that also protect processes claimed by other live runs.
+/// Kills every process of this user, other than this one, whose executable is below `scope` and
+/// that `protect` does not claim. `scope` is the path [`Child::spawn_with`] resolved at spawn and
+/// is matched as-is, so a scope directory deleted or replaced after spawn can neither disable the
+/// sweep nor redirect it. An empty, relative, or filesystem-root scope is refused without touching
+/// the filesystem.
 fn kill_under_where(scope: &Path, protect: impl Fn(u32) -> bool) {
-    if let Some(scope) = sweep_scope(scope) {
-        kill_matching(&|exe| exe.starts_with(&scope), &protect);
+    let safe = !is_unsafe_sweep_scope(scope);
+    debug_assert!(
+        safe,
+        "sweep scope must be an absolute non-root path: {}",
+        scope.display()
+    );
+    if !safe {
+        return;
     }
+    kill_matching(&|exe| exe.starts_with(scope), &protect);
 }
 
-/// The scope a sweep may run under, or `None` when it must not: an empty scope (every absolute
-/// executable is below it), one that resolves to `/`, or one that cannot be resolved. Resolving
-/// here means the scope checked is the scope matched.
-fn sweep_scope(scope: &Path) -> Option<std::path::PathBuf> {
-    if is_unsafe_sweep_scope(scope) {
-        return None;
-    }
-    let scope = std::fs::canonicalize(scope).ok()?;
-    if is_unsafe_sweep_scope(&scope) {
-        return None;
-    }
-    Some(scope)
-}
-
-/// True for a scope that must never be swept: empty, which `starts_with` matches against every
-/// absolute executable, or the filesystem root.
+/// True for a scope that must never be swept: empty, relative (a stored scope is resolved at
+/// spawn, so a relative one did not come from `Child::spawn_with`), or the filesystem root.
+/// Deliberately does not touch the filesystem: a stored scope may legitimately no longer exist.
 fn is_unsafe_sweep_scope(path: &Path) -> bool {
-    path.as_os_str().is_empty() || path == Path::new("/")
+    !path.is_absolute() || path.parent().is_none()
 }
 
 pub fn same_uid(pid: u32) -> bool {
