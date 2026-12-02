@@ -673,7 +673,12 @@ fn handle_attach(
         Err(message) => return bad_request(stream, message),
     };
     let profile = resolved.profile.to_string();
-    let max_lease = lease.max_lease_secs;
+    // `owner` is shell-equivalent, so it has its own ceiling below the daemon's `MCP_MAX_LEASE`.
+    let max_lease = if resolved.profile == "owner" {
+        lease.max_lease_secs.min(crate::lease_cap::OWNER_MAX_SECS)
+    } else {
+        lease.max_lease_secs
+    };
     if !(1..=max_lease).contains(&ttl_secs) {
         return bad_request_with(
             stream,
@@ -1110,6 +1115,18 @@ mod lease_cap_handler_tests {
         let left = v["expires_in_secs"].as_u64().unwrap();
         assert!(left > crate::lease_cap::MAX_SECS - 10, "{v}");
         assert!(before > 0);
+    }
+
+    #[test]
+    fn owner_is_capped_at_thirty_days_and_other_profiles_keep_the_daemon_cap() {
+        let addr = daemon(crate::lease_cap::MAX_SECS);
+        let owner = |ttl: u64| json!({"runtime": "ws://127.0.0.1:9", "session": "s", "secret": "x", "ttl_secs": ttl, "profile": "owner"}).to_string();
+        let (status, v) = call(addr, "POST", &owner(2_592_001));
+        assert_eq!(status, 400, "{v}");
+        assert_eq!(v["error"], "ttl_secs must be in 1..=2592000");
+        assert_eq!(v["max_ttl_secs"], 2_592_000);
+        assert_eq!(call(addr, "POST", &owner(2_592_000)).0, 202);
+        assert_eq!(call(addr, "POST", &secret_body(crate::lease_cap::MAX_SECS)).0, 202);
     }
 
     /// A fake runtime that answers every request with `status` and `body`.

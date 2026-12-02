@@ -8,6 +8,8 @@ public enum LeaseCap {
     public static let defaultSecs = 24 * 3600
     public static let minSecs = 3600
     public static let maxSecs = 365 * 24 * 3600
+    /// The longest lease an `owner` grant (shell-equivalent) may request, whatever `--max-lease` allows.
+    public static let ownerMaxSecs = 30 * 24 * 3600
 
     /// Whole seconds for `<digits><s|m|h|d>` inside 1 h ... 365 d, else nil. Never clamps. Only ASCII
     /// digits and a lowercase unit; no sign, space, fraction or bare number.

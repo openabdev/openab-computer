@@ -183,15 +183,17 @@ public actor AttachManager {
               req.session.allSatisfy({ $0.isASCII && ($0.isLowercase || $0.isNumber || $0 == "-") }) else {
             throw Failure.badRequest("session must match [a-z0-9-]{1,32}")
         }
-        guard req.ttl > 0, req.ttl <= maxLease else {
-            throw Failure.ttlTooLong(max: Int(maxLease))
-        }
         // The served profile is the narrower of `profile` and `requestedProfile`, the
         // same rule as a resumed row, so no caller can pair `owner` with `desktop`.
         guard let resolved = ToolProfile.resolve(stored: req.profile.rawValue, requested: req.requestedProfile) else {
             throw Failure.badRequest(ToolProfile.rejectionMessage)
         }
         let profile = resolved.profile
+        // `owner` is shell-equivalent, so it has its own ceiling below the daemon's `--max-lease`.
+        let cap = profile == .owner ? min(maxLease, TimeInterval(LeaseCap.ownerMaxSecs)) : maxLease
+        guard req.ttl > 0, req.ttl <= cap else {
+            throw Failure.ttlTooLong(max: Int(cap))
+        }
         let secret: String
         var expiresAt = Date().addingTimeInterval(req.ttl)
         switch (req.secret, req.adminCredential) {

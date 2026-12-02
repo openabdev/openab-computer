@@ -6,6 +6,8 @@
 pub(crate) const DEFAULT_SECS: u64 = 24 * 3600;
 const MIN_SECS: u64 = 3600;
 pub(crate) const MAX_SECS: u64 = 365 * 24 * 3600;
+/// The longest lease an `owner` grant (shell-equivalent) may request, whatever `MCP_MAX_LEASE` allows.
+pub(crate) const OWNER_MAX_SECS: u64 = 30 * 24 * 3600;
 
 /// Whole seconds for `<digits><s|m|h|d>` inside 1 h ..= 365 d, else None. Never clamps. Only ASCII
 /// digits and a lowercase unit: no sign, space, fraction or bare number.

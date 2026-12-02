@@ -117,6 +117,32 @@ final class LeaseCapTests: XCTestCase {
         XCTAssertEqual(plain.maxLease, 86_400)
     }
 
+    func testOwnerIsCappedAtThirtyDaysWhileOtherProfilesKeepTheDaemonCeiling() async {
+        let (ep, mgr) = endpoint(maxLease: Double(LeaseCap.maxSecs))
+        let over = await post(ep, ownerBody(ttl: LeaseCap.ownerMaxSecs + 86_400))
+        XCTAssertEqual(over.status, 400)
+        let j = decodeJSON(over.body)
+        XCTAssertEqual(j["error"]?.stringValue, "ttl_secs must be 1...2592000")
+        XCTAssertEqual(j["max_ttl_secs"]?.intValue, 2_592_000)
+        let exact = await post(ep, ownerBody(ttl: LeaseCap.ownerMaxSecs))
+        XCTAssertEqual(exact.status, 202, String(decoding: exact.body, as: UTF8.self))
+        let observe = await post(ep, secretBody(ttl: LeaseCap.maxSecs))
+        XCTAssertEqual(observe.status, 202, String(decoding: observe.body, as: UTF8.self))
+        for g in await mgr.list() { await mgr.revoke(g.id) }
+    }
+
+    func testOwnerCapFollowsALowerDaemonCeiling() async {
+        let (ep, mgr) = endpoint(maxLease: 604_800)
+        let over = await post(ep, ownerBody(ttl: 604_801))
+        XCTAssertEqual(over.status, 400)
+        XCTAssertEqual(decodeJSON(over.body)["max_ttl_secs"]?.intValue, 604_800)
+        for g in await mgr.list() { await mgr.revoke(g.id) }
+    }
+
+    private func ownerBody(ttl: Int) -> JSONValue {
+        ["runtime": "ws://127.0.0.1:9", "session": "s", "secret": "x", "ttl_secs": .number(Double(ttl)), "profile": "owner"]
+    }
+
     // MARK: the runtime's answer
 
     private func adminBody() -> JSONValue {
