@@ -558,6 +558,23 @@ fn plain_http_behaviour_is_unchanged() {
     )
     .unwrap();
     assert_eq!(got, ("z".to_string(), 77));
+
+    // Only `expires_in_secs` is read, as on the macOS daemon: other spellings are ignored.
+    for body in [
+        br#"{"secret":"z","expires_in":3600}"#.as_slice(),
+        br#"{"secret":"z","expiresIn":3600}"#.as_slice(),
+    ] {
+        let alias = fake(None, move |_| http("200 OK", "", body));
+        let got = mint_with(
+            &trust_for(&p),
+            &format!("ws://127.0.0.1:{}", alias.port),
+            "s",
+            CRED,
+            77,
+        )
+        .unwrap();
+        assert_eq!(got, ("z".to_string(), 77));
+    }
 }
 
 #[test]

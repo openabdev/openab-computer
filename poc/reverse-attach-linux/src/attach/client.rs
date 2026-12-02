@@ -332,8 +332,6 @@ fn mint_inner(
 
     let expires_in = v
         .get("expires_in_secs")
-        .or_else(|| v.get("expires_in"))
-        .or_else(|| v.get("expiresIn"))
         .and_then(|e| e.as_u64())
         .filter(|e| *e > 0)
         .unwrap_or(ttl_secs);
