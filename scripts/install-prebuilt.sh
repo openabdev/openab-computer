@@ -155,10 +155,15 @@ valid_max_lease() {
   case "${BASH_REMATCH[2]}" in s) per=1 ;; m) per=60 ;; h) per=3600 ;; d) per=86400 ;; esac
   [ $((n * per)) -ge 3600 ] && [ $((n * per)) -le 31536000 ]
 }
-if [ -e "$MAX_LEASE_FILE" ]; then
+if [ -e "$MAX_LEASE_FILE" ] && [ ! -f "$MAX_LEASE_FILE" ]; then
+  echo "installer: $MAX_LEASE_FILE must be a regular file; nothing was changed" >&2
+  exit 64
+fi
+if [ -f "$MAX_LEASE_FILE" ]; then
   IFS= read -r MAX_LEASE <"$MAX_LEASE_FILE" || true
-  # One value: any further non-empty line is an error, not something to ignore.
-  if tail -n +2 "$MAX_LEASE_FILE" | grep -q .; then
+  # One value: any further non-empty line is an error, not something to ignore. One awk
+  # process, no pipe: `tail | grep -q` under pipefail accepted a file whose extra lines outgrew the pipe buffer.
+  if ! /usr/bin/awk 'NR > 1 && /./ { exit 1 }' "$MAX_LEASE_FILE"; then
     echo "installer: $MAX_LEASE_FILE must hold one line (a number plus s, m, h or d, for example 7d); nothing was changed" >&2
     exit 64
   fi

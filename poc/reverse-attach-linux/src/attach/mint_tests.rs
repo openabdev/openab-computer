@@ -547,7 +547,7 @@ fn plain_http_behaviour_is_unchanged() {
     .unwrap_err();
     assert_eq!(err, "mint response missing secret");
 
-    // expires_in_secs defaults to the requested ttl.
+    // expires_in_secs defaults to the requested ttl, at most 24h.
     let bare = fake(None, |_| http("200 OK", "", br#"{"secret":"z"}"#));
     let got = mint_with(
         &trust_for(&p),
@@ -558,6 +558,15 @@ fn plain_http_behaviour_is_unchanged() {
     )
     .unwrap();
     assert_eq!(got, ("z".to_string(), 77));
+    let got = mint_with(
+        &trust_for(&p),
+        &format!("ws://127.0.0.1:{}", bare.port),
+        "s",
+        CRED,
+        604_800,
+    )
+    .unwrap();
+    assert_eq!(got, ("z".to_string(), 86_400));
 
     // Only `expires_in_secs` is read, as on the macOS daemon: other spellings are ignored.
     for body in [

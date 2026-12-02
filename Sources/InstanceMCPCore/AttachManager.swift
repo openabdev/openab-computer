@@ -387,10 +387,11 @@ public actor AttachManager {
         return (secret, grantedLease(from: body, requested: ttl))
     }
 
-    /// The lease a 201 reports: `expires_in_secs` when it is a positive whole number, else the lease asked for.
+    /// The lease a 201 reports: `expires_in_secs` when it is a positive whole number. Otherwise the lease asked
+    /// for, but never more than 24 h, so a reply without the field cannot leave a long grant stored here.
     static func grantedLease(from body: JSONValue, requested: TimeInterval) -> TimeInterval {
         if let n = body["expires_in_secs"]?.intValue, n > 0 { return TimeInterval(n) }
-        return requested
+        return min(requested, TimeInterval(LeaseCap.defaultSecs))
     }
 }
 

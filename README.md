@@ -586,8 +586,9 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/
   raise together with `tools_attach_ttl` and `absolute_session_ttl`). A runtime that refuses a lease
   answers `400` with the real cap in `max_ttl_secs`, and it is passed on as this daemon's `400`. A `201`
   from the runtime is never refused afterwards; the stored deadline is the one it reported (never later
-  than the lease asked for), and the `202` returns it as `expires_in_secs`. A grant keeps the deadline it was given when the ceiling is
-  lowered later; `DELETE /attach/{id}` ends one early.
+  than the lease asked for), and the `202` returns it as `expires_in_secs`. A `201` without a positive
+  `expires_in_secs` keeps the lease asked for, capped at 24h. A grant keeps the deadline it was given
+  when the ceiling is lowered later; `DELETE /attach/{id}` ends one early.
 - **Redial:** close codes and backoff follow openab-pty
   [CLIENT-CONTRACT §9.2](https://github.com/openabdev/openab-pty/blob/main/runtime/CLIENT-CONTRACT.md).
   Tool lists per profile are in [`docs/tool-profiles.md`](docs/tool-profiles.md).

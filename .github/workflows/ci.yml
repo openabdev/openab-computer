@@ -111,7 +111,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: ShellCheck
-        run: shellcheck scripts/install-linux.sh scripts/test-install-linux.sh scripts/test-name-consistency.sh scripts/test-legacy-agent.sh scripts/release-smoke-linux.sh scripts/test-release-smoke-linux.sh scripts/check-release-record.sh scripts/test-cutover-guide.sh scripts/check-glibc-floor.sh scripts/test-check-glibc-floor.sh scripts/build-linux-debian12.sh poc/reverse-attach-linux/pw-mcp.sh scripts/test-pw-mcp-deprecated.sh
+        run: shellcheck scripts/install-linux.sh scripts/test-install-linux.sh scripts/test-name-consistency.sh scripts/test-legacy-agent.sh scripts/release-smoke-linux.sh scripts/test-release-smoke-linux.sh scripts/check-release-record.sh scripts/test-cutover-guide.sh scripts/check-glibc-floor.sh scripts/test-check-glibc-floor.sh scripts/build-linux-debian12.sh poc/reverse-attach-linux/pw-mcp.sh scripts/test-pw-mcp-deprecated.sh scripts/install-prebuilt.sh scripts/test-packaging.sh
       - name: Generated units (fake HOME, stubbed systemctl/tailscale/loginctl)
         # Diffs each written unit against its expected text and runs systemd-analyze verify (#90).
         run: bash scripts/test-install-linux.sh

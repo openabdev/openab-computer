@@ -4,17 +4,20 @@ import XCTest
 
 /// The configurable lease cap: 24 h by default, raised only by `--max-lease` (1 h ... 365 d).
 final class LeaseCapTests: XCTestCase {
-    // MARK: parser (the case matrix is shared with scripts/test-packaging.sh and the Linux `lease_cap::parse`)
+    // MARK: parser (cases in conformance/lease_cap_vectors.json, shared with scripts/test-packaging.sh and the
+    // Linux `lease_cap::parse`)
 
-    func testParseMatrix() {
-        let cases: [(String, Int?)] = [
-            ("1h", 3600), ("01h", 3600), ("0h", nil), ("59m", nil), ("60m", 3600), ("3600s", 3600), ("3599s", nil),
-            ("8760h", 31_536_000), ("365d", 31_536_000), ("366d", nil), ("8761h", nil),
-            ("7d", 604_800), ("30d", 2_592_000), ("24h", 86_400),
-            (" 7d", nil), ("7d ", nil), ("7D", nil), ("7", nil), ("", nil), ("d", nil), ("7w", nil), ("-7d", nil),
-            ("+7d", nil), ("7.5d", nil), ("99999999999d", nil), ("١d", nil),
-        ]
-        for (text, want) in cases { XCTAssertEqual(LeaseCap.parse(text), want, "'\(text)'") }
+    func testParseMatchesTheSharedVectors() throws {
+        let doc = try loadConformanceVector("lease_cap_vectors.json")
+        XCTAssertEqual(doc["default_secs"] as? Int, LeaseCap.defaultSecs)
+        XCTAssertEqual(doc["min_secs"] as? Int, LeaseCap.minSecs)
+        XCTAssertEqual(doc["max_secs"] as? Int, LeaseCap.maxSecs)
+        let cases = try XCTUnwrap(doc["cases"] as? [[String: Any]])
+        XCTAssertGreaterThanOrEqual(cases.count, 27)
+        for c in cases {
+            let text = try XCTUnwrap(c["text"] as? String)
+            XCTAssertEqual(LeaseCap.parse(text), c["secs"] as? Int, "'\(text)'")
+        }
     }
 
     func testServeOptions() {
@@ -138,7 +141,7 @@ final class LeaseCapTests: XCTestCase {
         }
     }
 
-    func testAMissingOrInvalidExpiresInIsTheRequestedLease() async throws {
+    func testAMissingOrInvalidExpiresInIsTheRequestedLeaseCappedAtTwentyFourHours() async throws {
         let stub = try StubHTTPServer { _ in HTTPResponse(status: 201, body: Data(#"{"secret":"attach-1"}"#.utf8)) }
         defer { stub.stop() }
         let (ep, mgr) = endpoint(maxLease: 604_800)
@@ -146,13 +149,14 @@ final class LeaseCapTests: XCTestCase {
                                 "admin_credential": "cred", "ttl_secs": 604_800])
         XCTAssertEqual(r.status, 202, String(decoding: r.body, as: UTF8.self))
         let left = decodeJSON(r.body)["expires_in_secs"]?.intValue ?? -1
-        XCTAssertTrue(left <= 604_800 && left >= 604_795, "\(left)")
+        XCTAssertTrue(left <= 86_400 && left >= 86_395, "\(left)")
         for g in await mgr.list() { await mgr.revoke(g.id) }
         let absent: JSONValue = ["secret": "s"]
-        XCTAssertEqual(AttachManager.grantedLease(from: absent, requested: 604_800), 604_800)
-        XCTAssertEqual(AttachManager.grantedLease(from: ["expires_in_secs": 0], requested: 604_800), 604_800)
-        XCTAssertEqual(AttachManager.grantedLease(from: ["expires_in_secs": "7d"], requested: 604_800), 604_800)
+        XCTAssertEqual(AttachManager.grantedLease(from: absent, requested: 604_800), 86_400)
+        XCTAssertEqual(AttachManager.grantedLease(from: ["expires_in_secs": 0], requested: 604_800), 86_400)
+        XCTAssertEqual(AttachManager.grantedLease(from: ["expires_in_secs": "7d"], requested: 604_800), 86_400)
         XCTAssertEqual(AttachManager.grantedLease(from: ["expires_in_secs": 604_799], requested: 604_800), 604_799)
+        XCTAssertEqual(AttachManager.grantedLease(from: absent, requested: 3600), 3600)   // below 24 h: the request
     }
 
     func testALeaseOfTwentyFourHoursOrLessKeepsTheMinRule() async {

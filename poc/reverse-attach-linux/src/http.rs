@@ -1193,12 +1193,12 @@ mod lease_cap_handler_tests {
                 604_795,
                 604_800,
             ), // longer
-            (json!({"secret": "a-5"}), 604_795, 604_800), // absent
+            (json!({"secret": "a-5"}), 86_395, 86_400), // absent: the request, at most 24h
             (
                 json!({"secret": "a-6", "expires_in_secs": 0}),
-                604_795,
-                604_800,
-            ), // invalid
+                86_395,
+                86_400,
+            ), // invalid: the request, at most 24h
         ];
         for (body, lo, hi) in cases {
             let port = runtime("201 Created", body.to_string());

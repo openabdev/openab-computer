@@ -2,7 +2,8 @@ import Foundation
 
 /// The operator's ceiling on one lease (`ttl_secs`). 24 h unless the operator raises it with
 /// `--max-lease` (1 h to 365 d). The Linux daemon has the same grammar (`lease_cap::parse`);
-/// `scripts/install-prebuilt.sh` checks the `max-lease` file with the same case matrix.
+/// `scripts/install-prebuilt.sh` checks the `max-lease` file. All three are tested against
+/// `conformance/lease_cap_vectors.json`.
 public enum LeaseCap {
     public static let defaultSecs = 24 * 3600
     public static let minSecs = 3600

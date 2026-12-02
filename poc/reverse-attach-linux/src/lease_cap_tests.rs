@@ -1,40 +1,22 @@
-//! The `MCP_MAX_LEASE` grammar and startup config. The case matrix is shared with the macOS daemon
-//! (`LeaseCapTests.testParseMatrix`) and with `scripts/test-packaging.sh`.
+//! The `MCP_MAX_LEASE` grammar and startup config. The parser cases are in
+//! `conformance/lease_cap_vectors.json`, shared with the macOS daemon
+//! (`LeaseCapTests.testParseMatchesTheSharedVectors`) and with `scripts/test-packaging.sh`.
 
 use super::*;
 
+const VECTORS: &str = include_str!("../../../conformance/lease_cap_vectors.json");
+
 #[test]
-fn parse_matrix() {
-    let cases: &[(&str, Option<u64>)] = &[
-        ("1h", Some(3600)),
-        ("01h", Some(3600)),
-        ("0h", None),
-        ("59m", None),
-        ("60m", Some(3600)),
-        ("3600s", Some(3600)),
-        ("3599s", None),
-        ("8760h", Some(31_536_000)),
-        ("365d", Some(31_536_000)),
-        ("366d", None),
-        ("8761h", None),
-        ("7d", Some(604_800)),
-        ("30d", Some(2_592_000)),
-        ("24h", Some(86_400)),
-        (" 7d", None),
-        ("7d ", None),
-        ("7D", None),
-        ("7", None),
-        ("", None),
-        ("d", None),
-        ("7w", None),
-        ("-7d", None),
-        ("+7d", None),
-        ("7.5d", None),
-        ("99999999999d", None),
-        ("\u{661}d", None),
-    ];
-    for (text, want) in cases {
-        assert_eq!(parse(text), *want, "{text:?}");
+fn parse_matches_the_shared_vectors() {
+    let doc: serde_json::Value = serde_json::from_str(VECTORS).unwrap();
+    assert_eq!(doc["default_secs"], DEFAULT_SECS);
+    assert_eq!(doc["min_secs"], MIN_SECS);
+    assert_eq!(doc["max_secs"], MAX_SECS);
+    let cases = doc["cases"].as_array().unwrap();
+    assert!(cases.len() >= 27, "{}", cases.len());
+    for c in cases {
+        let text = c["text"].as_str().unwrap();
+        assert_eq!(parse(text), c["secs"].as_u64(), "{text:?}");
     }
 }
 

@@ -147,8 +147,9 @@ Notes on the grant model:
   **and forwards the requested `ttl_secs` in the JSON body**, uses the credential for that
   request only, keeps nothing; the runtime's returned expiry wins) or `secret` (the client
   minted at the pod itself and hands the Mac the result). Connect/Remote offer 1/2/4/12/24h;
-  instance-mcp and the default runtime ceiling allow 24h. A lower runtime ceiling rejects
-  with 400 rather than silently shortening the lease. The grant record stores neither secret.
+  instance-mcp and the default runtime ceiling allow 24h by default; an operator can raise the
+  daemon ceiling to at most 365d (`--max-lease` / `MCP_MAX_LEASE`, see the README). A lower runtime
+  ceiling rejects with 400 rather than silently shortening the lease. The grant record stores neither secret.
 
 Alternative rendezvous (both sides dial `openab-cp`) is viable and aligns with the openab-pty
 → CP-runtime direction, but adds a third component; not needed for the first cut.

@@ -330,11 +330,13 @@ fn mint_inner(
         );
     }
 
+    // Without a positive `expires_in_secs` the lease asked for is kept, but never more than 24 h, so a
+    // reply without the field cannot leave a long grant stored here (same rule as the macOS daemon).
     let expires_in = v
         .get("expires_in_secs")
         .and_then(|e| e.as_u64())
         .filter(|e| *e > 0)
-        .unwrap_or(ttl_secs);
+        .unwrap_or(ttl_secs.min(crate::lease_cap::DEFAULT_SECS));
 
     Ok((secret, expires_in))
 }

@@ -1,6 +1,7 @@
 //! The operator's ceiling on one lease (`ttl_secs`): 24 h unless `MCP_MAX_LEASE` raises it (1 h to
 //! 365 d). The macOS daemon has the same grammar (`LeaseCap.parse`, `--max-lease`), and
-//! `scripts/install-prebuilt.sh` checks its `max-lease` file against the same case matrix.
+//! `scripts/install-prebuilt.sh` checks its `max-lease` file. All three are tested against
+//! `conformance/lease_cap_vectors.json`.
 
 pub(crate) const DEFAULT_SECS: u64 = 24 * 3600;
 const MIN_SECS: u64 = 3600;

@@ -158,15 +158,18 @@ echo "$SB_ERR" | grep -q "switchboard.profile says 'desktop'"
 rm -f "$SBC/switchboard.url" "$SBC/switchboard.secret" "$SBC/switchboard.profile"
 
 # The lease ceiling comes from the max-lease file, is checked before anything changes, and survives an update.
-# Same case matrix as LeaseCapTests.testParseMatrix and the Linux lease_cap tests.
+# The cases are conformance/lease_cap_vectors.json, which the Swift and Linux parser tests also read.
 if /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -q -- '--max-lease'; then
   echo "--max-lease present without a max-lease file" >&2; exit 1
 fi
 install_ok() { ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME1" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid >/dev/null 2>&1; }
-for pair in '1h:1' '01h:1' '0h:0' '59m:0' '60m:1' '3600s:1' '3599s:0' '8760h:1' '365d:1' '366d:0' '8761h:0' \
-            '7d:1' '30d:1' '24h:1' ' 7d:0' '7D:0' '7:0' ':0' 'd:0' '7w:0' '-7d:0' '7.5d:0' '99999999999d:0' '08h:1'; do
-  value=${pair%:*}; want=${pair##*:}
+VECTORS="$ROOT/conformance/lease_cap_vectors.json"
+command -v jq >/dev/null || { echo "jq is needed to read $VECTORS" >&2; exit 1; }
+n=0
+# fd 3, so the installer never reads the case list on stdin.
+while IFS= read -r line <&3; do
+  want=${line%%:*}; value=${line#*:}; n=$((n + 1))
   printf '%s\n' "$value" >"$SBC/max-lease"
   PLIST_BEFORE=$(cat "$PLIST")
   if install_ok; then got=1; else got=0; fi
@@ -177,16 +180,24 @@ for pair in '1h:1' '01h:1' '0h:0' '59m:0' '60m:1' '3600s:1' '3599s:0' '8760h:1' 
     # A refused value touches nothing: the old plist and app stay as they were.
     [ "$(cat "$PLIST")" = "$PLIST_BEFORE" ] || { echo "max-lease '$value': the plist changed on a refusal" >&2; exit 1; }
   fi
-done
+done 3< <(jq -r '.cases[] | "\(if .secs == null then 0 else 1 end):\(.text)"' "$VECTORS")
+[ "$n" -ge 27 ] || { echo "read $n max-lease cases from $VECTORS, want at least 27" >&2; exit 1; }
 : >"$SBC/max-lease"   # a present but empty file is an error, not "unset"
 if install_ok; then echo "empty max-lease file accepted" >&2; exit 1; fi
 # More than one non-empty line is an error, and a refusal touches nothing.
 for body in '7d\ngarbage\n' '7d\n\n30d\n' '7d\n7d\n'; do
-  printf "$body" >"$SBC/max-lease"
+  printf '%b' "$body" >"$SBC/max-lease"
   PLIST_BEFORE=$(cat "$PLIST")
   if install_ok; then echo "multi-line max-lease file accepted: $body" >&2; exit 1; fi
   [ "$(cat "$PLIST")" = "$PLIST_BEFORE" ] || { echo "the plist changed on a multi-line refusal" >&2; exit 1; }
 done
+# A long tail of extra lines is refused too (a pipe-based check once accepted it past the pipe buffer).
+/usr/bin/awk 'BEGIN { print "7d"; for (i = 0; i < 100000; i++) print "x" }' >"$SBC/max-lease"
+if install_ok; then echo "max-lease file with 100000 extra lines accepted" >&2; exit 1; fi
+# A max-lease that is not a regular file is refused, not read.
+rm -f "$SBC/max-lease"; mkdir "$SBC/max-lease"
+if install_ok; then echo "max-lease directory accepted" >&2; exit 1; fi
+rmdir "$SBC/max-lease"
 printf '7d\n\n\n' >"$SBC/max-lease"   # trailing blank lines are fine
 install_ok
 printf '7d\n' >"$SBC/max-lease"
