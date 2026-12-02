@@ -148,6 +148,7 @@ fn the_signin_vector_is_headed_with_the_password_store_and_none_of_the_forbidden
     assert!(args.lines().any(|a| a == "--sandbox"));
     let cfg = std::fs::read_to_string(fx.root().abs_path().join("pw-config.json")).unwrap();
     assert!(cfg.contains(crate::child::PASSWORD_STORE), "{cfg}");
+    assert!(cfg.contains(crate::child::OZONE_PLATFORM_WAYLAND), "{cfg}");
     assert!(cfg.contains("\"headless\":false"), "{cfg}");
 }
 
