@@ -51,15 +51,12 @@ public actor AttachManager {
         /// The runtime refused the lease and said its own cap (`max_ttl_secs` on its 400). Only a whole number
         /// of seconds below the requested lease is carried; nothing else from the runtime's body is used.
         case runtimeTTLCap(max: Int)
-        /// A lease above 24 h came back from the runtime shorter than asked. No grant is stored.
-        case leaseShortened
 
         public var description: String {
             switch self {
             case .badRequest(let s): return s
             case .ttlTooLong(let max): return "ttl_secs must be 1...\(max)"
             case .runtimeTTLCap(let max): return "the runtime allows a lease of at most \(max) seconds"
-            case .leaseShortened: return "runtime granted a shorter lease than requested"
             case .mintFailed(let status):
                 if status == 0 {
                     return "could not reach the runtime to mint; check the runtime address and that it is reachable"
@@ -212,10 +209,8 @@ public actor AttachManager {
                 throw Failure.mintFailed(status: 0)
             }
             secret = minted.secret
-            // Above 24 h nothing may be shortened: only a runtime whose operator raised its ceiling answers
-            // 201 there, and it reports exactly the lease. Anything less is refused and no grant is stored.
-            if req.ttl > Self.defaultMaxLease, minted.expiresIn < req.ttl { throw Failure.leaseShortened }
-            // The runtime's TTL wins; ours is a request, theirs is the grant.
+            // The runtime's TTL wins; ours is a request, theirs is the grant. The runtime itself refuses
+            // (400 with max_ttl_secs) a lease above its ceiling, so there is no refusal here after a 201.
             expiresAt = min(expiresAt, Date().addingTimeInterval(minted.expiresIn))
         default:
             throw Failure.badRequest("provide exactly one of secret or admin_credential")
@@ -389,7 +384,13 @@ public actor AttachManager {
               let secret = body["secret"]?.stringValue else {
             throw Failure.mintFailed(status: status)
         }
-        return (secret, TimeInterval(body["expires_in_secs"]?.intValue ?? 3600))
+        return (secret, grantedLease(from: body, requested: ttl))
+    }
+
+    /// The lease a 201 reports: `expires_in_secs` when it is a positive whole number, else the lease asked for.
+    static func grantedLease(from body: JSONValue, requested: TimeInterval) -> TimeInterval {
+        if let n = body["expires_in_secs"]?.intValue, n > 0 { return TimeInterval(n) }
+        return requested
     }
 }
 

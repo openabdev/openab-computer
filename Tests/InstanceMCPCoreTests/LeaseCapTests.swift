@@ -120,19 +120,39 @@ final class LeaseCapTests: XCTestCase {
         ["runtime": "ws://127.0.0.1:9", "session": "s", "admin_credential": "cred", "ttl_secs": 604_800]
     }
 
-    func testAShorterLeaseAboveTwentyFourHoursIsRefusedAndNothingIsStored() async {
-        for expires in [604_799, 601_200, 3600] {
-            let (ep, mgr) = endpoint(maxLease: 604_800, mint: { _, _, _, _ in ("sec", TimeInterval(expires)) })
+    /// A 201 above 24 h is never refused by the daemon: the stored deadline is the shorter of the request and
+    /// what the runtime reported (the runtime refuses an over-ceiling lease itself, with a 400).
+    func testAShorterEqualOrLongerRuntimeLeaseAboveTwentyFourHoursIsAccepted() async {
+        let cases: [(reported: Int, expected: Int)] = [
+            (604_799, 604_799), (601_200, 601_200), (3600, 3600),   // shorter: follows the runtime
+            (604_800, 604_800),                                     // equal
+            (700_000, 604_800),                                     // longer: never past the request
+        ]
+        for c in cases {
+            let (ep, mgr) = endpoint(maxLease: 604_800, mint: { _, _, _, _ in ("sec", TimeInterval(c.reported)) })
             let r = await post(ep, adminBody())
-            XCTAssertEqual(r.status, 502, "\(expires)")
-            XCTAssertEqual(decodeJSON(r.body)["error"]?.stringValue, "runtime granted a shorter lease than requested")
-            let n = await mgr.list().count
-            XCTAssertEqual(n, 0, "\(expires)")
+            XCTAssertEqual(r.status, 202, "\(c.reported)")
+            let left = decodeJSON(r.body)["expires_in_secs"]?.intValue ?? -1
+            XCTAssertTrue(left <= c.expected && left >= c.expected - 5, "\(c.reported): \(left)")
+            for g in await mgr.list() { await mgr.revoke(g.id) }
         }
-        let (ep, mgr) = endpoint(maxLease: 604_800, mint: { _, _, _, _ in ("sec", 604_800) })
-        let ok = await post(ep, adminBody())
-        XCTAssertEqual(ok.status, 202, String(decoding: ok.body, as: UTF8.self))
+    }
+
+    func testAMissingOrInvalidExpiresInIsTheRequestedLease() async throws {
+        let stub = try StubHTTPServer { _ in HTTPResponse(status: 201, body: Data(#"{"secret":"attach-1"}"#.utf8)) }
+        defer { stub.stop() }
+        let (ep, mgr) = endpoint(maxLease: 604_800)
+        let r = await post(ep, ["runtime": .string("ws://127.0.0.1:\(stub.port)"), "session": "s",
+                                "admin_credential": "cred", "ttl_secs": 604_800])
+        XCTAssertEqual(r.status, 202, String(decoding: r.body, as: UTF8.self))
+        let left = decodeJSON(r.body)["expires_in_secs"]?.intValue ?? -1
+        XCTAssertTrue(left <= 604_800 && left >= 604_795, "\(left)")
         for g in await mgr.list() { await mgr.revoke(g.id) }
+        let absent: JSONValue = ["secret": "s"]
+        XCTAssertEqual(AttachManager.grantedLease(from: absent, requested: 604_800), 604_800)
+        XCTAssertEqual(AttachManager.grantedLease(from: ["expires_in_secs": 0], requested: 604_800), 604_800)
+        XCTAssertEqual(AttachManager.grantedLease(from: ["expires_in_secs": "7d"], requested: 604_800), 604_800)
+        XCTAssertEqual(AttachManager.grantedLease(from: ["expires_in_secs": 604_799], requested: 604_800), 604_799)
     }
 
     func testALeaseOfTwentyFourHoursOrLessKeepsTheMinRule() async {

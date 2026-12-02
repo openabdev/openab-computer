@@ -3,7 +3,7 @@
 When a computer is lent to an `openab-pty` session (reverse attach, `POST /attach {profile}`),
 the **profile decides which tools the agent in that session can see and call**. In IAM terms:
 a profile is a managed policy, a grant attaches it to a principal (the session), and the lease
-(1–24 hours) is the session duration.
+(1–24 hours by default; the operator can raise the ceiling up to 365 days, and the runtime's `400` reports its real cap in `max_ttl_secs`) is the session duration. The stored deadline follows what the runtime granted.
 
 There are two profiles, `observe` and `owner` ([#59](https://github.com/openabdev/openab-computer/issues/59)).
 They are named after the one boundary that is real: shell-equivalent or not.

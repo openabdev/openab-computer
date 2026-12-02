@@ -157,6 +157,11 @@ valid_max_lease() {
 }
 if [ -e "$MAX_LEASE_FILE" ]; then
   IFS= read -r MAX_LEASE <"$MAX_LEASE_FILE" || true
+  # One value: any further non-empty line is an error, not something to ignore.
+  if tail -n +2 "$MAX_LEASE_FILE" | grep -q .; then
+    echo "installer: $MAX_LEASE_FILE must hold one line (a number plus s, m, h or d, for example 7d); nothing was changed" >&2
+    exit 64
+  fi
   valid_max_lease "$MAX_LEASE" || {
     echo "installer: $MAX_LEASE_FILE: '$MAX_LEASE' must be 1h..365d (a number plus s, m, h or d, for example 7d); nothing was changed" >&2
     exit 64

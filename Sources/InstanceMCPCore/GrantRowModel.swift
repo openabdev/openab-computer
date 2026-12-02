@@ -45,6 +45,11 @@ public struct GrantRowModel: Equatable, Sendable {
         if left <= 0 { return "expired" }
         if left < 60 { return "expires in under a minute" }
         if left < 3600 { return "expires in \(left / 60) min" }
+        if left > 48 * 3600 {
+            let d = left / 86_400
+            let h = (left % 86_400) / 3600
+            return h == 0 ? "expires in \(d) d" : "expires in \(d) d \(h) h"
+        }
         let h = left / 3600
         let m = (left % 3600) / 60
         return m == 0 ? "expires in \(h) h" : "expires in \(h) h \(m) min"

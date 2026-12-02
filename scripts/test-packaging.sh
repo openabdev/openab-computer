@@ -180,6 +180,15 @@ for pair in '1h:1' '01h:1' '0h:0' '59m:0' '60m:1' '3600s:1' '3599s:0' '8760h:1' 
 done
 : >"$SBC/max-lease"   # a present but empty file is an error, not "unset"
 if install_ok; then echo "empty max-lease file accepted" >&2; exit 1; fi
+# More than one non-empty line is an error, and a refusal touches nothing.
+for body in '7d\ngarbage\n' '7d\n\n30d\n' '7d\n7d\n'; do
+  printf "$body" >"$SBC/max-lease"
+  PLIST_BEFORE=$(cat "$PLIST")
+  if install_ok; then echo "multi-line max-lease file accepted: $body" >&2; exit 1; fi
+  [ "$(cat "$PLIST")" = "$PLIST_BEFORE" ] || { echo "the plist changed on a multi-line refusal" >&2; exit 1; }
+done
+printf '7d\n\n\n' >"$SBC/max-lease"   # trailing blank lines are fine
+install_ok
 printf '7d\n' >"$SBC/max-lease"
 install_ok
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -A1 -x ' *--max-lease' | grep -qx ' *7d'

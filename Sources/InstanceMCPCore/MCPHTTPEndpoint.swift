@@ -135,7 +135,6 @@ extension MCPHTTPEndpoint {
                 case .badRequest: return .json(400, JSONValue.object(["error": .string(f.description)]))
                 case .ttlTooLong(let max), .runtimeTTLCap(let max):
                     return .json(400, JSONValue.object(["error": .string(f.description), "max_ttl_secs": .number(Double(max))]))
-                case .leaseShortened: return .json(502, JSONValue.object(["error": .string(f.description)]))
                 case .mintFailed: return .json(502, JSONValue.object(["error": .string(f.description)]))
                 case .notFound: return .json(404, JSONValue.object(["error": .string(f.description)]))
                 }

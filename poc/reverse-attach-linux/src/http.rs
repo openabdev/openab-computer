@@ -694,15 +694,8 @@ fn handle_attach(
     let (effective_secret, expires_in_secs): (String, u64) = if has_admin {
         match mint_detailed(runtime, session, admin_credential, ttl_secs) {
             Ok((s, expires_in)) => {
-                // Above 24 h nothing may be shortened: only a runtime whose operator raised its ceiling
-                // answers 201 there, and it reports exactly the lease. Anything less is refused, no grant stored.
-                if ttl_secs > crate::lease_cap::DEFAULT_SECS && expires_in < ttl_secs {
-                    return bad_request_with(
-                        stream,
-                        "runtime granted a shorter lease than requested",
-                        expires_in,
-                    );
-                }
+                // The runtime refuses a lease above its ceiling itself (400 with max_ttl_secs), so nothing is
+                // refused after a 201: the stored deadline is the shorter of the request and what it reported.
                 (s, ttl_secs.min(expires_in))
             }
             Err(f) => match f.max_ttl_secs {
@@ -1176,25 +1169,45 @@ mod lease_cap_handler_tests {
     }
 
     #[test]
-    fn above_24h_a_shorter_lease_is_refused_and_exact_is_accepted() {
+    fn above_24h_a_201_is_never_refused_and_the_deadline_follows_the_runtime() {
         let addr = daemon(604_800);
-        for expires in [604_799u64, 601_200, 3600] {
-            let port = runtime(
-                "201 Created",
-                json!({"secret": "attach-1", "expires_in_secs": expires}).to_string(),
-            );
+        // (runtime body, lowest and highest expires_in_secs the 202 may report)
+        let cases: [(Value, u64, u64); 6] = [
+            (
+                json!({"secret": "a-1", "expires_in_secs": 604_799}),
+                604_794,
+                604_799,
+            ), // shorter
+            (
+                json!({"secret": "a-2", "expires_in_secs": 3600}),
+                3595,
+                3600,
+            ),
+            (
+                json!({"secret": "a-3", "expires_in_secs": 604_800}),
+                604_795,
+                604_800,
+            ), // equal
+            (
+                json!({"secret": "a-4", "expires_in_secs": 700_000}),
+                604_795,
+                604_800,
+            ), // longer
+            (json!({"secret": "a-5"}), 604_795, 604_800), // absent
+            (
+                json!({"secret": "a-6", "expires_in_secs": 0}),
+                604_795,
+                604_800,
+            ), // invalid
+        ];
+        for (body, lo, hi) in cases {
+            let port = runtime("201 Created", body.to_string());
             let (status, v) = call(addr, "POST", &admin_body(port, 604_800));
-            assert_eq!(status, 400, "{expires}");
-            assert_eq!(v["error"], "runtime granted a shorter lease than requested");
-            assert_eq!(v["max_ttl_secs"], expires);
-            assert!(!v["error"].as_str().unwrap().starts_with("ttl_secs must be"));
+            assert_eq!(status, 202, "{body}: {v}");
+            let left = v["expires_in_secs"].as_u64().unwrap();
+            assert!((lo..=hi).contains(&left), "{body}: {left}");
         }
-        let port = runtime(
-            "201 Created",
-            json!({"secret": "attach-1", "expires_in_secs": 604_800}).to_string(),
-        );
-        assert_eq!(call(addr, "POST", &admin_body(port, 604_800)).0, 202);
-        // At 24h or less the existing min rule stays.
+        // At 24h or less the same rule applies.
         let port = runtime(
             "201 Created",
             json!({"secret": "attach-2", "expires_in_secs": 3599}).to_string(),
