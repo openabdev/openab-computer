@@ -171,7 +171,7 @@ impl Child {
         unit: Option<UnitCtl>,
     ) -> std::io::Result<Child> {
         let scope = std::fs::canonicalize(scope)?;
-        if is_filesystem_root(&scope) {
+        if is_unsafe_sweep_scope(&scope) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "child scope must not be the filesystem root",
@@ -405,9 +405,7 @@ impl Child {
             // process group and the unit are already stopped, and the next sweep finds the rest.
             Some(f) => {
                 if let Some(live) = f() {
-                    kill_matching(&|exe| exe.starts_with(&scope), &|pid| {
-                        crate::sweep::claimed(pid, &live)
-                    });
+                    kill_under_where(&scope, |pid| crate::sweep::claimed(pid, &live));
                 }
             }
         }
@@ -422,18 +420,37 @@ impl Drop for Child {
 }
 
 /// Kills every process of this user, other than this one, whose executable is below `scope`.
-/// A scope that resolves to the filesystem root is refused: every absolute executable is below it.
+/// A scope that is empty or resolves to the filesystem root is refused: every absolute executable
+/// is below it. The scope is resolved once, so the path checked is the path matched.
 pub fn kill_under(scope: &Path) {
-    if is_filesystem_root(scope) {
-        return;
-    }
-    kill_matching(&|exe| exe.starts_with(scope), &|_| false);
+    kill_under_where(scope, |_| false);
 }
 
-/// True when `path` is or resolves to `/`. Canonicalisation catches aliases such as `/tmp/..` and
-/// symlinks to the root; direct equality still fails closed if canonicalisation ever fails for `/`.
-fn is_filesystem_root(path: &Path) -> bool {
-    path == Path::new("/") || std::fs::canonicalize(path).is_ok_and(|p| p == Path::new("/"))
+/// [`kill_under`] for callers that also protect processes claimed by other live runs.
+fn kill_under_where(scope: &Path, protect: impl Fn(u32) -> bool) {
+    if let Some(scope) = sweep_scope(scope) {
+        kill_matching(&|exe| exe.starts_with(&scope), &protect);
+    }
+}
+
+/// The scope a sweep may run under, or `None` when it must not: an empty scope (every absolute
+/// executable is below it), one that resolves to `/`, or one that cannot be resolved. Resolving
+/// here means the scope checked is the scope matched.
+fn sweep_scope(scope: &Path) -> Option<std::path::PathBuf> {
+    if is_unsafe_sweep_scope(scope) {
+        return None;
+    }
+    let scope = std::fs::canonicalize(scope).ok()?;
+    if is_unsafe_sweep_scope(&scope) {
+        return None;
+    }
+    Some(scope)
+}
+
+/// True for a scope that must never be swept: empty, which `starts_with` matches against every
+/// absolute executable, or the filesystem root.
+fn is_unsafe_sweep_scope(path: &Path) -> bool {
+    path.as_os_str().is_empty() || path == Path::new("/")
 }
 
 pub fn same_uid(pid: u32) -> bool {

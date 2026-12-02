@@ -410,14 +410,25 @@ fn a_filesystem_root_scope_is_refused_before_spawning() {
 }
 
 #[test]
-fn the_root_scope_guard_resolves_aliases() {
-    assert!(is_filesystem_root(Path::new("/")));
-    assert!(is_filesystem_root(Path::new("/tmp/..")));
+fn the_sweep_scope_guard_refuses_empty_and_root_aliases() {
+    assert!(is_unsafe_sweep_scope(Path::new("")));
+    assert!(is_unsafe_sweep_scope(Path::new("/")));
+    assert!(sweep_scope(Path::new("")).is_none());
+    assert!(sweep_scope(Path::new("/")).is_none());
+    assert!(sweep_scope(Path::new("/tmp/..")).is_none());
     let t = TempDir::new();
-    assert!(!is_filesystem_root(&t.path));
-    let link = t.path.join("root-link");
-    std::os::unix::fs::symlink("/", &link).unwrap();
-    assert!(is_filesystem_root(&link));
+    assert!(sweep_scope(&t.path).is_some());
+    let dir = t.path.join("real");
+    std::fs::create_dir(&dir).unwrap();
+    let link = t.path.join("dir-link");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    assert_eq!(
+        sweep_scope(&link),
+        Some(std::fs::canonicalize(&dir).unwrap())
+    );
+    let root_link = t.path.join("root-link");
+    std::os::unix::fs::symlink("/", &root_link).unwrap();
+    assert!(sweep_scope(&root_link).is_none());
 }
 
 #[test]
