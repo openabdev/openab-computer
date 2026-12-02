@@ -575,7 +575,7 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/
   runtime's `expires_in_secs` (the requested lease when the runtime reports none).
 - **Optional longer leases (24h stays the default).** The operator of a computer can raise its ceiling
   with `--max-lease <duration>` (a whole number plus `s`, `m`, `h` or `d`, from `1h` to `365d`, for
-  example `7d`); a value outside that range stops the daemon with exit 64, and with the LaunchAgent's
+  example `7d`; `owner` grants stay within `30d` whatever the ceiling). A value outside that range stops the daemon with exit 64, and with the LaunchAgent's
   `KeepAlive` it then relaunches in a loop until fixed. For the installed LaunchAgent, write the value
   to `~/.config/oab-computer/max-lease` (one line); `install-prebuilt.sh` checks it before it stops the
   running agent and adds the flag, and removing the file returns to 24h. A launch from Finder always
