@@ -50,8 +50,20 @@ impl Config {
         }
     }
 
+    /// Like `from_env_with` for a raw OS value: a value that is not valid UTF-8 is a startup
+    /// error, never a silent fall back to the default.
+    pub(crate) fn from_os_value(v: Option<std::ffi::OsString>) -> Result<Config, String> {
+        match v {
+            None => Ok(Config::DEFAULT),
+            Some(raw) => match raw.to_str() {
+                Some(s) => Config::from_env_with(|_| Some(s.to_string())),
+                None => Err("MCP_MAX_LEASE: not valid UTF-8".to_string()),
+            },
+        }
+    }
+
     pub(crate) fn from_env() -> Result<Config, String> {
-        Config::from_env_with(|k| std::env::var(k).ok())
+        Config::from_os_value(std::env::var_os("MCP_MAX_LEASE"))
     }
 }
 

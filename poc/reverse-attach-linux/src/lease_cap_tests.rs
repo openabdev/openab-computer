@@ -62,3 +62,18 @@ fn config_from_env_omitted_valid_and_invalid() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_value_is_a_startup_error_not_the_default() {
+    use std::os::unix::ffi::OsStringExt;
+    let bad = std::ffi::OsString::from_vec(vec![0x37, 0xff, 0x64]);
+    assert!(Config::from_os_value(Some(bad)).is_err());
+    assert_eq!(Config::from_os_value(None), Ok(Config::DEFAULT));
+    assert_eq!(
+        Config::from_os_value(Some("7d".into())),
+        Ok(Config {
+            max_lease_secs: 604_800
+        })
+    );
+}

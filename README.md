@@ -570,7 +570,7 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/
 - Either `secret` (already minted by the operator at the runtime) or `admin_credential` (the Mac
   mints, TTL is the runtime's) — exactly one. A new grant for the same runtime+session replaces the
   old one; that is renewal. `ttl_secs` is forwarded all the way to the runtime (not just held by
-  the Mac): Connect/Remote offer exactly 1/2/4/12/24 hours; OpenAB Computer accepts up to 24h, and a
+  the Mac): Connect/Remote offer exactly 1/2/4/12/24 hours; OpenAB Computer by default accepts up to 24h, and a
   runtime with a lower operator ceiling rejects the request rather than silently shortening it.
 - **Optional longer leases (24h stays the default).** The operator of a computer can raise its ceiling
   with `--max-lease <duration>` (a whole number plus `s`, `m`, `h` or `d`, from `1h` to `365d`, for
