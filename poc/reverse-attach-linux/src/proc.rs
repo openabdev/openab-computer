@@ -171,6 +171,12 @@ impl Child {
         unit: Option<UnitCtl>,
     ) -> std::io::Result<Child> {
         let scope = std::fs::canonicalize(scope)?;
+        if is_filesystem_root(&scope) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "child scope must not be the filesystem root",
+            ));
+        }
         let mut cmd = Command::new(&spec.exe);
         cmd.args(&spec.args)
             .env_clear()
@@ -416,8 +422,18 @@ impl Drop for Child {
 }
 
 /// Kills every process of this user, other than this one, whose executable is below `scope`.
+/// A scope that resolves to the filesystem root is refused: every absolute executable is below it.
 pub fn kill_under(scope: &Path) {
+    if is_filesystem_root(scope) {
+        return;
+    }
     kill_matching(&|exe| exe.starts_with(scope), &|_| false);
+}
+
+/// True when `path` is or resolves to `/`. Canonicalisation catches aliases such as `/tmp/..` and
+/// symlinks to the root; direct equality still fails closed if canonicalisation ever fails for `/`.
+fn is_filesystem_root(path: &Path) -> bool {
+    path == Path::new("/") || std::fs::canonicalize(path).is_ok_and(|p| p == Path::new("/"))
 }
 
 pub fn same_uid(pid: u32) -> bool {

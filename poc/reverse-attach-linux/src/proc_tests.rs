@@ -389,6 +389,38 @@ fn kill_matching_honours_protect_and_the_exe_test() {
 }
 
 #[test]
+fn a_filesystem_root_scope_is_refused_before_spawning() {
+    let t = TempDir::new();
+    let spec = sh("exit 0", &t.path);
+    for scope in [Path::new("/"), Path::new("/tmp/..")] {
+        match Child::spawn(&spec, false, false, 0, scope) {
+            Ok(child) => {
+                // A regression must not turn the test's own cleanup into a root sweep.
+                std::mem::forget(child);
+                panic!("filesystem root scope was accepted: {}", scope.display());
+            }
+            Err(e) => assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "scope {}",
+                scope.display()
+            ),
+        }
+    }
+}
+
+#[test]
+fn the_root_scope_guard_resolves_aliases() {
+    assert!(is_filesystem_root(Path::new("/")));
+    assert!(is_filesystem_root(Path::new("/tmp/..")));
+    let t = TempDir::new();
+    assert!(!is_filesystem_root(&t.path));
+    let link = t.path.join("root-link");
+    std::os::unix::fs::symlink("/", &link).unwrap();
+    assert!(is_filesystem_root(&link));
+}
+
+#[test]
 fn the_unit_of_a_cgroup_is_its_last_service_or_scope_component() {
     let cg = |p: &str| unit_of_cgroup(&format!("0::{p}\n"));
     assert_eq!(
