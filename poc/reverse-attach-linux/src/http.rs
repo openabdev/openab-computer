@@ -1169,6 +1169,48 @@ mod lease_cap_handler_tests {
         assert_eq!(v["max_ttl_profile"], "observe", "{v}");
     }
 
+    fn owner_admin_body(port: u16, ttl: u64) -> String {
+        json!({"runtime": format!("ws://127.0.0.1:{port}"), "session": "s",
+               "admin_credential": "adm-cred-1", "ttl_secs": ttl, "profile": "owner"})
+        .to_string()
+    }
+
+    #[test]
+    fn owner_admin_mint_stores_the_runtime_lease_or_twenty_four_hours() {
+        let addr = daemon(crate::lease_cap::MAX_SECS);
+        // (runtime body, lowest and highest expires_in_secs the 202 may report) for a 30-day request.
+        let cases: [(Value, u64, u64); 5] = [
+            (
+                json!({"secret": "o-1", "expires_in_secs": 604_799}),
+                604_794,
+                604_799,
+            ),
+            (
+                json!({"secret": "o-2", "expires_in_secs": 2_592_000}),
+                2_591_995,
+                2_592_000,
+            ),
+            (
+                json!({"secret": "o-3", "expires_in_secs": 2_700_000}),
+                2_591_995,
+                2_592_000,
+            ),
+            (json!({"secret": "o-4"}), 86_395, 86_400),
+            (
+                json!({"secret": "o-5", "expires_in_secs": 0}),
+                86_395,
+                86_400,
+            ),
+        ];
+        for (body, lo, hi) in cases {
+            let port = runtime("201 Created", body.to_string());
+            let (status, v) = call(addr, "POST", &owner_admin_body(port, 2_592_000));
+            assert_eq!(status, 202, "{body}: {v}");
+            let left = v["expires_in_secs"].as_u64().unwrap();
+            assert!((lo..=hi).contains(&left), "{body}: {left}");
+        }
+    }
+
     #[test]
     fn owner_follows_a_daemon_ceiling_below_thirty_days() {
         // A 7-day and a 24-hour daemon: owner gets the daemon ceiling, never the 30-day bound.

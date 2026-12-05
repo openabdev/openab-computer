@@ -239,6 +239,38 @@ final class LeaseCapTests: XCTestCase {
         for g in await mgr.list() { await mgr.revoke(g.id) }
     }
 
+    private func ownerAdminBody() -> JSONValue {
+        ["runtime": "ws://127.0.0.1:9", "session": "s", "admin_credential": "cred",
+         "ttl_secs": .number(Double(LeaseCap.ownerMaxSecs)), "profile": "owner"]
+    }
+
+    /// An owner lease minted by the runtime is stored at the shorter of the 30-day request and the runtime's
+    /// `expires_in_secs`. Without a positive field it is min(request, 24h).
+    func testOwnerAdminMintStoresTheRuntimeLeaseOrTheRequestUpToTwentyFourHours() async throws {
+        let cases: [(reported: Int, expected: Int)] = [
+            (604_799, 604_799),          // runtime shorter than 30 days: follows the runtime
+            (2_592_000, 2_592_000),      // equal
+            (2_700_000, 2_592_000),      // longer: never past the request
+        ]
+        for c in cases {
+            let (ep, mgr) = endpoint(maxLease: Double(LeaseCap.maxSecs), mint: { _, _, _, _ in ("sec", TimeInterval(c.reported)) })
+            let r = await post(ep, ownerAdminBody())
+            XCTAssertEqual(r.status, 202, "\(c.reported)")
+            let left = decodeJSON(r.body)["expires_in_secs"]?.intValue ?? -1
+            XCTAssertTrue(left <= c.expected && left >= c.expected - 5, "\(c.reported): \(left)")
+            for g in await mgr.list() { await mgr.revoke(g.id) }
+        }
+        let stub = try StubHTTPServer { _ in HTTPResponse(status: 201, body: Data(#"{"secret":"attach-owner"}"#.utf8)) }
+        defer { stub.stop() }
+        let (ep, mgr) = endpoint(maxLease: Double(LeaseCap.maxSecs))
+        let r = await post(ep, ["runtime": .string("ws://127.0.0.1:\(stub.port)"), "session": "s",
+                                "admin_credential": "cred", "ttl_secs": .number(Double(LeaseCap.ownerMaxSecs)), "profile": "owner"])
+        XCTAssertEqual(r.status, 202, String(decoding: r.body, as: UTF8.self))
+        let left = decodeJSON(r.body)["expires_in_secs"]?.intValue ?? -1
+        XCTAssertTrue(left <= 86_400 && left >= 86_395, "absent field: \(left)")
+        for g in await mgr.list() { await mgr.revoke(g.id) }
+    }
+
     private func lendThroughRuntime400(_ body: String, ttl: Int = 604_800) async throws -> HTTPResponse {
         let stub = try StubHTTPServer { _ in HTTPResponse(status: 400, body: Data(body.utf8)) }
         defer { stub.stop() }
