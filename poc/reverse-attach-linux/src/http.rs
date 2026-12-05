@@ -1270,6 +1270,36 @@ mod lease_cap_handler_tests {
         }
     }
 
+    /// A grant over the 24 h default writes one `lease_over_default` record from `handle_attach`, carrying the
+    /// profile, its ceiling and the stored deadline. A 24 h grant writes none.
+    #[test]
+    fn a_grant_over_the_default_is_audited_from_the_attach_handler() {
+        let addr = daemon(crate::lease_cap::MAX_SECS);
+        let grant = |session: &str, ttl: u64| {
+            json!({"runtime": "ws://127.0.0.1:9", "session": session, "secret": "x", "ttl_secs": ttl, "profile": "owner"})
+                .to_string()
+        };
+        let before = now_epoch_secs();
+        assert_eq!(call(addr, "POST", &grant("audit-long", 2_592_000)).0, 202);
+        assert_eq!(call(addr, "POST", &grant("audit-short", 86_400)).0, 202);
+        let records = crate::audit::captured_lease_over_default();
+        let long: Vec<&Value> = records
+            .iter()
+            .filter(|r| r["session"] == "audit-long")
+            .collect();
+        assert_eq!(long.len(), 1, "{records:?}");
+        assert_eq!(long[0]["event"], "lease_over_default");
+        assert_eq!(long[0]["profile"], "owner");
+        assert_eq!(long[0]["cap_secs"], 2_592_000);
+        let deadline = long[0]["expires_at_epoch_secs"].as_u64().unwrap();
+        assert!(deadline >= before + 2_592_000 - 5, "{deadline}");
+        assert!(deadline <= before + 2_592_000 + 5, "{deadline}");
+        assert!(
+            records.iter().all(|r| r["session"] != "audit-short"),
+            "{records:?}"
+        );
+    }
+
     /// A fake runtime that answers every request with `status` and `body`.
     fn runtime(status: &'static str, body: String) -> u16 {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();

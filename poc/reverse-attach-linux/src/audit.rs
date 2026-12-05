@@ -120,9 +120,6 @@ pub(crate) fn lease_over_default(
     cap_secs: u64,
     expires_at_epoch_secs: u64,
 ) {
-    let Some(Some(path)) = AUDIT.get() else {
-        return;
-    };
     let record = lease_over_default_record(
         grant,
         session,
@@ -132,10 +129,38 @@ pub(crate) fn lease_over_default(
         expires_at_epoch_secs,
         crate::attach::now_epoch_secs(),
     );
+    capture(&record);
+    let Some(Some(path)) = AUDIT.get() else {
+        return;
+    };
     if let Err(e) = append(path, &record) {
         eprintln!("audit: could not append to {}: {e}", path.display());
     }
 }
+
+/// Test seam: every `lease_over_default` record the process has built, so a handler test can see what
+/// `handle_attach` wrote. The audit file itself is a process-wide `OnceLock` that unit tests never set.
+#[cfg(test)]
+static CAPTURED_LEASE_OVER_DEFAULT: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn capture(record: &Value) {
+    CAPTURED_LEASE_OVER_DEFAULT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(record.clone());
+}
+
+#[cfg(test)]
+pub(crate) fn captured_lease_over_default() -> Vec<Value> {
+    CAPTURED_LEASE_OVER_DEFAULT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+
+#[cfg(not(test))]
+fn capture(_record: &Value) {}
 
 pub(crate) fn append(path: &Path, record: &Value) -> std::io::Result<()> {
     let _guard = WRITE.lock().unwrap_or_else(|p| p.into_inner());
