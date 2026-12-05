@@ -88,7 +88,9 @@ public actor AttachManager {
     public static let defaultMaxLease: TimeInterval = TimeInterval(LeaseCap.defaultSecs)
     public static let defaultTTL: TimeInterval = 3600
 
-    /// The longest lease `create` accepts; reported as `max_lease_secs` by `GET /attach`.
+    /// The daemon-wide lease ceiling (`--max-lease`). `GET /attach` reports it as `max_lease_secs`.
+    /// Shell-equivalent profiles (`owner`) are capped lower: `LeaseCap.ceiling(for:daemon:)`
+    /// gives each profile's own limit, which discovery reports as `owner_max_lease_secs`.
     public nonisolated let maxLease: TimeInterval
     private let baseServer: MCPServer
     private let log: @Sendable (String) -> Void
