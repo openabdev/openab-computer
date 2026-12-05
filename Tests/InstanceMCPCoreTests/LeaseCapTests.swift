@@ -288,8 +288,13 @@ final class LeaseCapTests: XCTestCase {
     /// An owner lease minted by the runtime is stored at the shorter of the 30-day request and the runtime's
     /// `expires_in_secs`. Without a positive field it is min(request, 24h).
     func testOwnerAdminMintStoresTheRuntimeLeaseOrTheRequestUpToTwentyFourHours() async throws {
+        // Shorter than 30 days, through the real HTTP stub so the `expires_in_secs` parse in grantedLease runs.
+        let shorter = try await ownerMintThroughStub(#"{"secret":"attach-owner","expires_in_secs":604799}"#)
+        XCTAssertTrue(shorter <= 604_799 && shorter >= 604_794, "shorter: \(shorter)")
+        // Zero is not a positive lease: min(request, 24h).
+        let zero = try await ownerMintThroughStub(#"{"secret":"attach-owner","expires_in_secs":0}"#)
+        XCTAssertTrue(zero <= 86_400 && zero >= 86_395, "zero: \(zero)")
         let cases: [(reported: Int, expected: Int)] = [
-            (604_799, 604_799),          // runtime shorter than 30 days: follows the runtime
             (2_592_000, 2_592_000),      // equal
             (2_700_000, 2_592_000),      // longer: never past the request
         ]
@@ -310,6 +315,18 @@ final class LeaseCapTests: XCTestCase {
         let left = decodeJSON(r.body)["expires_in_secs"]?.intValue ?? -1
         XCTAssertTrue(left <= 86_400 && left >= 86_395, "absent field: \(left)")
         for g in await mgr.list() { await mgr.revoke(g.id) }
+    }
+
+    /// Mints an owner lease from a runtime stub that answers 201 with `body`, and returns the lease granted.
+    private func ownerMintThroughStub(_ body: String) async throws -> Int {
+        let stub = try StubHTTPServer { _ in HTTPResponse(status: 201, body: Data(body.utf8)) }
+        defer { stub.stop() }
+        let (ep, mgr) = endpoint(maxLease: Double(LeaseCap.maxSecs))
+        let r = await post(ep, ["runtime": .string("ws://127.0.0.1:\(stub.port)"), "session": "s",
+                                "admin_credential": "cred", "ttl_secs": .number(Double(LeaseCap.ownerMaxSecs)), "profile": "owner"])
+        XCTAssertEqual(r.status, 202, String(decoding: r.body, as: UTF8.self))
+        for g in await mgr.list() { await mgr.revoke(g.id) }
+        return decodeJSON(r.body)["expires_in_secs"]?.intValue ?? -1
     }
 
     private func lendThroughRuntime400(_ body: String, ttl: Int = 604_800) async throws -> HTTPResponse {
