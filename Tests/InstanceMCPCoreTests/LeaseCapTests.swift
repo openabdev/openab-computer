@@ -139,6 +139,24 @@ final class LeaseCapTests: XCTestCase {
         for g in await mgr.list() { await mgr.revoke(g.id) }
     }
 
+    func testDiscoveryReportsTheOwnerCeilingNextToTheDaemonCeiling() async {
+        for (daemon, owner) in [(86_400, 86_400), (604_800, 604_800), (LeaseCap.maxSecs, LeaseCap.ownerMaxSecs)] {
+            let (ep, _) = endpoint(maxLease: Double(daemon))
+            let j = decodeJSON(await get(ep).body)
+            XCTAssertEqual(j["max_lease_secs"]?.intValue, daemon, "\(daemon)")
+            XCTAssertEqual(j["owner_max_lease_secs"]?.intValue, owner, "\(daemon)")
+        }
+    }
+
+    func testARejectionNamesTheProfileWhoseCeilingItReports() async {
+        let (ep, _) = endpoint(maxLease: Double(LeaseCap.maxSecs))
+        let owner = decodeJSON(await post(ep, ownerBody(ttl: LeaseCap.ownerMaxSecs + 1)).body)
+        XCTAssertEqual(owner["max_ttl_profile"]?.stringValue, "owner")
+        let observe = decodeJSON(await post(ep, secretBody(ttl: LeaseCap.maxSecs + 1)).body)
+        XCTAssertEqual(observe["max_ttl_secs"]?.intValue, LeaseCap.maxSecs)
+        XCTAssertEqual(observe["max_ttl_profile"]?.stringValue, "observe")
+    }
+
     private func ownerBody(ttl: Int) -> JSONValue {
         ["runtime": "ws://127.0.0.1:9", "session": "s", "secret": "x", "ttl_secs": .number(Double(ttl)), "profile": "owner"]
     }
@@ -207,6 +225,7 @@ final class LeaseCapTests: XCTestCase {
         let j = decodeJSON(r.body)
         XCTAssertEqual(j["error"]?.stringValue, "the runtime allows a lease of at most 86400 seconds")
         XCTAssertEqual(j["max_ttl_secs"]?.intValue, 86_400)
+        XCTAssertEqual(j["max_ttl_profile"]?.stringValue, "runtime")
     }
 
     func testAnUnusableRuntimeCapKeepsToday502() async throws {

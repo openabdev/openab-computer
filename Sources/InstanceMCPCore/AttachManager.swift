@@ -46,8 +46,8 @@ public actor AttachManager {
         /// Status 0 means the runtime could not be reached. Never carries runtime bytes.
         case mintFailed(status: Int)
         case notFound
-        /// `ttl_secs` outside 1...max. `max` is this daemon's cap; the text at the default cap is `ttl_secs must be 1...86400`.
-        case ttlTooLong(max: Int)
+        /// `ttl_secs` outside 1...max. `max` is the ceiling of `profile` on this daemon; the text at the default cap is `ttl_secs must be 1...86400`.
+        case ttlTooLong(max: Int, profile: ToolProfile)
         /// The runtime refused the lease and said its own cap (`max_ttl_secs` on its 400). Only a whole number
         /// of seconds below the requested lease is carried; nothing else from the runtime's body is used.
         case runtimeTTLCap(max: Int)
@@ -55,7 +55,7 @@ public actor AttachManager {
         public var description: String {
             switch self {
             case .badRequest(let s): return s
-            case .ttlTooLong(let max): return "ttl_secs must be 1...\(max)"
+            case .ttlTooLong(let max, _): return "ttl_secs must be 1...\(max)"
             case .runtimeTTLCap(let max): return "the runtime allows a lease of at most \(max) seconds"
             case .mintFailed(let status):
                 if status == 0 {
@@ -189,10 +189,9 @@ public actor AttachManager {
             throw Failure.badRequest(ToolProfile.rejectionMessage)
         }
         let profile = resolved.profile
-        // `owner` is shell-equivalent, so it has its own ceiling below the daemon's `--max-lease`.
-        let cap = profile.isShellEquivalent ? min(maxLease, TimeInterval(LeaseCap.ownerMaxSecs)) : maxLease
+        let cap = LeaseCap.ceiling(for: profile, daemon: maxLease)
         guard req.ttl > 0, req.ttl <= cap else {
-            throw Failure.ttlTooLong(max: Int(cap))
+            throw Failure.ttlTooLong(max: Int(cap), profile: profile)
         }
         let secret: String
         var expiresAt = Date().addingTimeInterval(req.ttl)

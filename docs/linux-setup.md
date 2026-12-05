@@ -525,7 +525,7 @@ To change it, edit that file and run `OAB_UPDATE_DOCS=1 cargo test --release doc
 | `MCP_INSECURE_LOCAL` | daemon | `1` or `true` lets the daemon start with no token and no login set. It is for loopback debugging only; never set it on a node reachable through `tailscale serve`. |
 | `MCP_AUDIT_FILE` | daemon | Where the audit log is written. Default: `$XDG_STATE_HOME` or `~/.local/state`. |
 | `MCP_GRANTS_FILE` | daemon | Where lend grants are stored. Same default directory. |
-| `MCP_MAX_LEASE` | daemon | Longest lease `POST /attach` accepts, a whole number plus `s`, `m`, `h` or `d` from `1h` to `365d` (for example `7d`). Default `24h`. `owner` grants are capped at `30d`. Anything else stops the daemon with exit 64. `GET /attach` reports it as `max_lease_secs`. |
+| `MCP_MAX_LEASE` | daemon | Longest lease `POST /attach` accepts, a whole number plus `s`, `m`, `h` or `d` from `1h` to `365d` (for example `7d`). Default `24h`. `owner` grants are capped at `30d`. Anything else stops the daemon with exit 64. `GET /attach` reports it as `max_lease_secs`, and `owner_max_lease_secs` for `owner`. |
 | `MCP_UPSTREAM` | daemon | `name=url` entries of tool servers the daemon forwards to. Every entry the daemon uses must be a literal loopback address, `http://127.0.0.1:PORT` or `http://[::1]:PORT`; any other host stops the daemon with exit 64. A `browser=` entry that a managed install ignores is not checked. The installer no longer writes it. Used only for the old external browser. |
 | `MCP_BROWSER_BACKEND` | daemon | `external` is the explicit decision to use the `browser=` entry of `MCP_UPSTREAM` even when a managed install exists. Unset: a managed install wins. |
 | `OAB_BROWSER` | daemon | `off` switches the managed tier off. With a managed install the result is no `browser_*` tools at all, and a stale `MCP_UPSTREAM` line is ignored. With nothing installed, a lone `MCP_UPSTREAM browser=` line still serves as external. |
@@ -712,8 +712,10 @@ Leases are capped at 24 hours unless you raise the ceiling: `MCP_MAX_LEASE=7d` (
 `m`, `h` or `d`, from `1h` to `365d`; `owner` grants stay within `30d`). A value outside that range stops the daemon with exit 64, which the
 unit's `RestartPreventExitStatus=64` keeps from restarting in a loop. To make it persistent run
 `systemctl --user edit oab-computer` and add `[Service]` and `Environment=MCP_MAX_LEASE=7d`, then
-`systemctl --user restart oab-computer`. `GET /attach` reports the ceiling as `max_lease_secs`. A
-request above it is a `400` whose message and `max_ttl_secs` field state the limit. The message
+`systemctl --user restart oab-computer`. `GET /attach` reports `max_lease_secs` (the ceiling for
+`observe`) and `owner_max_lease_secs` (the ceiling for `owner`). A request above a profile's ceiling is a
+`400` whose message, `max_ttl_secs` and `max_ttl_profile` state the limit; `max_ttl_profile` names that
+profile, or `runtime` for the runtime's own cap. The message
 wording differs by daemon (macOS `ttl_secs must be 1...N`, Linux `ttl_secs must be in 1..=N`), so
 read the limit from `max_ttl_secs`. With
 `admin_credential` the runtime's own ceiling also applies; its operator must raise

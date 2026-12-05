@@ -11,6 +11,12 @@ public enum LeaseCap {
     /// The longest lease an `owner` grant (shell-equivalent) may request, whatever `--max-lease` allows.
     public static let ownerMaxSecs = 30 * 24 * 3600
 
+    /// The longest lease `profile` may request on a daemon whose `--max-lease` is `daemon`. A shell-equivalent
+    /// profile (`owner`) is capped at `ownerMaxSecs`; the others get the daemon ceiling.
+    public static func ceiling(for profile: ToolProfile, daemon: TimeInterval) -> TimeInterval {
+        profile.isShellEquivalent ? min(daemon, TimeInterval(ownerMaxSecs)) : daemon
+    }
+
     /// Whole seconds for `<digits><s|m|h|d>` inside 1 h ... 365 d, else nil. Never clamps. Only ASCII
     /// digits and a lowercase unit; no sign, space, fraction or bare number.
     public static func parse(_ text: String) -> Int? {

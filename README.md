@@ -579,8 +579,10 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/
   `KeepAlive` it then relaunches in a loop until fixed. For the installed LaunchAgent, write the value
   to `~/.config/oab-computer/max-lease` (one line); `install-prebuilt.sh` checks it before it stops the
   running agent and adds the flag, and removing the file returns to 24h. A launch from Finder always
-  uses 24h. `GET /attach` reports the ceiling as `max_lease_secs` (an absent field means 24h). A
-  request above the ceiling is a `400` whose message and `max_ttl_secs` field state the real limit.
+  uses 24h. `GET /attach` reports `max_lease_secs`, the ceiling for `observe` (an absent field means
+  24h), and `owner_max_lease_secs`, the ceiling for `owner` (never above `30d`). A request above a
+  profile's ceiling is a `400` whose message, `max_ttl_secs` and `max_ttl_profile` state the real
+  limit. `max_ttl_profile` names that profile, or `runtime` when the runtime's own cap is the limit.
   The message wording differs by daemon: macOS says `ttl_secs must be 1...N`, Linux says
   `ttl_secs must be in 1..=N`. Clients should read the limit from `max_ttl_secs`, not from the text.
   Leases above 24h need that operator ceiling, and with `admin_credential` the runtime's own ceiling

@@ -605,13 +605,15 @@ fn bad_request(stream: &mut TcpStream, message: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A lease rejection: the message plus `max_ttl_secs`, the limit of whoever rejected, so a client can show it.
+/// A lease rejection: the message, `max_ttl_secs` and `max_ttl_profile`. The limit names the profile
+/// whose ceiling it is, or `runtime` for the runtime's own cap, so a client can show it correctly.
 fn bad_request_with(
     stream: &mut TcpStream,
     message: &str,
     max_ttl_secs: u64,
+    max_ttl_profile: &str,
 ) -> Result<(), String> {
-    let body = json!({ "error": message, "max_ttl_secs": max_ttl_secs }).to_string();
+    let body = json!({ "error": message, "max_ttl_secs": max_ttl_secs, "max_ttl_profile": max_ttl_profile }).to_string();
     write_response(stream, 400, "Bad Request", &body);
     Ok(())
 }
@@ -673,17 +675,13 @@ fn handle_attach(
         Err(message) => return bad_request(stream, message),
     };
     let profile = resolved.profile.to_string();
-    // `owner` is shell-equivalent, so it has its own ceiling below the daemon's `MCP_MAX_LEASE`.
-    let max_lease = if crate::mcp::profile_is_shell_equivalent(&profile) {
-        lease.max_lease_secs.min(crate::lease_cap::OWNER_MAX_SECS)
-    } else {
-        lease.max_lease_secs
-    };
+    let max_lease = crate::lease_cap::ceiling(&profile, lease.max_lease_secs);
     if !(1..=max_lease).contains(&ttl_secs) {
         return bad_request_with(
             stream,
             &format!("ttl_secs must be in 1..={max_lease}"),
             max_lease,
+            &profile,
         );
     }
     let has_secret = !secret.is_empty();
@@ -709,6 +707,7 @@ fn handle_attach(
                         stream,
                         &format!("the runtime allows a lease of at most {n} seconds"),
                         n,
+                        "runtime",
                     )
                 }
                 None => return bad_request(stream, &format!("mint failed: {}", f.message)),
@@ -807,7 +806,12 @@ fn handle_attachments(
             .map_err(|_| "registry poisoned".to_string())?;
         map.values().map(grant_json).collect()
     };
-    let body = json!({ "grants": grants, "max_lease_secs": lease.max_lease_secs }).to_string();
+    let body = json!({
+        "grants": grants,
+        "max_lease_secs": lease.max_lease_secs,
+        "owner_max_lease_secs": crate::lease_cap::ceiling("owner", lease.max_lease_secs),
+    })
+    .to_string();
     write_response(stream, 200, "OK", &body);
     Ok(())
 }
@@ -1134,6 +1138,37 @@ mod lease_cap_handler_tests {
         );
     }
 
+    fn owner_body(ttl: u64) -> String {
+        json!({"runtime": "ws://127.0.0.1:9", "session": "s", "secret": "x", "ttl_secs": ttl, "profile": "owner"})
+            .to_string()
+    }
+
+    #[test]
+    fn discovery_reports_the_owner_ceiling_next_to_the_daemon_ceiling() {
+        for (daemon_secs, owner_secs) in [
+            (86_400u64, 86_400u64),
+            (604_800, 604_800),
+            (crate::lease_cap::MAX_SECS, 2_592_000),
+        ] {
+            let (status, v) = call(daemon(daemon_secs), "GET", "");
+            assert_eq!(status, 200);
+            assert_eq!(v["max_lease_secs"], daemon_secs, "{v}");
+            assert_eq!(v["owner_max_lease_secs"], owner_secs, "{v}");
+        }
+    }
+
+    #[test]
+    fn a_rejection_names_the_profile_whose_ceiling_it_reports() {
+        let addr = daemon(crate::lease_cap::MAX_SECS);
+        let (status, v) = call(addr, "POST", &owner_body(2_592_001));
+        assert_eq!(status, 400, "{v}");
+        assert_eq!(v["max_ttl_profile"], "owner", "{v}");
+        let (status, v) = call(addr, "POST", &secret_body(crate::lease_cap::MAX_SECS + 1));
+        assert_eq!(status, 400, "{v}");
+        assert_eq!(v["max_ttl_secs"], crate::lease_cap::MAX_SECS, "{v}");
+        assert_eq!(v["max_ttl_profile"], "observe", "{v}");
+    }
+
     /// A fake runtime that answers every request with `status` and `body`.
     fn runtime(status: &'static str, body: String) -> u16 {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1172,6 +1207,7 @@ mod lease_cap_handler_tests {
             "the runtime allows a lease of at most 86400 seconds"
         );
         assert_eq!(v["max_ttl_secs"], 86_400);
+        assert_eq!(v["max_ttl_profile"], "runtime");
     }
 
     #[test]

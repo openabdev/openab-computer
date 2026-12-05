@@ -103,7 +103,8 @@ extension MCPHTTPEndpoint {
         case ("GET", true):
             let grants = await attach.list()
             return .json(200, JSONValue.object(["grants": .array(grants.map(\.json)),
-                                                "max_lease_secs": .number(attach.maxLease)]))
+                                                "max_lease_secs": .number(attach.maxLease),
+                                                "owner_max_lease_secs": .number(LeaseCap.ceiling(for: .owner, daemon: attach.maxLease))]))
         case ("POST", true):
             guard req.header("content-type")?.lowercased().hasPrefix("application/json") == true,
                   let body = try? JSONCoding.decoder.decode(JSONValue.self, from: req.body) else {
@@ -133,8 +134,12 @@ extension MCPHTTPEndpoint {
             } catch let f as AttachManager.Failure {
                 switch f {
                 case .badRequest: return .json(400, JSONValue.object(["error": .string(f.description)]))
-                case .ttlTooLong(let max), .runtimeTTLCap(let max):
-                    return .json(400, JSONValue.object(["error": .string(f.description), "max_ttl_secs": .number(Double(max))]))
+                case .ttlTooLong(let max, let profile):
+                    return .json(400, JSONValue.object(["error": .string(f.description), "max_ttl_secs": .number(Double(max)),
+                                                        "max_ttl_profile": .string(profile.rawValue)]))
+                case .runtimeTTLCap(let max):
+                    return .json(400, JSONValue.object(["error": .string(f.description), "max_ttl_secs": .number(Double(max)),
+                                                        "max_ttl_profile": .string("runtime")]))
                 case .mintFailed: return .json(502, JSONValue.object(["error": .string(f.description)]))
                 case .notFound: return .json(404, JSONValue.object(["error": .string(f.description)]))
                 }

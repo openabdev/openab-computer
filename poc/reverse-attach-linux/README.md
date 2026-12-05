@@ -15,7 +15,7 @@ mirroring the Swift `ReverseAttachClient` / `POST /attach` contract:
   grant gets `observe` (until 0.8.2 it got `owner`, #59).
 - `ttl_secs` is capped at 24 hours unless `MCP_MAX_LEASE` (for example `7d`, 1h to 365d, else exit 64)
   raises it; `owner` grants are capped at 30 days regardless. A request above the cap is a `400` with `max_ttl_secs`; `GET /attach` also reports
-  `max_lease_secs`. See `docs/linux-setup.md`.
+  `max_lease_secs` and `owner_max_lease_secs`; a `400` carries `max_ttl_profile` (`owner`, `observe`, or `runtime`). See `docs/linux-setup.md`.
 - `GET /attach` → `{grants:[…]}`; `GET /attach/{id}` → one grant; `DELETE /attach/{id}` →
   204 and promptly cancels the dial/socket. New grant for the same `(runtime, session)` replaces
   the old one. States match Swift: `idle / dialing / attached / redialing / ended` plus optional

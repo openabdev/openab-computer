@@ -9,6 +9,16 @@ pub(crate) const MAX_SECS: u64 = 365 * 24 * 3600;
 /// The longest lease an `owner` grant (shell-equivalent) may request, whatever `MCP_MAX_LEASE` allows.
 pub(crate) const OWNER_MAX_SECS: u64 = 30 * 24 * 3600;
 
+/// The longest lease `profile` may request on a daemon whose `MCP_MAX_LEASE` is `daemon_secs`. A
+/// shell-equivalent profile (`owner`) is capped at `OWNER_MAX_SECS`; the others get the daemon ceiling.
+pub(crate) fn ceiling(profile: &str, daemon_secs: u64) -> u64 {
+    if crate::mcp::profile_is_shell_equivalent(profile) {
+        daemon_secs.min(OWNER_MAX_SECS)
+    } else {
+        daemon_secs
+    }
+}
+
 /// Whole seconds for `<digits><s|m|h|d>` inside 1 h ..= 365 d, else None. Never clamps. Only ASCII
 /// digits and a lowercase unit: no sign, space, fraction or bare number.
 pub(crate) fn parse(text: &str) -> Option<u64> {

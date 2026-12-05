@@ -74,8 +74,9 @@ func usage() -> Never {
                       Mac to one openab-pty session (this Mac dials the pod; see the ADR).
       --max-lease <dur>
                       The longest lease POST /attach accepts: a whole number plus s, m, h or d,
-                      from 1h to 365d (7d, 30d, 365d; owner grants at most 30d). Default 24h. Outside that range the
-                      daemon exits 64. GET /attach reports it as max_lease_secs.
+                      from 1h to 365d (7d, 30d, 365d). Default 24h. Owner grants: at most 30d.
+                      Outside that range the daemon exits 64.
+                      GET /attach reports max_lease_secs (observe) and owner_max_lease_secs.
       --no-grant-persistence
                       Keep reverse-attach grants in memory only. By default live grants are
                       saved (record: ~/Library/Application Support/oab-computer/grants.json,
