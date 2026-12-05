@@ -1120,13 +1120,18 @@ mod lease_cap_handler_tests {
     #[test]
     fn owner_is_capped_at_thirty_days_and_other_profiles_keep_the_daemon_cap() {
         let addr = daemon(crate::lease_cap::MAX_SECS);
-        let owner = |ttl: u64| json!({"runtime": "ws://127.0.0.1:9", "session": "s", "secret": "x", "ttl_secs": ttl, "profile": "owner"}).to_string();
+        let owner = |ttl: u64| {
+            json!({"runtime": "ws://127.0.0.1:9", "session": "s", "secret": "x", "ttl_secs": ttl, "profile": "owner"}).to_string()
+        };
         let (status, v) = call(addr, "POST", &owner(2_592_001));
         assert_eq!(status, 400, "{v}");
         assert_eq!(v["error"], "ttl_secs must be in 1..=2592000");
         assert_eq!(v["max_ttl_secs"], 2_592_000);
         assert_eq!(call(addr, "POST", &owner(2_592_000)).0, 202);
-        assert_eq!(call(addr, "POST", &secret_body(crate::lease_cap::MAX_SECS)).0, 202);
+        assert_eq!(
+            call(addr, "POST", &secret_body(crate::lease_cap::MAX_SECS)).0,
+            202
+        );
     }
 
     /// A fake runtime that answers every request with `status` and `body`.
