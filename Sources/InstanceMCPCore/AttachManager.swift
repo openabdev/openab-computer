@@ -46,10 +46,17 @@ public actor AttachManager {
         /// Status 0 means the runtime could not be reached. Never carries runtime bytes.
         case mintFailed(status: Int)
         case notFound
+        /// `ttl_secs` outside 1...max. `max` is the ceiling of `profile` on this daemon; the text at the default cap is `ttl_secs must be 1...86400`.
+        case ttlTooLong(max: Int, profile: ToolProfile)
+        /// The runtime refused the lease and said its own cap (`max_ttl_secs` on its 400). Only a whole number
+        /// of seconds below the requested lease is carried; nothing else from the runtime's body is used.
+        case runtimeTTLCap(max: Int)
 
         public var description: String {
             switch self {
             case .badRequest(let s): return s
+            case .ttlTooLong(let max, _): return "ttl_secs must be 1...\(max)"
+            case .runtimeTTLCap(let max): return "the runtime allows a lease of at most \(max) seconds"
             case .mintFailed(let status):
                 if status == 0 {
                     return "could not reach the runtime to mint; check the runtime address and that it is reachable"
@@ -77,9 +84,14 @@ public actor AttachManager {
         }
     }
 
-    public static let maxTTL: TimeInterval = 24 * 3600
+    /// The cap when the operator sets none. `--max-lease` raises it per daemon (`LeaseCap`).
+    public static let defaultMaxLease: TimeInterval = TimeInterval(LeaseCap.defaultSecs)
     public static let defaultTTL: TimeInterval = 3600
 
+    /// The daemon-wide lease ceiling (`--max-lease`). `GET /attach` reports it as `max_lease_secs`.
+    /// Shell-equivalent profiles (`owner`) are capped lower: `LeaseCap.ceiling(for:daemon:)`
+    /// gives each profile's own limit, which discovery reports as `owner_max_lease_secs`.
+    public nonisolated let maxLease: TimeInterval
     private let baseServer: MCPServer
     private let log: @Sendable (String) -> Void
     private var grants: [String: Grant] = [:]
@@ -97,7 +109,9 @@ public actor AttachManager {
                 mint: (@Sendable (URL, String, String, TimeInterval) async throws -> (secret: String, expiresIn: TimeInterval))? = nil,
                 store: GrantStore? = nil,
                 audit: AuditLog? = nil,
+                maxLease: TimeInterval = AttachManager.defaultMaxLease,
                 log: @escaping @Sendable (String) -> Void = { _ in }) {
+        self.maxLease = maxLease
         self.baseServer = server
         self.log = log
         self.mint = mint ?? AttachManager.mintAtRuntime
@@ -171,15 +185,16 @@ public actor AttachManager {
               req.session.allSatisfy({ $0.isASCII && ($0.isLowercase || $0.isNumber || $0 == "-") }) else {
             throw Failure.badRequest("session must match [a-z0-9-]{1,32}")
         }
-        guard req.ttl > 0, req.ttl <= Self.maxTTL else {
-            throw Failure.badRequest("ttl_secs must be 1...\(Int(Self.maxTTL))")
-        }
         // The served profile is the narrower of `profile` and `requestedProfile`, the
         // same rule as a resumed row, so no caller can pair `owner` with `desktop`.
         guard let resolved = ToolProfile.resolve(stored: req.profile.rawValue, requested: req.requestedProfile) else {
             throw Failure.badRequest(ToolProfile.rejectionMessage)
         }
         let profile = resolved.profile
+        let cap = LeaseCap.ceiling(for: profile, daemon: maxLease)
+        guard req.ttl > 0, req.ttl <= cap else {
+            throw Failure.ttlTooLong(max: Int(cap), profile: profile)
+        }
         let secret: String
         var expiresAt = Date().addingTimeInterval(req.ttl)
         switch (req.secret, req.adminCredential) {
@@ -197,7 +212,8 @@ public actor AttachManager {
                 throw Failure.mintFailed(status: 0)
             }
             secret = minted.secret
-            // The runtime's TTL wins; ours is a request, theirs is the grant.
+            // The runtime's TTL wins; ours is a request, theirs is the grant. The runtime itself refuses
+            // (400 with max_ttl_secs) a lease above its ceiling, so there is no refusal here after a 201.
             expiresAt = min(expiresAt, Date().addingTimeInterval(minted.expiresIn))
         default:
             throw Failure.badRequest("provide exactly one of secret or admin_credential")
@@ -212,12 +228,16 @@ public actor AttachManager {
         let grant = Grant(id: id, runtime: req.runtime, session: req.session, profile: profile,
                           requestedProfile: resolved.requested, warning: resolved.warning,
                           principal: principal, createdAt: Date(), expiresAt: expiresAt, state: .idle)
+        if expiresAt.timeIntervalSinceNow > TimeInterval(LeaseCap.defaultSecs) {
+            audit?.append(ProfileAudit.leaseOverDefault(grant: id, session: req.session, principal: principal,
+                                                         profile: profile, capSecs: Int(cap), expiresAt: expiresAt))
+        }
         if let warning = resolved.warning {
             log("grant \(id.prefix(8)) profile \(resolved.requested) → \(profile.rawValue): \(warning)")
             audit?.append(ProfileAudit.mapped(source: "attach", requested: resolved.requested, profile: profile,
                                               grant: id, session: req.session, principal: principal))
         }
-        log("grant \(id.prefix(8)) by \(principal): \(profile.rawValue) → \(req.runtime.host ?? "?")/\(req.session) for \(Int(req.ttl))s")
+        log("grant \(id.prefix(8)) by \(principal): \(profile.rawValue) → \(req.runtime.host ?? "?")/\(req.session) until \(ISO8601DateFormatter().string(from: expiresAt))")
         let started = await startClient(grant, secret: secret)
         persist()
         return started
@@ -344,6 +364,13 @@ public actor AttachManager {
         return req
     }
 
+    /// `max_ttl_secs` of a runtime 400, only when it is a whole number in 1...365 d. Nothing else from the body is read.
+    static func runtimeCap(from body: Data) -> Int? {
+        guard let v = try? JSONCoding.decoder.decode(JSONValue.self, from: body),
+              let n = v["max_ttl_secs"]?.intValue, (1...LeaseCap.maxSecs).contains(n) else { return nil }
+        return n
+    }
+
     /// `POST {runtime as http(s)}/admin/sessions/{session}/tools-attach` with the
     /// admin credential and the lease requested by Connect/Remote. The credential
     /// is used for this request and discarded.
@@ -356,12 +383,22 @@ public actor AttachManager {
         )
         let (data, resp) = try await URLSession(configuration: .ephemeral).data(for: req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 400, let cap = runtimeCap(from: data), TimeInterval(cap) < ttl {
+            throw Failure.runtimeTTLCap(max: cap)
+        }
         guard status == 201,
               let body = try? JSONCoding.decoder.decode(JSONValue.self, from: data),
               let secret = body["secret"]?.stringValue else {
             throw Failure.mintFailed(status: status)
         }
-        return (secret, TimeInterval(body["expires_in_secs"]?.intValue ?? 3600))
+        return (secret, grantedLease(from: body, requested: ttl))
+    }
+
+    /// The lease a 201 reports: `expires_in_secs` when it is a positive whole number. Otherwise the lease asked
+    /// for, but never more than 24 h, so a reply without the field cannot leave a long grant stored here.
+    static func grantedLease(from body: JSONValue, requested: TimeInterval) -> TimeInterval {
+        if let n = body["expires_in_secs"]?.intValue, n > 0 { return TimeInterval(n) }
+        return min(requested, TimeInterval(LeaseCap.defaultSecs))
     }
 }
 

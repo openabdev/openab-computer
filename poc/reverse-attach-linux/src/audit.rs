@@ -87,6 +87,81 @@ pub(crate) fn profile_mapped(
     }
 }
 
+/// One `lease_over_default` record: a new grant whose stored lease is longer than the 24 h default. It
+/// carries the profile, its effective ceiling and the deadline stored, so a long grant can be reviewed.
+pub(crate) fn lease_over_default_record(
+    grant: &str,
+    session: &str,
+    principal: &str,
+    profile: &str,
+    cap_secs: u64,
+    expires_at_epoch_secs: u64,
+    now_epoch_secs: u64,
+) -> Value {
+    json!({
+        "event": "lease_over_default",
+        "source": "attach",
+        "grant": grant,
+        "session": session,
+        "principal": principal,
+        "profile": profile,
+        "cap_secs": cap_secs,
+        "expires_at_epoch_secs": expires_at_epoch_secs,
+        "ts_epoch_secs": now_epoch_secs,
+    })
+}
+
+/// Append a `lease_over_default` record to the configured audit file, if any.
+pub(crate) fn lease_over_default(
+    grant: &str,
+    session: &str,
+    principal: &str,
+    profile: &str,
+    cap_secs: u64,
+    expires_at_epoch_secs: u64,
+) {
+    let record = lease_over_default_record(
+        grant,
+        session,
+        principal,
+        profile,
+        cap_secs,
+        expires_at_epoch_secs,
+        crate::attach::now_epoch_secs(),
+    );
+    capture(&record);
+    let Some(Some(path)) = AUDIT.get() else {
+        return;
+    };
+    if let Err(e) = append(path, &record) {
+        eprintln!("audit: could not append to {}: {e}", path.display());
+    }
+}
+
+/// Test seam: every `lease_over_default` record the process has built, so a handler test can see what
+/// `handle_attach` wrote. The audit file itself is a process-wide `OnceLock` that unit tests never set.
+#[cfg(test)]
+static CAPTURED_LEASE_OVER_DEFAULT: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn capture(record: &Value) {
+    CAPTURED_LEASE_OVER_DEFAULT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(record.clone());
+}
+
+#[cfg(test)]
+pub(crate) fn captured_lease_over_default() -> Vec<Value> {
+    CAPTURED_LEASE_OVER_DEFAULT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+
+#[cfg(not(test))]
+fn capture(_record: &Value) {}
+
 pub(crate) fn append(path: &Path, record: &Value) -> std::io::Result<()> {
     let _guard = WRITE.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(dir) = path.parent() {
@@ -111,6 +186,25 @@ pub(crate) fn append(path: &Path, record: &Value) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lease_over_default_record_carries_the_cap_and_the_stored_deadline() {
+        let r = lease_over_default_record(
+            "g1",
+            "s",
+            "p",
+            "owner",
+            2_592_000,
+            1_700_604_800,
+            1_700_000_000,
+        );
+        assert_eq!(r["event"], "lease_over_default");
+        assert_eq!(r["source"], "attach");
+        assert_eq!(r["profile"], "owner");
+        assert_eq!(r["cap_secs"], 2_592_000);
+        assert_eq!(r["expires_at_epoch_secs"], 1_700_604_800);
+        assert_eq!(r["ts_epoch_secs"], 1_700_000_000);
+    }
 
     #[test]
     fn records_are_private_appended_json_lines() {

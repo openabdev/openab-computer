@@ -144,6 +144,35 @@ fi
     ''|*'Could not extract'*) echo "installer: could not determine the Tailscale login" >&2; exit 69 ;;
   esac
 
+# Optional lease ceiling: ~/.config/oab-computer/max-lease holds one value (7d, 30d, 365d, 36h ...; 1h to 365d)
+# and becomes `--max-lease` below. Checked here, before anything is stopped or written, with the same grammar
+# as LeaseCap.parse in the daemon, so the installer never writes a flag the daemon rejects. No file: 24h.
+MAX_LEASE_FILE="$HOME_DIR/.config/oab-computer/max-lease"
+MAX_LEASE=""
+valid_max_lease() {
+  [[ "$1" =~ ^([0-9]{1,9})([smhd])$ ]] || return 1
+  local n=$((10#${BASH_REMATCH[1]})) per
+  case "${BASH_REMATCH[2]}" in s) per=1 ;; m) per=60 ;; h) per=3600 ;; d) per=86400 ;; esac
+  [ $((n * per)) -ge 3600 ] && [ $((n * per)) -le 31536000 ]
+}
+if [ -e "$MAX_LEASE_FILE" ] && [ ! -f "$MAX_LEASE_FILE" ]; then
+  echo "installer: $MAX_LEASE_FILE must be a regular file; nothing was changed" >&2
+  exit 64
+fi
+if [ -f "$MAX_LEASE_FILE" ]; then
+  IFS= read -r MAX_LEASE <"$MAX_LEASE_FILE" || true
+  # One value: any further non-empty line is an error, not something to ignore. One awk
+  # process, no pipe: `tail | grep -q` under pipefail accepted a file whose extra lines outgrew the pipe buffer.
+  if ! /usr/bin/awk 'NR > 1 && /./ { exit 1 }' "$MAX_LEASE_FILE"; then
+    echo "installer: $MAX_LEASE_FILE must hold one line (a number plus s, m, h or d, for example 7d); nothing was changed" >&2
+    exit 64
+  fi
+  valid_max_lease "$MAX_LEASE" || {
+    echo "installer: $MAX_LEASE_FILE: '$MAX_LEASE' must be 1h..365d (a number plus s, m, h or d, for example 7d); nothing was changed" >&2
+    exit 64
+  }
+fi
+
 VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$SOURCE/Contents/Info.plist")
 NEW_REQ=$(/usr/bin/codesign -d -r- "$SOURCE" 2>&1 | /usr/bin/sed -n 's/^designated => //p' || true)
 OLD_REQ=""
@@ -272,6 +301,7 @@ if [ -s "$SB_DIR/switchboard.url" ] && [ -s "$SB_DIR/switchboard.secret" ]; then
     fi
   fi
 fi
+if [ -n "$MAX_LEASE" ]; then ARGS+=(--max-lease "$MAX_LEASE"); fi
 for i in "${!ARGS[@]}"; do "$PB" -c "Add :ProgramArguments:$i string ${ARGS[$i]}" "$PLIST"; done
 "$PB" -c 'Add :RunAtLoad bool true' "$PLIST"
 "$PB" -c 'Add :KeepAlive bool true' "$PLIST"

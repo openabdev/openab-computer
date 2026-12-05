@@ -62,7 +62,6 @@ pub(crate) fn local_tool_class(name: &str) -> Option<ToolClass> {
 }
 
 /// Whether a profile honestly grants the node user's shell (instance-mcp#45).
-#[cfg(test)]
 pub(crate) fn profile_is_shell_equivalent(profile: &str) -> bool {
     normalize_profile(profile) == Some("owner")
 }

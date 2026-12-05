@@ -25,6 +25,8 @@ struct Options {
     var publicURL: String? = nil
     var attach = true
     var persistGrants = true
+    /// Raw `--max-lease` value; validated by `ServeOptions.parse` after the flag loop.
+    var maxLease: String? = nil
     /// name=url pairs; each is a loopback MCP server whose tools are re-served.
     var upstreams: [(String, URL)] = []
     var playwrightRoot: String?
@@ -70,6 +72,11 @@ func usage() -> Never {
       --no-attach     Disable the reverse-attach plane (POST/GET /attach, DELETE /attach/{id}):
                       the human-credentialed endpoint through which Connect / Remote lends this
                       Mac to one openab-pty session (this Mac dials the pod; see the ADR).
+      --max-lease <dur>
+                      The longest lease POST /attach accepts: a whole number plus s, m, h or d,
+                      from 1h to 365d (7d, 30d, 365d). Default 24h. Owner grants: at most 30d.
+                      Outside that range the daemon exits 64.
+                      GET /attach reports max_lease_secs (observe) and owner_max_lease_secs.
       --no-grant-persistence
                       Keep reverse-attach grants in memory only. By default live grants are
                       saved (record: ~/Library/Application Support/oab-computer/grants.json,
@@ -124,6 +131,7 @@ while !args.isEmpty {
     case "--no-grant-persistence": opts.persistGrants = false
     case "--public-url": opts.publicURL = next(a)
     case "--no-attach": opts.attach = false
+    case "--max-lease": opts.maxLease = next(a)
     case "--switchboard": opts.switchboard = next(a)
     case "--switchboard-secret-file": opts.switchboardSecretFile = next(a)
     case "--switchboard-allow-secure-set-value": opts.switchboardAllowSecureSetValue = true
@@ -162,6 +170,11 @@ while !args.isEmpty {
     case "-h", "--help": usage()
     default: fputs("unknown flag \(a)\n", stderr); usage()
     }
+}
+let serveOptions: ServeOptions
+switch ServeOptions.parse(maxLease: opts.maxLease) {
+case .success(let o): serveOptions = o
+case .failure(let e): fputs("\(e)\n", stderr); exit(64)
 }
 
 // No flags: the menu bar app with the bearer token file (~/.config/oab-computer/token), created on first
@@ -338,11 +351,11 @@ let server = MCPServer(
 /// Every `desktop` → `observe` mapping is recorded here as well as in the log (#59).
 let auditLog = FileAuditLog(log: log)
 let attachManager: AttachManager? = opts.attach
-    ? AttachManager(server: server,
-                    store: opts.persistGrants ? FileGrantStore(url: firstRunHome.map { FirstRunSetup.grantsURL(home: $0) }
-                                                                 ?? FileGrantStore.defaultURL, log: log) : nil,
-                    audit: auditLog,
-                    log: log)
+    ? makeAttachManager(options: serveOptions, server: server,
+                        store: opts.persistGrants ? FileGrantStore(url: firstRunHome.map { FirstRunSetup.grantsURL(home: $0) }
+                                                                     ?? FileGrantStore.defaultURL, log: log) : nil,
+                        audit: auditLog,
+                        log: log)
     : nil
 // Tailnet exposure state and controls. A no-flag launch gets the opt-in page (off by default). A menu-bar launch
 // with flags and a login allow list (the installer's LaunchAgent) gets the same state line and Turn Off control, and
