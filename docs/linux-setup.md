@@ -723,7 +723,9 @@ read the limit from `max_ttl_secs`. With
 
 A request or stored grant that names the retired `desktop` profile runs as `observe` (#59). Each
 such mapping is logged and appended to `~/.local/state/oab-computer/audit.jsonl` (mode 600;
-override with `MCP_AUDIT_FILE`, or `MCP_AUDIT_FILE=off` to disable). See
+override with `MCP_AUDIT_FILE`, or `MCP_AUDIT_FILE=off` to disable). A new grant whose lease is longer
+than 24 h is appended as a `lease_over_default` record with its profile, `cap_secs` (the ceiling that
+profile had) and `expires_at_epoch_secs` (the deadline stored). See
 [Upgrading from 0.8.x](tool-profiles.md#upgrading-from-08x-59).
 
 ### Background jobs

@@ -19,6 +19,11 @@ pub(crate) fn ceiling(profile: &str, daemon_secs: u64) -> u64 {
     }
 }
 
+/// Whether a stored lease is longer than the 24 h default, the point where a grant is audited.
+pub(crate) fn exceeds_default(secs: u64) -> bool {
+    secs > DEFAULT_SECS
+}
+
 /// Whole seconds for `<digits><s|m|h|d>` inside 1 h ..= 365 d, else None. Never clamps. Only ASCII
 /// digits and a lowercase unit: no sign, space, fraction or bare number.
 pub(crate) fn parse(text: &str) -> Option<u64> {

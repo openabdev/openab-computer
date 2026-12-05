@@ -756,6 +756,11 @@ fn handle_attach(
         );
     }
     store::save(&registry);
+    if crate::lease_cap::exceeds_default(expires_in_secs) {
+        crate::audit::lease_over_default(
+            &grant_id, session, principal, &profile, max_lease, deadline,
+        );
+    }
     if let Some(warning) = resolved.warning {
         eprintln!(
             "grant {grant_id} profile {} -> {profile}: {warning}",

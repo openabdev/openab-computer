@@ -185,6 +185,27 @@ final class LeaseCapTests: XCTestCase {
         }
     }
 
+    /// A new grant whose stored lease is longer than 24 h is audited with its profile, cap and deadline. A
+    /// 24-hour grant is not.
+    func testALeaseOverTheDefaultIsAuditedWithItsCapAndDeadline() async throws {
+        let audit = InMemoryAuditLog()
+        let mgr = AttachManager(server: fullServer(), audit: audit, maxLease: TimeInterval(LeaseCap.maxSecs))
+        let ep = MCPHTTPEndpoint(server: fullServer(), auth: AuthPolicy(allowedLogins: ["a@b"]), attach: mgr)
+        let r = await post(ep, ownerBody(ttl: LeaseCap.ownerMaxSecs))
+        XCTAssertEqual(r.status, 202, String(decoding: r.body, as: UTF8.self))
+        XCTAssertEqual(audit.entries.count, 1)
+        let entry = try XCTUnwrap(audit.entries.first)
+        XCTAssertEqual(entry["event"]?.stringValue, "lease_over_default")
+        XCTAssertEqual(entry["profile"]?.stringValue, "owner")
+        XCTAssertEqual(entry["cap_secs"]?.intValue, LeaseCap.ownerMaxSecs)
+        let deadline = try XCTUnwrap(entry["expires_at_epoch_secs"]?.intValue)
+        XCTAssertEqual(Double(deadline), Date().addingTimeInterval(Double(LeaseCap.ownerMaxSecs)).timeIntervalSince1970, accuracy: 5)
+        let short = await post(ep, secretBody(ttl: LeaseCap.defaultSecs))
+        XCTAssertEqual(short.status, 202)
+        XCTAssertEqual(audit.entries.count, 1)
+        for g in await mgr.list() { await mgr.revoke(g.id) }
+    }
+
     private func ownerBody(ttl: Int) -> JSONValue {
         ["runtime": "ws://127.0.0.1:9", "session": "s", "secret": "x", "ttl_secs": .number(Double(ttl)), "profile": "owner"]
     }

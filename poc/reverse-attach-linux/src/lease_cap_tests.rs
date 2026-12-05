@@ -21,6 +21,12 @@ fn parse_matches_the_shared_vectors() {
 }
 
 #[test]
+fn only_a_lease_longer_than_the_default_is_audited() {
+    assert!(!exceeds_default(DEFAULT_SECS));
+    assert!(exceeds_default(DEFAULT_SECS + 1));
+}
+
+#[test]
 fn profile_ceilings_match_the_shared_cases() {
     let doc: serde_json::Value = serde_json::from_str(VECTORS).unwrap();
     assert_eq!(doc["owner_max_secs"], OWNER_MAX_SECS);

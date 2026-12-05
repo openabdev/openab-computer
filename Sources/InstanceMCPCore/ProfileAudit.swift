@@ -15,6 +15,23 @@ public protocol AuditLog: Sendable {
 }
 
 public enum ProfileAudit {
+    /// One `lease_over_default` record: a new grant whose stored lease is longer than the 24 h default. It
+    /// carries the profile, the effective ceiling for that profile and the deadline actually stored.
+    public static func leaseOverDefault(grant: String, session: String, principal: String, profile: ToolProfile,
+                                        capSecs: Int, expiresAt: Date, at now: Date = Date()) -> JSONValue {
+        .object([
+            "event": "lease_over_default",
+            "source": "attach",
+            "grant": .string(grant),
+            "session": .string(session),
+            "principal": .string(principal),
+            "profile": .string(profile.rawValue),
+            "cap_secs": .number(Double(capSecs)),
+            "expires_at_epoch_secs": .number(expiresAt.timeIntervalSince1970.rounded(.down)),
+            "ts_epoch_secs": .number(now.timeIntervalSince1970.rounded(.down)),
+        ])
+    }
+
     /// One `profile_mapped` record. `source` is `attach`, `resume` or `switchboard`.
     /// `grant`, `session` and `principal` are nil for the switchboard flag.
     public static func mapped(source: String, requested: String, profile: ToolProfile,

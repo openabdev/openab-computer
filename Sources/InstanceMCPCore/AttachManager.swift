@@ -226,12 +226,16 @@ public actor AttachManager {
         let grant = Grant(id: id, runtime: req.runtime, session: req.session, profile: profile,
                           requestedProfile: resolved.requested, warning: resolved.warning,
                           principal: principal, createdAt: Date(), expiresAt: expiresAt, state: .idle)
+        if expiresAt.timeIntervalSinceNow > TimeInterval(LeaseCap.defaultSecs) {
+            audit?.append(ProfileAudit.leaseOverDefault(grant: id, session: req.session, principal: principal,
+                                                         profile: profile, capSecs: Int(cap), expiresAt: expiresAt))
+        }
         if let warning = resolved.warning {
             log("grant \(id.prefix(8)) profile \(resolved.requested) → \(profile.rawValue): \(warning)")
             audit?.append(ProfileAudit.mapped(source: "attach", requested: resolved.requested, profile: profile,
                                               grant: id, session: req.session, principal: principal))
         }
-        log("grant \(id.prefix(8)) by \(principal): \(profile.rawValue) → \(req.runtime.host ?? "?")/\(req.session) for \(Int(req.ttl))s")
+        log("grant \(id.prefix(8)) by \(principal): \(profile.rawValue) → \(req.runtime.host ?? "?")/\(req.session) until \(ISO8601DateFormatter().string(from: expiresAt))")
         let started = await startClient(grant, secret: secret)
         persist()
         return started
