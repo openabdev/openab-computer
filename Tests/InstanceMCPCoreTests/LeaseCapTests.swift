@@ -157,6 +157,34 @@ final class LeaseCapTests: XCTestCase {
         XCTAssertEqual(observe["max_ttl_profile"]?.stringValue, "observe")
     }
 
+    /// The per-profile cases in conformance/lease_cap_vectors.json, shared with the Linux daemon and
+    /// scripts/test-packaging.sh: each case's effective ceiling and its status over POST /attach.
+    func testProfileCasesMatchTheSharedVectors() async throws {
+        let doc = try loadConformanceVector("lease_cap_vectors.json")
+        XCTAssertEqual(doc["owner_max_secs"] as? Int, LeaseCap.ownerMaxSecs)
+        let cases = try XCTUnwrap(doc["profile_cases"] as? [[String: Any]])
+        XCTAssertGreaterThanOrEqual(cases.count, 8)
+        for c in cases {
+            let name = try XCTUnwrap(c["profile"] as? String)
+            let profile = try XCTUnwrap(ToolProfile(rawValue: name))
+            let daemon = try XCTUnwrap(c["daemon_secs"] as? Int)
+            let requested = try XCTUnwrap(c["requested_secs"] as? Int)
+            let status = try XCTUnwrap(c["status"] as? Int)
+            let effective = try XCTUnwrap(c["effective_max_secs"] as? Int)
+            let label = "\(name) on \(daemon)s, requested \(requested)s"
+            XCTAssertEqual(Int(LeaseCap.ceiling(for: profile, daemon: TimeInterval(daemon))), effective, label)
+            let (ep, mgr) = endpoint(maxLease: Double(daemon))
+            let r = await post(ep, ["runtime": "ws://127.0.0.1:9", "session": "s", "secret": "x",
+                                    "ttl_secs": .number(Double(requested)), "profile": .string(name)])
+            XCTAssertEqual(r.status, status, label)
+            if status == 400 {
+                XCTAssertEqual(decodeJSON(r.body)["max_ttl_secs"]?.intValue, effective, label)
+                XCTAssertEqual(decodeJSON(r.body)["max_ttl_profile"]?.stringValue, name, label)
+            }
+            for g in await mgr.list() { await mgr.revoke(g.id) }
+        }
+    }
+
     private func ownerBody(ttl: Int) -> JSONValue {
         ["runtime": "ws://127.0.0.1:9", "session": "s", "secret": "x", "ttl_secs": .number(Double(ttl)), "profile": "owner"]
     }

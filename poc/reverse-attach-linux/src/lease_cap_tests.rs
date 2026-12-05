@@ -21,6 +21,25 @@ fn parse_matches_the_shared_vectors() {
 }
 
 #[test]
+fn profile_ceilings_match_the_shared_cases() {
+    let doc: serde_json::Value = serde_json::from_str(VECTORS).unwrap();
+    assert_eq!(doc["owner_max_secs"], OWNER_MAX_SECS);
+    let cases = doc["profile_cases"].as_array().unwrap();
+    assert!(cases.len() >= 8, "{}", cases.len());
+    for c in cases {
+        let (profile, daemon) = (
+            c["profile"].as_str().unwrap(),
+            c["daemon_secs"].as_u64().unwrap(),
+        );
+        assert_eq!(
+            ceiling(profile, daemon),
+            c["effective_max_secs"].as_u64().unwrap(),
+            "{profile} on a {daemon}s daemon"
+        );
+    }
+}
+
+#[test]
 fn config_from_env_omitted_valid_and_invalid() {
     let none = |_: &str| None;
     assert_eq!(Config::from_env_with(none), Ok(Config::DEFAULT));

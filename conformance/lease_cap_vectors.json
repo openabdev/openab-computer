@@ -1,5 +1,5 @@
 {
-  "description": "The lease ceiling grammar: <1..9 ASCII digits><s|m|h|d>, inside min_secs..=max_secs, never clamped. secs is the parsed value, or null for a value every implementation refuses. Read by LeaseCapTests (Swift), lease_cap_tests.rs (Rust) and scripts/test-packaging.sh (installer).",
+  "description": "The lease ceiling grammar: <1..9 ASCII digits><s|m|h|d>, inside min_secs..=max_secs, never clamped. secs is the parsed value, or null for a value every implementation refuses. owner_max_secs is the longest lease a shell-equivalent profile (owner) may request whatever the daemon ceiling; profile_cases give, per profile, the daemon ceiling, the requested lease, the expected status and the effective ceiling reported as max_ttl_secs on a 400. Read by LeaseCapTests (Swift), lease_cap_tests.rs and http.rs (Rust) and scripts/test-packaging.sh (installer).",
   "default_secs": 86400,
   "min_secs": 3600,
   "max_secs": 31536000,
@@ -31,5 +31,17 @@
     { "text": "7.5d", "secs": null },
     { "text": "99999999999d", "secs": null },
     { "text": "\u0661d", "secs": null }
+  ],
+  "owner_max_secs": 2592000,
+  "profile_cases": [
+    { "profile": "owner", "daemon_secs": 31536000, "requested_secs": 2592001, "status": 400, "effective_max_secs": 2592000 },
+    { "profile": "owner", "daemon_secs": 31536000, "requested_secs": 2592000, "status": 202, "effective_max_secs": 2592000 },
+    { "profile": "owner", "daemon_secs": 604800, "requested_secs": 604801, "status": 400, "effective_max_secs": 604800 },
+    { "profile": "owner", "daemon_secs": 604800, "requested_secs": 604800, "status": 202, "effective_max_secs": 604800 },
+    { "profile": "owner", "daemon_secs": 86400, "requested_secs": 86401, "status": 400, "effective_max_secs": 86400 },
+    { "profile": "owner", "daemon_secs": 86400, "requested_secs": 86400, "status": 202, "effective_max_secs": 86400 },
+    { "profile": "observe", "daemon_secs": 31536000, "requested_secs": 31536000, "status": 202, "effective_max_secs": 31536000 },
+    { "profile": "observe", "daemon_secs": 31536000, "requested_secs": 2592001, "status": 202, "effective_max_secs": 31536000 },
+    { "profile": "observe", "daemon_secs": 86400, "requested_secs": 86401, "status": 400, "effective_max_secs": 86400 }
   ]
 }

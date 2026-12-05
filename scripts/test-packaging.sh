@@ -182,6 +182,10 @@ while IFS= read -r line <&3; do
   fi
 done 3< <(jq -r '.cases[] | "\(if .secs == null then 0 else 1 end):\(.text)"' "$VECTORS")
 [ "$n" -ge 27 ] || { echo "read $n max-lease cases from $VECTORS, want at least 27" >&2; exit 1; }
+# The per-profile cases agree with the owner bound: owner gets min(daemon, owner_max_secs), others the daemon ceiling.
+jq -e '.owner_max_secs as $o | (.profile_cases | length) >= 8 and all(.profile_cases[];
+  .effective_max_secs == (if .profile == "owner" then ([.daemon_secs, $o] | min) else .daemon_secs end))' "$VECTORS" >/dev/null \
+  || { echo "profile_cases in $VECTORS disagree with owner_max_secs" >&2; exit 1; }
 : >"$SBC/max-lease"   # a present but empty file is an error, not "unset"
 if install_ok; then echo "empty max-lease file accepted" >&2; exit 1; fi
 # More than one non-empty line is an error, and a refusal touches nothing.

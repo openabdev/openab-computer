@@ -1169,6 +1169,48 @@ mod lease_cap_handler_tests {
         assert_eq!(v["max_ttl_profile"], "observe", "{v}");
     }
 
+    #[test]
+    fn owner_follows_a_daemon_ceiling_below_thirty_days() {
+        // A 7-day and a 24-hour daemon: owner gets the daemon ceiling, never the 30-day bound.
+        let addr = daemon(604_800);
+        let (status, v) = call(addr, "POST", &owner_body(604_801));
+        assert_eq!(status, 400, "{v}");
+        assert_eq!(v["max_ttl_secs"], 604_800);
+        assert_eq!(call(addr, "POST", &owner_body(604_800)).0, 202);
+        let addr = daemon(86_400);
+        let (status, v) = call(addr, "POST", &owner_body(86_401));
+        assert_eq!(status, 400, "{v}");
+        assert_eq!(v["max_ttl_secs"], 86_400);
+        assert_eq!(v["max_ttl_profile"], "owner");
+    }
+
+    #[test]
+    fn profile_cases_match_the_shared_vectors_over_http() {
+        let doc: Value =
+            serde_json::from_str(include_str!("../../../conformance/lease_cap_vectors.json"))
+                .unwrap();
+        assert_eq!(doc["owner_max_secs"], crate::lease_cap::OWNER_MAX_SECS);
+        let cases = doc["profile_cases"].as_array().unwrap();
+        assert!(cases.len() >= 8, "{}", cases.len());
+        for c in cases {
+            let profile = c["profile"].as_str().unwrap();
+            let daemon_secs = c["daemon_secs"].as_u64().unwrap();
+            let requested = c["requested_secs"].as_u64().unwrap();
+            let status = c["status"].as_u64().unwrap() as u16;
+            let effective = c["effective_max_secs"].as_u64().unwrap();
+            let label = format!("{profile} on {daemon_secs}s, requested {requested}s");
+            let body = json!({"runtime": "ws://127.0.0.1:9", "session": "s", "secret": "x",
+                              "ttl_secs": requested, "profile": profile})
+            .to_string();
+            let (got, v) = call(daemon(daemon_secs), "POST", &body);
+            assert_eq!(got, status, "{label}: {v}");
+            if status == 400 {
+                assert_eq!(v["max_ttl_secs"], effective, "{label}");
+                assert_eq!(v["max_ttl_profile"], profile, "{label}");
+            }
+        }
+    }
+
     /// A fake runtime that answers every request with `status` and `body`.
     fn runtime(status: &'static str, body: String) -> u16 {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
