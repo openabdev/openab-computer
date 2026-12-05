@@ -613,7 +613,12 @@ fn bad_request_with(
     max_ttl_secs: u64,
     max_ttl_profile: &str,
 ) -> Result<(), String> {
-    let body = json!({ "error": message, "max_ttl_secs": max_ttl_secs, "max_ttl_profile": max_ttl_profile }).to_string();
+    let body = json!({
+        "error": message,
+        "max_ttl_secs": max_ttl_secs,
+        "max_ttl_profile": max_ttl_profile
+    })
+    .to_string();
     write_response(stream, 400, "Bad Request", &body);
     Ok(())
 }
