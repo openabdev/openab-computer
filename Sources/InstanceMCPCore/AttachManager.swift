@@ -190,7 +190,7 @@ public actor AttachManager {
         }
         let profile = resolved.profile
         // `owner` is shell-equivalent, so it has its own ceiling below the daemon's `--max-lease`.
-        let cap = profile == .owner ? min(maxLease, TimeInterval(LeaseCap.ownerMaxSecs)) : maxLease
+        let cap = profile.isShellEquivalent ? min(maxLease, TimeInterval(LeaseCap.ownerMaxSecs)) : maxLease
         guard req.ttl > 0, req.ttl <= cap else {
             throw Failure.ttlTooLong(max: Int(cap))
         }

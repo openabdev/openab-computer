@@ -674,7 +674,7 @@ fn handle_attach(
     };
     let profile = resolved.profile.to_string();
     // `owner` is shell-equivalent, so it has its own ceiling below the daemon's `MCP_MAX_LEASE`.
-    let max_lease = if resolved.profile == "owner" {
+    let max_lease = if crate::mcp::profile_is_shell_equivalent(&profile) {
         lease.max_lease_secs.min(crate::lease_cap::OWNER_MAX_SECS)
     } else {
         lease.max_lease_secs
