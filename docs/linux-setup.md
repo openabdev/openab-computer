@@ -713,7 +713,9 @@ Leases are capped at 24 hours unless you raise the ceiling: `MCP_MAX_LEASE=7d` (
 unit's `RestartPreventExitStatus=64` keeps from restarting in a loop. To make it persistent run
 `systemctl --user edit oab-computer` and add `[Service]` and `Environment=MCP_MAX_LEASE=7d`, then
 `systemctl --user restart oab-computer`. `GET /attach` reports the ceiling as `max_lease_secs`. A
-request above it is a `400` whose message and `max_ttl_secs` field state the limit. With
+request above it is a `400` whose message and `max_ttl_secs` field state the limit. The message
+wording differs by daemon (macOS `ttl_secs must be 1...N`, Linux `ttl_secs must be in 1..=N`), so
+read the limit from `max_ttl_secs`. With
 `admin_credential` the runtime's own ceiling also applies; its operator must raise
 `tools_attach_ttl_ceiling`, `tools_attach_ttl` and `absolute_session_ttl` on the runtime.
 

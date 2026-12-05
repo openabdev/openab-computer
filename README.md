@@ -581,6 +581,8 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/
   running agent and adds the flag, and removing the file returns to 24h. A launch from Finder always
   uses 24h. `GET /attach` reports the ceiling as `max_lease_secs` (an absent field means 24h). A
   request above the ceiling is a `400` whose message and `max_ttl_secs` field state the real limit.
+  The message wording differs by daemon: macOS says `ttl_secs must be 1...N`, Linux says
+  `ttl_secs must be in 1..=N`. Clients should read the limit from `max_ttl_secs`, not from the text.
   Leases above 24h need that operator ceiling, and with `admin_credential` the runtime's own ceiling
   applies as well (`[pty].tools_attach_ttl_ceiling` on the openab-pty runtime, which its operator must
   raise together with `tools_attach_ttl` and `absolute_session_ttl`). A runtime that refuses a lease
