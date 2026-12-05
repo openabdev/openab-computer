@@ -206,6 +206,26 @@ final class LeaseCapTests: XCTestCase {
         for g in await mgr.list() { await mgr.revoke(g.id) }
     }
 
+    /// An unknown profile is refused before the TTL is checked: on POST /attach, and in `AttachManager.create`
+    /// (where the TTL check used to run first). No `max_ttl_secs` is sent for the profile error.
+    func testAnUnknownProfileWinsOverAnOverLongTTL() async throws {
+        let (ep, mgr) = endpoint(maxLease: Double(LeaseCap.maxSecs))
+        let r = await post(ep, ["runtime": "ws://127.0.0.1:9", "session": "s", "secret": "x",
+                                "ttl_secs": 999_999_999, "profile": "sandbox"])
+        XCTAssertEqual(r.status, 400)
+        let j = decodeJSON(r.body)
+        XCTAssertEqual(j["error"]?.stringValue, ToolProfile.rejectionMessage)
+        XCTAssertNil(j["max_ttl_secs"])
+        let req = AttachManager.Request(runtime: URL(string: "ws://127.0.0.1:9")!, session: "s", profile: .owner,
+                                        ttl: 999_999_999, secret: "x", requestedProfile: "sandbox")
+        do {
+            _ = try await mgr.create(req, principal: "a@b")
+            XCTFail("an unknown profile was accepted")
+        } catch let f as AttachManager.Failure {
+            XCTAssertEqual(f, .badRequest(ToolProfile.rejectionMessage))
+        }
+    }
+
     private func ownerBody(ttl: Int) -> JSONValue {
         ["runtime": "ws://127.0.0.1:9", "session": "s", "secret": "x", "ttl_secs": .number(Double(ttl)), "profile": "owner"]
     }

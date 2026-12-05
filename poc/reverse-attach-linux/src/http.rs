@@ -1217,6 +1217,18 @@ mod lease_cap_handler_tests {
     }
 
     #[test]
+    fn an_unknown_profile_wins_over_an_over_long_ttl() {
+        let addr = daemon(crate::lease_cap::MAX_SECS);
+        let body = json!({"runtime": "ws://127.0.0.1:9", "session": "s", "secret": "x",
+                          "ttl_secs": 999_999_999u64, "profile": "sandbox"})
+        .to_string();
+        let (status, v) = call(addr, "POST", &body);
+        assert_eq!(status, 400, "{v}");
+        assert_eq!(v["error"], "profile must be one of [owner, observe]");
+        assert!(v.get("max_ttl_secs").is_none(), "{v}");
+    }
+
+    #[test]
     fn owner_follows_a_daemon_ceiling_below_thirty_days() {
         // A 7-day and a 24-hour daemon: owner gets the daemon ceiling, never the 30-day bound.
         let addr = daemon(604_800);
