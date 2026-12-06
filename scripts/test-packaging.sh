@@ -202,6 +202,10 @@ if install_ok; then echo "max-lease file with 100000 extra lines accepted" >&2; 
 rm -f "$SBC/max-lease"; mkdir "$SBC/max-lease"
 if install_ok; then echo "max-lease directory accepted" >&2; exit 1; fi
 rmdir "$SBC/max-lease"
+# A dangling symlink is refused, not silently read as "no file".
+ln -s "$SBC/no-such-target" "$SBC/max-lease"
+if install_ok; then echo "dangling max-lease symlink accepted" >&2; exit 1; fi
+rm -f "$SBC/max-lease"
 printf '7d\n\n\n' >"$SBC/max-lease"   # trailing blank lines are fine
 install_ok
 printf '7d\n' >"$SBC/max-lease"

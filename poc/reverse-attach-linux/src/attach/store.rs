@@ -399,4 +399,20 @@ mod tests {
             "sandbox and unknown profiles are dropped, never widened: {ids:?}"
         );
     }
+
+    #[test]
+    fn a_grant_longer_than_the_current_cap_keeps_its_deadline_on_load() {
+        // Persisted under an earlier, higher ceiling; loading never clamps to today's cap.
+        let now = 1_000;
+        let thirty_days = 30 * 86_400;
+        let text = format!(
+            r#"{{"version":1,"grants":[
+            {{"id":"long","runtime":"ws://x","session":"s","profile":"owner","principal":"p","expires_at_epoch_secs": {},"secret":"k"}}
+            ]}}"#,
+            now + thirty_days
+        );
+        let grants = parse(&text, now).unwrap();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].expires_at_epoch_secs, now + thirty_days);
+    }
 }

@@ -155,6 +155,10 @@ valid_max_lease() {
   case "${BASH_REMATCH[2]}" in s) per=1 ;; m) per=60 ;; h) per=3600 ;; d) per=86400 ;; esac
   [ $((n * per)) -ge 3600 ] && [ $((n * per)) -le 31536000 ]
 }
+if [ -L "$MAX_LEASE_FILE" ] && [ ! -e "$MAX_LEASE_FILE" ]; then
+  echo "installer: $MAX_LEASE_FILE is a dangling symlink; nothing was changed" >&2
+  exit 64
+fi
 if [ -e "$MAX_LEASE_FILE" ] && [ ! -f "$MAX_LEASE_FILE" ]; then
   echo "installer: $MAX_LEASE_FILE must be a regular file; nothing was changed" >&2
   exit 64

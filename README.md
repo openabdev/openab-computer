@@ -572,13 +572,13 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/
   old one; that is renewal. `ttl_secs` is forwarded all the way to the runtime (not just held by
   the Mac): Connect/Remote offer exactly 1/2/4/12/24 hours; OpenAB Computer by default accepts up to 24h.
   The stored deadline follows what the runtime granted: the shorter of the requested lease and the
-  runtime's `expires_in_secs` (the requested lease when the runtime reports none).
+  runtime's `expires_in_secs` (`min(requested, 24h)` when the runtime reports none).
 - **Optional longer leases (24h stays the default).** The operator of a computer can raise its ceiling
   with `--max-lease <duration>` (a whole number plus `s`, `m`, `h` or `d`, from `1h` to `365d`, for
   example `7d`; `owner` grants stay within `30d` whatever the ceiling). A value outside that range stops the daemon with exit 64, and with the LaunchAgent's
   `KeepAlive` it then relaunches in a loop until fixed. For the installed LaunchAgent, write the value
   to `~/.config/oab-computer/max-lease` (one line); `install-prebuilt.sh` checks it before it stops the
-  running agent and adds the flag, and removing the file returns to 24h. A launch from Finder always
+  running agent and adds the flag. The daemon never reads the file: after every change to it, or after removing it (which returns to 24h), re-run `install-prebuilt.sh`. A dangling symlink at that path is refused (exit 64). A launch from Finder always
   uses 24h. `GET /attach` reports `max_lease_secs`, the ceiling for `observe` (an absent field means
   24h), and `owner_max_lease_secs`, the ceiling for `owner` (never above `30d`). A request above a
   profile's ceiling is a `400` whose message, `max_ttl_secs` and `max_ttl_profile` state the real
