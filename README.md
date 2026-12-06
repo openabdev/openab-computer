@@ -1,6 +1,6 @@
 # OpenAB Computer (`oab-computer`)
 
-<p align="center"><img src="docs/images/oab-computer-hero.png" alt="Diagram: an AI agent on the left reaches, over MCP, a Mac (directly or through a switchboard) or a Linux computer such as a Raspberry Pi (directly), to see the screen, operate the desktop and run commands, under an Observe (read-only) or Owner (full control) profile." width="720"></p>
+<p align="center"><img src="docs/images/oab-computer-hero.png" alt="Diagram: an AI agent on the left reaches, over MCP, a Mac or a Linux computer such as a Raspberry Pi (directly or through a switchboard), to see the screen, operate the desktop and run commands, under an Observe (read-only) or Owner (full control) profile." width="720"></p>
 <p align="center"><em>Lend your own computer to a remote AI agent: see the screen, operate the desktop, run commands, under an Observe (read-only) or Owner (full control) profile. Both platforms support direct tailnet access and outbound switchboard mode.</em></p>
 
 > **Name.** The product is OpenAB Computer (repository `openabdev/openab-computer`, tracked in
@@ -115,7 +115,7 @@ Design notes: [`docs/requirements/connect-closed-loop.md`](docs/requirements/con
 
 ## Goal
 
-![OpenAB Computer overview: agents on your tailnet reach your own computers: a Mac directly or through a switchboard it dials out to (no inbound port), and a Linux node directly over the tailnet.](docs/images/oab-computer-overview.svg)
+![OpenAB Computer overview: agents on your tailnet reach your own computers: a Mac or Linux node directly over the tailnet, or through a switchboard the node dials out to (no inbound port).](docs/images/oab-computer-overview.svg)
 
 Let agents on your tailnet use your own computers, a Mac mini, a Linux mini PC or a Raspberry Pi,
 once you have authorized or paired them with a token and a tool profile. An agent can drive the

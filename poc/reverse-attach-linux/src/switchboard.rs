@@ -5,14 +5,18 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::Read;
-use std::net::IpAddr;
+use std::net::{IpAddr, Shutdown, TcpStream, ToSocketAddrs};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tungstenite::http::Uri;
+use tungstenite::http::{Request, Uri};
+use tungstenite::protocol::WebSocketConfig;
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{Error, HandshakeError, WebSocket};
 
 use crate::attach::client::{
     build_ws_request, handshake_status, serve_socket, DialTuning, SocketEnd,
@@ -21,6 +25,38 @@ use crate::attach::Disposition;
 use crate::mcp::{resolve_requested_profile, DEFAULT_PROFILE, PROFILE_REJECTION, UPSTREAMS};
 
 const MAX_SECRET_BYTES: usize = 4096;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+#[derive(Clone, Copy)]
+struct RetryPolicy {
+    auth_delay: Duration,
+    stable_after: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            auth_delay: Duration::from_secs(300),
+            stable_after: Duration::from_secs(60),
+        }
+    }
+}
+
+impl RetryPolicy {
+    fn auth_delay_for(self, status: u16) -> Option<Duration> {
+        matches!(status, 401 | 403).then_some(self.auth_delay)
+    }
+
+    fn after_attachment(self, backoff: u64, uptime: Duration) -> u64 {
+        if uptime >= self.stable_after {
+            1
+        } else {
+            backoff
+        }
+    }
+}
+
+pub(crate) const TERMINAL_EXIT: i32 = 78;
 
 pub(crate) struct Config {
     url: String,
@@ -154,31 +190,149 @@ fn switchboard_close(code: u16) -> Disposition {
     }
 }
 
-const AUTH_RETRY_DELAY: Duration = Duration::from_secs(300);
-
 fn wait_for_retry(backoff: &mut u64) {
-    thread::sleep(backoff_delay(*backoff));
-    *backoff = (*backoff * 2).min(60);
-}
-
-fn backoff_delay(secs: u64) -> Duration {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .subsec_nanos();
-    let permille = 800 + u64::from(nanos % 401);
-    Duration::from_millis(secs * permille)
+    let (delay, next) = next_delay(*backoff, nanos % 401);
+    thread::sleep(delay);
+    *backoff = next;
 }
 
-pub(crate) fn run(config: Config) {
+fn next_delay(seconds: u64, jitter: u32) -> (Duration, u64) {
+    (
+        Duration::from_millis(seconds * (800 + u64::from(jitter))),
+        (seconds * 2).min(60),
+    )
+}
+
+type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+
+enum DialError {
+    Network(&'static str),
+    Handshake(Box<Error>),
+}
+
+fn dial(request: Request<()>, handshake_timeout: Duration) -> Result<Socket, DialError> {
+    let host = request
+        .uri()
+        .host()
+        .ok_or(DialError::Network("missing host"))?;
+    let port = request.uri().port_u16().unwrap_or_else(|| {
+        if request.uri().scheme_str() == Some("wss") {
+            443
+        } else {
+            80
+        }
+    });
+    let addresses = (host.trim_matches(['[', ']']), port)
+        .to_socket_addrs()
+        .map_err(|_| DialError::Network("DNS resolution failed"))?;
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let mut stream = None;
+    let mut failure = "no usable address";
+    for addr in addresses {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            failure = "TCP connect timed out";
+            break;
+        }
+        // Divide attempts so an unreachable first address does not starve
+        // the other addresses returned by DNS.
+        match TcpStream::connect_timeout(&addr, left.min(Duration::from_secs(4))) {
+            Ok(connected) => {
+                stream = Some(connected);
+                break;
+            }
+            Err(error) => {
+                failure = match error.kind() {
+                    std::io::ErrorKind::TimedOut => "TCP connect timed out",
+                    std::io::ErrorKind::ConnectionRefused => "TCP connection refused",
+                    _ => "TCP connection failed",
+                }
+            }
+        }
+    }
+    let stream = stream.ok_or(DialError::Network(failure))?;
+    stream
+        .set_read_timeout(Some(handshake_timeout))
+        .and_then(|()| stream.set_write_timeout(Some(handshake_timeout)))
+        .map_err(|_| DialError::Network("cannot set handshake timeouts"))?;
+
+    // Per-operation timeouts alone don't bound a slowly trickling handshake.
+    // Stop the underlying socket at a wall-clock deadline as well.
+    let watchdog_stream = stream
+        .try_clone()
+        .map_err(|_| DialError::Network("cannot duplicate socket"))?;
+    let (done, waiting) = std::sync::mpsc::channel::<()>();
+    let watchdog = thread::Builder::new()
+        .name("switchboard-handshake".into())
+        .spawn(move || {
+            if waiting
+                .recv_timeout(handshake_timeout)
+                .is_err_and(|e| e == std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
+                let _ = watchdog_stream.shutdown(Shutdown::Both);
+                true
+            } else {
+                false
+            }
+        })
+        .map_err(|_| DialError::Network("cannot start handshake watchdog"))?;
+    let limits = WebSocketConfig {
+        max_message_size: Some(2 * 1024 * 1024),
+        max_frame_size: Some(2 * 1024 * 1024),
+        ..WebSocketConfig::default()
+    };
+    // This single-address TLS client verifies system roots and never follows redirects.
+    let result = tungstenite::client_tls_with_config(request, stream, Some(limits), None);
+    let _ = done.send(());
+    if watchdog.join().unwrap_or(true) {
+        return Err(DialError::Network("handshake timed out"));
+    }
+    match result {
+        Ok((socket, _)) => Ok(socket),
+        Err(HandshakeError::Interrupted(_)) => Err(DialError::Network("handshake timed out")),
+        Err(HandshakeError::Failure(Error::Io(error)))
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) =>
+        {
+            Err(DialError::Network("handshake timed out"))
+        }
+        Err(HandshakeError::Failure(error)) => Err(DialError::Handshake(Box::new(error))),
+    }
+}
+
+fn terminal_cleanup() {
+    // The watchdog uses the same non-restarting status even if teardown stalls.
+    crate::sigstop::start_exit_watchdog(TERMINAL_EXIT);
+    crate::jobs::stop_all();
+    crate::sigstop::stop_all();
+}
+
+pub(crate) fn run(config: Config) -> i32 {
+    run_with_retry_policy(config, RetryPolicy::default())
+}
+
+fn run_with_retry_policy(config: Config, retry: RetryPolicy) -> i32 {
     if config.profile == "owner" {
+        crate::platform::linux::seat::warm_up(crate::platform::linux::wlroots::seat_command);
         let ups = crate::backend::build_for_daemon(&crate::backend::EnvIn::from_env());
         if let Ok(mut store) = UPSTREAMS.lock() {
             *store = ups;
         }
     }
     let cancelled = AtomicBool::new(false);
-    let tuning = DialTuning::default();
+    let tuning = DialTuning {
+        inbound_idle: Some(Duration::from_secs(75)),
+        max_calls: Some(16),
+        ..DialTuning::default()
+    };
+    // Calls that are still unwinding after a redial count against the limit too.
+    let in_flight = Arc::new(AtomicUsize::new(0));
     let mut backoff = 1;
     eprintln!(
         "switchboard: outbound-only; serving profile {}",
@@ -197,12 +351,11 @@ pub(crate) fn run(config: Config) {
             Ok(request) => request,
             Err(_) => {
                 eprintln!("switchboard: invalid WebSocket configuration");
-                return;
+                return 2;
             }
         };
-        // Never forward the attach secret to a shifted origin on redirect.
-        match tungstenite::client::connect_with_config(request, None, 0) {
-            Ok((mut socket, _)) => {
+        match dial(request, HANDSHAKE_TIMEOUT) {
+            Ok(mut socket) => {
                 let connected_at = Instant::now();
                 eprintln!("switchboard: attached");
                 let end = serve_socket(
@@ -211,29 +364,44 @@ pub(crate) fn run(config: Config) {
                     &cancelled,
                     &tuning,
                     switchboard_close,
-                    Some(crate::sigstop::stop_all),
+                    Some(terminal_cleanup),
+                    Some(&in_flight),
                 );
-                if connected_at.elapsed() >= tuning.stable_after {
-                    backoff = 1;
-                }
+                backoff = retry.after_attachment(backoff, connected_at.elapsed());
                 match end {
-                    SocketEnd::Cancelled => return,
+                    SocketEnd::Cancelled => return TERMINAL_EXIT,
                     SocketEnd::Stop(reason) => {
                         eprintln!("switchboard: stopped ({reason})");
-                        return;
+                        return TERMINAL_EXIT;
                     }
                     SocketEnd::Redial => eprintln!("switchboard: disconnected; retrying"),
                 }
             }
-            Err(error) => {
+            Err(DialError::Network(class)) => eprintln!("switchboard: {class}; retrying"),
+            Err(DialError::Handshake(error)) => {
                 match handshake_status(&error) {
-                    Some(status @ (401 | 403)) => {
-                        eprintln!("switchboard: credential refused (HTTP {status}); retrying in 5 minutes");
-                        thread::sleep(AUTH_RETRY_DELAY);
+                    Some(status) if retry.auth_delay_for(status).is_some() => {
+                        let delay = retry.auth_delay_for(status).expect("401 or 403");
+                        eprintln!("switchboard: credential refused (HTTP {status}); retrying in {} seconds", delay.as_secs());
+                        thread::sleep(delay);
                         continue;
                     }
                     Some(status) => eprintln!("switchboard: attach HTTP {status}; retrying"),
-                    None => eprintln!("switchboard: connection failed; retrying"),
+                    None => {
+                        let class = match *error {
+                            Error::Tls(_) => "TLS verification or negotiation failed",
+                            Error::Io(ref error)
+                                if error
+                                    .get_ref()
+                                    .is_some_and(|source| source.is::<rustls::Error>()) =>
+                            {
+                                "TLS verification or negotiation failed"
+                            }
+                            Error::Io(_) => "handshake I/O failed",
+                            _ => "WebSocket handshake rejected",
+                        };
+                        eprintln!("switchboard: {class}; retrying");
+                    }
                 }
             }
         }
@@ -318,10 +486,14 @@ mod tests {
         );
         for bad in [
             "ws://127.attacker.example/vm/attach",
+            "ws://localhost.evil.example/vm/attach",
+            "ws://127.0.0.1@example.invalid/vm/attach",
+            "ws://[::ffff:127.0.0.1]/vm/attach",
+            "ws://0.0.0.0/vm/attach",
             "ws://192.0.2.1/vm/attach",
             "https://sb.example/vm/attach",
             "wss://sb.example/wrong-path",
-            "wss://name@sb.example/vm/attach",
+            "wss://name@example.invalid/vm/attach",
             "wss://sb.example/vm/attach?secret=value",
             "wss://sb.example/vm/attach#secret",
         ] {
@@ -335,5 +507,93 @@ mod tests {
         assert!(matches!(switchboard_close(4003), Disposition::Stop(_)));
         assert!(matches!(switchboard_close(4005), Disposition::Redial));
         assert!(matches!(switchboard_close(1001), Disposition::Redial));
+    }
+    #[test]
+    fn retries_follow_the_switchboard_schedule() {
+        let mut base = 1;
+        for expected in [1, 2, 4, 8, 16, 32, 60, 60] {
+            assert_eq!(base, expected);
+            let (min, next) = next_delay(base, 0);
+            let (max, _) = next_delay(base, 400);
+            assert_eq!(min, Duration::from_millis(expected * 800));
+            assert_eq!(max, Duration::from_millis(expected * 1200));
+            base = next;
+        }
+        let policy = RetryPolicy::default();
+        assert_eq!(
+            policy.after_attachment(32, Duration::from_millis(59_999)),
+            32
+        );
+        assert_eq!(policy.after_attachment(32, Duration::from_secs(60)), 1);
+        for status in [401, 403] {
+            assert_eq!(
+                policy.auth_delay_for(status),
+                Some(Duration::from_secs(300))
+            );
+        }
+        assert_eq!(policy.auth_delay_for(503), None);
+    }
+
+    #[test]
+    fn upgrade_wait_is_bounded_and_a_later_dial_can_attach() {
+        use std::net::TcpListener;
+        crate::install_crypto_provider();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/vm/attach", listener.local_addr().unwrap());
+        let stalled = dial(
+            build_ws_request(&url, "synthetic-test").unwrap(),
+            Duration::from_millis(100),
+        );
+        assert!(matches!(
+            stalled,
+            Err(DialError::Network("handshake timed out"))
+        ));
+        let (first, _) = listener.accept().unwrap();
+        drop(first);
+        let peer = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            tungstenite::accept(stream).unwrap()
+        });
+        assert!(dial(
+            build_ws_request(&url, "synthetic-test").unwrap(),
+            Duration::from_secs(3)
+        )
+        .is_ok());
+        drop(peer.join().unwrap());
+    }
+
+    #[test]
+    fn silent_attached_socket_is_closed_for_redial() {
+        use std::net::TcpListener;
+        crate::install_crypto_provider();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/vm/attach", listener.local_addr().unwrap());
+        let peer = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            tungstenite::accept(stream).unwrap()
+        });
+        let request = build_ws_request(&url, "synthetic-test").unwrap();
+        let Ok(mut socket) = dial(request, Duration::from_secs(3)) else {
+            panic!("fixture could not attach");
+        };
+        let _silent_peer = peer.join().unwrap();
+        let tuning = DialTuning {
+            inbound_idle: Some(Duration::from_millis(120)),
+            keepalive: None,
+            ..DialTuning::default()
+        };
+        let start = Instant::now();
+        let end = serve_socket(
+            &mut socket,
+            "observe",
+            &AtomicBool::new(false),
+            &tuning,
+            switchboard_close,
+            None,
+            None,
+        );
+        assert!(matches!(end, SocketEnd::Redial));
+        assert!(start.elapsed() >= Duration::from_millis(120));
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 }

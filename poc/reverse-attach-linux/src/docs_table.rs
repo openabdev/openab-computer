@@ -1,7 +1,7 @@
 //! The generated flags and environment table of `docs/linux-setup.md`, and its CI check (L3; Req 3.2).
 //!
 //! Test-only: it adds nothing to the binary. One table here describes every flag of
-//! `scripts/install-linux.sh` and `oab-computer browser` and every environment variable the daemon
+//! `scripts/install-linux.sh`, `oab-computer` and `oab-computer browser` and every environment variable the daemon
 //! reads. `render()` produces the block that sits between the two `GENERATED` markers in the doc.
 //!
 //! The tests (run by `cargo test --release` in the `Linux hands node` jobs):
@@ -21,6 +21,7 @@ const BEGIN: &str = "<!-- BEGIN GENERATED: linux-flags-env (source: poc/reverse-
 const END: &str = "<!-- END GENERATED: linux-flags-env -->";
 
 const INSTALLER: &str = "scripts/install-linux.sh";
+const DAEMON: &str = "`oab-computer`";
 
 /// `(command, flag, what it does)`. `flag` is `-` when the command takes none. `sample` is a
 /// command line that `browser_cli::parse` must accept (empty for installer rows).
@@ -54,6 +55,9 @@ const FLAGS: &[Flag] = &[
     f(INSTALLER, "`--headless-seat`", "No desktop on this node: run sway headless as the user unit `oab-seat.service`. sway must already be installed (`apt-get install sway`); the installer exits 78 if it is missing.", &[]),
     f(INSTALLER, "`--port N`", "The daemon's loopback port. Default 8795.", &[]),
     f(INSTALLER, "`--serve-port N`", "The HTTPS port `tailscale serve` uses. Default 8444.", &[]),
+    f(DAEMON, "`--switchboard URL`", "Dial outward to a Switchboard `/vm/attach` endpoint instead of starting the HTTP listener. TLS is required except on loopback.", &[]),
+    f(DAEMON, "`--switchboard-secret-file FILE`", "Private attach-secret file, required in switchboard mode. Read again before each dial.", &[]),
+    f(DAEMON, "`--switchboard-profile PROFILE`", "Defaults to `observe`. Select `owner` explicitly for shell-equivalent access.", &[]),
     f("`oab-computer browser plan`", "-", "Prints what an install downloads, from where, how much, and where it goes. Downloads and writes nothing.", &["plan"]),
     f("`oab-computer browser preflight`", "-", "Checks this host (libc and its floor, user namespaces, disk, seat, missing libraries). Installs nothing and never uses root.", &["preflight"]),
     f("`oab-computer browser preflight`", "`--root-actions`", "Prints only the root actions, one `command`, a tab and the reason per line. The installer reads this.", &["preflight", "--root-actions"]),
@@ -200,7 +204,7 @@ mod tests {
             .collect();
         let table: BTreeSet<String> = FLAGS
             .iter()
-            .filter(|r| r.cmd != INSTALLER)
+            .filter(|r| r.cmd != INSTALLER && r.cmd != DAEMON)
             .filter_map(|r| r.flag.strip_prefix('`'))
             .map(|f| f.split([' ', '`']).next().unwrap().to_string())
             .collect();

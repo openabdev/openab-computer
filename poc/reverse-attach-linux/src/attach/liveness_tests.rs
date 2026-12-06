@@ -203,6 +203,7 @@ impl Client {
                 keepalive,
                 stable_after: Duration::from_secs(60),
                 idle_read_poll: IDLE_READ_POLL,
+                ..DialTuning::default()
             },
         )
     }
@@ -517,6 +518,7 @@ fn a_finished_call_is_answered_before_the_idle_read_timeout() {
             keepalive: None,
             stable_after: Duration::from_secs(60),
             idle_read_poll: Duration::from_secs(5),
+            ..DialTuning::default()
         },
     );
     let answered = wait_until(Duration::from_secs(8), || {

@@ -239,8 +239,8 @@ Environment=WAYLAND_DISPLAY=wayland-0
 Environment=XDG_RUNTIME_DIR=/run/user/%U
 Restart=always
 RestartSec=2
-# Exit 64 is a configuration the daemon refuses; restarting cannot fix it.
-RestartPreventExitStatus=64
+# Exit 64 is a configuration error; 78 means a replaced or revoked Switchboard attach.
+RestartPreventExitStatus=64 78
 # Apps opened via `bash` belong to the desktop, not to this daemon: a restart must not kill them.
 KillMode=process
 
@@ -289,15 +289,39 @@ oab-computer --switchboard wss://<switchboard>/vm/attach \
 
 The default `observe` exposes at most `sys_info` and `screenshot`; the switchboard
 applies each caller's allowlist on top. `owner` is shell-equivalent and must be
-selected explicitly. Use a trusted switchboard and TLS; plain `ws://` is only
+selected explicitly with `--switchboard-profile owner`. A standing attach has no
+expiry; any process running as the daemon user, including a tool invoked by an
+`owner` caller, can read the long-lived attach secret and act as this node.
+Use a trusted switchboard and TLS; plain `ws://` is only
 allowed on loopback for tests. Audit logging happens on the switchboard too;
 do not send secrets as tool arguments.
 
-For a systemd user unit, replace `ExecStart` with the command above using paths
-under `%h`, drop `BIND` and the `MCP_TOKEN_FILE` / `MCP_ALLOW_LOGIN` environment
-lines, and use `Restart=on-failure`, with `RestartPreventExitStatus=2 64`.
-A normal exit after replacement or secret revocation must not auto-restart.
-Network drops redial with backoff; the secret file is read again on each dial.
+With an installed systemd user unit, use `systemctl --user edit oab-computer.service`
+to add the following drop-in. Replace the Switchboard hostname and adjust the
+binary path if you built from source. The installer still defaults to HTTP;
+the drop-in preserves your switchboard settings on subsequent installer runs.
+
+```ini
+[Service]
+ExecStart=
+ExecStart=%h/.local/oab-computer/oab-computer --switchboard wss://switchboard.example/vm/attach --switchboard-secret-file %h/.config/oab-computer/switchboard.secret
+UnsetEnvironment=BIND MCP_TOKEN MCP_TOKEN_FILE MCP_ALLOW_LOGIN MCP_INSECURE_LOCAL
+Restart=on-failure
+RestartPreventExitStatus=2 64 78
+```
+
+The Linux flag is `--switchboard-secret-file`, not the macOS `--token-file`.
+An unrecognized daemon flag exits 2 instead of falling back to HTTP.
+Exit 78 means the node was replaced or its secret was revoked or rotated.
+Keep 78 in this list even if you use `Restart=always`. Exit 2 means invalid
+startup configuration, including a missing or invalid secret file.
+Network drops, a stalled handshake, or 75 seconds without an inbound
+WebSocket frame trigger a retry; the secret file is read again on each dial.
+Inbound messages must be text and at most 2 MiB; the node admits at most
+16 simultaneous attached calls, including calls still unwinding after a reconnect. On replacement or revoke, the daemon
+stops managed browser processes, cancels attached calls and signals the
+process groups of its tracked jobs. Processes that deliberately leave their
+job's process group are not covered by that job cleanup.
 After revocation, update the secret and start the node explicitly.
 
 To verify a migration, stop the previous direct-mode daemon and disable only
@@ -561,6 +585,9 @@ To change it, edit that file and run `OAB_UPDATE_DOCS=1 cargo test --release doc
 | `scripts/install-linux.sh` | `--headless-seat` | No desktop on this node: run sway headless as the user unit `oab-seat.service`. sway must already be installed (`apt-get install sway`); the installer exits 78 if it is missing. |
 | `scripts/install-linux.sh` | `--port N` | The daemon's loopback port. Default 8795. |
 | `scripts/install-linux.sh` | `--serve-port N` | The HTTPS port `tailscale serve` uses. Default 8444. |
+| `oab-computer` | `--switchboard URL` | Dial outward to a Switchboard `/vm/attach` endpoint instead of starting the HTTP listener. TLS is required except on loopback. |
+| `oab-computer` | `--switchboard-secret-file FILE` | Private attach-secret file, required in switchboard mode. Read again before each dial. |
+| `oab-computer` | `--switchboard-profile PROFILE` | Defaults to `observe`. Select `owner` explicitly for shell-equivalent access. |
 | `oab-computer browser plan` | - | Prints what an install downloads, from where, how much, and where it goes. Downloads and writes nothing. |
 | `oab-computer browser preflight` | - | Checks this host (libc and its floor, user namespaces, disk, seat, missing libraries). Installs nothing and never uses root. |
 | `oab-computer browser preflight` | `--root-actions` | Prints only the root actions, one `command`, a tab and the reason per line. The installer reads this. |
@@ -942,7 +969,7 @@ means no `browser_*` tools at all, and a stale line is ignored; it is not a way 
 path. With nothing installed, a lone `MCP_UPSTREAM browser=` line still serves as external even with
 `OAB_BROWSER=off`. Every `name=url`
 entry the daemon uses must be a literal loopback `http://127.0.0.1:PORT` or `http://[::1]:PORT`
-URL; any other host stops the daemon with exit 64 (the installer's unit sets `RestartPreventExitStatus=64`,
+URL; any other host stops the daemon with exit 64 (the installer's unit sets `RestartPreventExitStatus=64 78`,
 so it does not loop). A `browser=` entry that a managed install ignores is not checked.
 
 ## Removing the old browser setup after the soak

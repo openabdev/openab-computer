@@ -78,21 +78,24 @@ fn accept_stream(listener: &TcpListener, daemon: &mut Daemon) -> TcpStream {
 }
 
 fn accept(listener: &TcpListener, daemon: &mut Daemon, secret: &str) -> WebSocket<TcpStream> {
-    tungstenite::accept_hdr(
-        accept_stream(listener, daemon),
-        |request: &Request, response: Response| {
-            assert_eq!(request.uri().path(), "/vm/attach");
-            assert_eq!(
-                request.headers()["Authorization"],
-                format!("Bearer {secret}")
-            );
-            Ok(response)
-        },
-    )
-    .unwrap()
+    accept_authenticated(accept_stream(listener, daemon), secret).unwrap()
 }
 
-fn rpc(socket: &mut WebSocket<TcpStream>, id: &str, method: &str, params: Value) -> Value {
+// tungstenite's callback and handshake error types own the HTTP response.
+#[allow(clippy::result_large_err)]
+fn accept_authenticated<S: Read + Write>(stream: S, secret: &str) -> Result<WebSocket<S>, String> {
+    tungstenite::accept_hdr(stream, move |request: &Request, response: Response| {
+        assert_eq!(request.uri().path(), "/vm/attach");
+        assert_eq!(
+            request.headers()["Authorization"],
+            format!("Bearer {secret}")
+        );
+        Ok(response)
+    })
+    .map_err(|error| error.to_string())
+}
+
+fn rpc<S: Read + Write>(socket: &mut WebSocket<S>, id: &str, method: &str, params: Value) -> Value {
     socket
         .send(Message::Text(
             json!({
@@ -117,7 +120,7 @@ fn rpc(socket: &mut WebSocket<TcpStream>, id: &str, method: &str, params: Value)
     }
 }
 
-fn close(socket: &mut WebSocket<TcpStream>, code: u16) {
+fn close<S: Read + Write>(socket: &mut WebSocket<S>, code: u16) {
     socket
         .close(Some(CloseFrame {
             code: CloseCode::from(code),
@@ -143,8 +146,6 @@ fn outbound_process_serves_observe_without_http_and_redials_only_when_allowed() 
     let mut daemon = Daemon(command.spawn().unwrap());
 
     let mut socket = accept(&mock, &mut daemon, "test-secret-one");
-    drop(occupied);
-    assert!(TcpStream::connect_timeout(&bind, Duration::from_millis(150)).is_err());
     let init = rpc(
         &mut socket,
         "sb-init",
@@ -152,6 +153,10 @@ fn outbound_process_serves_observe_without_http_and_redials_only_when_allowed() 
         json!({"protocolVersion":"2025-06-18"}),
     );
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    // Keep the port occupied while inspecting the daemon; after releasing
+    // it, another test in this network namespace could reuse it.
+    assert_no_tcp_listener(daemon.0.id());
+    drop(occupied);
     socket
         .send(Message::Text(
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string(),
@@ -211,9 +216,44 @@ fn outbound_process_serves_observe_without_http_and_redials_only_when_allowed() 
     write_secret(&scratch, "test-secret-two");
     let mut socket = accept(&mock, &mut daemon, "test-secret-two");
     close(&mut socket, 4003);
-    assert_eq!(wait_for_exit(&mut daemon), 0);
+    assert_eq!(wait_for_exit(&mut daemon), 78);
     let log = logs.join().unwrap();
     assert!(!log.contains("test-secret-one") && !log.contains("test-secret-two"));
+}
+
+fn assert_no_tcp_listener(pid: u32) {
+    use std::collections::HashSet;
+    // /proc/<pid>/net/* describes the network namespace, not the process.
+    // Intersect its listening socket inodes with this daemon's descriptors.
+    let sockets: HashSet<String> = fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .map(|fd| fs::read_link(fd.unwrap().path()).unwrap_or_default())
+        .filter_map(|target| {
+            target
+                .to_str()?
+                .strip_prefix("socket:[")?
+                .strip_suffix(']')
+                .map(str::to_owned)
+        })
+        .collect();
+    for table in ["tcp", "tcp6"] {
+        let rows = match fs::read_to_string(format!("/proc/{pid}/net/{table}")) {
+            Ok(rows) => rows,
+            Err(error) if table == "tcp6" && error.kind() == std::io::ErrorKind::NotFound => {
+                continue
+            }
+            Err(error) => panic!("cannot check {table}: {error}"),
+        };
+        for row in rows.lines().skip(1) {
+            let fields: Vec<_> = row.split_whitespace().collect();
+            if fields.get(3) == Some(&"0A") {
+                assert!(
+                    !sockets.contains(*fields.get(9).expect("socket inode")),
+                    "daemon owns a TCP listener"
+                );
+            }
+        }
+    }
 }
 
 fn write_secret(scratch: &Scratch, secret: &str) -> PathBuf {
@@ -229,9 +269,17 @@ fn write_secret(scratch: &Scratch, secret: &str) -> PathBuf {
 }
 
 fn daemon_command(mock: &TcpListener, path: &Path) -> Command {
+    daemon_command_for_url(
+        &format!("ws://{}/vm/attach", mock.local_addr().unwrap()),
+        path,
+    )
+}
+
+fn daemon_command_for_url(url: &str, path: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_oab-computer"));
+    cmd.env("XDG_STATE_HOME", path.parent().unwrap());
     cmd.arg("--switchboard")
-        .arg(format!("ws://{}/vm/attach", mock.local_addr().unwrap()))
+        .arg(url)
         .arg("--switchboard-secret-file")
         .arg(path)
         .env_remove("MCP_INSECURE_LOCAL")
@@ -287,7 +335,7 @@ fn invalid_daemon_options_fail_before_http_start() {
 }
 
 #[test]
-fn terminal_close_reaps_running_attached_bash() {
+fn terminal_close_reaps_attached_bash_and_background_job() {
     for code in [4002, 4003] {
         let scratch = Scratch::new();
         let path = write_secret(&scratch, "owner-test-secret");
@@ -300,6 +348,23 @@ fn terminal_close_reaps_running_attached_bash() {
         );
         let mut socket = accept(&mock, &mut daemon, "owner-test-secret");
         let _ = rpc(&mut socket, "init", "initialize", json!({}));
+        let job = rpc(
+            &mut socket,
+            "job",
+            "tools/call",
+            json!({
+                "name": "exec_start",
+                "arguments": {"cwd": scratch.0, "command": "exec sleep 30"}
+            }),
+        );
+        let job_pid = Pid::from_raw(
+            job["result"]["structuredContent"]["pid"]
+                .as_i64()
+                .expect("job pid") as i32,
+        )
+        .unwrap();
+        let job_group = TestGroup(job_pid);
+        assert_eq!(process::getpgid(Some(job_pid)), Ok(job_pid));
         socket.send(Message::Text(json!({"jsonrpc":"2.0","id":"running","method":"tools/call","params":{
             "name":"bash","arguments":{"cwd":scratch.0,"command":"echo $$ > pid; exec sleep 30"}
         }}).to_string())).unwrap();
@@ -315,12 +380,46 @@ fn terminal_close_reaps_running_attached_bash() {
             assert!(Instant::now() < deadline, "fixture did not start");
             thread::sleep(Duration::from_millis(20));
         };
+        let bash_group = TestGroup(pid);
         assert_eq!(process::getpgid(Some(pid)), Ok(pid));
         close(&mut socket, code);
-        assert_eq!(wait_for_exit(&mut daemon), 0);
+        assert_eq!(wait_for_exit(&mut daemon), 78);
         assert_eq!(process::test_kill_process(pid), Err(Errno::SRCH));
-        assert_eq!(process::test_kill_process_group(pid), Err(Errno::SRCH));
+        bash_group.assert_reaped();
+        job_group.assert_reaped();
     }
+}
+
+struct TestGroup(Pid);
+
+impl TestGroup {
+    fn assert_reaped(self) {
+        assert_eq!(process::test_kill_process(self.0), Err(Errno::SRCH));
+        assert_eq!(process::test_kill_process_group(self.0), Err(Errno::SRCH));
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for TestGroup {
+    fn drop(&mut self) {
+        let _ = process::kill_process_group(self.0, process::Signal::KILL);
+    }
+}
+
+#[test]
+fn binary_is_rejected_and_the_connection_redials() {
+    let scratch = Scratch::new();
+    let path = write_secret(&scratch, "synthetic-test");
+    let mock = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut daemon = Daemon(daemon_command(&mock, &path).spawn().unwrap());
+    let mut socket = accept(&mock, &mut daemon, "synthetic-test");
+    socket.send(Message::Binary(vec![0])).unwrap();
+    assert!(
+        matches!(socket.read(), Ok(Message::Close(Some(frame))) if frame.code == CloseCode::Unsupported)
+    );
+    let mut socket = accept(&mock, &mut daemon, "synthetic-test");
+    close(&mut socket, 4003);
+    assert_eq!(wait_for_exit(&mut daemon), 78);
 }
 
 fn send_http_error(listener: &TcpListener, daemon: &mut Daemon, response: &str) {
@@ -355,7 +454,7 @@ fn handshake_does_not_follow_redirect_or_send_secret_to_target() {
         std::io::ErrorKind::WouldBlock
     );
     close(&mut socket, 4002);
-    assert_eq!(wait_for_exit(&mut daemon), 0);
+    assert_eq!(wait_for_exit(&mut daemon), 78);
 }
 
 #[test]
@@ -375,4 +474,80 @@ fn http_auth_rejection_does_not_use_the_fast_network_retry() {
         std::io::ErrorKind::WouldBlock
     );
     assert!(daemon.0.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn wss_requires_trust_and_serves_with_a_trusted_certificate() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    use std::sync::Arc;
+
+    let scratch = Scratch::new();
+    let path = write_secret(&scratch, "synthetic-tls");
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let cert = CertificateParams::new(vec!["127.0.0.1".into()])
+        .unwrap()
+        .signed_by(&key, &ca, &ca_key)
+        .unwrap();
+    let tls = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )
+        .unwrap(),
+    );
+    let root = scratch.0.join("ca.pem");
+    fs::write(
+        &root,
+        format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            STANDARD.encode(ca.der())
+        ),
+    )
+    .unwrap();
+    let empty_store = scratch.0.join("empty.pem");
+    fs::write(&empty_store, "").unwrap();
+
+    for trusted in [false, true] {
+        let mock = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("wss://{}/vm/attach", mock.local_addr().unwrap());
+        let mut daemon = Daemon(
+            daemon_command_for_url(&url, &path)
+                .env("SSL_CERT_FILE", if trusted { &root } else { &empty_store })
+                .env_remove("SSL_CERT_DIR")
+                .spawn()
+                .unwrap(),
+        );
+        let tcp = accept_stream(&mock, &mut daemon);
+        let server = rustls::ServerConnection::new(tls.clone()).unwrap();
+        let result = accept_authenticated(rustls::StreamOwned::new(server, tcp), "synthetic-tls");
+        if trusted {
+            let mut socket = result.expect("trusted loopback WSS must attach");
+            let info = rpc(
+                &mut socket,
+                "sys",
+                "tools/call",
+                json!({"name":"sys_info","arguments":{}}),
+            );
+            assert!(info["result"]["content"].is_array());
+            close(&mut socket, 4003);
+            assert_eq!(wait_for_exit(&mut daemon), 78);
+        } else {
+            assert!(
+                result.is_err(),
+                "untrusted fixture must not complete the handshake"
+            );
+        }
+    }
 }
