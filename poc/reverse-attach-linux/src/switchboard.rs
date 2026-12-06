@@ -30,12 +30,9 @@ pub(crate) struct Config {
 
 impl Config {
     pub(crate) fn parse(args: &[OsString]) -> Result<Option<Self>, &'static str> {
-        // Existing Linux invocations did not parse options. Leave them alone
-        // unless a switchboard flag was explicitly supplied.
-        if !args
-            .iter()
-            .any(|arg| arg.to_string_lossy().starts_with("--switchboard"))
-        {
+        // The Linux daemon historically starts with no arguments. Reject
+        // unexpected arguments rather than running HTTP on a misspelled flag.
+        if args.is_empty() {
             return Ok(None);
         }
         let mut url = None;
@@ -157,6 +154,13 @@ fn switchboard_close(code: u16) -> Disposition {
     }
 }
 
+const AUTH_RETRY_DELAY: Duration = Duration::from_secs(300);
+
+fn wait_for_retry(backoff: &mut u64) {
+    thread::sleep(backoff_delay(*backoff));
+    *backoff = (*backoff * 2).min(60);
+}
+
 fn backoff_delay(secs: u64) -> Duration {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -185,7 +189,7 @@ pub(crate) fn run(config: Config) {
             Ok(secret) => secret,
             Err(error) => {
                 eprintln!("{error}; retrying");
-                thread::sleep(Duration::from_secs(300));
+                wait_for_retry(&mut backoff);
                 continue;
             }
         };
@@ -207,6 +211,7 @@ pub(crate) fn run(config: Config) {
                     &cancelled,
                     &tuning,
                     switchboard_close,
+                    Some(crate::sigstop::stop_all),
                 );
                 if connected_at.elapsed() >= tuning.stable_after {
                     backoff = 1;
@@ -224,7 +229,7 @@ pub(crate) fn run(config: Config) {
                 match handshake_status(&error) {
                     Some(status @ (401 | 403)) => {
                         eprintln!("switchboard: credential refused (HTTP {status}); retrying in 5 minutes");
-                        thread::sleep(Duration::from_secs(300));
+                        thread::sleep(AUTH_RETRY_DELAY);
                         continue;
                     }
                     Some(status) => eprintln!("switchboard: attach HTTP {status}; retrying"),
@@ -232,14 +237,75 @@ pub(crate) fn run(config: Config) {
                 }
             }
         }
-        thread::sleep(backoff_delay(backoff));
-        backoff = (backoff * 2).min(60);
+        wait_for_retry(&mut backoff);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::state::tests::TempDir;
+    use std::fs;
+
+    #[test]
+    fn only_empty_arguments_select_http() {
+        assert!(matches!(Config::parse(&[]), Ok(None)));
+        for args in [
+            &["--help"][..],
+            &["--version"][..],
+            &["--switchbord", "wss://sb.example/vm/attach"][..],
+            &["--switchboard"][..],
+            &["--switchboard-profile", "owner"][..],
+            &["--switchboard", "wss://sb.example/vm/attach"][..],
+            &["--switchboard-profile", "invalid"][..],
+            &[
+                "--switchboard-profile",
+                "owner",
+                "--switchboard-profile",
+                "observe",
+            ][..],
+        ] {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            assert!(Config::parse(&args).is_err(), "{args:?}");
+        }
+        let scratch = TempDir::new();
+        let path = scratch.path.join("secret");
+        fs::write(&path, "synthetic-test").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let args = [
+            OsString::from("--switchboard"),
+            OsString::from("wss://sb.example/vm/attach"),
+            OsString::from("--switchboard-secret-file"),
+            path.into_os_string(),
+        ];
+        assert_eq!(Config::parse(&args).unwrap().unwrap().profile, "observe");
+    }
+
+    #[test]
+    fn secret_accepts_only_bounded_private_regular_files() {
+        let scratch = TempDir::new();
+        let path = scratch.path.join("secret");
+        fs::write(&path, "synthetic-test\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_secret(&path).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_secret(&path).unwrap(), "synthetic-test");
+        for bytes in [
+            b"".as_slice(),
+            b"two words",
+            b"line\r\nInjected: yes",
+            b"control\x00char",
+            &[b'x'; MAX_SECRET_BYTES + 1],
+        ] {
+            fs::write(&path, bytes).unwrap();
+            assert!(read_secret(&path).is_err());
+        }
+        assert!(read_secret(&scratch.path).is_err());
+        let fifo = scratch.path.join("fifo");
+        rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, rustix::fs::Mode::RUSR).unwrap();
+        assert!(read_secret(&fifo).is_err());
+    }
 
     #[test]
     fn urls_require_tls_except_on_literal_loopback() {

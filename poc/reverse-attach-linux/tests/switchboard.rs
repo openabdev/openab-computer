@@ -1,12 +1,14 @@
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rustix::io::Errno;
+use rustix::process::{self, Pid};
 use serde_json::{json, Value};
 use tungstenite::handshake::server::{Request, Response};
 use tungstenite::protocol::frame::coding::CloseCode;
@@ -48,7 +50,7 @@ impl Drop for Daemon {
     }
 }
 
-fn accept(listener: &TcpListener, daemon: &mut Daemon, secret: &str) -> WebSocket<TcpStream> {
+fn accept_stream(listener: &TcpListener, daemon: &mut Daemon) -> TcpStream {
     listener.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + Duration::from_secs(12);
     let stream = loop {
@@ -72,14 +74,21 @@ fn accept(listener: &TcpListener, daemon: &mut Daemon, secret: &str) -> WebSocke
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    tungstenite::accept_hdr(stream, |request: &Request, response: Response| {
-        assert_eq!(request.uri().path(), "/vm/attach");
-        assert_eq!(
-            request.headers()["Authorization"],
-            format!("Bearer {secret}")
-        );
-        Ok(response)
-    })
+    stream
+}
+
+fn accept(listener: &TcpListener, daemon: &mut Daemon, secret: &str) -> WebSocket<TcpStream> {
+    tungstenite::accept_hdr(
+        accept_stream(listener, daemon),
+        |request: &Request, response: Response| {
+            assert_eq!(request.uri().path(), "/vm/attach");
+            assert_eq!(
+                request.headers()["Authorization"],
+                format!("Bearer {secret}")
+            );
+            Ok(response)
+        },
+    )
     .unwrap()
 }
 
@@ -125,34 +134,13 @@ fn close(socket: &mut WebSocket<TcpStream>, code: u16) {
 #[test]
 fn outbound_process_serves_observe_without_http_and_redials_only_when_allowed() {
     let scratch = Scratch::new();
-    let path = scratch.0.join("secret");
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)
-        .unwrap();
-    file.write_all(b"test-secret-one\n").unwrap();
-    drop(file);
-
+    let path = write_secret(&scratch, "test-secret-one");
     let mock = TcpListener::bind("127.0.0.1:0").unwrap();
     let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
     let bind = occupied.local_addr().unwrap();
-    let mut daemon = Daemon(
-        Command::new(env!("CARGO_BIN_EXE_oab-computer"))
-            .arg("--switchboard")
-            .arg(format!("ws://{}/vm/attach", mock.local_addr().unwrap()))
-            .arg("--switchboard-secret-file")
-            .arg(&path)
-            .env("BIND", bind.to_string())
-            .env_remove("MCP_INSECURE_LOCAL")
-            .env_remove("MCP_TOKEN")
-            .env_remove("MCP_TOKEN_FILE")
-            .env_remove("MCP_ALLOW_LOGIN")
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
+    let mut command = daemon_command(&mock, &path);
+    command.env("BIND", bind.to_string());
+    let mut daemon = Daemon(command.spawn().unwrap());
 
     let mut socket = accept(&mock, &mut daemon, "test-secret-one");
     drop(occupied);
@@ -186,38 +174,205 @@ fn outbound_process_serves_observe_without_http_and_redials_only_when_allowed() 
     );
     assert!(sys["error"].is_null() && sys["result"]["content"].is_array());
     assert_ne!(sys["result"]["isError"], true);
-    let denied = rpc(
-        &mut socket,
-        "sb-denied",
-        "tools/call",
-        json!({"name":"bash","arguments":{}}),
-    );
-    assert!(!denied["error"].is_null() || denied["result"]["isError"] == true);
+    for name in ["bash", "mouse", "key", "exec_start", "browser_navigate"] {
+        let denied = rpc(
+            &mut socket,
+            "sb-denied",
+            "tools/call",
+            json!({"name":name,"arguments":{}}),
+        );
+        assert_eq!(denied["error"]["code"], -32602);
+        assert_eq!(
+            denied["error"]["message"],
+            format!("Invalid params: unknown tool: {name}")
+        );
+    }
 
-    fs::write(&path, b"test-secret-two\n").unwrap();
+    // The first retry hits a temporarily absent file. It must recover on the
+    // transient backoff, not the HTTP 401/403 cooldown.
+    fs::remove_file(&path).unwrap();
     close(&mut socket, 1001);
+    let (noticed, missing) = std::sync::mpsc::channel();
+    let stderr = daemon.0.stderr.take().unwrap();
+    let logs = thread::spawn(move || {
+        use std::io::BufRead;
+        let mut log = String::new();
+        for line in std::io::BufReader::new(stderr).lines() {
+            let line = line.unwrap();
+            if line.contains("cannot open secret file; retrying") {
+                let _ = noticed.send(());
+            }
+            log.push_str(&line);
+            log.push('\n');
+        }
+        log
+    });
+    missing.recv_timeout(Duration::from_secs(8)).unwrap();
+    write_secret(&scratch, "test-secret-two");
     let mut socket = accept(&mock, &mut daemon, "test-secret-two");
     close(&mut socket, 4003);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(status) = daemon.0.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        assert!(Instant::now() < deadline, "revoked node did not stop");
-        thread::sleep(Duration::from_millis(20));
-    }
-    let mut log = String::new();
-    std::io::Read::read_to_string(&mut daemon.0.stderr.take().unwrap(), &mut log).unwrap();
+    assert_eq!(wait_for_exit(&mut daemon), 0);
+    let log = logs.join().unwrap();
     assert!(!log.contains("test-secret-one") && !log.contains("test-secret-two"));
 }
 
-#[test]
-fn incomplete_mode_fails_before_http_start() {
-    let output = Command::new(env!("CARGO_BIN_EXE_oab-computer"))
-        .args(["--switchboard-profile", "observe"])
-        .output()
+fn write_secret(scratch: &Scratch, secret: &str) -> PathBuf {
+    let path = scratch.0.join("secret");
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
         .unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--switchboard is required"));
+    writeln!(file, "{secret}").unwrap();
+    path
+}
+
+fn daemon_command(mock: &TcpListener, path: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_oab-computer"));
+    cmd.arg("--switchboard")
+        .arg(format!("ws://{}/vm/attach", mock.local_addr().unwrap()))
+        .arg("--switchboard-secret-file")
+        .arg(path)
+        .env_remove("MCP_INSECURE_LOCAL")
+        .env_remove("MCP_TOKEN")
+        .env_remove("MCP_TOKEN_FILE")
+        .env_remove("MCP_ALLOW_LOGIN")
+        .env_remove("MCP_UPSTREAM")
+        .env("OAB_BROWSER", "off")
+        .stderr(Stdio::piped());
+    cmd
+}
+
+fn wait_for_exit(daemon: &mut Daemon) -> i32 {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(status) = daemon.0.try_wait().unwrap() {
+            return status.code().unwrap();
+        }
+        assert!(Instant::now() < deadline, "node did not stop");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn invalid_daemon_options_fail_before_http_start() {
+    for args in [
+        &["--switchboard-profile", "observe"][..],
+        &["--switchbord", "ws://127.0.0.1/vm/attach"][..],
+        &["-switchboard", "ws://127.0.0.1/vm/attach"][..],
+        &["--unknown"][..],
+    ] {
+        let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut daemon = Daemon(
+            Command::new(env!("CARGO_BIN_EXE_oab-computer"))
+                .args(args)
+                .env("BIND", occupied.local_addr().unwrap().to_string())
+                .env("MCP_INSECURE_LOCAL", "1")
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        assert_eq!(wait_for_exit(&mut daemon), 2, "accepted {args:?}");
+        let mut errors = String::new();
+        daemon
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut errors)
+            .unwrap();
+        assert!(!errors.contains("control server listening") && !errors.contains("failed to bind"));
+    }
+}
+
+#[test]
+fn terminal_close_reaps_running_attached_bash() {
+    for code in [4002, 4003] {
+        let scratch = Scratch::new();
+        let path = write_secret(&scratch, "owner-test-secret");
+        let mock = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut daemon = Daemon(
+            daemon_command(&mock, &path)
+                .args(["--switchboard-profile", "owner"])
+                .spawn()
+                .unwrap(),
+        );
+        let mut socket = accept(&mock, &mut daemon, "owner-test-secret");
+        let _ = rpc(&mut socket, "init", "initialize", json!({}));
+        socket.send(Message::Text(json!({"jsonrpc":"2.0","id":"running","method":"tools/call","params":{
+            "name":"bash","arguments":{"cwd":scratch.0,"command":"echo $$ > pid; exec sleep 30"}
+        }}).to_string())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Some(pid) = fs::read_to_string(scratch.0.join("pid"))
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .and_then(Pid::from_raw)
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "fixture did not start");
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(process::getpgid(Some(pid)), Ok(pid));
+        close(&mut socket, code);
+        assert_eq!(wait_for_exit(&mut daemon), 0);
+        assert_eq!(process::test_kill_process(pid), Err(Errno::SRCH));
+        assert_eq!(process::test_kill_process_group(pid), Err(Errno::SRCH));
+    }
+}
+
+fn send_http_error(listener: &TcpListener, daemon: &mut Daemon, response: &str) {
+    let mut stream = accept_stream(listener, daemon);
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        assert!(request.len() < 4096);
+        let mut byte = [0];
+        stream.read_exact(&mut byte).unwrap();
+        request.push(byte[0]);
+    }
+    assert!(String::from_utf8_lossy(&request)
+        .to_ascii_lowercase()
+        .contains("authorization: bearer synthetic-test"));
+    stream.write_all(response.as_bytes()).unwrap();
+}
+
+#[test]
+fn handshake_does_not_follow_redirect_or_send_secret_to_target() {
+    let scratch = Scratch::new();
+    let path = write_secret(&scratch, "synthetic-test");
+    let mock = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    target.set_nonblocking(true).unwrap();
+    let mut daemon = Daemon(daemon_command(&mock, &path).spawn().unwrap());
+    let response = format!("HTTP/1.1 302 Found\r\nLocation: ws://{}/vm/attach\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", target.local_addr().unwrap());
+    send_http_error(&mock, &mut daemon, &response);
+    // The next dial must return to the configured endpoint.
+    let mut socket = accept(&mock, &mut daemon, "synthetic-test");
+    assert_eq!(
+        target.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    close(&mut socket, 4002);
+    assert_eq!(wait_for_exit(&mut daemon), 0);
+}
+
+#[test]
+fn http_auth_rejection_does_not_use_the_fast_network_retry() {
+    let scratch = Scratch::new();
+    let path = write_secret(&scratch, "synthetic-test");
+    let mock = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut daemon = Daemon(daemon_command(&mock, &path).spawn().unwrap());
+    send_http_error(
+        &mock,
+        &mut daemon,
+        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    thread::sleep(Duration::from_millis(1600));
+    assert_eq!(
+        mock.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(daemon.0.try_wait().unwrap().is_none());
 }

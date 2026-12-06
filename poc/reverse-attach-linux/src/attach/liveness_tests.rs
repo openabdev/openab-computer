@@ -615,3 +615,27 @@ fn a_call_thread_that_cannot_start_is_answered_with_an_error() {
         );
     }
 }
+
+#[test]
+fn terminal_cleanup_cancels_then_stops_managed_tools_before_waiting() {
+    let cancelled = AtomicBool::new(false);
+    let in_flight = AtomicUsize::new(1);
+    let (unblocked, ready) = mpsc::channel();
+    thread::scope(|scope| {
+        let in_flight = &in_flight;
+        scope.spawn(move || {
+            ready.recv_timeout(Duration::from_secs(1)).unwrap();
+            in_flight.store(0, Ordering::Release);
+        });
+        drain_terminal_calls(
+            Some(|| {
+                assert!(cancelled.load(Ordering::Acquire));
+                assert_eq!(in_flight.load(Ordering::Acquire), 1);
+                unblocked.send(()).unwrap();
+            }),
+            &cancelled,
+            in_flight,
+        );
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+    });
+}
