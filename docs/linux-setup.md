@@ -267,6 +267,46 @@ installer wrote it), a managed install wins over it and the daemon logs one
 `external_upstream_ignored` event; see
 [Upgrading a host that already has a browser unit](#upgrading-a-host-that-already-has-a-browser-unit).
 
+### Outbound-only switchboard
+
+Use this instead of the direct HTTP unit above when the Linux node should only
+dial out. The node does not bind HTTP or expose `/mcp`, `/healthz` or `/attach`
+in this mode. It does not read the HTTP bearer or Tailscale login settings.
+No local proxy and no `MCP_INSECURE_LOCAL` are needed.
+
+On [openab-sb](https://github.com/openabdev/openab-sb), configure a computer
+and a dedicated attach secret using `openab-sb gen-secret`. Store the verifier
+on the switchboard and the corresponding secret in the node's
+`~/.config/oab-computer/switchboard.secret` (mode `0600`). Give the MCP client
+its own switchboard caller token, scoped to this computer and the tools it
+needs. The attach secret and the caller token are not interchangeable.
+
+```sh
+oab-computer --switchboard wss://<switchboard>/vm/attach \
+  --switchboard-secret-file ~/.config/oab-computer/switchboard.secret \
+  --switchboard-profile observe
+```
+
+The default `observe` exposes at most `sys_info` and `screenshot`; the switchboard
+applies each caller's allowlist on top. `owner` is shell-equivalent and must be
+selected explicitly. Use a trusted switchboard and TLS; plain `ws://` is only
+allowed on loopback for tests. Audit logging happens on the switchboard too;
+do not send secrets as tool arguments.
+
+For a systemd user unit, replace `ExecStart` with the command above using paths
+under `%h`, drop `BIND` and the `MCP_TOKEN_FILE` / `MCP_ALLOW_LOGIN` environment
+lines, and use `Restart=on-failure`, with `RestartPreventExitStatus=2 64`.
+A normal exit after replacement or secret revocation must not auto-restart.
+Network drops redial with backoff; the secret file is read again on each dial.
+After revocation, update the secret and start the node explicitly.
+
+To verify a migration, stop the previous direct-mode daemon and disable only
+its Tailscale Serve mapping. Confirm the node has no HTTP listener, then check
+the switchboard's `/readyz/<computer>` and call `sys_info` through the
+switchboard's `/mcp/<computer>` with a restricted caller token. To roll back,
+restore the old unit and mapping. Without `--switchboard`, direct HTTP and
+reverse-attach grants use the same configuration and authentication as before.
+
 ## 4. Browser tools (`@playwright/mcp`)
 
 The daemon serves the 32 `browser_*` tools from a **managed** Playwright MCP: Node.js, the npm
