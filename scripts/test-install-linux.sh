@@ -74,11 +74,11 @@ run() { local name="$1"; shift; run_rc "$name" 0 "$@"; }
 
 # expect NAME UNIT LOGIN PORT: diff the written unit against the expected text below.
 expect() {
-  local name="$1" unit="$2" login="$3" port="$4" home="$T/$1/home"
+  local name="$1" unit="$2" login="$3" sport="${4:-8444}" home="$T/$1/home"
   local base="$home/.local/oab-computer" cfg="$home/.config/oab-computer"
   local got="$home/.config/systemd/user/$unit"
   [ -f "$got" ] || { fail "$name: $unit not written"; return; }
-  sed -e "s|@BASE@|$base|g" -e "s|@CFG@|$cfg|g" -e "s|@LOGIN@|$login|g" -e "s|@PORT@|$port|g" \
+  sed -e "s|@BASE@|$base|g" -e "s|@CFG@|$cfg|g" -e "s|@LOGIN@|$login|g" -e "s|@SERVE_PORT@|$sport|g" \
       "$T/expected-$unit" >"$T/$name/want-$unit"
   diff -u "$T/$name/want-$unit" "$got" || fail "$name: $unit differs from the expected text"
 }
@@ -102,7 +102,9 @@ After=graphical-session.target
 
 [Service]
 ExecStart=@BASE@/oab-computer
-Environment=BIND=127.0.0.1:@PORT@
+Environment=MCP_DIRECT_BIND=1
+Environment=MCP_DIRECT_BIND_PORT=@SERVE_PORT@
+Environment=MCP_DIRECT_ENFORCE=1
 Environment=MCP_TOKEN_FILE=@CFG@/token
 Environment=MCP_ALLOW_LOGIN=@LOGIN@
 Environment=WAYLAND_DISPLAY=wayland-1
@@ -141,8 +143,8 @@ EOF
 # 1. Defaults, no terminal: units, token, no browser unit, no upstream line, nothing downloaded, the
 # root actions printed and not run.
 run default --headless-seat
-expect default oab-computer.service ci-user 8795
-expect default oab-seat.service ci-user 8795
+expect default oab-computer.service ci-user 8444
+expect default oab-seat.service ci-user 8444
 no_old_browser default
 for want in "systemctl --user enable --now oab-seat.service" \
             "systemctl --user enable --now oab-computer.service" \
@@ -152,7 +154,7 @@ done
 if grep -q '^oab-computer browser' "$T/default/calls"; then fail "default: the binary was asked about the browser with no consent"; fi
 has default "To install the browser later: $T/default/home/.local/oab-computer/oab-computer browser install" out
 has default "sudo loginctl enable-linger" out
-has default "sudo tailscale serve --bg --https=8444 http://127.0.0.1:8795" out
+has default "sudo tailscale set --operator=" out
 has default "NOT run" out
 no_root_ran default
 tok="$T/default/home/.config/oab-computer/token"
@@ -165,15 +167,23 @@ done
 # 2. --browser managed: the plan text verbatim, then preflight, then install, in that order. An
 # explicit port and login. Linger already on: no linger action.
 STUB_LINGER=yes run managed --browser managed --allow-login ci-other --port 9000
-expect managed oab-computer.service ci-other 9000
+expect managed oab-computer.service ci-other 8444
 no_old_browser managed
 has managed "STUB PLAN TEXT. Installs to ~/.local/share/oab-computer/playwright." out
 p=$(line_of managed "oab-computer browser plan"); f=$(line_of managed "oab-computer browser preflight"); i=$(line_of managed "oab-computer browser install")
 if ! { [ -n "$p" ] && [ -n "$f" ] && [ -n "$i" ] && [ "$p" -lt "$f" ] && [ "$f" -lt "$i" ]; }; then fail "managed: plan, preflight, install not in that order ($p $f $i)"; fi
 lacks managed "enable-linger" out
-has managed "sudo tailscale serve --bg --https=8444 http://127.0.0.1:9000" out
+has managed "sudo tailscale set --operator=" out
 no_root_ran managed
 has managed "Sign in once" out
+
+# 2b. Optional --listen-mode serve (bearer only) and --require-tag in direct mode.
+run servemode --browser none --listen-mode serve --allow-login ci-other --port 9000 --serve-port 8445
+has servemode "sudo tailscale serve --bg --https=8445 http://127.0.0.1:9000" out
+grep -q 'Environment=BIND=127.0.0.1:9000' "$T/servemode/home/.config/systemd/user/oab-computer.service" || fail "servemode: missing BIND"
+if grep -q 'MCP_ALLOW_LOGIN' "$T/servemode/home/.config/systemd/user/oab-computer.service"; then fail "servemode: must not write ignored MCP_ALLOW_LOGIN"; fi
+run tagmode --browser none --require-tag tag:oab-agent,tag:sandbox
+grep -q 'Environment=MCP_REQUIRE_TAG=tag:oab-agent,tag:sandbox' "$T/tagmode/home/.config/systemd/user/oab-computer.service" || fail "tagmode: missing MCP_REQUIRE_TAG"
 
 # 3. --yes behaves like --browser managed.
 run yes --yes
@@ -187,7 +197,7 @@ run nobrowser --no-browser
 for n in none nobrowser; do
   if grep -q '^oab-computer browser' "$T/$n/calls"; then fail "$n: the binary was called about the browser"; fi
   no_old_browser "$n"
-  expect "$n" oab-computer.service ci-user 8795
+  expect "$n" oab-computer.service ci-user 8444
 done
 
 # 5. Contradicting flags and bad values exit 64 before anything is written.
@@ -210,8 +220,8 @@ done
 run_rc badpair 64 --port 9000 --serve-port ""
 # The ends of the range are fine.
 run portlow --browser none --port 1 --serve-port 65535
-expect portlow oab-computer.service ci-user 1
-has portlow "sudo tailscale serve --bg --https=65535 http://127.0.0.1:1" out
+expect portlow oab-computer.service ci-user 65535
+has portlow "sudo tailscale set --operator=" out
 
 # 6. --apply-system-changes: every printed root command runs through sudo, the preflight's actions
 # before the install, linger and tailscale serve after it. The preflight is run again after them.
@@ -227,11 +237,11 @@ has apply "running: printf" out
 has apply "sudo tee /etc/apparmor.d/$AA" calls
 has apply "sudo apparmor_parser -r /etc/apparmor.d/$AA" calls
 has apply "running: sudo loginctl enable-linger" out
-has apply "running: sudo tailscale serve --bg --https=8444 http://127.0.0.1:8795" out
+has apply "running: sudo tailscale set --operator=" out
 has apply "running: sudo apt-get install -y fonts-dejavu-core" out
 a=$(line_of apply "sudo apparmor_parser -r /etc/apparmor.d/$AA"); i=$(line_of apply "oab-computer browser install")
-l=$(line_of apply "sudo loginctl enable-linger"); s=$(line_of apply "sudo tailscale serve")
-if ! { [ -n "$a" ] && [ -n "$i" ] && [ -n "$l" ] && [ -n "$s" ] && [ "$a" -lt "$i" ] && [ "$i" -lt "$l" ] && [ "$l" -lt "$s" ]; }; then fail "apply: order is not apparmor, install, linger, serve ($a $i $l $s)"; fi
+l=$(line_of apply "sudo loginctl enable-linger"); s=$(line_of apply "sudo tailscale set --operator=")
+if ! { [ -n "$a" ] && [ -n "$i" ] && [ -n "$l" ] && [ -n "$s" ] && [ "$a" -lt "$i" ] && [ "$i" -lt "$l" ] && [ "$l" -lt "$s" ]; }; then fail "apply: order is not apparmor, install, linger, tailscale set ($a $i $l $s)"; fi
 n=$(grep -c '^oab-computer browser preflight$' "$T/apply/calls" || true)
 [ "$n" = 2 ] || fail "apply: wanted the preflight twice (before and after the root actions), saw $n"
 # Without the flag the same actions are printed and no sudo call is made, and the install still runs.
@@ -282,7 +292,7 @@ exit 0
 EOS
 run_rc applyfail 1 --browser none --apply-system-changes
 has applyfail "failed (exit 3): sudo loginctl enable-linger" err
-[ -n "$(line_of applyfail "sudo tailscale serve")" ] || fail "applyfail: the later action did not run"
+[ -n "$(line_of applyfail "sudo tailscale set --operator=")" ] || fail "applyfail: the later action did not run"
 stub sudo 'exit 0'
 
 # 7. The prompt: default yes, and no. A terminal comes from script(1) when it is installed.
@@ -309,7 +319,7 @@ fi
 
 # 8. A failing browser install after --browser managed: exit 1, and the unit and the token stay.
 STUB_INSTALL_RC=1 run_rc instfail 1 --browser managed
-expect instfail oab-computer.service ci-user 8795
+expect instfail oab-computer.service ci-user 8444
 [ -s "$T/instfail/home/.config/oab-computer/token" ] || fail "instfail: token missing"
 has instfail "install failed" err
 lacks instfail "Sign in once" out
@@ -338,7 +348,7 @@ printf '[Service]\nEnvironment=MCP_UPSTREAM=browser=http://127.0.0.1:8794/mcp\n'
 printf '[Service]\nEnvironment=MCP_UPSTREAM=browser=http://127.0.0.1:8794/mcp\n' >"$(UNITD classo)/oab-instance-mcp.service.d/upstream.conf"
 for f in oab-pw-mcp.service oab-computer.service.d/upstream.conf oab-instance-mcp.service.d/upstream.conf; do cp "$(UNITD classo)/$f" "$T/classo.$(basename "$f")$(dirname "$f" | tr / _)"; done
 STUB_ACTIVE="oab-pw-mcp.service" run classo --browser none
-expect classo oab-computer.service ci-user 8795
+expect classo oab-computer.service ci-user 8444
 for f in oab-pw-mcp.service oab-computer.service.d/upstream.conf oab-instance-mcp.service.d/upstream.conf; do
   cmp -s "$T/classo.$(basename "$f")$(dirname "$f" | tr / _)" "$(UNITD classo)/$f" || fail "classo: $f changed"
 done
@@ -374,7 +384,7 @@ has ownquoted "MCP_UPSTREAM" err
 if grep -qE 'systemctl --user (enable|start|restart).* oab-computer.service' "$T/ownplain/calls"; then fail "ownplain: an unowned, stopped daemon unit was enabled or started"; fi
 has ownplain "was not enabled or started" err
 run ownmarked --browser none
-run ownmarked --browser none --port 8801
+run ownmarked --browser none --listen-mode serve --port 8801
 grep -q 'BIND=127.0.0.1:8801' "$(UNITD ownmarked)/oab-computer.service" || fail "ownmarked: a unit with the marker was not rewritten"
 
 # 9e. An unmarked oab-seat.service is left byte for byte, and a kept daemon unit's port drives the
@@ -392,7 +402,7 @@ run ownmarked2 --browser none --headless-seat
 expect ownmarked2 oab-seat.service ci-user 8795
 mkdir -p "$(UNITD ownport)"
 printf '[Service]\nExecStart=/mine\nEnvironment=BIND=127.0.0.1:8123\n' >"$(UNITD ownport)/oab-computer.service"
-run ownport --browser none --port 9001 --apply-system-changes
+run ownport --browser none --listen-mode serve --port 9001 --apply-system-changes
 has ownport "kept unit listens on port 8123" err
 has ownport "--https=8444 http://127.0.0.1:8123" out
 

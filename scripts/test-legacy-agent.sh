@@ -100,7 +100,7 @@ stub() { printf '#!/bin/bash\necho "%s $*" >>"%s"\n%s\n' "$1" "$LOG" "${2:-exit 
 for c in grim wtype sway loginctl curl; do stub "$c"; done
 stub sudo 'exit 1'
 stub fc-list 'echo "DejaVuSans.ttf: DejaVu Sans:style=Book"'
-stub tailscale '[ "$1 $2" = "status --json" ] && echo '"'"'{"Self":{"UserID":7,"DNSName":"node.example.ts.net."},"User":{"7":{"LoginName":"ci-user"}}}'"'"'
+stub tailscale '[ "$1 $2" = "status --json" ] && echo '"'"'{"Self":{"UserID":7,"DNSName":"node.example.ts.net.","TailscaleIPs":["192.0.2.1"]},"User":{"7":{"LoginName":"ci-user"}}}'"'"'
 exit 0'
 REAL_LS="$(command -v ls)"
 stub ls 'case "$1" in /run/user/*) printf "wayland-0\n";; *) exec '"$REAL_LS"' "$@";; esac'

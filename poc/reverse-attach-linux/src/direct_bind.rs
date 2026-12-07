@@ -45,15 +45,24 @@ pub(crate) type Holder = Arc<RwLock<Option<Arc<ServerConfig>>>>;
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Config {
     pub(crate) port: u16,
+    pub(crate) enforce: bool,
 }
 
 impl Config {
     /// `Ok(None)` when direct bind is off, which is the default.
     pub(crate) fn from_env() -> Result<Option<Config>, String> {
-        Self::from_values(
+        let Some(mut cfg) = Self::from_values(
             std::env::var("MCP_DIRECT_BIND").ok().as_deref(),
             std::env::var("MCP_DIRECT_BIND_PORT").ok().as_deref(),
-        )
+        )?
+        else {
+            return Ok(None);
+        };
+        cfg.enforce = matches!(
+            std::env::var("MCP_DIRECT_ENFORCE").as_deref(),
+            Ok("1") | Ok("true")
+        );
+        Ok(Some(cfg))
     }
 
     fn from_values(on: Option<&str>, port: Option<&str>) -> Result<Option<Config>, String> {
@@ -64,7 +73,10 @@ impl Config {
             None => DEFAULT_PORT,
             Some(p) => parse_port(p)?,
         };
-        Ok(Some(Config { port }))
+        Ok(Some(Config {
+            port,
+            enforce: false,
+        }))
     }
 }
 
@@ -537,6 +549,11 @@ impl WhoIs {
     }
 
     /// Runs `tailscale whois` for `ip` and caches the answer, success or failure.
+    // Uncached fresh query for Step 3 enforcement (#257): never reuse the 60s positive cache.
+    pub(crate) fn lookup_fresh(&self, ip: IpAddr) -> Option<Identity> {
+        self.query(ip)
+    }
+
     fn query(&self, ip: IpAddr) -> Option<Identity> {
         let ip_s = ip.to_string();
         let (ttl, id) = match (*self.cli)(&["whois", "--json", ip_s.as_str()], WHOIS_TIMEOUT)
@@ -574,6 +591,30 @@ pub(crate) fn audit_record(
     ts_epoch_secs: u64,
 ) -> (String, Value) {
     let (would, reason) = would_decide(id, allow);
+    audit_record_with_decision(peer, id, would, reason, served, false, ts_epoch_secs)
+}
+
+/// Audit record for an enforced direct-bind WhoIs decision (#257 step 3).
+pub(crate) fn audit_record_enforced(
+    peer: SocketAddr,
+    id: Option<&Identity>,
+    decision: &str,
+    reason: &str,
+    served: bool,
+    ts_epoch_secs: u64,
+) -> (String, Value) {
+    audit_record_with_decision(peer, id, decision, reason, served, true, ts_epoch_secs)
+}
+
+fn audit_record_with_decision(
+    peer: SocketAddr,
+    id: Option<&Identity>,
+    would: &str,
+    reason: &str,
+    served: bool,
+    enforced: bool,
+    ts_epoch_secs: u64,
+) -> (String, Value) {
     let served = if served { "allow" } else { "deny" };
     let node = id.map(|i| i.node.as_str()).unwrap_or("-");
     let user = id.and_then(|i| i.user.as_deref()).unwrap_or("-");
@@ -582,7 +623,7 @@ pub(crate) fn audit_record(
         .map(|i| i.tags.join(","))
         .unwrap_or_else(|| "-".to_string());
     let line = format!(
-        "direct-bind audit: peer={peer} node={node} user={user} tags={tags} would={would} reason={reason} served={served} enforced=false"
+        "direct-bind audit: peer={peer} node={node} user={user} tags={tags} would={would} reason={reason} served={served} enforced={enforced}"
     );
     let record = json!({
         "event": "direct_bind_whois",
@@ -593,7 +634,7 @@ pub(crate) fn audit_record(
         "would": would,
         "reason": reason,
         "served": served,
-        "enforced": false,
+        "enforced": enforced,
         "ts_epoch_secs": ts_epoch_secs,
     });
     (line, record)
@@ -644,11 +685,17 @@ mod tests {
         assert_eq!(Config::from_values(Some("0"), Some("9")), Ok(None));
         assert_eq!(
             Config::from_values(Some("1"), None),
-            Ok(Some(Config { port: DEFAULT_PORT }))
+            Ok(Some(Config {
+                port: DEFAULT_PORT,
+                enforce: false,
+            }))
         );
         assert_eq!(
             Config::from_values(Some("true"), Some("18443")),
-            Ok(Some(Config { port: 18443 }))
+            Ok(Some(Config {
+                port: 18443,
+                enforce: false,
+            }))
         );
         assert!(Config::from_values(Some("1"), Some("0")).is_err());
         assert!(Config::from_values(Some("1"), Some("65536")).is_err());

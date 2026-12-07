@@ -578,6 +578,8 @@ To change it, edit that file and run `OAB_UPDATE_DOCS=1 cargo test --release doc
 | Command | Flag | What it does |
 | --- | --- | --- |
 | `scripts/install-linux.sh` | `--allow-login LOGIN` | The Tailscale login that may use this node. Default: the login this node is signed in with. |
+| `scripts/install-linux.sh` | `--require-tag TAGS` | Optional comma-separated Tailscale node tags (e.g. `tag:oab-agent`) written to `MCP_REQUIRE_TAG` in `direct` mode. |
+| `scripts/install-linux.sh` | `--listen-mode MODE` | `direct` (default: bind to the tailnet IP with `MCP_DIRECT_BIND=1`, terminate TLS in-process, and enforce first-hand `WhoIs`) or `serve` (loopback HTTP behind `tailscale serve` with bearer token only). |
 | `scripts/install-linux.sh` | `--browser MODE` | `managed` shows what is downloaded and then downloads and installs the pinned browser without asking (the flag is the consent); `none` skips it. Without either, a terminal gets the question and no terminal means nothing is downloaded: the installer prints the command to run later. |
 | `scripts/install-linux.sh` | `--no-browser` | Same as `--browser none`. Cannot be combined with `--browser managed` or `--yes`. |
 | `scripts/install-linux.sh` | `--yes` | Agrees to the browser download without asking. It runs no root action. |
@@ -607,10 +609,12 @@ To change it, edit that file and run `OAB_UPDATE_DOCS=1 cargo test --release doc
 | `BIND` | daemon | Listen address. The unit sets `127.0.0.1:8795`. The daemon does not refuse another address, so keep it on loopback and publish it with `tailscale serve`. |
 | `MCP_TOKEN` | daemon | The bearer token, inline. Prefer `MCP_TOKEN_FILE`. |
 | `MCP_TOKEN_FILE` | daemon | A file that holds the bearer token. The installer writes it with mode 600. |
-| `MCP_ALLOW_LOGIN` | daemon | Comma list of Tailscale logins, matched against the `Tailscale-User-Login` header that `tailscale serve` adds. Every check that is configured must pass: with a token and a login set, a call needs both. |
+| `MCP_ALLOW_LOGIN` | daemon | Comma list of Tailscale logins matched against first-hand `WhoIs` in `MCP_DIRECT_BIND=1`. Refused in `serve`-only mode (#257 step 3). |
+| `MCP_REQUIRE_TAG` | daemon | Comma list of Tailscale node tags (e.g. `tag:oab-agent`) matched against first-hand `WhoIs` when `MCP_DIRECT_ENFORCE=1`. |
 | `MCP_INSECURE_LOCAL` | daemon | `1` or `true` lets the daemon start with no token and no login set. It is for loopback debugging only; never set it on a node reachable through `tailscale serve`. |
-| `MCP_DIRECT_BIND` | daemon | `1` or `true` also listens on the node's tailnet IPv4 address with TLS, using a `tailscale cert` certificate for the node's `*.ts.net` name. Off by default, and the `tailscale serve` path is unchanged. Each request on that listener logs the WhoIs identity and the decision the login allow list would give, and writes an audit record. It blocks nothing yet. |
+| `MCP_DIRECT_BIND` | daemon | `1` or `true` listens on the node's tailnet IPv4 address with TLS, using a `tailscale cert` certificate for the node's `*.ts.net` name. |
 | `MCP_DIRECT_BIND_PORT` | daemon | Port of the direct listener on the tailnet address. Default `8443`. Read only when `MCP_DIRECT_BIND` is on. |
+| `MCP_DIRECT_ENFORCE` | daemon | `1` or `true` enforces first-hand `WhoIs` against `MCP_ALLOW_LOGIN` / `MCP_REQUIRE_TAG` on the direct listener (returning `403` on mismatch). Default off (audit-only). |
 | `MCP_AUDIT_FILE` | daemon | Where the audit log is written. Default: `$XDG_STATE_HOME` or `~/.local/state`. |
 | `MCP_GRANTS_FILE` | daemon | Where lend grants are stored. Same default directory. |
 | `MCP_UPSTREAM` | daemon | `name=url` entries of tool servers the daemon forwards to. Every entry the daemon uses must be a literal loopback address, `http://127.0.0.1:PORT` or `http://[::1]:PORT`; any other host stops the daemon with exit 64. A `browser=` entry that a managed install ignores is not checked. The installer no longer writes it. Used only for the old external browser. |

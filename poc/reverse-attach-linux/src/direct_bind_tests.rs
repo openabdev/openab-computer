@@ -34,6 +34,14 @@ struct Server {
 
 /// Starts the accept loop with `policy` on 127.0.0.1:0 and a fake WhoIs runner.
 fn start(policy: AuthPolicy, name: &str) -> Server {
+    let fake: Arc<CliFn> = Arc::new(|args: &[&str], _: Duration| -> Result<String, String> {
+        assert_eq!(args[0], "whois");
+        Ok(WHOIS.to_string())
+    });
+    start_with(policy, name, fake, false)
+}
+
+fn start_with(policy: AuthPolicy, name: &str, fake: Arc<CliFn>, enforce: bool) -> Server {
     crate::install_crypto_provider();
     let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
     params.subject_alt_names = vec![SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST))];
@@ -50,10 +58,6 @@ fn start(policy: AuthPolicy, name: &str) -> Server {
     let audit =
         std::env::temp_dir().join(format!("direct-bind-{name}-{}.jsonl", std::process::id()));
     let _ = std::fs::remove_file(&audit);
-    let fake: Arc<CliFn> = Arc::new(|args: &[&str], _: Duration| -> Result<String, String> {
-        assert_eq!(args[0], "whois");
-        Ok(WHOIS.to_string())
-    });
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let registry: Registry = Arc::new(Mutex::new(Default::default()));
@@ -62,8 +66,8 @@ fn start(policy: AuthPolicy, name: &str) -> Server {
     let whois = Arc::new(WhoIs::new(fake));
     let audit_path = Some(audit.clone());
     thread::spawn(move || {
-        accept_direct(
-            listener, holder, registry, policy, sessions, whois, audit_path,
+        crate::http::accept_direct_with_enforce(
+            listener, holder, registry, policy, sessions, whois, audit_path, enforce,
         );
     });
     Server {
@@ -354,4 +358,46 @@ fn forged_identity_headers_are_dropped_on_the_direct_listener() {
     assert_eq!(recs[0]["served"], "allow");
     println!("ok bearer + forged login, token only: 200, audit user is the WhoIs identity");
     let _ = std::fs::remove_file(&s.audit);
+}
+
+#[test]
+fn direct_bind_enforce_returns_403_on_mismatch_and_401_on_bad_token() {
+    let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cc = call_count.clone();
+    let cli: Arc<CliFn> = Arc::new(move |_args, _t| {
+        let n = cc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n == 0 {
+            Ok(r#"{"Node":{"Name":"ok.example.ts.net."},"UserProfile":{"LoginName":"user@example.com"}}"#.into())
+        } else {
+            Ok(r#"{"Node":{"Name":"bad.example.ts.net."},"UserProfile":{"LoginName":"evil@example.com"}}"#.into())
+        }
+    });
+    let srv = start_with(
+        AuthPolicy::new(
+            Some(TOKEN.to_string()),
+            vec!["user@example.com".into()],
+            false,
+        )
+        .unwrap(),
+        "direct-enforce",
+        cli,
+        true,
+    );
+
+    // 1) Missing bearer -> 401
+    let (st1, _) = request(&srv, "POST", "/mcp", None, INITIALIZE);
+    assert_eq!(st1, 401);
+    // 2) Valid bearer + matching WhoIs -> 200
+    let (st2, _) = request(&srv, "POST", "/mcp", Some(TOKEN), INITIALIZE);
+    assert_eq!(st2, 200);
+    // 3) Valid bearer + mismatched WhoIs -> 403
+    let (st3, _) = request(&srv, "POST", "/mcp", Some(TOKEN), INITIALIZE);
+    assert_eq!(st3, 403);
+
+    let recs = audit_records(&srv.audit, 2);
+    assert_eq!(recs[0]["enforced"], true);
+    assert_eq!(recs[0]["would"], "allow");
+    assert_eq!(recs[1]["enforced"], true);
+    assert_eq!(recs[1]["would"], "deny");
+    let _ = std::fs::remove_file(&srv.audit);
 }

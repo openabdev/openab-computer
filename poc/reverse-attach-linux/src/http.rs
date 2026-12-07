@@ -44,7 +44,7 @@ pub fn serve() {
         Ok(p) => Arc::new(p),
         Err(e) => {
             eprintln!("{e}");
-            std::process::exit(2);
+            std::process::exit(64);
         }
     };
     eprintln!("auth: {}", policy.describe());
@@ -52,9 +52,40 @@ pub fn serve() {
         Ok(d) => d,
         Err(e) => {
             eprintln!("{e}");
-            std::process::exit(2);
+            std::process::exit(64);
         }
     };
+    match &direct {
+        Some(cfg) => {
+            if policy.is_insecure_local() {
+                eprintln!("refusing MCP_INSECURE_LOCAL=1 when MCP_DIRECT_BIND is enabled (#257)");
+                std::process::exit(64);
+            }
+            if cfg.enforce && !policy.has_whois_bindings() {
+                eprintln!(
+                    "refusing MCP_DIRECT_ENFORCE=1 without MCP_ALLOW_LOGIN or MCP_REQUIRE_TAG (#257)"
+                );
+                std::process::exit(64);
+            }
+        }
+        None => {
+            if !policy.has_token() && !policy.is_insecure_local() {
+                eprintln!(
+                    "refusing to start in serve mode without MCP_TOKEN / MCP_TOKEN_FILE \
+                     (forwarded Tailscale-User-Login headers are not trusted, #257)"
+                );
+                std::process::exit(64);
+            }
+            if policy.has_allow_logins() {
+                eprintln!(
+                    "refusing MCP_ALLOW_LOGIN in serve mode (#257): forwarded Tailscale-User-Login \
+                     headers are no longer trusted; enable MCP_DIRECT_BIND=1 with \
+                     MCP_DIRECT_ENFORCE=1, or unset MCP_ALLOW_LOGIN to use bearer token auth only"
+                );
+                std::process::exit(64);
+            }
+        }
+    }
     // The router picks the browser backend (managed child or external listener) and may exit 64.
     let ups = crate::backend::build_for_daemon(&crate::backend::EnvIn::from_env());
     if let Ok(mut g) = UPSTREAMS.lock() {
@@ -115,6 +146,7 @@ fn start_direct(
     let whois = Arc::new(WhoIs::new(cli.clone()));
     let audit_path = crate::audit::init_from_env();
     let port = cfg.port;
+    let enforce = cfg.enforce;
     let (reg, pol, ses) = (registry.clone(), policy.clone(), sessions.clone());
     thread::spawn(move || loop {
         let ready = holder.read().map(|h| h.is_some()).unwrap_or(false);
@@ -124,8 +156,10 @@ fn start_direct(
             });
             match bound {
                 Ok(listener) => {
-                    eprintln!("direct-bind: listening on the tailnet address, port {port}");
-                    accept_direct(
+                    eprintln!(
+                        "direct-bind: listening on the tailnet address, port {port} (enforce={enforce})"
+                    );
+                    accept_direct_with_enforce(
                         listener,
                         holder.clone(),
                         reg.clone(),
@@ -133,6 +167,7 @@ fn start_direct(
                         ses.clone(),
                         whois.clone(),
                         audit_path.clone(),
+                        enforce,
                     );
                 }
                 Err(e) => eprintln!("direct-bind: not listening yet: {e}"),
@@ -144,6 +179,7 @@ fn start_direct(
 
 /// Accepts TLS connections on the tailnet listener for the life of the process. A connection that
 /// arrives before a certificate is installed is dropped.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn accept_direct(
     listener: TcpListener,
     holder: Holder,
@@ -152,6 +188,22 @@ pub(crate) fn accept_direct(
     sessions: Arc<McpSessions>,
     whois: Arc<WhoIs>,
     audit_path: Option<PathBuf>,
+) {
+    accept_direct_with_enforce(
+        listener, holder, registry, policy, sessions, whois, audit_path, false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn accept_direct_with_enforce(
+    listener: TcpListener,
+    holder: Holder,
+    registry: Registry,
+    policy: Arc<AuthPolicy>,
+    sessions: Arc<McpSessions>,
+    whois: Arc<WhoIs>,
+    audit_path: Option<PathBuf>,
+    enforce: bool,
 ) {
     for stream in listener.incoming() {
         let tcp = match stream {
@@ -171,6 +223,7 @@ pub(crate) fn accept_direct(
             peer,
             whois: whois.clone(),
             audit_path: audit_path.clone(),
+            enforce,
         };
         let (reg, pol, ses) = (registry.clone(), policy.clone(), sessions.clone());
         thread::spawn(move || {
@@ -193,6 +246,7 @@ pub(crate) struct DirectCtx {
     pub(crate) peer: SocketAddr,
     pub(crate) whois: Arc<WhoIs>,
     pub(crate) audit_path: Option<PathBuf>,
+    pub(crate) enforce: bool,
 }
 
 pub(crate) struct HttpRequest {
@@ -669,37 +723,81 @@ fn handle_conn<S: Read + Write>(
         return Ok(());
     }
 
-    if let Some(d) = direct {
-        // The audit runs off the response path: a slow `tailscale whois` must not delay the caller.
-        // When every audit slot is taken, the record is dropped and counted, and the response is unchanged.
-        let served = policy.check(&req).is_ok();
-        if let Some(slot) = d.whois.audit.try_acquire() {
-            let d = d.clone();
-            let allow = policy.allow_logins().to_vec();
-            thread::spawn(move || {
-                let _slot = slot;
-                audit_direct(&d, &allow, served)
-            });
-        } else {
-            // Log the drop count at 1, 2, 4, ... so a flood leaves a bounded trail.
-            let n = d.whois.audit.dropped();
-            if n.is_power_of_two() {
-                eprintln!("direct-bind: audit queue full, {n} audit record(s) dropped so far");
+    let principal = match direct {
+        Some(d) if d.enforce => {
+            if policy.has_token() {
+                if let Err(reason) = policy.check_bearer_or_local(&req) {
+                    eprintln!("deny {} {} : {reason}", req.method, route);
+                    write_response(
+                        &mut stream,
+                        401,
+                        "Unauthorized",
+                        "{\"error\":\"unauthorized\"}",
+                    );
+                    return Ok(());
+                }
+            }
+            let id = d.whois.lookup_fresh(d.peer.ip());
+            match policy.evaluate_direct_whois(id.as_ref()) {
+                Ok(principal) => {
+                    emit_enforced_audit(d, id.as_ref(), "allow", "matched", true);
+                    principal
+                }
+                Err(reason) => {
+                    emit_enforced_audit(d, id.as_ref(), "deny", &reason, false);
+                    eprintln!("forbid {} {} : {reason}", req.method, route);
+                    write_response(&mut stream, 403, "Forbidden", "{\"error\":\"forbidden\"}");
+                    return Ok(());
+                }
             }
         }
-    }
-
-    let principal = match policy.check(&req) {
-        Ok(principal) => principal,
-        Err(reason) => {
-            eprintln!("deny {} {} : {reason}", req.method, route);
-            write_response(
-                &mut stream,
-                401,
-                "Unauthorized",
-                "{\"error\":\"unauthorized\"}",
-            );
-            return Ok(());
+        Some(d) => {
+            // Audit-only mode (#258 steps 1-2): audit off-thread even when policy denies, then check policy.
+            let check_res = policy.check(&req);
+            if let Some(slot) = d.whois.audit.try_acquire() {
+                let d = d.clone();
+                let allow = policy.allow_logins().to_vec();
+                let served = check_res.is_ok();
+                thread::spawn(move || {
+                    let _slot = slot;
+                    audit_direct(&d, &allow, served)
+                });
+            } else {
+                let n = d.whois.audit.dropped();
+                if n.is_power_of_two() {
+                    eprintln!("direct-bind: audit queue full, {n} audit record(s) dropped so far");
+                }
+            }
+            match check_res {
+                Ok(p) => p,
+                Err(reason) => {
+                    eprintln!("deny {} {} : {reason}", req.method, route);
+                    write_response(
+                        &mut stream,
+                        401,
+                        "Unauthorized",
+                        "{\"error\":\"unauthorized\"}",
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        None => {
+            // Downgraded `serve` path (#257 step 3): forwarded Tailscale-User-Login headers are
+            // never trusted; authorize via bearer token or non-forwarded loopback only.
+            match policy.check_bearer_or_local(&req) {
+                Ok(p) => p,
+                Err(reason) => {
+                    eprintln!("deny {} {} : {reason}", req.method, route);
+                    write_response(
+                        &mut stream,
+                        401,
+                        "Unauthorized",
+                        "{\"error\":\"unauthorized\"}",
+                    );
+                    return Ok(());
+                }
+            }
         }
     };
 
@@ -730,6 +828,29 @@ fn handle_conn<S: Read + Write>(
             let body = json!({ "error": "not found" }).to_string();
             write_response(&mut stream, 404, "Not Found", &body);
             Ok(())
+        }
+    }
+}
+
+fn emit_enforced_audit(
+    d: &DirectCtx,
+    id: Option<&direct_bind::Identity>,
+    decision: &str,
+    reason: &str,
+    served: bool,
+) {
+    let (line, record) = direct_bind::audit_record_enforced(
+        d.peer,
+        id,
+        decision,
+        reason,
+        served,
+        crate::attach::now_epoch_secs(),
+    );
+    eprintln!("{line}");
+    if let Some(path) = &d.audit_path {
+        if let Err(e) = crate::audit::append(path, &record) {
+            eprintln!("audit: could not append to {}: {e}", path.display());
         }
     }
 }
@@ -1081,6 +1202,27 @@ mod mcp_socket_tests {
         sessions.close(&ids[0]);
         assert!(!sessions.contains(&ids[0]));
         assert_eq!(sessions.inner.lock().unwrap().1.len(), MAX_MCP_SESSIONS - 1);
+    }
+
+    #[test]
+    fn serve_path_ignores_forwarded_tailscale_user_login() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let policy =
+            Arc::new(AuthPolicy::new(None, vec!["alice@example.com".into()], true).unwrap());
+        let sessions = Arc::new(McpSessions::default());
+        thread::spawn(move || {
+            if let Ok((s, _)) = listener.accept() {
+                let _ = handle_conn(s, registry, policy, &sessions, true, None);
+            }
+        });
+        let (status, _, _) = exchange(
+            addr,
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nTailscale-User-Login: alice@example.com\r\nContent-Type: application/json",
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+        );
+        assert_eq!(status, 401);
     }
 }
 

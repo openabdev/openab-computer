@@ -12,7 +12,15 @@ use crate::http::HttpRequest;
 pub(crate) struct AuthPolicy {
     token: Option<String>,
     allow_logins: Vec<String>,
+    require_tags: Vec<String>,
     insecure_local: bool,
+}
+
+fn split_csv_lower(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 impl AuthPolicy {
@@ -28,21 +36,31 @@ impl AuthPolicy {
                 }
             }
         }
-        let allow_logins: Vec<String> = std::env::var("MCP_ALLOW_LOGIN")
-            .unwrap_or_default()
-            .split(',')
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let allow_logins = split_csv_lower(&std::env::var("MCP_ALLOW_LOGIN").unwrap_or_default());
+        let require_tags = split_csv_lower(&std::env::var("MCP_REQUIRE_TAG").unwrap_or_default());
         let insecure_local = matches!(
             std::env::var("MCP_INSECURE_LOCAL").as_deref(),
             Ok("1") | Ok("true")
         );
-        Self::new(token, allow_logins, insecure_local)
+        if token.is_none() && allow_logins.is_empty() && require_tags.is_empty() && !insecure_local
+        {
+            return Err(
+                "refusing to start with no auth: set MCP_TOKEN / MCP_TOKEN_FILE, \
+                        MCP_ALLOW_LOGIN / MCP_REQUIRE_TAG, or MCP_INSECURE_LOCAL=1"
+                    .to_string(),
+            );
+        }
+        Ok(AuthPolicy {
+            token,
+            allow_logins,
+            require_tags,
+            insecure_local,
+        })
     }
 
     /// Refuses a policy with nothing configured, like Swift `validate()`: a
     /// loopback listener behind `tailscale serve` is reachable by the tailnet.
+    #[allow(dead_code)]
     pub(crate) fn new(
         token: Option<String>,
         allow_logins: Vec<String>,
@@ -59,15 +77,17 @@ impl AuthPolicy {
         Ok(AuthPolicy {
             token,
             allow_logins,
+            require_tags: Vec::new(),
             insecure_local,
         })
     }
 
     pub(crate) fn describe(&self) -> String {
         format!(
-            "token={} allow_login={:?} insecure_local={}",
+            "token={} allow_login={:?} require_tag={:?} insecure_local={}",
             self.token.is_some(),
             self.allow_logins,
+            self.require_tags,
             self.insecure_local
         )
     }
@@ -75,6 +95,69 @@ impl AuthPolicy {
     /// The configured login allow list, lowercased. Empty when none is set.
     pub(crate) fn allow_logins(&self) -> &[String] {
         &self.allow_logins
+    }
+
+    pub(crate) fn has_token(&self) -> bool {
+        self.token.is_some()
+    }
+
+    pub(crate) fn is_insecure_local(&self) -> bool {
+        self.insecure_local
+    }
+
+    pub(crate) fn has_allow_logins(&self) -> bool {
+        !self.allow_logins.is_empty()
+    }
+
+    pub(crate) fn has_whois_bindings(&self) -> bool {
+        !self.allow_logins.is_empty() || !self.require_tags.is_empty()
+    }
+
+    /// Downgraded `serve` / bearer-first auth check (#257 step 3): never uses forwarded
+    /// `Tailscale-User-Login` headers for authorization, while still treating any
+    /// `Tailscale-User-Login` or `X-Forwarded-For` header as non-local.
+    pub(crate) fn check_bearer_or_local(&self, req: &HttpRequest) -> Result<String, String> {
+        let forwarded = req.forwarded_for.is_some() || req.ts_login.is_some();
+        let local_ok = req.peer_is_loopback && !forwarded && self.insecure_local;
+
+        if let Some(expected) = &self.token {
+            check_bearer_header(req.authorization.as_deref(), expected)?;
+            return Ok("token".into());
+        }
+
+        if local_ok {
+            return Ok("local".into());
+        }
+        Err("unauthenticated (forwarded identity headers are not trusted)".into())
+    }
+
+    /// Evaluates first-hand `WhoIs` identity against `MCP_ALLOW_LOGIN` / `MCP_REQUIRE_TAG`
+    /// (#257 step 3). Fails closed if no binding is configured or identity is absent.
+    pub(crate) fn evaluate_direct_whois(
+        &self,
+        whois: Option<&crate::direct_bind::Identity>,
+    ) -> Result<String, String> {
+        if !self.has_whois_bindings() {
+            return Err("no-whois-bindings-configured".into());
+        }
+        let Some(id) = whois else {
+            return Err("no-whois".into());
+        };
+        if let Some(user) = &id.user {
+            if self.allow_logins.iter().any(|a| a == user) {
+                return Ok(user.clone());
+            }
+        }
+        for tag in &id.tags {
+            let tag_lower = tag.to_lowercase();
+            if self.require_tags.iter().any(|t| t == &tag_lower) {
+                return Ok(tag.clone());
+            }
+        }
+        Err(format!(
+            "whois-mismatch (user={:?}, tags={:?})",
+            id.user, id.tags
+        ))
     }
 
     /// Adapter from a parsed request to [`AuthPolicy::decide`].
@@ -110,18 +193,8 @@ impl AuthPolicy {
         let local_ok = remote_is_loopback && !via_tailscale && self.insecure_local;
 
         if let Some(expected) = &self.token {
-            let Some(auth) = authorization else {
-                return Decision::Deny("missing Authorization header".into());
-            };
-            const PREFIX: &str = "bearer ";
-            let scheme_ok = auth
-                .get(..PREFIX.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(PREFIX));
-            if !scheme_ok {
-                return Decision::Deny("Authorization must be Bearer".into());
-            }
-            if !constant_time_eq(&auth.as_bytes()[PREFIX.len()..], expected.as_bytes()) {
-                return Decision::Deny("bad token".into());
+            if let Err(reason) = check_bearer_header(authorization, expected) {
+                return Decision::Deny(reason);
             }
         }
 
@@ -151,6 +224,23 @@ impl AuthPolicy {
 pub(crate) enum Decision {
     Allow(String),
     Deny(String),
+}
+
+fn check_bearer_header(authorization: Option<&str>, expected: &str) -> Result<(), String> {
+    let Some(auth) = authorization else {
+        return Err("missing Authorization header".into());
+    };
+    const PREFIX: &str = "bearer ";
+    let scheme_ok = auth
+        .get(..PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(PREFIX));
+    if !scheme_ok {
+        return Err("Authorization must be Bearer".into());
+    }
+    if !constant_time_eq(&auth.as_bytes()[PREFIX.len()..], expected.as_bytes()) {
+        return Err("bad token".into());
+    }
+    Ok(())
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -236,5 +326,45 @@ mod conformance {
             "drift from Swift oracle:\n{}",
             failures.join("\n")
         );
+    }
+
+    #[test]
+    fn evaluate_direct_whois_matches_users_and_tags_and_fails_closed() {
+        let mut p =
+            AuthPolicy::new(Some("tok".into()), vec!["Alice@Example.com".into()], false).unwrap();
+        p.require_tags = vec!["tag:oab-agent".into()];
+
+        let user_id = crate::direct_bind::Identity {
+            node: "mac".into(),
+            user: Some("alice@example.com".into()),
+            tags: vec![],
+        };
+        assert_eq!(
+            p.evaluate_direct_whois(Some(&user_id)),
+            Ok("alice@example.com".into())
+        );
+
+        let tag_id = crate::direct_bind::Identity {
+            node: "pod".into(),
+            user: None,
+            tags: vec!["tag:OAB-Agent".into()],
+        };
+        assert_eq!(
+            p.evaluate_direct_whois(Some(&tag_id)),
+            Ok("tag:OAB-Agent".into())
+        );
+
+        let wrong_tag = crate::direct_bind::Identity {
+            node: "other".into(),
+            user: None,
+            tags: vec!["tag:other".into()],
+        };
+        assert!(p.evaluate_direct_whois(Some(&wrong_tag)).is_err());
+        assert!(p.evaluate_direct_whois(None).is_err());
+
+        let empty_bindings = AuthPolicy::new(Some("tok".into()), vec![], false).unwrap();
+        assert!(empty_bindings
+            .evaluate_direct_whois(Some(&user_id))
+            .is_err());
     }
 }

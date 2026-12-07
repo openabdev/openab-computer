@@ -30,7 +30,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 BASE="$HOME/.local/oab-computer"
 CFG="$HOME/.config/oab-computer"
 UNITS="$HOME/.config/systemd/user"
-ALLOW_LOGIN=""; BROWSER_MODE=""; NO_BROWSER=0; YES=0; APPLY=0; PORT=8795; SERVE_PORT=8444; HEADLESS_SEAT=0
+ALLOW_LOGIN=""; REQUIRE_TAG=""; LISTEN_MODE="direct"; BROWSER_MODE=""; NO_BROWSER=0; YES=0; APPLY=0; PORT=8795; SERVE_PORT=8444; HEADLESS_SEAT=0
 USER="${USER:-$(id -un)}"
 
 usage_err() { echo "install-linux.sh: $*" >&2; exit 64; }
@@ -38,6 +38,8 @@ val() { [ "$1" -ge 2 ] || usage_err "$2 needs a value"; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --allow-login) val $# "$1"; ALLOW_LOGIN="$2"; shift 2;;
+    --require-tag) val $# "$1"; REQUIRE_TAG="$2"; shift 2;;
+    --listen-mode) val $# "$1"; LISTEN_MODE="$2"; shift 2;;
     --browser) val $# "$1"; BROWSER_MODE="$2"; shift 2;;
     --no-browser) NO_BROWSER=1; shift;;
     --yes) YES=1; shift;;
@@ -49,6 +51,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$BROWSER_MODE" in ""|managed|none) ;; *) usage_err "--browser takes managed or none, not '$BROWSER_MODE'";; esac
+case "$LISTEN_MODE" in direct|serve) ;; *) usage_err "--listen-mode takes direct or serve, not '$LISTEN_MODE'";; esac
+case "$REQUIRE_TAG" in *[[:space:]]*|*[\"\'\\\$\`]*) usage_err "unexpected --require-tag value";; esac
 [ "$NO_BROWSER" = 0 ] || [ "$BROWSER_MODE" != managed ] || usage_err "--no-browser and --browser managed contradict each other"
 [ "$NO_BROWSER" = 0 ] || [ "$YES" = 0 ] || usage_err "--no-browser and --yes contradict each other"
 [ "$BROWSER_MODE" != none ] || [ "$YES" = 0 ] || usage_err "--browser none and --yes contradict each other"
@@ -268,6 +272,20 @@ fi
 OWNER_MARK='# oab-computer-installer: this unit is written by install-linux.sh and rewritten on every run. Remove this line to keep your own edits.'
 {
   UNIT_TMP="$(new_unit_tmp)"
+  if [ "$LISTEN_MODE" = direct ]; then
+    LISTEN_ENV="Environment=MCP_DIRECT_BIND=1
+Environment=MCP_DIRECT_BIND_PORT=$SERVE_PORT
+Environment=MCP_DIRECT_ENFORCE=1
+Environment=MCP_TOKEN_FILE=$CFG/token
+Environment=MCP_ALLOW_LOGIN=$ALLOW_LOGIN"
+    if [ -n "$REQUIRE_TAG" ]; then
+      LISTEN_ENV="$LISTEN_ENV
+Environment=MCP_REQUIRE_TAG=$REQUIRE_TAG"
+    fi
+  else
+    LISTEN_ENV="Environment=BIND=127.0.0.1:$PORT
+Environment=MCP_TOKEN_FILE=$CFG/token"
+  fi
   cat >"$UNIT_TMP" <<UNIT
 $OWNER_MARK
 [Unit]
@@ -276,9 +294,7 @@ After=graphical-session.target
 
 [Service]
 ExecStart=$BASE/oab-computer
-Environment=BIND=127.0.0.1:$PORT
-Environment=MCP_TOKEN_FILE=$CFG/token
-Environment=MCP_ALLOW_LOGIN=$ALLOW_LOGIN
+$LISTEN_ENV
 Environment=WAYLAND_DISPLAY=$WL
 Environment=XDG_RUNTIME_DIR=/run/user/%U
 Restart=always
@@ -403,12 +419,24 @@ fi
 if [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null || true)" != yes ]; then
   want_root "sudo loginctl enable-linger $USER" "the daemon (and the browser it starts) keep running after you log out and start again at boot"
 fi
-want_root "sudo tailscale serve --bg --https=$SERVE_PORT http://127.0.0.1:$PORT" "publishes the daemon to your tailnet over HTTPS (tailnet only)"
+if [ "$LISTEN_MODE" = direct ]; then
+  want_root "sudo tailscale set --operator=$USER" "lets the daemon read Tailscale certificates and WhoIs identity without root"
+else
+  want_root "sudo tailscale serve --bg --https=$SERVE_PORT http://127.0.0.1:$PORT" "publishes the daemon to your tailnet over HTTPS (tailnet only)"
+fi
 flush_root
 
+if [ "$LISTEN_MODE" = direct ] && [ "$APPLY" = 1 ] && [ "$INSTANCE_UNIT_LIVE" = 0 ] && [ "$DAEMON_FOREIGN" = 0 ]; then
+  systemctl --user restart oab-computer.service
+fi
 sleep 1
 if [ "$INSTANCE_UNIT_LIVE" = 1 ]; then
   echo "daemon: not started and not checked. The old unit oab-instance-mcp.service may hold port $PORT; turn it off as warned above, then run: systemctl --user enable --now oab-computer.service" >&2
+elif [ "$LISTEN_MODE" = direct ]; then
+  TAILNET_IP=$(tailscale status --json 2>/dev/null | python3 -c 'import sys,json;ips=json.load(sys.stdin)["Self"].get("TailscaleIPs",[]);print(ips[0] if ips else "")' 2>/dev/null || true)
+  case "$TAILNET_IP" in *:*) URL_HOST="[$TAILNET_IP]";; *) URL_HOST="$TAILNET_IP";; esac
+  if [ -n "$TAILNET_IP" ] && curl -kfsS "https://$URL_HOST:$SERVE_PORT/healthz" >/dev/null; then echo "daemon: ok"
+  else echo "daemon: NOT answering on https://${URL_HOST:-<tailnet-ip>}:$SERVE_PORT; see: journalctl --user -u oab-computer.service -n 50" >&2; fi
 else
   if curl -fsS "127.0.0.1:$PORT/healthz" >/dev/null; then echo "daemon: ok"
   else echo "daemon: NOT answering on 127.0.0.1:$PORT; see: journalctl --user -u oab-computer.service -n 50" >&2; fi
