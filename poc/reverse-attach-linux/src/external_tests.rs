@@ -521,15 +521,18 @@ fn a_row_that_is_not_there_yet_is_read_again_and_another_owner_is_never_accepted
     assert_eq!(check(&f), Err(procnet::UNKNOWN));
     assert_eq!(f.reads.load(Ordering::SeqCst), 25);
     // Listed with uid 0 first (the kernel's answer for a connection the server has not accepted
-    // yet), then with ours: accepted.
-    let unaccepted = Arc::new(Flaky {
-        fail: 3,
-        early: row_text(0),
-        text: row_text(me),
-        reads: Default::default(),
-    });
-    assert_eq!(check(&unaccepted), Ok(()));
-    assert_eq!(unaccepted.reads.load(Ordering::SeqCst), 4);
+    // yet), then with ours: accepted. When this process is root, uid 0 is our own uid, so the
+    // placeholder row is accepted at once and the retry path is not exercised.
+    if me != 0 {
+        let unaccepted = Arc::new(Flaky {
+            fail: 3,
+            early: row_text(0),
+            text: row_text(me),
+            reads: Default::default(),
+        });
+        assert_eq!(check(&unaccepted), Ok(()));
+        assert_eq!(unaccepted.reads.load(Ordering::SeqCst), 4);
+    }
     // Uid 0 for good is a root-owned server: never accepted.
     let root = flaky(0, 0);
     if me != 0 {
