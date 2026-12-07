@@ -335,10 +335,10 @@ pub(crate) fn renew_once(
     load: impl Fn(&[u8]) -> Result<Arc<ServerConfig>, String>,
 ) -> Result<bool, String> {
     let name = fqdn(cli)?;
-    if let Some(change) = name_change(last_name, &name) {
+    let prev = last_name.clone();
+    if let Some(change) = name_change(&prev, &name) {
         eprintln!("direct-bind: certificate name changed {change}");
     }
-    *last_name = Some(name.clone());
     let changed = issue_or_renew(cli, dir, &name)?;
     let bundle = fs::read(bundle_path(dir, &name)).map_err(|e| format!("read certificate: {e}"))?;
     if loaded.as_deref() != Some(&bundle[..]) {
@@ -346,6 +346,12 @@ pub(crate) fn renew_once(
         *holder.write().unwrap_or_else(|p| p.into_inner()) = Some(cfg);
         *loaded = Some(bundle);
     }
+    // The listener holds the new identity in memory now, so the bundle of the retired name can go.
+    // A failed step returns above, so the old bundle stays until the new one is serving.
+    if let Some(old) = prev.filter(|p| *p != name) {
+        let _ = fs::remove_file(bundle_path(dir, &old));
+    }
+    *last_name = Some(name);
     Ok(changed)
 }
 
@@ -1145,6 +1151,10 @@ mod tests {
         );
         assert_eq!(last_name.as_deref(), Some("b.example.ts.net"));
         assert!(bundle_path(&dir, "b.example.ts.net").exists());
+        assert!(
+            !bundle_path(&dir, "a.example.ts.net").exists(),
+            "the retired name bundle must be removed"
+        );
         assert!(holder.read().unwrap().is_some());
         let _ = fs::remove_dir_all(&dir);
     }
