@@ -24,7 +24,7 @@ use crate::direct_bind::{self, bind_action, BindAction, CliFn, Holder, SlotQueue
 use crate::mcp::{answer_request, error_response, parse_request_bytes, UPSTREAMS};
 
 /// How often the direct listener retries its bind while no certificate or tailnet address is ready.
-const DIRECT_BIND_RETRY: Duration = Duration::from_secs(30);
+const DIRECT_BIND_RETRY: Duration = direct_bind::ADDRESS_RETRY_EVERY;
 
 // ---------------------------------------------------------------------------
 // HTTP control server

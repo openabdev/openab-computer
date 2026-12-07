@@ -30,6 +30,9 @@ use serde_json::{json, Value};
 pub(crate) const DEFAULT_PORT: u16 = 8443;
 const RENEW_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
 const RETRY_EVERY: Duration = Duration::from_secs(10 * 60);
+/// How often the bind loop checks for a new address, and how soon the renewal thread retries a failed
+/// address read. `http.rs` uses it as the bind loop's receive timeout.
+pub(crate) const ADDRESS_RETRY_EVERY: Duration = Duration::from_secs(30);
 const CLI_TIMEOUT: Duration = Duration::from_secs(60);
 const WHOIS_TIMEOUT: Duration = Duration::from_secs(2);
 const WHOIS_TTL: Duration = Duration::from_secs(60);
@@ -355,9 +358,56 @@ pub(crate) fn renew_once(
     Ok(changed)
 }
 
+/// How long the renewal thread sleeps after a step. Twelve hours only when the certificate was renewed and
+/// the tailnet address was read. A failed address read waits `ADDRESS_RETRY_EVERY`, the bind loop's own
+/// interval, so the listener is not left unbound for a renewal period. A failed certificate step waits
+/// ten minutes.
+pub(crate) fn renewal_wait(renewed: bool, address_read: bool) -> Duration {
+    if !address_read {
+        ADDRESS_RETRY_EVERY
+    } else if renewed {
+        RENEW_EVERY
+    } else {
+        RETRY_EVERY
+    }
+}
+
+/// One renewal step: renew, read the tailnet address, send it on `addr_tx`, and return how long to
+/// sleep. `None` when the bind loop has stopped.
+pub(crate) fn renewal_tick(
+    cli: &CliFn,
+    dir: &Path,
+    last_name: &mut Option<String>,
+    loaded: &mut Option<Vec<u8>>,
+    holder: &Holder,
+    addr_tx: &std::sync::mpsc::Sender<Ipv4Addr>,
+    load: impl Fn(&[u8]) -> Result<Arc<ServerConfig>, String>,
+) -> Option<Duration> {
+    let step = renew_once(cli, dir, last_name, loaded, holder, load);
+    match &step {
+        Ok(changed) => {
+            if *changed {
+                eprintln!("direct-bind: certificate installed or renewed");
+            }
+        }
+        Err(e) => eprintln!("direct-bind: certificate not updated: {e}"),
+    }
+    let address = tailnet_ipv4(cli);
+    match &address {
+        Ok(ip) => {
+            if addr_tx.send(*ip).is_err() {
+                return None;
+            }
+        }
+        Err(e) => eprintln!("direct-bind: tailnet address not read: {e}"),
+    }
+    Some(renewal_wait(step.is_ok(), address.is_ok()))
+}
+
 /// Starts the renewal thread: at once, then every 12 hours. After a failure it retries every 10
-/// minutes. A failed attempt keeps the installed identity. After each attempt it reads the tailnet
-/// IPv4 and sends it on `addr_tx`, so the bind loop follows an address change on the same tick.
+/// minutes, or every 30 seconds when the address read failed. A failed attempt keeps the installed
+/// identity. After each attempt it reads the tailnet IPv4 and sends it on `addr_tx`, so the bind loop
+/// follows an address change on the same tick.
 pub(crate) fn spawn_renewal(
     holder: Holder,
     cli: Arc<CliFn>,
@@ -368,34 +418,17 @@ pub(crate) fn spawn_renewal(
         let mut last_name: Option<String> = None;
         let mut loaded: Option<Vec<u8>> = None;
         loop {
-            let step = renew_once(
+            let Some(wait) = renewal_tick(
                 &*cli,
                 &dir,
                 &mut last_name,
                 &mut loaded,
                 &holder,
+                &addr_tx,
                 server_config,
-            );
-            let wait = match step {
-                Ok(changed) => {
-                    if changed {
-                        eprintln!("direct-bind: certificate installed or renewed");
-                    }
-                    RENEW_EVERY
-                }
-                Err(e) => {
-                    eprintln!("direct-bind: certificate not updated: {e}");
-                    RETRY_EVERY
-                }
+            ) else {
+                return;
             };
-            match tailnet_ipv4(&*cli) {
-                Ok(ip) => {
-                    if addr_tx.send(ip).is_err() {
-                        return;
-                    }
-                }
-                Err(e) => eprintln!("direct-bind: tailnet address not read: {e}"),
-            }
             thread::sleep(wait);
         }
     });
@@ -1176,5 +1209,54 @@ mod tests {
         assert_eq!(rec["event"], "direct_bind_audit_dropped");
         assert_eq!(rec["dropped"], 4);
         assert_eq!(rec["ts_epoch_secs"], 1_700);
+    }
+
+    #[test]
+    fn the_renewal_wait_follows_the_failed_step() {
+        assert_eq!(renewal_wait(true, true), RENEW_EVERY);
+        assert_eq!(renewal_wait(true, false), ADDRESS_RETRY_EVERY);
+        assert_eq!(renewal_wait(false, true), RETRY_EVERY);
+        assert_eq!(renewal_wait(false, false), ADDRESS_RETRY_EVERY);
+    }
+
+    #[test]
+    fn a_failed_address_read_is_retried_and_a_later_read_is_sent() {
+        let dir = tmp("address-retry");
+        let (crt, key) = self_signed_pem("a.example.ts.net");
+        let ip_reads = AtomicUsize::new(0);
+        // The first `ip -4` fails. Every later one answers a tailnet address.
+        let cli: Arc<CliFn> = Arc::new(move |args: &[&str], _| match args[0] {
+            "status" => Ok(r#"{"Self":{"DNSName":"a.example.ts.net."}}"#.to_string()),
+            "ip" => {
+                if ip_reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err("no address yet".to_string())
+                } else {
+                    Ok("100.64.0.7\n".to_string())
+                }
+            }
+            _ => {
+                let at = |flag: &str| args[args.iter().position(|a| *a == flag).unwrap() + 1];
+                fs::write(at("--cert-file"), &crt).unwrap();
+                fs::write(at("--key-file"), &key).unwrap();
+                Ok(String::new())
+            }
+        });
+        let holder: Holder = Arc::new(RwLock::new(None));
+        let (tx, rx) = std::sync::mpsc::channel::<Ipv4Addr>();
+        let (mut last_name, mut loaded) = (None, None);
+        let first = renewal_tick(&*cli, &dir, &mut last_name, &mut loaded, &holder, &tx, server_config);
+        assert_eq!(first, Some(ADDRESS_RETRY_EVERY), "a failed read retries in 30 seconds");
+        assert!(rx.try_recv().is_err(), "nothing is sent when the read failed");
+        let second = renewal_tick(&*cli, &dir, &mut last_name, &mut loaded, &holder, &tx, server_config);
+        assert_eq!(second, Some(RENEW_EVERY), "a successful read and renewal sleep the renewal period");
+        assert_eq!(rx.try_recv(), Ok(Ipv4Addr::new(100, 64, 0, 7)));
+        assert!(holder.read().unwrap().is_some());
+        drop(rx);
+        assert_eq!(
+            renewal_tick(&*cli, &dir, &mut last_name, &mut loaded, &holder, &tx, server_config),
+            None,
+            "a stopped bind loop ends the renewal thread"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
