@@ -414,8 +414,16 @@ fn a_different_owner_uid_fails_closed_before_any_request_byte() {
 fn the_same_uid_is_accepted_with_the_real_table() {
     let f = mcp_server();
     let e = External::new("browser", &f.url, Arc::new(SameUid::real())).unwrap();
-    assert_eq!(e.tools().len(), 2);
     let me = rustix::process::geteuid().as_raw();
+    if me == 0 {
+        // Root: the server is uid 0 too, and uid 0 is never accepted.
+        assert_eq!(
+            e.rpc("tools/list", None).unwrap_err(),
+            "listener_owner_unknown"
+        );
+        return;
+    }
+    assert_eq!(e.tools().len(), 2);
     let ok = External::new(
         "browser",
         &f.url,
@@ -451,6 +459,11 @@ fn an_ipv6_loopback_upstream_works_where_the_host_has_ipv6() {
         }
     });
     let e = External::new("browser", &url, Arc::new(SameUid::real())).unwrap();
+    if rustix::process::geteuid().as_raw() == 0 {
+        // Root: the listener is uid 0 too, and uid 0 is never accepted.
+        assert!(e.tools().is_empty());
+        return;
+    }
     assert_eq!(e.tools().len(), 1);
 }
 
@@ -512,6 +525,17 @@ fn a_row_that_is_not_there_yet_is_read_again_and_another_owner_is_never_accepted
         }
         .check(client, server, Instant::now() + Duration::from_secs(60))
     };
+    if me == 0 {
+        // Root: uid 0 is never accepted, so neither the placeholder row nor a row that says uid 0
+        // passes. Every check reads the table 25 times and then fails closed.
+        let f = flaky(2, me);
+        assert_eq!(check(&f), Err(procnet::UNKNOWN));
+        assert_eq!(f.reads.load(Ordering::SeqCst), 25);
+        let f = flaky(0, 0);
+        assert_eq!(check(&f), Err(procnet::UNKNOWN));
+        assert_eq!(f.reads.load(Ordering::SeqCst), 25);
+        return;
+    }
     // Missing twice, then there: accepted.
     let f = flaky(2, me);
     assert_eq!(check(&f), Ok(()));

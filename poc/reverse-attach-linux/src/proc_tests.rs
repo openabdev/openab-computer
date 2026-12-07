@@ -203,10 +203,9 @@ fn a_detached_grandchild_under_the_scope_is_killed_and_a_lookalike_outside_survi
         let bin = d.join("bleeper").join("sleep");
         crate::test_exec::copy_exec(std::path::Path::new("/bin/sleep"), &bin);
     }
-    let mut look = std::process::Command::new(outside.join("bleeper/sleep"))
-        .arg("300")
-        .spawn()
-        .unwrap();
+    let mut look_cmd = std::process::Command::new(outside.join("bleeper/sleep"));
+    look_cmd.arg("300");
+    let mut look = crate::test_exec::spawn_retry(&mut look_cmd).unwrap();
     let script = format!(
         "setsid {}/bleeper/sleep 300 & echo $!; sleep 300",
         scope.display()
@@ -248,10 +247,9 @@ fn spawn_lookalike(dir: &Path) -> std::process::Child {
         std::path::Path::new("/bin/sleep"),
         &dir.join("bleeper").join("sleep"),
     );
-    std::process::Command::new(dir.join("bleeper/sleep"))
-        .arg("300")
-        .spawn()
-        .unwrap()
+    let mut cmd = std::process::Command::new(dir.join("bleeper/sleep"));
+    cmd.arg("300");
+    crate::test_exec::spawn_retry(&mut cmd).unwrap()
 }
 
 #[cfg(target_os = "linux")]
@@ -443,8 +441,12 @@ fn kill_matching_honours_protect_and_the_exe_test() {
     std::fs::create_dir_all(dir.join("sleeper")).unwrap();
     let exe = dir.join("sleeper").join("sleep");
     crate::test_exec::copy_exec(std::path::Path::new("/bin/sleep"), &exe);
-    let mut a = std::process::Command::new(&exe).arg("30").spawn().unwrap();
-    let mut b = std::process::Command::new(&exe).arg("30").spawn().unwrap();
+    let mut a_cmd = std::process::Command::new(&exe);
+    a_cmd.arg("30");
+    let mut a = crate::test_exec::spawn_retry(&mut a_cmd).unwrap();
+    let mut b_cmd = std::process::Command::new(&exe);
+    b_cmd.arg("30");
+    let mut b = crate::test_exec::spawn_retry(&mut b_cmd).unwrap();
     let scope = t.path.join("scope");
     let protected = b.id();
     let n = kill_matching(&|e| e.starts_with(&scope), &|p| p == protected);
