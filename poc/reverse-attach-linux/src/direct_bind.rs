@@ -557,13 +557,14 @@ impl SlotQueue {
         })
     }
 
-    pub(crate) fn try_acquire(self: &Arc<Self>) -> Option<Slot> {
+    /// Takes a slot, or refuses and counts the refusal. A refusal returns the running total, from the same
+    /// atomic update that counted it, so concurrent refusals each see a distinct number.
+    pub(crate) fn try_acquire(self: &Arc<Self>) -> Result<Slot, u64> {
         if self.running.fetch_add(1, Ordering::SeqCst) < self.cap {
-            return Some(Slot(self.clone()));
+            return Ok(Slot(self.clone()));
         }
         self.running.fetch_sub(1, Ordering::SeqCst);
-        self.dropped.fetch_add(1, Ordering::SeqCst);
-        None
+        Err(self.dropped.fetch_add(1, Ordering::SeqCst) + 1)
     }
 
     /// Audit records dropped because the queue was full.
@@ -673,13 +674,19 @@ impl WhoIs {
     }
 }
 
-/// The daemon log line and the audit record for one direct request. `served` is the response the
-/// request actually got: `allow`, `deny` (401) or `not-found` (404). `enforced` is always false.
+/// The daemon log line and the audit record for one direct request. The field is `auth`, the result of the
+/// auth policy, with three values:
+/// - `allow`: the request passed auth. The route then answers whatever it answers, including 400 for an
+///   invalid attach body and 404 for an unknown route, and the record still says `allow`.
+/// - `deny`: auth refused the request (401).
+/// - `not-found`: the request passed auth but named an MCP session this daemon does not hold (404).
+///
+/// The status of the response is not part of this field. `enforced` is always false.
 pub(crate) fn audit_record(
     peer: SocketAddr,
     id: Option<&Identity>,
     allow: &[String],
-    served: &str,
+    auth: &str,
     ts_epoch_secs: u64,
 ) -> (String, Value) {
     let (would, reason) = would_decide(id, allow);
@@ -690,7 +697,7 @@ pub(crate) fn audit_record(
         .map(|i| i.tags.join(","))
         .unwrap_or_else(|| "-".to_string());
     let line = format!(
-        "direct-bind audit: peer={peer} node={node} user={user} tags={tags} would={would} reason={reason} served={served} enforced=false"
+        "direct-bind audit: peer={peer} node={node} user={user} tags={tags} would={would} reason={reason} auth={auth} enforced=false"
     );
     let record = json!({
         "event": "direct_bind_whois",
@@ -700,7 +707,7 @@ pub(crate) fn audit_record(
         "tags": id.map(|i| i.tags.clone()).unwrap_or_default(),
         "would": would,
         "reason": reason,
-        "served": served,
+        "auth": auth,
         "enforced": false,
         "ts_epoch_secs": ts_epoch_secs,
     });
@@ -948,10 +955,10 @@ mod tests {
         let q = SlotQueue::new(2);
         let a = q.try_acquire().expect("first slot");
         let _b = q.try_acquire().expect("second slot");
-        assert!(q.try_acquire().is_none(), "a full queue took a third slot");
+        assert!(q.try_acquire().is_err(), "a full queue took a third slot");
         assert_eq!(q.dropped(), 1);
         drop(a);
-        assert!(q.try_acquire().is_some(), "a freed slot was not reused");
+        assert!(q.try_acquire().is_ok(), "a freed slot was not reused");
         assert_eq!(q.dropped(), 1);
     }
 
@@ -980,7 +987,7 @@ mod tests {
         let (line, record) = audit_record(peer, Some(&id), &allow, "deny", 1_700);
         assert_eq!(
             line,
-            "direct-bind audit: peer=100.64.0.9:5555 node=node user=user@example.com tags=- would=allow reason=matched served=deny enforced=false"
+            "direct-bind audit: peer=100.64.0.9:5555 node=node user=user@example.com tags=- would=allow reason=matched auth=deny enforced=false"
         );
         assert_eq!(record["event"], "direct_bind_whois");
         assert_eq!(record["enforced"], false);
@@ -1199,6 +1206,21 @@ mod tests {
         assert_eq!(bind_action(None, a), BindAction::Bind);
         assert_eq!(bind_action(Some(a), a), BindAction::Keep);
         assert_eq!(bind_action(Some(a), b), BindAction::Bind);
+    }
+
+    #[test]
+    fn refusals_are_numbered_once_each_under_concurrency() {
+        let q = SlotQueue::new(0);
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let q = q.clone();
+                thread::spawn(move || q.try_acquire().err().expect("a queue with no room refuses"))
+            })
+            .collect();
+        let mut totals: Vec<u64> = workers.into_iter().map(|t| t.join().unwrap()).collect();
+        totals.sort();
+        assert_eq!(totals, (1..=8).collect::<Vec<u64>>());
+        assert_eq!(q.dropped(), 8);
     }
 
     #[test]

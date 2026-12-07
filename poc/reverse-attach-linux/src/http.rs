@@ -199,12 +199,15 @@ pub(crate) fn accept_direct(listener: TcpListener, server: DirectServer, stop: A
         else {
             continue;
         };
-        let Some(slot) = server.conns.try_acquire() else {
-            let n = server.conns.dropped();
-            if direct_bind::logs_drop_at(n) {
-                eprintln!("direct-bind: connection limit reached, {n} refused so far");
+        let slot = match server.conns.try_acquire() {
+            Ok(slot) => slot,
+            Err(n) => {
+                // `n` is the refusal total from the same update that counted this refusal.
+                if direct_bind::logs_drop_at(n) {
+                    eprintln!("direct-bind: connection limit reached, {n} refused so far");
+                }
+                continue; // `tcp` is dropped here, which closes the socket.
             }
-            continue; // `tcp` is dropped here, which closes the socket.
         };
         let ctx = DirectCtx {
             peer,
@@ -471,6 +474,8 @@ pub(crate) struct McpReply {
     pub(crate) body: String,
     /// `Mcp-Session-Id` to send, set only on `initialize`.
     pub(crate) session_id: Option<String>,
+    /// The request named an `Mcp-Session-Id` this daemon does not hold (404). The direct audit reads it.
+    pub(crate) unknown_session: bool,
 }
 
 impl McpReply {
@@ -480,6 +485,7 @@ impl McpReply {
             content_type: "text/plain",
             body: body.to_string(),
             session_id: None,
+            unknown_session: false,
         }
     }
 }
@@ -529,6 +535,7 @@ pub(crate) fn mcp_route(
                 content_type: "application/json",
                 body: error_response(&Value::Null, code, &message),
                 session_id: None,
+                unknown_session: false,
             }
         }
     };
@@ -537,7 +544,10 @@ pub(crate) fn mcp_route(
         issued = Some(sessions.open());
     } else if let Some(sid) = session_id {
         if !sessions.contains(sid) {
-            return McpReply::text(404, "unknown session\n");
+            return McpReply {
+                unknown_session: true,
+                ..McpReply::text(404, "unknown session\n")
+            };
         }
     }
     match answer_request(&req, "owner", None) {
@@ -546,6 +556,7 @@ pub(crate) fn mcp_route(
             content_type: "application/json",
             body: reply,
             session_id: issued,
+            unknown_session: false,
         },
         None => McpReply {
             session_id: issued,
@@ -554,7 +565,8 @@ pub(crate) fn mcp_route(
     }
 }
 
-fn handle_mcp(stream: &mut impl Write, req: &HttpRequest, sessions: &McpSessions) {
+/// Writes the `/mcp` reply. Returns true when the request named an unknown session.
+fn handle_mcp(stream: &mut impl Write, req: &HttpRequest, sessions: &McpSessions) -> bool {
     let reply = mcp_route(
         &req.method,
         req.content_type.as_deref(),
@@ -576,6 +588,7 @@ fn handle_mcp(stream: &mut impl Write, req: &HttpRequest, sessions: &McpSessions
         Some(sid) => vec![("Mcp-Session-Id", sid)],
         None => vec![],
     };
+    let unknown_session = reply.unknown_session;
     write_raw(
         stream,
         reply.status,
@@ -584,6 +597,7 @@ fn handle_mcp(stream: &mut impl Write, req: &HttpRequest, sessions: &McpSessions
         reply.body.as_bytes(),
         &extra,
     );
+    unknown_session
 }
 
 fn write_response(stream: &mut impl Write, status: u16, reason: &str, body: &str) {
@@ -726,38 +740,12 @@ fn handle_conn<S: Read + Write>(
         return Ok(());
     }
 
-    // One decision per request: the audit records it, and the response below uses it.
+    // One decision per request: the response below uses it, and the audit records its result.
     let decision = policy.check(&req);
-    if let Some(d) = direct {
-        // The audit runs off the response path: a slow `tailscale whois` must not delay the caller.
-        // When every audit slot is taken, the record is dropped and counted, and the response is unchanged.
-        let served = served_label(&req.method, &route, decision.is_ok());
-        if let Some(slot) = d.whois.audit.try_acquire() {
-            let d = d.clone();
-            let allow = policy.allow_logins().to_vec();
-            thread::spawn(move || {
-                let _slot = slot;
-                audit_direct(&d, &allow, served)
-            });
-        } else {
-            // Log the drop count at 1, 2, 4, ... so a flood leaves a bounded trail. The same count
-            // goes to the audit log, so a restart can tell "no traffic" from "queue full".
-            let n = d.whois.audit.dropped();
-            if direct_bind::logs_drop_at(n) {
-                eprintln!("direct-bind: audit queue full, {n} audit record(s) dropped so far");
-                if let Some(path) = &d.audit_path {
-                    let record = direct_bind::drop_record(n, now_epoch_secs());
-                    if let Err(e) = crate::audit::append(path, &record) {
-                        eprintln!("audit: could not append to {}: {e}", path.display());
-                    }
-                }
-            }
-        }
-    }
-
     let principal = match decision {
         Ok(principal) => principal,
         Err(reason) => {
+            audit_auth(direct, &policy, "deny");
             eprintln!("deny {} {} : {reason}", req.method, route);
             write_response(
                 &mut stream,
@@ -769,9 +757,14 @@ fn handle_conn<S: Read + Write>(
         }
     };
 
-    match (req.method.as_str(), route.as_str()) {
+    // A request that passed auth is audited as `allow`, except an unknown MCP session, which is `not-found`.
+    // The audit is written after the route answers, off the response path.
+    let mut auth = "allow";
+    let result = match (req.method.as_str(), route.as_str()) {
         (_, "/mcp") => {
-            handle_mcp(&mut stream, &req, sessions);
+            if handle_mcp(&mut stream, &req, sessions) {
+                auth = "not-found";
+            }
             Ok(())
         }
         ("POST", "/attach") => handle_attach(&mut stream, &req.body, registry, &principal),
@@ -797,35 +790,51 @@ fn handle_conn<S: Read + Write>(
             write_response(&mut stream, 404, "Not Found", &body);
             Ok(())
         }
+    };
+    audit_auth(direct, &policy, auth);
+    result
+}
+
+/// Audits the auth result of a direct request. Loopback requests are not audited. The audit runs
+/// off the response path: a slow `tailscale whois` must not delay the caller. When every audit slot
+/// is taken, the record is dropped and counted, and the response is unchanged.
+fn audit_auth(direct: Option<&DirectCtx>, policy: &AuthPolicy, auth: &'static str) {
+    let Some(d) = direct else { return };
+    match d.whois.audit.try_acquire() {
+        Ok(slot) => {
+            let d = d.clone();
+            let allow = policy.allow_logins().to_vec();
+            thread::spawn(move || {
+                let _slot = slot;
+                audit_direct(&d, &allow, auth)
+            });
+        }
+        Err(n) => {
+            // `n` is the refusal total from the same update that counted this refusal. It is logged at
+            // 1, 2, 4, ... and the same count goes to the audit log, so a restart can tell "no traffic"
+            // from "queue full".
+            if direct_bind::logs_drop_at(n) {
+                eprintln!("direct-bind: audit queue full, {n} audit record(s) dropped so far");
+                if let Some(path) = &d.audit_path {
+                    let record = direct_bind::drop_record(n, now_epoch_secs());
+                    if let Err(e) = crate::audit::append(path, &record) {
+                        eprintln!("audit: could not append to {}: {e}", path.display());
+                    }
+                }
+            }
+        }
     }
 }
 
-/// The `served` value for a direct request: the response class the caller got. `deny` is the 401 from the policy.
-/// `not-found` is the 404 for a route the router does not know. `allow` is a request that passed the policy and
-/// reached a route (the route may still answer 405). Swift uses the same three values.
-fn served_label(method: &str, route: &str, allowed: bool) -> &'static str {
-    if !allowed {
-        return "deny";
-    }
-    let known = route == "/mcp"
-        || (route == "/attach" && (method == "POST" || method == "GET"))
-        || route.starts_with("/attach/");
-    if known {
-        "allow"
-    } else {
-        "not-found"
-    }
-}
-
-/// Logs and audits the WhoIs identity of a direct request. It never changes the response: `served`
-/// is the label of the response the caller got, and `enforced` is always false.
-fn audit_direct(d: &DirectCtx, allow: &[String], served: &str) {
+/// Logs and audits the WhoIs identity of a direct request. It never changes the response. `auth` is the
+/// policy label for the request, and `enforced` is always false.
+fn audit_direct(d: &DirectCtx, allow: &[String], auth: &str) {
     let id = d.whois.lookup(d.peer.ip());
     let (line, record) = direct_bind::audit_record(
         d.peer,
         id.as_ref(),
         allow,
-        served,
+        auth,
         crate::attach::now_epoch_secs(),
     );
     eprintln!("{line}");

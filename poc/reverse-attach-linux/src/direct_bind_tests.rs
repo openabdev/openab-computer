@@ -202,9 +202,9 @@ fn direct_tls_serves_health_mcp_and_audits_whois() {
     assert!(recs[0]["tags"].as_array().unwrap().is_empty());
     assert_eq!(recs[0]["would"], "allow");
     assert_eq!(recs[0]["reason"], "identity-not-required");
-    assert_eq!(recs[0]["served"], "allow");
+    assert_eq!(recs[0]["auth"], "allow");
     assert_eq!(recs[0]["enforced"], false);
-    assert_eq!(recs[1]["served"], "deny");
+    assert_eq!(recs[1]["auth"], "deny");
     assert_eq!(recs[1]["would"], "allow");
     println!(
         "ok audit: 2 direct_bind_whois records (node=box user=user@example.com, enforced=false)"
@@ -233,8 +233,8 @@ fn an_allow_list_refuses_direct_callers_until_enforcement_exists() {
     assert_eq!(recs.len(), 1, "{recs:?}");
     assert_eq!(recs[0]["would"], "allow");
     assert_eq!(recs[0]["reason"], "matched");
-    assert_eq!(recs[0]["served"], "deny");
-    println!("ok allow list + bearer on direct: served 401, would=allow matched");
+    assert_eq!(recs[0]["auth"], "deny");
+    println!("ok allow list + bearer on direct: 401, would=allow matched");
     let _ = std::fs::remove_file(&s.audit);
 }
 
@@ -247,7 +247,7 @@ fn direct_requests_are_never_treated_as_loopback() {
     assert_eq!(status, 401, "direct peer must not be local: {body}");
     let recs = audit_records(&s.audit, 1);
     assert_eq!(recs.len(), 1, "{recs:?}");
-    assert_eq!(recs[0]["served"], "deny");
+    assert_eq!(recs[0]["auth"], "deny");
     println!("ok direct request without bearer is not treated as loopback: 401");
     let _ = std::fs::remove_file(&s.audit);
 }
@@ -308,7 +308,7 @@ fn forged_identity_headers_are_dropped_on_the_direct_listener() {
         "forged allow-list login must be refused: {body}"
     );
     let recs = audit_records(&s.audit, 1);
-    assert_eq!(recs[0]["served"], "deny");
+    assert_eq!(recs[0]["auth"], "deny");
     println!("ok forged Tailscale-User-Login with allow list and no bearer: 401");
     let _ = std::fs::remove_file(&s.audit);
 
@@ -354,7 +354,7 @@ fn forged_identity_headers_are_dropped_on_the_direct_listener() {
     let _ = std::fs::remove_file(&s.audit);
 
     // Token only: the bearer still authorizes the request, and the forged login does not become the
-    // principal, so the audit records the request as served with WhoIs identity, not the forged one.
+    // principal, so the audit records the request as allowed with WhoIs identity, not the forged one.
     let s = start(
         AuthPolicy::new(Some(TOKEN.to_string()), vec![], false).unwrap(),
         "forged-token",
@@ -370,16 +370,18 @@ fn forged_identity_headers_are_dropped_on_the_direct_listener() {
     let recs = audit_records(&s.audit, 1);
     assert_eq!(recs.len(), 1, "{recs:?}");
     assert_eq!(recs[0]["user"], "user@example.com");
-    assert_eq!(recs[0]["served"], "allow");
+    assert_eq!(recs[0]["auth"], "allow");
     println!("ok bearer + forged login, token only: 200, audit user is the WhoIs identity");
     let _ = std::fs::remove_file(&s.audit);
 }
 
 #[test]
-fn audit_label_matches_the_response() {
-    // The `served` label is the response the caller got, so a 404 for an unknown route is not
-    // recorded as an allowed request. Requests run one at a time: each audit line is written off the
-    // response path, so the test waits for it before it sends the next request.
+fn audit_auth_label_is_the_policy_result() {
+    // `auth` is the policy result, one record per request. It is `allow` for any request that passed auth,
+    // including an unknown route (404), an invalid attach body (400) and a valid request; `deny` for a 401;
+    // and `not-found` for a request that passed auth but named an MCP session this daemon does not hold (404).
+    // Requests run one at a time, and each audit line is written off the response path, so the test waits
+    // for each line before it sends the next request.
     let s = start(
         AuthPolicy::new(Some(TOKEN.to_string()), vec![], false).unwrap(),
         "label",
@@ -387,19 +389,38 @@ fn audit_label_matches_the_response() {
     let (status, body) = request(&s, "GET", "/nope", Some(TOKEN), "");
     assert_eq!(status, 404, "{body}");
     let recs = audit_records(&s.audit, 1);
-    assert_eq!(recs[0]["served"], "not-found", "{recs:?}");
+    assert_eq!(recs[0]["auth"], "allow", "{recs:?}");
 
     let (status, body) = request(&s, "POST", "/mcp", None, INITIALIZE);
     assert_eq!(status, 401, "{body}");
     let recs = audit_records(&s.audit, 2);
-    assert_eq!(recs[1]["served"], "deny", "{recs:?}");
+    assert_eq!(recs[1]["auth"], "deny", "{recs:?}");
 
     let (status, body) = request(&s, "POST", "/mcp", Some(TOKEN), INITIALIZE);
     assert_eq!(status, 200, "{body}");
     let recs = audit_records(&s.audit, 3);
-    assert_eq!(recs.len(), 3, "{recs:?}");
-    assert_eq!(recs[2]["served"], "allow", "{recs:?}");
-    println!("ok audit served label: not-found 404, deny 401, allow 200");
+    assert_eq!(recs[2]["auth"], "allow", "{recs:?}");
+
+    let (status, body) = request(&s, "POST", "/attach", Some(TOKEN), "not json");
+    assert_eq!(status, 400, "{body}");
+    let recs = audit_records(&s.audit, 4);
+    assert_eq!(recs[3]["auth"], "allow", "an invalid attach body passed auth: {recs:?}");
+
+    let headers = [
+        ("Authorization", format!("Bearer {TOKEN}")),
+        ("Mcp-Session-Id", "no-such-session".to_string()),
+    ];
+    let (status, body) = request_headers(
+        &s,
+        "POST",
+        "/mcp",
+        &headers,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+    );
+    assert_eq!(status, 404, "{body}");
+    let recs = audit_records(&s.audit, 5);
+    assert_eq!(recs[4]["auth"], "not-found", "{recs:?}");
+    println!("ok audit auth label: allow for a 404 route and a 400 body, deny for a 401, not-found for an unknown session");
     let _ = std::fs::remove_file(&s.audit);
 }
 
