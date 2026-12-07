@@ -18,7 +18,7 @@ final class DirectBindTests: XCTestCase {
         try? FileManager.default.removeItem(at: dir)
     }
 
-    private static let whoisJSON = Data(#"{"Node":{"Name":"box.example.ts.net.","Tags":["tag:example"]},"UserProfile":{"LoginName":"User@Example.com"}}"#.utf8)
+    private static let whoisJSON = Data(#"{"Node":{"Name":"box.example.ts.net."},"UserProfile":{"LoginName":"User@Example.com"}}"#.utf8)
     private static let initializeBody = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#
 
     /// A self-signed certificate and key for `names`, written as PEM into `dir`, through /usr/bin/openssl.
@@ -166,9 +166,10 @@ final class DirectBindTests: XCTestCase {
 
     func testWhoIsParseAndDecideTable() {
         let id = DirectBindWhoIs.parse(Self.whoisJSON)
-        XCTAssertEqual(id, WhoIsIdentity(node: "box", user: "user@example.com", tags: ["tag:example"]))
-        let tagged = DirectBindWhoIs.parse(Data(#"{"Node":{"Name":"tagged.example.ts.net.","Tags":["tag:x"]}}"#.utf8))
-        XCTAssertNil(tagged?.user)
+        XCTAssertEqual(id, WhoIsIdentity(node: "box", user: "user@example.com", tags: []))
+        // A tagged node carries the shared `tagged-devices` profile, which is not a user.
+        let tagged = DirectBindWhoIs.parse(Data(#"{"Node":{"Name":"tagged.example.ts.net.","Tags":["tag:x"]},"UserProfile":{"LoginName":"tagged-devices"}}"#.utf8))
+        XCTAssertEqual(tagged, WhoIsIdentity(node: "tagged", user: nil, tags: ["tag:x"]))
         XCTAssertNil(DirectBindWhoIs.parse(Data("not json".utf8)))
 
         let allow: Set<String> = ["user@example.com"]
@@ -178,6 +179,7 @@ final class DirectBindTests: XCTestCase {
         XCTAssertTrue(DirectBindWhoIs.decide(tagged, allowLogins: allow) == ("deny", "tagged-node-no-user"))
         XCTAssertTrue(DirectBindWhoIs.decide(id, allowLogins: allow) == ("allow", "matched"))
         XCTAssertTrue(DirectBindWhoIs.decide(id, allowLogins: ["other@example.org"]) == ("deny", "login-not-in-allow-list"))
+        XCTAssertTrue(DirectBindWhoIs.decide(tagged, allowLogins: ["tagged-devices"]) == ("deny", "tagged-node-no-user"))
     }
 
     func testWhoIsCacheCallsTheRunnerOnceWithinTheTTL() async {
@@ -223,13 +225,47 @@ final class DirectBindTests: XCTestCase {
                                     auditLog: log)
         let request = HTTPRequest(method: "POST", path: "/mcp", query: "", headers: [:], body: Data())
         let line = await audit.record(peerIP: "100.64.0.9", peerPort: 5555, request: request)
-        XCTAssertEqual(line, "direct-bind audit: peer=100.64.0.9:5555 node=box user=user@example.com tags=tag:example would=allow reason=matched served=deny enforced=false")
+        XCTAssertEqual(line, "direct-bind audit: peer=100.64.0.9:5555 node=box user=user@example.com tags=- would=allow reason=matched served=deny enforced=false")
         XCTAssertEqual(log.entries.first?["event"], .string("direct_bind_whois"))
         XCTAssertEqual(log.entries.first?["enforced"], .bool(false))
         let health = HTTPRequest(method: "GET", path: "/healthz", query: "", headers: [:], body: Data())
         let none = await audit.record(peerIP: "100.64.0.9", peerPort: 5555, request: health)
         XCTAssertNil(none)
         XCTAssertEqual(log.entries.count, 1)
+    }
+
+    /// A renewal whose load fails once after the bundle was written is retried on the next run, and an unchanged
+    /// bundle that loaded is not loaded again.
+    func testRenewalRetriesALoadThatFailedAfterTheBundleWasWritten() throws {
+        let pair = try makeCertificate(names: "box.example.ts.net", prefix: "renew-retry")
+        let copy = fakeCert(from: pair)
+        let runner: FirstRunSetup.TailscaleCommandRunner = { cli, args, timeout in
+            if args.first == "status" {
+                return .finished(output: Data(#"{"Self":{"DNSName":"box.example.ts.net."}}"#.utf8), status: 0)
+            }
+            return copy(cli, args, timeout)
+        }
+        let loads = DirectBindCallCounter()
+        let installs = DirectBindCallCounter()
+        let renewal = DirectBindRenewal(
+            cli: "/fake/tailscale", runner: runner, directory: dir, log: { _ in },
+            onIdentity: { _ in installs.bump() },
+            loadIdentity: { url in
+                loads.bump()
+                if loads.value == 1 { throw SimulatedLoadFailure() }
+                return try DirectBindCertificate.identity(bundleURL: url)
+            })
+        var fqdn: String?
+        var loaded: Data?
+        XCTAssertEqual(renewal.step(fqdn: &fqdn, loaded: &loaded), DirectBindRenewal.retryEvery)
+        XCTAssertNil(loaded)
+        XCTAssertEqual(installs.value, 0)
+        XCTAssertEqual(renewal.step(fqdn: &fqdn, loaded: &loaded), DirectBindRenewal.renewEvery)
+        XCTAssertNotNil(loaded)
+        XCTAssertEqual(installs.value, 1, "the bundle whose first load failed is loaded on the retry")
+        XCTAssertEqual(renewal.step(fqdn: &fqdn, loaded: &loaded), DirectBindRenewal.renewEvery)
+        XCTAssertEqual(loads.value, 2, "unchanged bytes after a good load are not loaded again")
+        XCTAssertEqual(installs.value, 1)
     }
 
     // MARK: - TLS listener on loopback
@@ -428,6 +464,8 @@ final class DirectBindTests: XCTestCase {
 }
 
 /// A counter the fake runner can bump from any thread.
+private struct SimulatedLoadFailure: Error {}
+
 private final class DirectBindCallCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var n = 0

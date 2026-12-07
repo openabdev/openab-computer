@@ -188,6 +188,7 @@ pub(crate) fn accept_direct(
 }
 
 /// What a direct connection needs for its WhoIs audit line.
+#[derive(Clone)]
 pub(crate) struct DirectCtx {
     pub(crate) peer: SocketAddr,
     pub(crate) whois: Arc<WhoIs>,
@@ -669,7 +670,11 @@ fn handle_conn<S: Read + Write>(
     }
 
     if let Some(d) = direct {
-        audit_direct(d, &req, &policy);
+        // The audit runs off the response path: a slow `tailscale whois` must not delay the caller.
+        let served = policy.check(&req).is_ok();
+        let d = d.clone();
+        let allow = policy.allow_logins().to_vec();
+        thread::spawn(move || audit_direct(&d, &allow, served));
     }
 
     let principal = match policy.check(&req) {
@@ -719,13 +724,12 @@ fn handle_conn<S: Read + Write>(
 
 /// Logs and audits the WhoIs identity of a direct request. It never changes the response: `served`
 /// is the decision `AuthPolicy` gives, and `enforced` is always false.
-fn audit_direct(d: &DirectCtx, req: &HttpRequest, policy: &AuthPolicy) {
-    let served = policy.check(req).is_ok();
+fn audit_direct(d: &DirectCtx, allow: &[String], served: bool) {
     let id = d.whois.lookup(d.peer.ip());
     let (line, record) = direct_bind::audit_record(
         d.peer,
         id.as_ref(),
-        policy.allow_logins(),
+        allow,
         served,
         crate::attach::now_epoch_secs(),
     );

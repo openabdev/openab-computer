@@ -313,19 +313,17 @@ fn server_config(pem: &[u8]) -> Result<Arc<ServerConfig>, String> {
     Ok(Arc::new(cfg))
 }
 
-/// The TLS server config from the live bundle in `dir`.
-pub(crate) fn load_server_config(dir: &Path, fqdn: &str) -> Result<Arc<ServerConfig>, String> {
-    let bundle = fs::read(bundle_path(dir, fqdn)).map_err(|e| format!("read certificate: {e}"))?;
-    server_config(&bundle)
-}
-
-/// One renewal step: issue or renew, load the result, and install it when the bytes changed or
-/// nothing is installed yet. The FQDN is looked up once and cached.
+/// One renewal step: issue or renew, then load the live bundle when its bytes differ from the bytes
+/// last loaded. Comparing with the loaded bytes, not with this run's `changed`, means a load that
+/// failed after the bundle was renamed into place is retried on the next run. The FQDN is looked up
+/// once and cached.
 pub(crate) fn renew_once(
     cli: &CliFn,
     dir: &Path,
     fqdn_cache: &mut Option<String>,
+    loaded: &mut Option<Vec<u8>>,
     holder: &Holder,
+    load: impl Fn(&[u8]) -> Result<Arc<ServerConfig>, String>,
 ) -> Result<bool, String> {
     let name = match fqdn_cache {
         Some(f) => f.clone(),
@@ -336,10 +334,11 @@ pub(crate) fn renew_once(
         }
     };
     let changed = issue_or_renew(cli, dir, &name)?;
-    let cfg = load_server_config(dir, &name)?;
-    let mut slot = holder.write().unwrap_or_else(|p| p.into_inner());
-    if changed || slot.is_none() {
-        *slot = Some(cfg);
+    let bundle = fs::read(bundle_path(dir, &name)).map_err(|e| format!("read certificate: {e}"))?;
+    if loaded.as_deref() != Some(&bundle[..]) {
+        let cfg = load(&bundle)?;
+        *holder.write().unwrap_or_else(|p| p.into_inner()) = Some(cfg);
+        *loaded = Some(bundle);
     }
     Ok(changed)
 }
@@ -349,8 +348,10 @@ pub(crate) fn renew_once(
 pub(crate) fn spawn_renewal(holder: Holder, cli: Arc<CliFn>, dir: PathBuf) {
     thread::spawn(move || {
         let mut fqdn: Option<String> = None;
+        let mut loaded: Option<Vec<u8>> = None;
         loop {
-            let wait = match renew_once(&*cli, &dir, &mut fqdn, &holder) {
+            let step = renew_once(&*cli, &dir, &mut fqdn, &mut loaded, &holder, server_config);
+            let wait = match step {
                 Ok(changed) => {
                     if changed {
                         eprintln!("direct-bind: certificate installed or renewed");
@@ -372,7 +373,7 @@ pub(crate) fn spawn_renewal(holder: Holder, cli: Arc<CliFn>, dir: PathBuf) {
 pub(crate) struct Identity {
     /// The first DNS label of the node name.
     pub(crate) node: String,
-    /// `UserProfile.LoginName`, lowercased. Absent for tagged nodes.
+    /// `UserProfile.LoginName`, lowercased. Absent for a tagged node, whatever its profile says.
     pub(crate) user: Option<String>,
     pub(crate) tags: Vec<String>,
 }
@@ -385,12 +386,7 @@ pub(crate) fn parse_whois(json: &str) -> Option<Identity> {
         .next()
         .filter(|s| !s.is_empty())?
         .to_string();
-    let user = v
-        .pointer("/UserProfile/LoginName")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty());
-    let tags = v
+    let tags: Vec<String> = v
         .pointer("/Node/Tags")
         .and_then(Value::as_array)
         .map(|a| {
@@ -399,6 +395,16 @@ pub(crate) fn parse_whois(json: &str) -> Option<Identity> {
                 .collect()
         })
         .unwrap_or_default();
+    // A tagged node reports the shared `tagged-devices` profile, which is not a person, so only an
+    // untagged node has a user.
+    let user = if tags.is_empty() {
+        v.pointer("/UserProfile/LoginName")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
     Some(Identity { node, user, tags })
 }
 
@@ -425,15 +431,15 @@ pub(crate) fn would_decide(
     }
 }
 
-/// Caches `tailscale whois` results per peer address. Successes live for 60 seconds, failures for 5.
-/// Runs are serialised, so concurrent misses for one address wait and then read the cache, and a burst
-/// of unauthenticated requests starts at most one CLI process per address per failure window.
 /// One cached lookup: when it was stored, how long it stays fresh, and the identity (None for a failure).
 type WhoIsEntry = (Instant, Duration, Option<Identity>);
 
+/// Caches `tailscale whois` results per peer address. Successes live for 60 seconds, failures for 5.
+/// Lookups are serialised per address: concurrent misses for one address wait and then read the cache,
+/// while lookups for different addresses run at the same time. Callers run this off the response path.
 pub(crate) struct WhoIs {
     cli: Arc<CliFn>,
-    run: Mutex<()>,
+    runs: Mutex<HashMap<IpAddr, Arc<Mutex<()>>>>,
     cache: Mutex<HashMap<IpAddr, WhoIsEntry>>,
 }
 
@@ -441,7 +447,7 @@ impl WhoIs {
     pub(crate) fn new(cli: Arc<CliFn>) -> WhoIs {
         WhoIs {
             cli,
-            run: Mutex::new(()),
+            runs: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
         }
     }
@@ -459,7 +465,13 @@ impl WhoIs {
         if let Some(hit) = self.fresh(ip) {
             return hit;
         }
-        let _run = self.run.lock().unwrap_or_else(|p| p.into_inner());
+        let gate = {
+            let mut runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
+            runs.entry(ip)
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _run = gate.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(hit) = self.fresh(ip) {
             return hit;
         }
@@ -544,8 +556,8 @@ mod tests {
     use super::*;
 
     const STATUS: &str = r#"{"Self":{"DNSName":"node.example.ts.net.","HostName":"node"}}"#;
-    const WHOIS_USER: &str = r#"{"Node":{"Name":"node.example.ts.net.","Tags":["tag:example"]},"UserProfile":{"LoginName":"User@Example.com"}}"#;
-    const WHOIS_TAGGED: &str = r#"{"Node":{"Name":"box.example.ts.net.","Tags":["tag:example"]}}"#;
+    const WHOIS_USER: &str = r#"{"Node":{"Name":"node.example.ts.net."},"UserProfile":{"LoginName":"User@Example.com"}}"#;
+    const WHOIS_TAGGED: &str = r#"{"Node":{"Name":"box.example.ts.net.","Tags":["tag:example"]},"UserProfile":{"LoginName":"tagged-devices"}}"#;
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("direct-bind-{name}-{}", std::process::id()));
@@ -601,9 +613,11 @@ mod tests {
         let id = parse_whois(WHOIS_USER).expect("identity");
         assert_eq!(id.node, "node");
         assert_eq!(id.user.as_deref(), Some("user@example.com"));
-        assert_eq!(id.tags, vec!["tag:example".to_string()]);
+        assert!(id.tags.is_empty());
+        // The tagged profile is the shared `tagged-devices` login, not a user, even when it is listed.
         let tagged = parse_whois(WHOIS_TAGGED).expect("identity");
         assert_eq!(tagged.user, None);
+        assert_eq!(tagged.tags, vec!["tag:example".to_string()]);
         assert!(parse_whois("not json").is_none());
 
         let allow = vec!["user@example.com".to_string()];
@@ -615,6 +629,11 @@ mod tests {
         assert_eq!(would_decide(None, &[]), ("allow", "identity-not-required"));
         assert_eq!(
             would_decide(Some(&tagged), &allow),
+            ("deny", "tagged-node-no-user")
+        );
+        let tagged_allowed = vec!["tagged-devices".to_string()];
+        assert_eq!(
+            would_decide(Some(&tagged), &tagged_allowed),
             ("deny", "tagged-node-no-user")
         );
         assert_eq!(would_decide(Some(&id), &allow), ("allow", "matched"));
@@ -684,6 +703,49 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_lookup_for_one_address_does_not_hold_up_another() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let entered = Arc::new(AtomicBool::new(false));
+        let (g, e) = (gate.clone(), entered.clone());
+        let cli: Arc<CliFn> = Arc::new(move |args: &[&str], _| {
+            if args[2] == "100.64.0.1" {
+                e.store(true, Ordering::SeqCst);
+                let (lock, cv) = &*g;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = cv.wait(open).unwrap();
+                }
+            }
+            Err("boom".to_string())
+        });
+        let w = Arc::new(WhoIs::new(cli));
+        let slow = {
+            let w = w.clone();
+            thread::spawn(move || w.lookup("100.64.0.1".parse().unwrap()))
+        };
+        while !entered.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = w.clone();
+        thread::spawn(move || {
+            let _ = tx.send(other.lookup("100.64.0.2".parse().unwrap()));
+        });
+        let fast = rx.recv_timeout(Duration::from_secs(5));
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert!(
+            fast.is_ok(),
+            "the lookup for another address waited behind the blocked one"
+        );
+        assert!(slow.join().unwrap().is_none());
+    }
+
+    #[test]
     fn audit_line_names_identity_and_decision_without_enforcing() {
         let id = parse_whois(WHOIS_USER).unwrap();
         let allow = vec!["user@example.com".to_string()];
@@ -691,7 +753,7 @@ mod tests {
         let (line, record) = audit_record(peer, Some(&id), &allow, false, 1_700);
         assert_eq!(
             line,
-            "direct-bind audit: peer=100.64.0.9:5555 node=node user=user@example.com tags=tag:example would=allow reason=matched served=deny enforced=false"
+            "direct-bind audit: peer=100.64.0.9:5555 node=node user=user@example.com tags=- would=allow reason=matched served=deny enforced=false"
         );
         assert_eq!(record["event"], "direct_bind_whois");
         assert_eq!(record["enforced"], false);
@@ -727,8 +789,46 @@ mod tests {
         assert!(!dir.join(format!("{fqdn}.crt")).exists());
         assert!(!dir.join(format!("{fqdn}.key")).exists());
         assert_eq!(issue_or_renew(&*cli, &dir, fqdn), Ok(false));
-        let _ = load_server_config(&dir, fqdn).expect("server config loads");
+        let _ = server_config(&fs::read(&live).unwrap()).expect("server config loads");
         let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn a_failed_load_is_retried_until_it_succeeds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tmp("retry");
+        let fqdn = "node.example.ts.net";
+        let (crt, key) = self_signed_pem(fqdn);
+        let cli = pair_runner(crt, key);
+        let holder: Holder = Arc::new(RwLock::new(None));
+        let mut fqdn_cache = Some(fqdn.to_string());
+        let mut loaded: Option<Vec<u8>> = None;
+        let loads = AtomicUsize::new(0);
+        // Fault injection: the first load fails after the bundle was renamed into place.
+        let flaky = |pem: &[u8]| {
+            if loads.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err("load failed once".to_string());
+            }
+            server_config(pem)
+        };
+        assert!(renew_once(&*cli, &dir, &mut fqdn_cache, &mut loaded, &holder, &flaky).is_err());
+        assert!(holder.read().unwrap().is_none());
+        // The bytes on disk are unchanged on the retry, yet the bundle is still loaded.
+        assert_eq!(
+            renew_once(&*cli, &dir, &mut fqdn_cache, &mut loaded, &holder, &flaky),
+            Ok(false)
+        );
+        assert!(holder.read().unwrap().is_some());
+        assert_eq!(
+            renew_once(&*cli, &dir, &mut fqdn_cache, &mut loaded, &holder, &flaky),
+            Ok(false)
+        );
+        assert_eq!(
+            loads.load(Ordering::SeqCst),
+            2,
+            "a loaded bundle is not loaded again"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

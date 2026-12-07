@@ -5,7 +5,8 @@ import Security
 ///
 /// It issues or renews at start, then every 12 hours. The CLI returns Tailscale's cached certificate until renewal
 /// is due, so most runs change nothing. After a failure it retries every 10 minutes, and a failure keeps the identity
-/// already installed. `onIdentity` runs when the bytes changed or when the first identity is ready.
+/// already installed. `onIdentity` runs when the bundle on disk differs from the bytes last loaded, so a load that
+/// failed after the bundle was written is retried on the next run.
 public final class DirectBindRenewal: @unchecked Sendable {
     public static let renewEvery: TimeInterval = 12 * 60 * 60
     public static let retryEvery: TimeInterval = 10 * 60
@@ -15,15 +16,18 @@ public final class DirectBindRenewal: @unchecked Sendable {
     private let directory: URL
     private let log: @Sendable (String) -> Void
     private let onIdentity: @Sendable (SecIdentity) -> Void
+    private let loadIdentity: @Sendable (URL) throws -> SecIdentity
     private var task: Task<Void, Never>?
 
     public init(cli: String, runner: @escaping FirstRunSetup.TailscaleCommandRunner, directory: URL,
-                log: @escaping @Sendable (String) -> Void, onIdentity: @escaping @Sendable (SecIdentity) -> Void) {
+                log: @escaping @Sendable (String) -> Void, onIdentity: @escaping @Sendable (SecIdentity) -> Void,
+                loadIdentity: @escaping @Sendable (URL) throws -> SecIdentity = { try DirectBindCertificate.identity(bundleURL: $0) }) {
         self.cli = cli
         self.runner = runner
         self.directory = directory
         self.log = log
         self.onIdentity = onIdentity
+        self.loadIdentity = loadIdentity
     }
 
     public func start() {
@@ -32,8 +36,9 @@ public final class DirectBindRenewal: @unchecked Sendable {
 
     public func stop() { task?.cancel() }
 
-    /// One issuance step: `(installed, nextWait)`. Exposed for tests; `run` loops on it.
-    public func step(fqdn: inout String?, installed: inout Bool) -> TimeInterval {
+    /// One issuance step: returns the wait before the next one. `loaded` holds the bundle bytes last installed.
+    /// Exposed for tests; `run` loops on it.
+    public func step(fqdn: inout String?, loaded: inout Data?) -> TimeInterval {
         do {
             let name: String
             if let known = fqdn { name = known } else {
@@ -41,11 +46,12 @@ public final class DirectBindRenewal: @unchecked Sendable {
                 fqdn = name
             }
             let changed = try DirectBindCertificate.issueOrRenew(cli: cli, runner: runner, directory: directory, fqdn: name)
-            if changed || !installed {
-                let identity = try DirectBindCertificate.identity(
-                    bundleURL: DirectBindCertificate.bundleURL(directory: directory, fqdn: name))
+            let bundleURL = DirectBindCertificate.bundleURL(directory: directory, fqdn: name)
+            let bytes = try Data(contentsOf: bundleURL)
+            if bytes != loaded {
+                let identity = try loadIdentity(bundleURL)
                 onIdentity(identity)
-                installed = true
+                loaded = bytes
                 log("direct-bind: certificate \(changed ? "issued or renewed" : "loaded"); TLS identity ready")
             }
             return DirectBindRenewal.renewEvery
@@ -57,9 +63,9 @@ public final class DirectBindRenewal: @unchecked Sendable {
 
     private func run() async {
         var fqdn: String?
-        var installed = false
+        var loaded: Data?
         while !Task.isCancelled {
-            let wait = step(fqdn: &fqdn, installed: &installed)
+            let wait = step(fqdn: &fqdn, loaded: &loaded)
             try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
         }
     }

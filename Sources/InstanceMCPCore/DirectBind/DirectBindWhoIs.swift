@@ -27,10 +27,12 @@ public enum DirectBindWhoIs {
         let label = name.trimmingCharacters(in: CharacterSet(charactersIn: "."))
             .split(separator: ".", omittingEmptySubsequences: false).first.map(String.init) ?? ""
         guard !label.isEmpty else { return nil }
+        let tags = (node["Tags"] as? [String]) ?? []
+        // A tagged node reports the shared `tagged-devices` profile, which is not a person, so only an untagged node has
+        // a user.
         let login = ((root["UserProfile"] as? [String: Any])?["LoginName"] as? String)?
             .trimmingCharacters(in: .whitespaces).lowercased()
-        let user = (login?.isEmpty == false) ? login : nil
-        let tags = (node["Tags"] as? [String]) ?? []
+        let user = (tags.isEmpty && login?.isEmpty == false) ? login : nil
         return WhoIsIdentity(node: label, user: user, tags: tags)
     }
 

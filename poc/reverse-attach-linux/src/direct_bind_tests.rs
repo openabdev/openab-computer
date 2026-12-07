@@ -21,7 +21,8 @@ use crate::direct_bind::{CliFn, Holder, WhoIs};
 use crate::http::{accept_direct, McpSessions};
 
 const TOKEN: &str = "test-token-direct-bind";
-const WHOIS: &str = r#"{"Node":{"Name":"box.example.ts.net.","Tags":["tag:example"]},"UserProfile":{"LoginName":"User@Example.com"}}"#;
+const WHOIS: &str =
+    r#"{"Node":{"Name":"box.example.ts.net."},"UserProfile":{"LoginName":"User@Example.com"}}"#;
 const INITIALIZE: &str =
     r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#;
 
@@ -127,16 +128,28 @@ fn request_headers(
     (status, text)
 }
 
-fn audit_records(path: &PathBuf) -> Vec<Value> {
-    let Ok(f) = std::fs::File::open(path) else {
-        return vec![];
+/// The `direct_bind_whois` records in the audit file. The audit runs off the response path, so this
+/// waits up to five seconds for `expected` records before it reads the file.
+fn audit_records(path: &PathBuf, expected: usize) -> Vec<Value> {
+    let read = || -> Vec<Value> {
+        let Ok(f) = std::fs::File::open(path) else {
+            return vec![];
+        };
+        std::io::BufReader::new(f)
+            .lines()
+            .map_while(Result::ok)
+            .map(|l| serde_json::from_str(&l).unwrap())
+            .filter(|v: &Value| v["event"] == "direct_bind_whois")
+            .collect()
     };
-    std::io::BufReader::new(f)
-        .lines()
-        .map_while(Result::ok)
-        .map(|l| serde_json::from_str(&l).unwrap())
-        .filter(|v: &Value| v["event"] == "direct_bind_whois")
-        .collect()
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let recs = read();
+        if recs.len() >= expected || std::time::Instant::now() >= deadline {
+            return recs;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -163,11 +176,11 @@ fn direct_tls_serves_health_mcp_and_audits_whois() {
 
     // Audit: one record per non-health request (initialize and the refused one), both with the
     // WhoIs identity, and the decision the existing policy gave to each.
-    let recs = audit_records(&s.audit);
+    let recs = audit_records(&s.audit, 2);
     assert_eq!(recs.len(), 2, "{recs:?}");
     assert_eq!(recs[0]["node"], "box");
     assert_eq!(recs[0]["user"], "user@example.com");
-    assert_eq!(recs[0]["tags"][0], "tag:example");
+    assert!(recs[0]["tags"].as_array().unwrap().is_empty());
     assert_eq!(recs[0]["would"], "allow");
     assert_eq!(recs[0]["reason"], "identity-not-required");
     assert_eq!(recs[0]["served"], "allow");
@@ -197,7 +210,7 @@ fn an_allow_list_refuses_direct_callers_until_enforcement_exists() {
     );
     let (status, body) = request(&s, "POST", "/mcp", Some(TOKEN), INITIALIZE);
     assert_eq!(status, 401, "{body}");
-    let recs = audit_records(&s.audit);
+    let recs = audit_records(&s.audit, 1);
     assert_eq!(recs.len(), 1, "{recs:?}");
     assert_eq!(recs[0]["would"], "allow");
     assert_eq!(recs[0]["reason"], "matched");
@@ -213,7 +226,7 @@ fn direct_requests_are_never_treated_as_loopback() {
     let s = start(AuthPolicy::new(None, vec![], true).unwrap(), "insecure");
     let (status, body) = request(&s, "POST", "/mcp", None, INITIALIZE);
     assert_eq!(status, 401, "direct peer must not be local: {body}");
-    let recs = audit_records(&s.audit);
+    let recs = audit_records(&s.audit, 1);
     assert_eq!(recs.len(), 1, "{recs:?}");
     assert_eq!(recs[0]["served"], "deny");
     println!("ok direct request without bearer is not treated as loopback: 401");
@@ -275,7 +288,7 @@ fn forged_identity_headers_are_dropped_on_the_direct_listener() {
         status, 401,
         "forged allow-list login must be refused: {body}"
     );
-    let recs = audit_records(&s.audit);
+    let recs = audit_records(&s.audit, 1);
     assert_eq!(recs[0]["served"], "deny");
     println!("ok forged Tailscale-User-Login with allow list and no bearer: 401");
     let _ = std::fs::remove_file(&s.audit);
@@ -335,7 +348,7 @@ fn forged_identity_headers_are_dropped_on_the_direct_listener() {
         INITIALIZE,
     );
     assert_eq!(status, 200, "bearer still authorizes: {body}");
-    let recs = audit_records(&s.audit);
+    let recs = audit_records(&s.audit, 1);
     assert_eq!(recs.len(), 1, "{recs:?}");
     assert_eq!(recs[0]["user"], "user@example.com");
     assert_eq!(recs[0]["served"], "allow");
