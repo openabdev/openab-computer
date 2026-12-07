@@ -437,6 +437,11 @@ type WhoIsEntry = (Instant, Duration, Option<Identity>);
 /// Caches `tailscale whois` results per peer address. Successes live for 60 seconds, failures for 5.
 /// Lookups are serialised per address: concurrent misses for one address wait and then read the cache,
 /// while lookups for different addresses run at the same time. Callers run this off the response path.
+///
+/// Step 3 contract (openabdev/openab-computer#257): step 3 must fail closed on every non-success result (no identity,
+/// a failed or timed-out CLI call, or no CLI). It must not reuse this positive cache without node-key-based
+/// invalidation or a much shorter TTL. It must pass the verified identity into the shared `AuthPolicy` decision rather
+/// than enforcing `would_decide` directly.
 pub(crate) struct WhoIs {
     cli: Arc<CliFn>,
     runs: Mutex<HashMap<IpAddr, Arc<Mutex<()>>>>,
@@ -483,10 +488,10 @@ impl WhoIs {
             Some(id) => (WHOIS_TTL, Some(id)),
             None => (WHOIS_FAILURE_TTL, None),
         };
-        self.cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(ip, (Instant::now(), ttl, id.clone()));
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        // Drop entries past their TTL, so the map holds only peers seen within the last minute.
+        cache.retain(|_, (at, ttl, _)| at.elapsed() < *ttl);
+        cache.insert(ip, (Instant::now(), ttl, id.clone()));
         id
     }
 }
@@ -743,6 +748,23 @@ mod tests {
             "the lookup for another address waited behind the blocked one"
         );
         assert!(slow.join().unwrap().is_none());
+    }
+
+    #[test]
+    fn expired_whois_entries_are_pruned_on_insert() {
+        let cli: Arc<CliFn> = Arc::new(|_: &[&str], _| Err("boom".to_string()));
+        let w = WhoIs::new(cli);
+        let old: IpAddr = "100.64.0.1".parse().unwrap();
+        let fresh: IpAddr = "100.64.0.2".parse().unwrap();
+        // A zero TTL makes this entry expired as soon as it is stored.
+        w.cache
+            .lock()
+            .unwrap()
+            .insert(old, (Instant::now(), Duration::ZERO, None));
+        assert!(w.lookup(fresh).is_none());
+        let cache = w.cache.lock().unwrap();
+        assert!(!cache.contains_key(&old), "an expired entry was kept");
+        assert!(cache.contains_key(&fresh));
     }
 
     #[test]

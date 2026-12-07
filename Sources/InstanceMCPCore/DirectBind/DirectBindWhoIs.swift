@@ -46,8 +46,14 @@ public enum DirectBindWhoIs {
     }
 }
 
-/// Runs `tailscale whois` for a peer address, caching successes for 60 seconds and failures for 5. The actor runs
-/// one lookup at a time, so concurrent misses for an address wait and then read the cache.
+/// Runs `tailscale whois` for a peer address, caching successes for 60 seconds and failures for 5. The blocking CLI
+/// call runs on a global dispatch queue, not on the actor, so one slow lookup does not hold up lookups for other
+/// addresses. Concurrent misses for one address share a single in-flight lookup.
+///
+/// Step 3 contract (openabdev/openab-computer#257): step 3 must fail closed on every non-success result (no identity,
+/// a failed or timed-out CLI call, or no CLI). It must not reuse this positive cache without node-key-based
+/// invalidation or a much shorter TTL. It must pass the verified identity into the shared `AuthPolicy` decision rather
+/// than enforcing `DirectBindWhoIs.decide` directly.
 public actor DirectBindWhoIsCache {
     public static let ttl: TimeInterval = 60
     public static let failureTTL: TimeInterval = 5
@@ -57,6 +63,7 @@ public actor DirectBindWhoIsCache {
     private let runner: FirstRunSetup.TailscaleCommandRunner
     private var cache: [String: (at: Date, identity: WhoIsIdentity)] = [:]
     private var failures: [String: Date] = [:]
+    private var inFlight: [String: Task<WhoIsIdentity?, Never>] = [:]
 
     /// `cli` nil means no Tailscale CLI was found, so every lookup returns nil.
     public init(cli: String?, runner: @escaping FirstRunSetup.TailscaleCommandRunner) {
@@ -64,19 +71,81 @@ public actor DirectBindWhoIsCache {
         self.runner = runner
     }
 
-    public func lookup(ip: String, now: Date = Date()) -> WhoIsIdentity? {
+    /// Entries in both dictionaries, for tests.
+    var entryCount: Int { cache.count + failures.count }
+
+    public func lookup(ip: String, now: Date = Date()) async -> WhoIsIdentity? {
         if let hit = cache[ip], now.timeIntervalSince(hit.at) < Self.ttl { return hit.identity }
         if let failed = failures[ip], now.timeIntervalSince(failed) < Self.failureTTL { return nil }
-        guard let cli,
-              case .finished(let out, let status) = runner(cli, ["whois", "--json", ip], Self.timeout),
-              status == 0,
-              let identity = DirectBindWhoIs.parse(out) else {
+        // A lookup already running for this address: wait for its result. Only the caller that started it stores
+        // the result below.
+        if let pending = inFlight[ip] { return await pending.value }
+        let cli = self.cli, runner = self.runner
+        let pending = Task { await Self.query(cli: cli, runner: runner, ip: ip) }
+        inFlight[ip] = pending
+        let identity = await pending.value
+        inFlight[ip] = nil
+        if let identity {
+            cache[ip] = (now, identity)
+            failures[ip] = nil
+        } else {
             failures[ip] = now
-            return nil
         }
-        cache[ip] = (now, identity)
-        failures[ip] = nil
+        prune(now: now)
         return identity
+    }
+
+    /// The blocking CLI call, run on a global dispatch queue so it never occupies a cooperative-pool thread.
+    private static func query(cli: String?, runner: @escaping FirstRunSetup.TailscaleCommandRunner,
+                              ip: String) async -> WhoIsIdentity? {
+        guard let cli else { return nil }
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                guard case .finished(let out, let status) = runner(cli, ["whois", "--json", ip], timeout),
+                      status == 0 else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: DirectBindWhoIs.parse(out))
+            }
+        }
+    }
+
+    /// Drops entries past their TTL. Without this, every peer address ever seen stays in both dictionaries.
+    private func prune(now: Date) {
+        cache = cache.filter { now.timeIntervalSince($0.value.at) < Self.ttl }
+        failures = failures.filter { now.timeIntervalSince($0.value) < Self.failureTTL }
+    }
+}
+
+/// Bounds the audit lookups running at once. When the bound is reached the line is dropped and counted, and the
+/// request is still served. Keeps a flood of direct requests from starting an unbounded number of `tailscale whois`
+/// calls.
+final class DirectBindAuditQueue: @unchecked Sendable {
+    private let lock = NSLock()
+    private let limit: Int
+    private var active = 0
+    private var droppedCount = 0
+
+    init(limit: Int) { self.limit = limit }
+
+    /// Lines dropped because the queue was full.
+    var dropped: Int { lock.lock(); defer { lock.unlock() }; return droppedCount }
+
+    /// True when a slot was taken; the caller must call `release` when its work ends.
+    func tryAcquire() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard active < limit else {
+            droppedCount += 1
+            return false
+        }
+        active += 1
+        return true
+    }
+
+    func release() {
+        lock.lock(); defer { lock.unlock() }
+        active -= 1
     }
 }
 

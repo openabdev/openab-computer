@@ -216,6 +216,77 @@ final class DirectBindTests: XCTestCase {
         XCTAssertEqual(calls.value, 2)
     }
 
+    func testWhoIsConcurrentMissesShareOneRunnerCall() async {
+        let calls = DirectBindCallCounter()
+        let runner: FirstRunSetup.TailscaleCommandRunner = { _, _, _ in
+            calls.bump()
+            Thread.sleep(forTimeInterval: 0.2)
+            return .finished(output: Self.whoisJSON, status: 0)
+        }
+        let cache = DirectBindWhoIsCache(cli: "/fake/tailscale", runner: runner)
+        async let a = cache.lookup(ip: "100.64.0.9")
+        async let b = cache.lookup(ip: "100.64.0.9")
+        async let c = cache.lookup(ip: "100.64.0.9")
+        let results = await [a, b, c]
+        XCTAssertEqual(calls.value, 1)
+        XCTAssertTrue(results.allSatisfy { $0 != nil })
+    }
+
+    /// A blocked lookup for one address must not hold the actor: a lookup for another address still completes.
+    func testASlowWhoIsLookupDoesNotHoldUpAnotherAddress() {
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let runner: FirstRunSetup.TailscaleCommandRunner = { _, args, _ in
+            if args[2] == "100.64.0.1" {
+                entered.signal()
+                _ = release.wait(timeout: .now() + 10)
+            }
+            return .finished(output: Self.whoisJSON, status: 0)
+        }
+        let cache = DirectBindWhoIsCache(cli: "/fake/tailscale", runner: runner)
+        let slow = expectation(description: "slow lookup")
+        let fast = expectation(description: "fast lookup")
+        Task { _ = await cache.lookup(ip: "100.64.0.1"); slow.fulfill() }
+        XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
+        Task { _ = await cache.lookup(ip: "100.64.0.2"); fast.fulfill() }
+        wait(for: [fast], timeout: 5)
+        release.signal()
+        wait(for: [slow], timeout: 5)
+    }
+
+    func testExpiredWhoIsEntriesAreRemovedOnInsert() async {
+        let runner: FirstRunSetup.TailscaleCommandRunner = { _, args, _ in
+            args[2] == "100.64.0.1"
+                ? .finished(output: Self.whoisJSON, status: 0)
+                : .finished(output: Data(), status: 1)
+        }
+        let cache = DirectBindWhoIsCache(cli: "/fake/tailscale", runner: runner)
+        let now = Date()
+        _ = await cache.lookup(ip: "100.64.0.1", now: now)
+        _ = await cache.lookup(ip: "100.64.0.2", now: now)
+        let before = await cache.entryCount
+        XCTAssertEqual(before, 2)
+        // The failure for .2 is past its 5 s TTL and goes; the success for .1 is still fresh.
+        _ = await cache.lookup(ip: "100.64.0.3", now: now.addingTimeInterval(6))
+        let mid = await cache.entryCount
+        XCTAssertEqual(mid, 2)
+        // Now .1 (61 s old) and .3 (55 s old) are both expired; only the new .4 entry remains.
+        _ = await cache.lookup(ip: "100.64.0.4", now: now.addingTimeInterval(61))
+        let after = await cache.entryCount
+        XCTAssertEqual(after, 1)
+    }
+
+    func testAuditQueueDropsAndCountsWhenFull() {
+        let queue = DirectBindAuditQueue(limit: 2)
+        XCTAssertTrue(queue.tryAcquire())
+        XCTAssertTrue(queue.tryAcquire())
+        XCTAssertFalse(queue.tryAcquire())
+        XCTAssertEqual(queue.dropped, 1)
+        queue.release()
+        XCTAssertTrue(queue.tryAcquire())
+        XCTAssertEqual(queue.dropped, 1)
+    }
+
     func testAuditRecordNamesIdentityAndDecisionAndNeverEnforces() async {
         let runner: FirstRunSetup.TailscaleCommandRunner = { _, _, _ in .finished(output: Self.whoisJSON, status: 0) }
         let log = InMemoryAuditLog()

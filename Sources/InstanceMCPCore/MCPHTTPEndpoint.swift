@@ -167,6 +167,8 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
     private let log: @Sendable (String) -> Void
     private let isTLS: Bool
     private let whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest) async -> String?)?
+    /// Bounds the audit lookups in flight (openabdev/openab-computer#257 step 2).
+    private let auditQueue = DirectBindAuditQueue(limit: 32)
 
     private struct Peer {
         let isLoopback: Bool
@@ -262,9 +264,15 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
                 let req = self.isTLS ? DirectBindConfig.withoutIdentityHeaders(parsed) : parsed
                 let keepAlive = req.header("connection")?.lowercased() != "close"
                 if let whois = self.whois {
-                    let log = self.log
-                    Task {
-                        if let line = await whois(peer.ip, peer.port, req) { log(line) }
+                    if self.auditQueue.tryAcquire() {
+                        let log = self.log
+                        let queue = self.auditQueue
+                        Task {
+                            defer { queue.release() }
+                            if let line = await whois(peer.ip, peer.port, req) { log(line) }
+                        }
+                    } else {
+                        self.log("direct-bind audit: line dropped, audit queue full (\(self.auditQueue.dropped) dropped)")
                     }
                 }
                 Task {
