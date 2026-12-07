@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tungstenite::http::Request;
+use tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
@@ -322,6 +323,10 @@ pub(crate) struct DialTuning {
     pub(crate) stable_after: Duration,
     /// How long one read may block while no call runs (`IDLE_READ_POLL`).
     pub(crate) idle_read_poll: Duration,
+    /// Switchboard standing attaches must redial silent peers; grants keep
+    /// relying on their existing runtime liveness and grant deadline.
+    pub(crate) inbound_idle: Option<Duration>,
+    pub(crate) max_calls: Option<usize>,
 }
 
 impl Default for DialTuning {
@@ -330,6 +335,8 @@ impl Default for DialTuning {
             keepalive: Some(Duration::from_secs(15)),
             stable_after: Duration::from_secs(60),
             idle_read_poll: IDLE_READ_POLL,
+            inbound_idle: None,
+            max_calls: None,
         }
     }
 }
@@ -387,7 +394,15 @@ pub(crate) fn dial_loop(config: DialGrant) {
             Ok((mut socket, _resp)) => {
                 let connected_at = Instant::now();
                 set_state(&registry, &grant_id, "attached");
-                let end = serve_socket(&mut socket, &profile, cancelled.as_ref(), &tuning);
+                let end = serve_socket(
+                    &mut socket,
+                    &profile,
+                    cancelled.as_ref(),
+                    &tuning,
+                    disposition_close,
+                    None,
+                    None,
+                );
                 // Only a connection that stayed up resets the backoff, so a
                 // runtime that accepts and drops at once is not redialled every
                 // second.
@@ -428,7 +443,7 @@ pub(crate) fn dial_loop(config: DialGrant) {
 }
 
 /// How one attached socket ended.
-enum SocketEnd {
+pub(crate) enum SocketEnd {
     /// DELETE: the grant was revoked locally.
     Cancelled,
     /// A terminal close code (§9.2): end the grant with this reason.
@@ -459,24 +474,36 @@ impl Drop for CancelOnDrop {
 /// every `tuning.keepalive`. A read blocks for `READ_POLL` while a call runs and
 /// up to `IDLE_READ_POLL` (or the next keepalive) when none does, so an idle
 /// attach wakes a few times a second rather than fifty.
-fn serve_socket(
+pub(crate) fn serve_socket(
     socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
     profile: &str,
     cancelled: &AtomicBool,
     tuning: &DialTuning,
+    close_disposition: fn(u16) -> Disposition,
+    on_terminal: Option<fn()>,
+    in_flight: Option<&Arc<AtomicUsize>>,
 ) -> SocketEnd {
     let (replies, outbox) = mpsc::channel::<String>();
     let calls_cancelled = Arc::new(AtomicBool::new(false));
     let _cancel_calls = CancelOnDrop(calls_cancelled.clone());
-    let in_flight = Arc::new(AtomicUsize::new(0));
+    let in_flight = in_flight.cloned().unwrap_or_default();
     let mut next_ping = tuning.keepalive.map(|every| Instant::now() + every);
     let mut read_timeout: Option<Duration> = None;
+    let mut last_inbound = Instant::now();
 
     loop {
         if cancelled.load(Ordering::Acquire) {
             let _ = socket.close(None);
             let _ = socket.flush();
+            drain_terminal_calls(on_terminal, &calls_cancelled, &in_flight);
             return SocketEnd::Cancelled;
+        }
+        if tuning
+            .inbound_idle
+            .is_some_and(|limit| last_inbound.elapsed() >= limit)
+        {
+            eprintln!("switchboard: peer idle; redialing");
+            return SocketEnd::Redial;
         }
         // Read before draining the outbox: a call sends its reply before it
         // stops counting, so a count of zero means its reply is already queued.
@@ -504,6 +531,10 @@ fn serve_socket(
                 })
                 .max(Duration::from_millis(1))
         };
+        let wait = tuning.inbound_idle.map_or(wait, |limit| {
+            wait.min(limit.saturating_sub(last_inbound.elapsed()))
+                .max(Duration::from_millis(1))
+        });
         if read_timeout != Some(wait) {
             set_read_timeout(socket, wait);
             read_timeout = Some(wait);
@@ -514,8 +545,33 @@ fn serve_socket(
             cancel: &calls_cancelled,
             in_flight: &in_flight,
         };
-        match socket.read() {
-            Ok(Message::Text(t)) => spawn_call(t, &calls),
+        let message = socket.read();
+        if message.is_ok() {
+            last_inbound = Instant::now();
+        }
+        match message {
+            Ok(Message::Text(t)) => {
+                if tuning
+                    .max_calls
+                    .is_some_and(|cap| in_flight.load(Ordering::Acquire) >= cap)
+                {
+                    if let Some(reply) = busy_reply(&t, "node busy") {
+                        if socket.send(Message::Text(reply)).is_err() {
+                            return SocketEnd::Redial;
+                        }
+                    }
+                } else {
+                    spawn_call(t, &calls);
+                }
+            }
+            Ok(Message::Binary(_)) if tuning.max_calls.is_some() => {
+                let _ = socket.close(Some(CloseFrame {
+                    code: CloseCode::Unsupported,
+                    reason: "expected text".into(),
+                }));
+                let _ = socket.flush();
+                return SocketEnd::Redial;
+            }
             Ok(Message::Binary(b)) => spawn_call(String::from_utf8_lossy(&b).into_owned(), &calls),
             Ok(Message::Ping(p)) => {
                 let _ = socket.send(Message::Pong(p));
@@ -524,8 +580,11 @@ fn serve_socket(
             Ok(Message::Close(frame)) => {
                 let _ = socket.flush();
                 let code = frame.as_ref().map(|f| u16::from(f.code)).unwrap_or(1000);
-                return match disposition_close(code) {
-                    Disposition::Stop(reason) => SocketEnd::Stop(reason),
+                return match close_disposition(code) {
+                    Disposition::Stop(reason) => {
+                        drain_terminal_calls(on_terminal, &calls_cancelled, &in_flight);
+                        SocketEnd::Stop(reason)
+                    }
                     Disposition::Redial => SocketEnd::Redial,
                 };
             }
@@ -533,10 +592,36 @@ fn serve_socket(
             Err(tungstenite::Error::Io(ref error))
                 if matches!(
                     error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        // A tool's child can interrupt the socket read (SIGCHLD).
+                        | std::io::ErrorKind::Interrupted
                 ) => {}
             Err(_) => return SocketEnd::Redial,
         }
+    }
+}
+
+/// A terminal switchboard close ends the daemon, not just this socket. Cancel
+/// attached work, unblock managed browser calls, then allow running bash calls
+/// to reap their children before the process exits. Grant sockets don't own
+/// the daemon or its shared browser, so only their existing drop guard applies.
+fn drain_terminal_calls(
+    on_terminal: Option<impl FnOnce()>,
+    cancel: &AtomicBool,
+    in_flight: &AtomicUsize,
+) {
+    let Some(stop_managed) = on_terminal else {
+        return;
+    };
+    cancel.store(true, Ordering::Release);
+    stop_managed();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while in_flight.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if in_flight.load(Ordering::Acquire) > 0 {
+        eprintln!("switchboard: timed out waiting for tool calls to finish cancelling");
     }
 }
 
@@ -558,8 +643,7 @@ impl Drop for InFlight {
     }
 }
 
-/// Answer one frame on its own thread. No per-socket cap: the runtime already
-/// bounds calls in flight. Calls pipelined on one socket may finish out of
+/// Answer one admitted frame on its own thread. Calls pipelined on one socket may finish out of
 /// order; each reply carries its id. If the thread cannot start, a request gets
 /// a JSON-RPC error at once instead of waiting out the runtime's timeout.
 fn spawn_call(text: String, calls: &Calls) {
@@ -607,15 +691,15 @@ fn spawn_call_on(text: String, calls: &Calls, start: impl FnOnce(CallJob) -> std
 /// for a frame that does not parse, `None` for a notification, and an internal
 /// error carrying the id for a request.
 fn spawn_failed_reply(text: &str) -> Option<String> {
+    busy_reply(text, "node busy: could not start the call")
+}
+
+fn busy_reply(text: &str, reason: &str) -> Option<String> {
     let id = match parse_request(text) {
         Ok(req) => req.id?,
         Err((code, message)) => return Some(error_response(&Value::Null, code, &message)),
     };
-    Some(error_response(
-        &id,
-        -32603,
-        "node busy: could not start the call",
-    ))
+    Some(error_response(&id, -32603, reason))
 }
 
 /// Bound how long one read on the attached socket blocks, on ws:// and wss://.
@@ -652,7 +736,7 @@ fn sleep_until_backoff(
     now_epoch_secs() < deadline_epoch_secs && !cancelled.load(Ordering::Acquire)
 }
 
-fn build_ws_request(url: &str, secret: &str) -> Result<Request<()>, String> {
+pub(crate) fn build_ws_request(url: &str, secret: &str) -> Result<Request<()>, String> {
     use tungstenite::handshake::client::generate_key;
 
     // Determine host authority for the Host header.
@@ -684,7 +768,7 @@ fn build_ws_request(url: &str, secret: &str) -> Result<Request<()>, String> {
 }
 
 // Extract an HTTP status code from a tungstenite handshake error, if present.
-fn handshake_status(err: &tungstenite::Error) -> Option<u16> {
+pub(crate) fn handshake_status(err: &tungstenite::Error) -> Option<u16> {
     match err {
         tungstenite::Error::Http(resp) => Some(resp.status().as_u16()),
         _ => None,

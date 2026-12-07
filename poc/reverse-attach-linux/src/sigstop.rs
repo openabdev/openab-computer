@@ -87,14 +87,27 @@ pub fn install_daemon_handlers(on_stop: impl Fn() + Send + 'static) -> std::io::
                 }
             }
             eprintln!("browser: stopping signal={}", b[0]);
-            std::thread::spawn(|| {
-                std::thread::sleep(EXIT_BOUND);
-                std::process::exit(1);
-            });
+            start_exit_watchdog(1);
             on_stop();
             std::process::exit(0);
         })?;
     Ok(())
+}
+
+/// Bound shutdown even when a managed child is stuck during cleanup.
+pub(crate) fn start_exit_watchdog(status: i32) {
+    if std::thread::Builder::new()
+        .name("oab-exit-watchdog".into())
+        .spawn(move || {
+            std::thread::sleep(EXIT_BOUND);
+            eprintln!("shutdown: cleanup deadline exceeded");
+            std::process::exit(status);
+        })
+        .is_err()
+    {
+        eprintln!("shutdown: cannot start cleanup watchdog");
+        std::process::exit(status);
+    }
 }
 
 static STOPPERS: Mutex<Vec<Arc<Supervisor>>> = Mutex::new(Vec::new());

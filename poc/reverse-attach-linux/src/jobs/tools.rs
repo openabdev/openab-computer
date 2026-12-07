@@ -24,7 +24,7 @@ pub(crate) fn tool_specs() -> Vec<Value> {
                             for work that outlives one request (for example a build, or anything over \
                             100 s on a reverse attach). Runs with `bash -c` as the daemon user, like \
                             `bash`. Poll it with `exec_poll` and stop it with `exec_cancel`. The job \
-                            keeps running if the attach that started it drops. Prefer plain `bash` \
+                            keeps running if the connection drops normally; Switchboard replacement or revocation stops it. Prefer plain `bash` \
                             for anything that finishes in a few seconds.",
             "inputSchema": {
                 "type": "object",

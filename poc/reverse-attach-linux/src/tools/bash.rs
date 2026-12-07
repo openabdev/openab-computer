@@ -32,8 +32,30 @@ pub fn tool_bash(arguments: &Value, cancel: Option<&AtomicBool>) -> Result<Value
         .unwrap_or(65_536)
         .clamp(1, 1_048_576) as usize;
 
-    let mut cmd = std::process::Command::new("setsid");
-    cmd.arg("bash").arg("-c").arg(command);
+    let mut cmd = if cancel.is_some() {
+        use std::os::unix::process::CommandExt;
+
+        if is_cancelled() {
+            return Err((-32000, "cancelled: the attach ended".to_string()));
+        }
+        let mut cmd = std::process::Command::new("bash");
+        // SAFETY: setsid is a system call, and this closure does not allocate.
+        // Do it before exec so that, once spawn returns, cancellation cannot
+        // race an external setsid command that is still creating the group.
+        unsafe {
+            cmd.pre_exec(|| {
+                rustix::process::setsid()
+                    .map(|_| ())
+                    .map_err(std::io::Error::from)
+            });
+        }
+        cmd
+    } else {
+        let mut cmd = std::process::Command::new("setsid");
+        cmd.arg("bash");
+        cmd
+    };
+    cmd.arg("-c").arg(command);
     if let Some(cwd) = arguments.get("cwd").and_then(|v| v.as_str()) {
         let cwd = if let Some(rest) = cwd.strip_prefix('~') {
             format!("{}{}", std::env::var("HOME").unwrap_or_default(), rest)

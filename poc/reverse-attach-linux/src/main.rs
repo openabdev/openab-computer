@@ -55,6 +55,7 @@ mod sigstop;
 mod state;
 mod stdio_client;
 mod sweep;
+mod switchboard;
 #[cfg(test)]
 mod test_exec;
 #[cfg(test)]
@@ -96,6 +97,11 @@ fn main() {
         };
         std::process::exit(browser_cli::run(&rest));
     }
+    let switchboard =
+        switchboard::Config::parse(args.get(1..).unwrap_or(&[])).unwrap_or_else(|error| {
+            eprintln!("{error}");
+            std::process::exit(2);
+        });
     // SIGTERM, SIGINT and SIGHUP stop the managed child and its tree, then end the daemon. SIGKILL
     // cannot be handled: the transient unit (BindsTo the daemon unit) is what covers it.
     if let Err(e) = sigstop::install_daemon_handlers(sigstop::stop_all) {
@@ -103,6 +109,10 @@ fn main() {
     }
     // Input devices first, so clients see pointer/keyboard capabilities before any tool
     // call (see platform/linux/seat.rs). Non-fatal: a node without a seat still serves bash.
-    platform::linux::seat::warm_up(platform::linux::wlroots::seat_command);
-    http::serve();
+    if let Some(config) = switchboard {
+        std::process::exit(switchboard::run(config));
+    } else {
+        platform::linux::seat::warm_up(platform::linux::wlroots::seat_command);
+        http::serve();
+    }
 }

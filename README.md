@@ -1,7 +1,7 @@
 # OpenAB Computer (`oab-computer`)
 
-<p align="center"><img src="docs/images/oab-computer-hero.png" alt="Diagram: an AI agent on the left reaches, over MCP, a Mac (directly or through a switchboard) or a Linux computer such as a Raspberry Pi (directly), to see the screen, operate the desktop and run commands, under an Observe (read-only) or Owner (full control) profile." width="720"></p>
-<p align="center"><em>Lend your own computer to a remote AI agent: see the screen, operate the desktop, run commands, under an Observe (read-only) or Owner (full control) profile. The switchboard path is macOS only; Linux nodes are reached directly over the tailnet.</em></p>
+<p align="center"><img src="docs/images/oab-computer-hero.png" alt="Diagram: an AI agent on the left reaches, over MCP, a Mac or a Linux computer such as a Raspberry Pi (directly or through a switchboard), to see the screen, operate the desktop and run commands, under an Observe (read-only) or Owner (full control) profile." width="720"></p>
+<p align="center"><em>Lend your own computer to a remote AI agent: see the screen, operate the desktop, run commands, under an Observe (read-only) or Owner (full control) profile. Both platforms support direct tailnet access and outbound switchboard mode.</em></p>
 
 > **Name.** The product is OpenAB Computer (repository `openabdev/openab-computer`, tracked in
 > [#63](https://github.com/openabdev/openab-computer/issues/63)). Since 0.12.0 the executable, bundle
@@ -18,7 +18,7 @@
 - **Auth:** as installed, a direct caller needs both an allow-listed Tailscale login, stamped by `tailscale serve`, and a bearer token. Every check that is configured must pass. See [Auth](#auth).
 - **Profiles:** `observe` is read-only (`sys_info` and `screenshot`), and `owner` is full control (every local and browser tool). Only `observe` is a security boundary. See [`docs/tool-profiles.md`](docs/tool-profiles.md).
 - **Reverse attach:** lend the machine to a sandboxed agent session with a time-limited grant that can be revoked; the machine dials the session. See [Reverse attach](#lending-this-mac-to-a-sandboxed-agent-reverse-attach).
-- **Switchboard mode (macOS):** the Mac dials out to an openab-sb switchboard, so callers reach it without an inbound port on the Mac, each with its own bearer token and an optional tool allowlist. Linux nodes are reached directly over the tailnet. See [Switchboard](#serving-a-switchboard---switchboard).
+- **Switchboard mode:** the computer dials out to an openab-sb switchboard, so callers reach it without publishing an inbound port on the computer, each with its own bearer token and an optional tool allowlist. On Linux this mode does not start the HTTP listener. See [Switchboard](#serving-a-switchboard---switchboard).
 - **macOS app:** a signed, notarized `.pkg` with a permissions wizard and a menu bar item. See [Download and install](#download-and-install) and [Menu bar](#menu-bar).
 - **Linux hands nodes:** a Raspberry Pi or a mini PC on arm64 or amd64, set up with `install-linux.sh`. See [Platforms](#platforms) and [`docs/linux-setup.md`](docs/linux-setup.md).
 
@@ -87,7 +87,7 @@ Read it left to right: the model and its reasoning live in the caller; the machi
 tool calls, and the daemon can do nothing a logged-in user sitting at it could not do. Without a
 switchboard, everything on the right is one machine and no cloud hop: `tailscale serve` terminates
 TLS and stamps each request with the caller's Tailscale identity, which the daemon checks together
-with a bearer token. The switchboard path (`--switchboard`) is for a Mac that can only dial out.
+with a bearer token. The switchboard path (`--switchboard`) lets the computer dial out instead.
 The daemon dials the switchboard, and the switchboard routes caller requests down that socket. On
 macOS the tools that touch screen or input are gated by TCC, granted once to the stable bundle id.
 The loop the tools are built for: `screenshot` → decide →
@@ -115,7 +115,7 @@ Design notes: [`docs/requirements/connect-closed-loop.md`](docs/requirements/con
 
 ## Goal
 
-![OpenAB Computer overview: agents on your tailnet reach your own computers: a Mac directly or through a switchboard it dials out to (no inbound port), and a Linux node directly over the tailnet.](docs/images/oab-computer-overview.svg)
+![OpenAB Computer overview: agents on your tailnet reach your own computers: a Mac or Linux node directly over the tailnet, or through a switchboard the node dials out to (no inbound port).](docs/images/oab-computer-overview.svg)
 
 Let agents on your tailnet use your own computers, a Mac mini, a Linux mini PC or a Raspberry Pi,
 once you have authorized or paired them with a token and a tool profile. An agent can drive the
@@ -587,7 +587,8 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/
 An [openab-sb](https://github.com/openabdev/openab-sb) switchboard lets callers (Connect,
 agents) reach a computer that can only dial out. This daemon can be that computer: it dials the
 switchboard's `GET /vm/attach` and serves its tools there, under one profile, for as long as it
-runs.
+runs. For Linux, see the [outbound-only setup](docs/linux-setup.md#outbound-only-switchboard);
+the example below is for macOS.
 
 ```sh
 openab-sb gen-secret                    # on the switchboard: verifier → [vm].secret_sha256
