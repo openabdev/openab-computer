@@ -14,7 +14,8 @@
 //! - **The owner of the connection is checked on every connection actually used**, after the
 //!   connect and before any request byte is sent: the server end of this very connection must be
 //!   owned by this process's uid (`procnet::peer_owner_uid`). A different uid, a missing row or an
-//!   unreadable table fails closed. A same-uid impostor is outside this control.
+//!   unreadable table fails closed. A root process accepts no owner at all, because uid 0 is also
+//!   the placeholder for an unaccepted connection. A same-uid impostor is outside this control.
 //! - **Bounded I/O.** Response headers at most `HEADER_CAP`, body at most `BODY_CAP`, and one
 //!   overall deadline per request.
 
@@ -110,11 +111,15 @@ impl OwnerCheck for SameUid {
         // refusal and never widen what is accepted.
         // This is the production check, not a test aid: the same read guards every external
         // connection. Pinned by `a_row_that_is_not_there_yet_is_read_again_and_another_owner_is_never_accepted`.
+        // When this process is root, uid 0 is also the placeholder the kernel gives an unaccepted
+        // connection, so uid 0 is never accepted, even though it equals our own uid. A root
+        // process therefore refuses every external server (fail closed). Production runs as an
+        // unprivileged user, so this only matters for a root run.
         const READS: u32 = 25;
+        let me = rustix::process::geteuid().as_raw();
         for read in 1..=READS {
-            if procnet::peer_owner_uid(&*self.source, client, server)
-                == Ok(rustix::process::geteuid().as_raw())
-            {
+            let owner = procnet::peer_owner_uid(&*self.source, client, server);
+            if me != 0 && owner == Ok(me) {
                 return Ok(());
             }
             if read < READS {
