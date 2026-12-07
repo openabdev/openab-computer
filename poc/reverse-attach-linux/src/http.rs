@@ -103,6 +103,12 @@ fn start_direct(
     policy: &Arc<AuthPolicy>,
     sessions: &Arc<McpSessions>,
 ) {
+    if !policy.allow_logins().is_empty() {
+        eprintln!(
+            "direct-bind: MCP_ALLOW_LOGIN is set, so requests on the direct listener that rely on a login are refused; \
+             the listener drops the Tailscale identity headers. Use a bearer token for direct clients until step 3."
+        );
+    }
     let dir = match direct_bind::cert_dir() {
         Ok(d) => d,
         Err(e) => {
@@ -117,6 +123,8 @@ fn start_direct(
     let whois = Arc::new(WhoIs::new(cli));
     let audit_path = crate::audit::init_from_env();
     let port = cfg.port;
+    // Shared by every listener this server starts, so a rebind does not reset the connection count.
+    let conns = SlotQueue::new(DIRECT_CONN_CAP);
     let server = DirectServer {
         holder: holder.clone(),
         registry: registry.clone(),
@@ -124,7 +132,7 @@ fn start_direct(
         sessions: sessions.clone(),
         whois,
         audit_path,
-        conns: SlotQueue::new(DIRECT_CONN_CAP),
+        conns,
     };
     thread::spawn(move || {
         // The address the listener serves, and the stop flag of its accept thread.
@@ -145,6 +153,8 @@ fn start_direct(
                 continue;
             }
             if let Some((old, stop)) = bound.take() {
+                // The old listener stops within one poll (50 ms). Until then both listeners can accept,
+                // and a connection the old one accepted finishes on it. The shared cap bounds both.
                 stop.store(true, Ordering::SeqCst);
                 eprintln!("direct-bind: tailnet address changed {old} -> {ip}; rebinding");
             }
