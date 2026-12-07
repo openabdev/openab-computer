@@ -3,10 +3,11 @@ import Security
 
 /// Keeps the direct listener's TLS identity current (openabdev/openab-computer#257 step 1).
 ///
-/// It issues or renews at start, then every 12 hours. The CLI returns Tailscale's cached certificate until renewal
-/// is due, so most runs change nothing. After a failure it retries every 10 minutes, and a failure keeps the identity
-/// already installed. `onIdentity` runs when the bundle on disk differs from the bytes last loaded, so a load that
-/// failed after the bundle was written is retried on the next run.
+/// It reads the node name and issues or renews at start, then every 12 hours. The CLI returns Tailscale's cached
+/// certificate until renewal is due, so most runs change nothing. After a failure it retries every 10 minutes, and a
+/// failure keeps the identity already installed. `onIdentity` runs when the bundle on disk differs from the bytes
+/// last loaded, so a load that failed after the bundle was written is retried on the next run. `onTick` runs after
+/// every step, so the listener can follow a changed tailnet address on the same schedule.
 public final class DirectBindRenewal: @unchecked Sendable {
     public static let renewEvery: TimeInterval = 12 * 60 * 60
     public static let retryEvery: TimeInterval = 10 * 60
@@ -16,35 +17,41 @@ public final class DirectBindRenewal: @unchecked Sendable {
     private let directory: URL
     private let log: @Sendable (String) -> Void
     private let onIdentity: @Sendable (SecIdentity) -> Void
+    private let onTick: @Sendable () -> Void
     private let loadIdentity: @Sendable (URL) throws -> SecIdentity
     private var task: Task<Void, Never>?
 
     public init(cli: String, runner: @escaping FirstRunSetup.TailscaleCommandRunner, directory: URL,
                 log: @escaping @Sendable (String) -> Void, onIdentity: @escaping @Sendable (SecIdentity) -> Void,
+                onTick: @escaping @Sendable () -> Void = {},
                 loadIdentity: @escaping @Sendable (URL) throws -> SecIdentity = { try DirectBindCertificate.identity(bundleURL: $0) }) {
         self.cli = cli
         self.runner = runner
         self.directory = directory
         self.log = log
         self.onIdentity = onIdentity
+        self.onTick = onTick
         self.loadIdentity = loadIdentity
     }
 
+    /// Removes leftovers of a run that was killed between export and import, then starts the loop.
     public func start() {
+        DirectBindCertificate.sweepStaging(directory: directory)
         task = Task.detached { [self] in await run() }
     }
 
     public func stop() { task?.cancel() }
 
     /// One issuance step: returns the wait before the next one. `loaded` holds the bundle bytes last installed.
+    /// The node name is read on every step. `fqdn` holds the name the previous step saw, so a change is logged.
     /// Exposed for tests; `run` loops on it.
     public func step(fqdn: inout String?, loaded: inout Data?) -> TimeInterval {
         do {
-            let name: String
-            if let known = fqdn { name = known } else {
-                name = try DirectBindCertificate.fqdn(cli: cli, runner: runner)
-                fqdn = name
+            let name = try DirectBindCertificate.fqdn(cli: cli, runner: runner)
+            if let old = fqdn, old != name {
+                log("direct-bind: certificate name changed \(old) -> \(name)")
             }
+            fqdn = name
             let changed = try DirectBindCertificate.issueOrRenew(cli: cli, runner: runner, directory: directory, fqdn: name)
             let bundleURL = DirectBindCertificate.bundleURL(directory: directory, fqdn: name)
             let bytes = try Data(contentsOf: bundleURL)
@@ -66,6 +73,7 @@ public final class DirectBindRenewal: @unchecked Sendable {
         var loaded: Data?
         while !Task.isCancelled {
             let wait = step(fqdn: &fqdn, loaded: &loaded)
+            onTick()
             try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
         }
     }

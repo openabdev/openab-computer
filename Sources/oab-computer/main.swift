@@ -73,6 +73,9 @@ func usage() -> Never {
       --direct-bind   Also listen on this node's tailnet IPv4 address with TLS, using a certificate from
                       `tailscale cert`. Each caller's WhoIs identity and the decision the allow list
                       would give are logged and audited. Audit only: nothing is blocked. Default off.
+                      With --allow-login set, every direct request is refused, because the direct
+                      listener drops the Tailscale identity headers and no login can be checked.
+                      Until step 3, it serves token-only configurations.
       --direct-bind-port <n>
                       Port of that listener (default 8443).
       --no-attach     Disable the reverse-attach plane (POST/GET /attach, DELETE /attach/{id}):
@@ -428,14 +431,16 @@ if opts.directBind {
         log("direct-bind: needs macOS 15 or later; the direct listener is not started")
     } else if let cli = FirstRunSetup.tailscaleCandidates().first {
         let whoisCache = DirectBindWhoIsCache(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner)
-        let audit = DirectBindAudit(cache: whoisCache, allowLogins: opts.allowLogins, auth: auth, auditLog: auditLog)
+        let audit = DirectBindAudit(cache: whoisCache, allowLogins: opts.allowLogins, auditLog: auditLog, log: log)
         let directListener = DirectBindListener(
             address: { try DirectBindCertificate.tailnetIPv4(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner) },
             port: opts.directBindPort, endpoint: endpoint, log: log,
-            whois: { ip, port, req in await audit.record(peerIP: ip, peerPort: port, request: req) })
+            whois: { ip, port, req, served in await audit.record(peerIP: ip, peerPort: port, request: req, served: served) },
+            onAuditDrop: { audit.recordDrop(dropped: $0) })
         directBindRenewal = DirectBindRenewal(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner,
                                               directory: DirectBindCertificate.directory(), log: log,
-                                              onIdentity: { directListener.install(identity: $0) })
+                                              onIdentity: { directListener.install(identity: $0) },
+                                              onTick: { directListener.tick() })
         directBindRenewal?.start()
     } else {
         log("direct-bind: no tailscale CLI found; the direct listener is not started")

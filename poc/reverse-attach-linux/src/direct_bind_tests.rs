@@ -17,8 +17,8 @@ use serde_json::Value;
 
 use crate::attach::Registry;
 use crate::auth::AuthPolicy;
-use crate::direct_bind::{CliFn, Holder, WhoIs};
-use crate::http::{accept_direct, McpSessions};
+use crate::direct_bind::{CliFn, Holder, SlotQueue, WhoIs};
+use crate::http::{accept_direct, DirectServer, McpSessions, DIRECT_CONN_CAP};
 
 const TOKEN: &str = "test-token-direct-bind";
 const WHOIS: &str =
@@ -30,10 +30,16 @@ struct Server {
     addr: std::net::SocketAddr,
     cert_der: Vec<u8>,
     audit: PathBuf,
+    conns: Arc<SlotQueue>,
 }
 
 /// Starts the accept loop with `policy` on 127.0.0.1:0 and a fake WhoIs runner.
 fn start(policy: AuthPolicy, name: &str) -> Server {
+    start_with_cap(policy, name, DIRECT_CONN_CAP)
+}
+
+/// As `start`, with `conn_cap` concurrent connections allowed.
+fn start_with_cap(policy: AuthPolicy, name: &str, conn_cap: usize) -> Server {
     crate::install_crypto_provider();
     let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
     params.subject_alt_names = vec![SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST))];
@@ -61,15 +67,28 @@ fn start(policy: AuthPolicy, name: &str) -> Server {
     let sessions = Arc::new(McpSessions::default());
     let whois = Arc::new(WhoIs::new(fake));
     let audit_path = Some(audit.clone());
+    let conns = SlotQueue::new(conn_cap);
+    let server = DirectServer {
+        holder,
+        registry,
+        policy,
+        sessions,
+        whois,
+        audit_path,
+        conns: conns.clone(),
+    };
     thread::spawn(move || {
         accept_direct(
-            listener, holder, registry, policy, sessions, whois, audit_path,
+            listener,
+            server,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
     });
     Server {
         addr,
         cert_der,
         audit,
+        conns,
     }
 }
 
@@ -354,4 +373,108 @@ fn forged_identity_headers_are_dropped_on_the_direct_listener() {
     assert_eq!(recs[0]["served"], "allow");
     println!("ok bearer + forged login, token only: 200, audit user is the WhoIs identity");
     let _ = std::fs::remove_file(&s.audit);
+}
+
+#[test]
+fn audit_label_matches_the_response() {
+    // The `served` label is the response the caller got, so a 404 for an unknown route is not
+    // recorded as an allowed request. Requests run one at a time: each audit line is written off the
+    // response path, so the test waits for it before it sends the next request.
+    let s = start(
+        AuthPolicy::new(Some(TOKEN.to_string()), vec![], false).unwrap(),
+        "label",
+    );
+    let (status, body) = request(&s, "GET", "/nope", Some(TOKEN), "");
+    assert_eq!(status, 404, "{body}");
+    let recs = audit_records(&s.audit, 1);
+    assert_eq!(recs[0]["served"], "not-found", "{recs:?}");
+
+    let (status, body) = request(&s, "POST", "/mcp", None, INITIALIZE);
+    assert_eq!(status, 401, "{body}");
+    let recs = audit_records(&s.audit, 2);
+    assert_eq!(recs[1]["served"], "deny", "{recs:?}");
+
+    let (status, body) = request(&s, "POST", "/mcp", Some(TOKEN), INITIALIZE);
+    assert_eq!(status, 200, "{body}");
+    let recs = audit_records(&s.audit, 3);
+    assert_eq!(recs.len(), 3, "{recs:?}");
+    assert_eq!(recs[2]["served"], "allow", "{recs:?}");
+    println!("ok audit served label: not-found 404, deny 401, allow 200");
+    let _ = std::fs::remove_file(&s.audit);
+}
+
+#[test]
+fn connections_over_the_cap_are_closed_and_the_slot_frees_on_close() {
+    use std::io::Read;
+    let s = start_with_cap(
+        AuthPolicy::new(Some(TOKEN.to_string()), vec![], false).unwrap(),
+        "cap",
+        2,
+    );
+    let open = || {
+        let tcp = std::net::TcpStream::connect(s.addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        tcp
+    };
+    // Two connections take the two slots. They send nothing, so each handler waits for a request.
+    let first = open();
+    let second = open();
+    wait_for(|| s.conns.running() == 2);
+    assert_eq!(s.conns.running(), 2);
+
+    // The third is closed by the server before any TLS, so reading it returns end of stream.
+    let mut third = open();
+    let mut buf = Vec::new();
+    third
+        .read_to_end(&mut buf)
+        .expect("a refused connection is closed, not held");
+    assert!(buf.is_empty(), "a refused connection got bytes");
+    assert_eq!(s.conns.dropped(), 1);
+
+    // Closing one connection frees its slot, and a new request then gets an answer.
+    drop(first);
+    wait_for(|| s.conns.running() == 1);
+    let (status, body) = request(&s, "GET", "/healthz", None, "");
+    assert_eq!(status, 200, "{body}");
+    println!("ok connection cap 2: third refused, slot reused after close, healthz 200");
+    drop(second);
+    let _ = std::fs::remove_file(&s.audit);
+}
+
+#[test]
+fn accept_loop_stops_when_its_flag_is_set() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = DirectServer {
+        holder: Arc::new(RwLock::new(None)),
+        registry: Arc::new(Mutex::new(Default::default())),
+        policy: Arc::new(AuthPolicy::new(None, vec![], true).unwrap()),
+        sessions: Arc::new(McpSessions::default()),
+        whois: Arc::new(WhoIs::new(Arc::new(|_: &[&str], _: Duration| {
+            Err("unused".to_string())
+        }))),
+        audit_path: None,
+        conns: SlotQueue::new(DIRECT_CONN_CAP),
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let flag = stop.clone();
+    thread::spawn(move || {
+        accept_direct(listener, server, flag);
+        let _ = done_tx.send(());
+    });
+    thread::sleep(Duration::from_millis(100));
+    stop.store(true, Ordering::SeqCst);
+    assert!(
+        done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+        "the accept loop kept running after its stop flag was set"
+    );
+}
+
+/// Polls `cond` for up to five seconds.
+fn wait_for(cond: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !cond() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
 }

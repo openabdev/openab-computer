@@ -314,26 +314,31 @@ fn server_config(pem: &[u8]) -> Result<Arc<ServerConfig>, String> {
     Ok(Arc::new(cfg))
 }
 
-/// One renewal step: issue or renew, then load the live bundle when its bytes differ from the bytes
-/// last loaded. Comparing with the loaded bytes, not with this run's `changed`, means a load that
-/// failed after the bundle was renamed into place is retried on the next run. The FQDN is looked up
-/// once and cached.
+/// `"old -> new"` when the node name changed since the last step, for the log line.
+pub(crate) fn name_change(prev: &Option<String>, now: &str) -> Option<String> {
+    match prev {
+        Some(p) if p != now => Some(format!("{p} -> {now}")),
+        _ => None,
+    }
+}
+
+/// One renewal step: read the FQDN, issue or renew, then load the live bundle when its bytes differ
+/// from the bytes last loaded. Comparing with the loaded bytes, not with this run's `changed`, means a
+/// load that failed after the bundle was renamed into place is retried on the next run. The FQDN is
+/// read on every step, so a renamed node gets a certificate for its new name.
 pub(crate) fn renew_once(
     cli: &CliFn,
     dir: &Path,
-    fqdn_cache: &mut Option<String>,
+    last_name: &mut Option<String>,
     loaded: &mut Option<Vec<u8>>,
     holder: &Holder,
     load: impl Fn(&[u8]) -> Result<Arc<ServerConfig>, String>,
 ) -> Result<bool, String> {
-    let name = match fqdn_cache {
-        Some(f) => f.clone(),
-        None => {
-            let f = fqdn(cli)?;
-            *fqdn_cache = Some(f.clone());
-            f
-        }
-    };
+    let name = fqdn(cli)?;
+    if let Some(change) = name_change(last_name, &name) {
+        eprintln!("direct-bind: certificate name changed {change}");
+    }
+    *last_name = Some(name.clone());
     let changed = issue_or_renew(cli, dir, &name)?;
     let bundle = fs::read(bundle_path(dir, &name)).map_err(|e| format!("read certificate: {e}"))?;
     if loaded.as_deref() != Some(&bundle[..]) {
@@ -345,13 +350,26 @@ pub(crate) fn renew_once(
 }
 
 /// Starts the renewal thread: at once, then every 12 hours. After a failure it retries every 10
-/// minutes. A failed attempt keeps the installed identity.
-pub(crate) fn spawn_renewal(holder: Holder, cli: Arc<CliFn>, dir: PathBuf) {
+/// minutes. A failed attempt keeps the installed identity. After each attempt it reads the tailnet
+/// IPv4 and sends it on `addr_tx`, so the bind loop follows an address change on the same tick.
+pub(crate) fn spawn_renewal(
+    holder: Holder,
+    cli: Arc<CliFn>,
+    dir: PathBuf,
+    addr_tx: std::sync::mpsc::Sender<Ipv4Addr>,
+) {
     thread::spawn(move || {
-        let mut fqdn: Option<String> = None;
+        let mut last_name: Option<String> = None;
         let mut loaded: Option<Vec<u8>> = None;
         loop {
-            let step = renew_once(&*cli, &dir, &mut fqdn, &mut loaded, &holder, server_config);
+            let step = renew_once(
+                &*cli,
+                &dir,
+                &mut last_name,
+                &mut loaded,
+                &holder,
+                server_config,
+            );
             let wait = match step {
                 Ok(changed) => {
                     if changed {
@@ -364,9 +382,34 @@ pub(crate) fn spawn_renewal(holder: Holder, cli: Arc<CliFn>, dir: PathBuf) {
                     RETRY_EVERY
                 }
             };
+            match tailnet_ipv4(&*cli) {
+                Ok(ip) => {
+                    if addr_tx.send(ip).is_err() {
+                        return;
+                    }
+                }
+                Err(e) => eprintln!("direct-bind: tailnet address not read: {e}"),
+            }
             thread::sleep(wait);
         }
     });
+}
+
+/// What the bind loop does with the address the renewal thread reported.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BindAction {
+    /// The listener already serves this address.
+    Keep,
+    /// Bind (or rebind) to the reported address.
+    Bind,
+}
+
+pub(crate) fn bind_action(bound: Option<Ipv4Addr>, reported: Ipv4Addr) -> BindAction {
+    if bound == Some(reported) {
+        BindAction::Keep
+    } else {
+        BindAction::Bind
+    }
 }
 
 /// A caller identity from `tailscale whois --json`.
@@ -447,36 +490,37 @@ pub(crate) struct WhoIs {
     cli: Arc<CliFn>,
     runs: Mutex<HashMap<IpAddr, Arc<Mutex<()>>>>,
     cache: Mutex<HashMap<IpAddr, WhoIsEntry>>,
-    pub(crate) audit: Arc<AuditQueue>,
+    pub(crate) audit: Arc<SlotQueue>,
 }
 
-/// Audit threads that may run at once. The Swift side (`DirectBindAuditQueue`) uses the same cap.
+/// Audit threads that may run at once. The Swift side (`DirectBindSlotQueue`) uses the same cap.
 pub(crate) const AUDIT_CAP: usize = 32;
 
-/// Bounds the audit work that direct requests start. A request takes a slot before it spawns its
-/// audit thread, and the slot is freed when that audit ends. When no slot is free the audit record
-/// is dropped and counted, and the request is still served.
-pub(crate) struct AuditQueue {
+/// Bounds the work that direct requests start: audit threads (cap `AUDIT_CAP`) and connection
+/// threads (cap `http::DIRECT_CONN_CAP`). A caller takes a slot before it spawns its thread, and the
+/// slot is freed when that thread ends. When no slot is free the work is refused and counted: an audit
+/// record is dropped, or a connection is closed.
+pub(crate) struct SlotQueue {
     cap: usize,
     running: AtomicUsize,
     dropped: AtomicU64,
 }
 
 /// One running audit. Dropping it frees the slot.
-pub(crate) struct AuditSlot(Arc<AuditQueue>);
+pub(crate) struct Slot(Arc<SlotQueue>);
 
-impl AuditQueue {
-    pub(crate) fn new(cap: usize) -> Arc<AuditQueue> {
-        Arc::new(AuditQueue {
+impl SlotQueue {
+    pub(crate) fn new(cap: usize) -> Arc<SlotQueue> {
+        Arc::new(SlotQueue {
             cap,
             running: AtomicUsize::new(0),
             dropped: AtomicU64::new(0),
         })
     }
 
-    pub(crate) fn try_acquire(self: &Arc<Self>) -> Option<AuditSlot> {
+    pub(crate) fn try_acquire(self: &Arc<Self>) -> Option<Slot> {
         if self.running.fetch_add(1, Ordering::SeqCst) < self.cap {
-            return Some(AuditSlot(self.clone()));
+            return Some(Slot(self.clone()));
         }
         self.running.fetch_sub(1, Ordering::SeqCst);
         self.dropped.fetch_add(1, Ordering::SeqCst);
@@ -487,9 +531,30 @@ impl AuditQueue {
     pub(crate) fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::SeqCst)
     }
+
+    /// Slots held right now.
+    #[cfg(test)]
+    pub(crate) fn running(&self) -> usize {
+        self.running.load(Ordering::SeqCst)
+    }
 }
 
-impl Drop for AuditSlot {
+/// Whether a drop with running total `n` is logged: the 1st, 2nd, 4th, 8th, ... drop. A flood
+/// leaves a bounded trail. The audit record for the same total holds the same count.
+pub(crate) fn logs_drop_at(n: u64) -> bool {
+    n.is_power_of_two()
+}
+
+/// The audit-log record for a drop that brought the running total to `dropped`.
+pub(crate) fn drop_record(dropped: u64, ts_epoch_secs: u64) -> Value {
+    json!({
+        "event": "direct_bind_audit_dropped",
+        "dropped": dropped,
+        "ts_epoch_secs": ts_epoch_secs,
+    })
+}
+
+impl Drop for Slot {
     fn drop(&mut self) {
         self.0.running.fetch_sub(1, Ordering::SeqCst);
     }
@@ -501,7 +566,7 @@ impl WhoIs {
             cli,
             runs: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
-            audit: AuditQueue::new(AUDIT_CAP),
+            audit: SlotQueue::new(AUDIT_CAP),
         }
     }
 
@@ -556,25 +621,29 @@ impl WhoIs {
     /// Removes the gate for `ip` when no other caller needs it. The map and this caller's `gate`
     /// are the only strong references at count 2. Any waiter cloned the gate before this point, so
     /// its count is above 2 and the gate stays. A removed gate has no waiter and no later clone.
+    ///
+    /// `gate` is dropped while the `runs` lock is still held. If it were dropped after the lock, two
+    /// callers could each see a count of 3 under the lock, both keep the entry, and then drop their
+    /// clones with nothing left to remove it.
     fn release_gate(&self, ip: IpAddr, gate: Arc<Mutex<()>>) {
         let mut runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
         if Arc::strong_count(&gate) == 2 {
             runs.remove(&ip);
         }
+        drop(gate);
     }
 }
 
-/// The daemon log line and the audit record for one direct request. `served` is what the existing
-/// `AuthPolicy` decided for the same request.
+/// The daemon log line and the audit record for one direct request. `served` is the response the
+/// request actually got: `allow`, `deny` (401) or `not-found` (404). `enforced` is always false.
 pub(crate) fn audit_record(
     peer: SocketAddr,
     id: Option<&Identity>,
     allow: &[String],
-    served: bool,
+    served: &str,
     ts_epoch_secs: u64,
 ) -> (String, Value) {
     let (would, reason) = would_decide(id, allow);
-    let served = if served { "allow" } else { "deny" };
     let node = id.map(|i| i.node.as_str()).unwrap_or("-");
     let user = id.and_then(|i| i.user.as_deref()).unwrap_or("-");
     let tags = id
@@ -837,7 +906,7 @@ mod tests {
 
     #[test]
     fn audit_queue_drops_and_counts_when_full() {
-        let q = AuditQueue::new(2);
+        let q = SlotQueue::new(2);
         let a = q.try_acquire().expect("first slot");
         let _b = q.try_acquire().expect("second slot");
         assert!(q.try_acquire().is_none(), "a full queue took a third slot");
@@ -869,7 +938,7 @@ mod tests {
         let id = parse_whois(WHOIS_USER).unwrap();
         let allow = vec!["user@example.com".to_string()];
         let peer: SocketAddr = "100.64.0.9:5555".parse().unwrap();
-        let (line, record) = audit_record(peer, Some(&id), &allow, false, 1_700);
+        let (line, record) = audit_record(peer, Some(&id), &allow, "deny", 1_700);
         assert_eq!(
             line,
             "direct-bind audit: peer=100.64.0.9:5555 node=node user=user@example.com tags=- would=allow reason=matched served=deny enforced=false"
@@ -882,6 +951,9 @@ mod tests {
     /// A runner that writes the given PEM pair to the `--cert-file` and `--key-file` paths.
     fn pair_runner(crt: Vec<u8>, key: Vec<u8>) -> Arc<CliFn> {
         Arc::new(move |args: &[&str], _| {
+            if args[0] == "status" {
+                return Ok(STATUS.to_string());
+            }
             let at = |flag: &str| args[args.iter().position(|a| *a == flag).unwrap() + 1];
             fs::write(at("--cert-file"), &crt).unwrap();
             fs::write(at("--key-file"), &key).unwrap();
@@ -920,7 +992,7 @@ mod tests {
         let (crt, key) = self_signed_pem(fqdn);
         let cli = pair_runner(crt, key);
         let holder: Holder = Arc::new(RwLock::new(None));
-        let mut fqdn_cache = Some(fqdn.to_string());
+        let mut last_name = Some(fqdn.to_string());
         let mut loaded: Option<Vec<u8>> = None;
         let loads = AtomicUsize::new(0);
         // Fault injection: the first load fails after the bundle was renamed into place.
@@ -930,16 +1002,16 @@ mod tests {
             }
             server_config(pem)
         };
-        assert!(renew_once(&*cli, &dir, &mut fqdn_cache, &mut loaded, &holder, &flaky).is_err());
+        assert!(renew_once(&*cli, &dir, &mut last_name, &mut loaded, &holder, &flaky).is_err());
         assert!(holder.read().unwrap().is_none());
         // The bytes on disk are unchanged on the retry, yet the bundle is still loaded.
         assert_eq!(
-            renew_once(&*cli, &dir, &mut fqdn_cache, &mut loaded, &holder, &flaky),
+            renew_once(&*cli, &dir, &mut last_name, &mut loaded, &holder, &flaky),
             Ok(false)
         );
         assert!(holder.read().unwrap().is_some());
         assert_eq!(
-            renew_once(&*cli, &dir, &mut fqdn_cache, &mut loaded, &holder, &flaky),
+            renew_once(&*cli, &dir, &mut last_name, &mut loaded, &holder, &flaky),
             Ok(false)
         );
         assert_eq!(
@@ -987,5 +1059,112 @@ mod tests {
         assert!(err.contains("do not match"), "{err}");
         assert_eq!(fs::read(&live).unwrap(), before);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_map_is_empty_after_two_finishing_lookups_race() {
+        // Two lookups for one address finish at about the same time, 200 times. Each round uses a
+        // fresh WhoIs, so the gate map must be empty after every round. Whether the two lookups
+        // really overlap at `release_gate` depends on scheduling, so this is a regression test: the
+        // explicit drop under the `runs` lock is what keeps the map empty.
+        for round in 0..200 {
+            let cli: Arc<CliFn> = Arc::new(|_: &[&str], _| {
+                thread::sleep(Duration::from_millis(1));
+                Err("boom".to_string())
+            });
+            let w = Arc::new(WhoIs::new(cli));
+            let ip: IpAddr = "100.64.0.7".parse().unwrap();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let workers: Vec<_> = (0..2)
+                .map(|_| {
+                    let (w, b) = (w.clone(), barrier.clone());
+                    thread::spawn(move || {
+                        b.wait();
+                        w.lookup(ip)
+                    })
+                })
+                .collect();
+            for t in workers {
+                assert!(t.join().unwrap().is_none());
+            }
+            assert!(
+                w.runs.lock().unwrap().is_empty(),
+                "gate map kept an entry in round {round}"
+            );
+        }
+    }
+
+    #[test]
+    fn renewal_follows_a_changed_fqdn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tmp("rename");
+        let (crt, key) = self_signed_pem("b.example.ts.net");
+        let statuses = AtomicUsize::new(0);
+        // `status` answers name a on the first call and name b after that. `cert` writes the pair.
+        let cli: Arc<CliFn> = Arc::new(move |args: &[&str], _| {
+            if args[0] == "status" {
+                let name = if statuses.fetch_add(1, Ordering::SeqCst) == 0 {
+                    "a"
+                } else {
+                    "b"
+                };
+                return Ok(format!(
+                    r#"{{"Self":{{"DNSName":"{name}.example.ts.net."}}}}"#
+                ));
+            }
+            let at = |flag: &str| args[args.iter().position(|a| *a == flag).unwrap() + 1];
+            fs::write(at("--cert-file"), &crt).unwrap();
+            fs::write(at("--key-file"), &key).unwrap();
+            Ok(String::new())
+        });
+        let holder: Holder = Arc::new(RwLock::new(None));
+        let mut last_name: Option<String> = None;
+        let mut loaded: Option<Vec<u8>> = None;
+        renew_once(
+            &*cli,
+            &dir,
+            &mut last_name,
+            &mut loaded,
+            &holder,
+            server_config,
+        )
+        .unwrap();
+        assert!(name_change(&last_name, "a.example.ts.net").is_none());
+        renew_once(
+            &*cli,
+            &dir,
+            &mut last_name,
+            &mut loaded,
+            &holder,
+            server_config,
+        )
+        .unwrap();
+        assert_eq!(
+            name_change(&Some("a.example.ts.net".to_string()), "b.example.ts.net").as_deref(),
+            Some("a.example.ts.net -> b.example.ts.net")
+        );
+        assert_eq!(last_name.as_deref(), Some("b.example.ts.net"));
+        assert!(bundle_path(&dir, "b.example.ts.net").exists());
+        assert!(holder.read().unwrap().is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn address_change_is_a_rebind() {
+        let a: Ipv4Addr = "100.64.0.1".parse().unwrap();
+        let b: Ipv4Addr = "100.64.0.2".parse().unwrap();
+        assert_eq!(bind_action(None, a), BindAction::Bind);
+        assert_eq!(bind_action(Some(a), a), BindAction::Keep);
+        assert_eq!(bind_action(Some(a), b), BindAction::Bind);
+    }
+
+    #[test]
+    fn drop_record_is_written_at_each_power_of_two() {
+        let logged: Vec<u64> = (1..=9).filter(|n| logs_drop_at(*n)).collect();
+        assert_eq!(logged, vec![1, 2, 4, 8]);
+        let rec = drop_record(4, 1_700);
+        assert_eq!(rec["event"], "direct_bind_audit_dropped");
+        assert_eq!(rec["dropped"], 4);
+        assert_eq!(rec["ts_epoch_secs"], 1_700);
     }
 }

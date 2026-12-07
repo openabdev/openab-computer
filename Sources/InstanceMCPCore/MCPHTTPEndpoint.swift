@@ -23,16 +23,25 @@ public actor MCPHTTPEndpoint {
         self.path = path; self.server = server; self.auth = auth; self.attach = attach; self.log = log
     }
 
-    public func handle(_ req: HTTPRequest, remoteIsLoopback: Bool) async -> HTTPResponse {
+    /// `served` is called once with the label of the response the caller gets, before the response is returned:
+    /// `not-found` (404, no auth check), `deny` (401) or `allow` (passed the auth check). Health checks are not
+    /// reported. The loopback listener passes no callback, so its behaviour does not change.
+    public func handle(_ req: HTTPRequest, remoteIsLoopback: Bool,
+                       served: (@Sendable (String) -> Void)? = nil) async -> HTTPResponse {
         if req.path == "/healthz" { return .text(200, "ok\n") }
         let isAttach = attach != nil && (req.path == "/attach" || req.path.hasPrefix("/attach/"))
-        guard req.path == path || isAttach else { return .text(404, "not found\n") }
+        guard req.path == path || isAttach else {
+            served?("not-found")
+            return .text(404, "not found\n")
+        }
 
         switch auth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback) {
         case .deny(let why):
+            served?("deny")
             log("deny \(req.method) \(req.path) from \(req.headers["x-forwarded-for"] ?? "local"): \(why)")
             return .text(401, "unauthorized\n")
         case .allow(let who):
+            served?("allow")
             if isAttach { return await attachRoute(req, principal: who) }
             switch req.method {
             case "POST": return await post(req, principal: who)
@@ -166,9 +175,15 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "oab-computer.http", qos: .userInitiated)
     private let log: @Sendable (String) -> Void
     private let isTLS: Bool
-    private let whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest) async -> String?)?
+    private let whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ served: String) async -> String?)?
     /// Bounds the audit lookups in flight (openabdev/openab-computer#257 step 2).
     private let auditQueue = DirectBindAuditQueue(limit: 32)
+    private let onAuditDrop: (@Sendable (Int) -> Void)?
+    /// Direct connections open now, and the most that may be open at once. Touched only on `queue`. The loopback
+    /// listener is not counted.
+    private let connectionLimit: Int
+    private var openConnections = 0
+    private var refusedConnections = 0
 
     private struct Peer {
         let isLoopback: Bool
@@ -178,11 +193,15 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
 
     public init(host: String, port: UInt16, endpoint: MCPHTTPEndpoint, log: @escaping @Sendable (String) -> Void,
                 identity: SecIdentity? = nil,
-                whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest) async -> String?)? = nil) throws {
+                whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ served: String) async -> String?)? = nil,
+                onAuditDrop: (@Sendable (Int) -> Void)? = nil,
+                connectionLimit: Int = DirectBindListener.connectionLimit) throws {
         self.endpoint = endpoint
         self.log = log
         self.isTLS = identity != nil
         self.whois = whois
+        self.onAuditDrop = onAuditDrop
+        self.connectionLimit = connectionLimit
         self.listener = try LoopbackHTTPServer.makeListener(host: host, port: port, identity: identity)
     }
 
@@ -222,11 +241,30 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
     }
 
     private func accept(_ conn: NWConnection) {
+        // A direct connection past the cap is closed before any TLS work. Powers of two are logged.
+        if isTLS {
+            if openConnections >= connectionLimit {
+                refusedConnections += 1
+                let n = refusedConnections
+                if n & (n - 1) == 0 {
+                    log("direct-bind: connection limit reached, \(n) refused so far")
+                }
+                conn.cancel()
+                return
+            }
+            openConnections += 1
+        }
+        let counted = isTLS
         let peer = peerOf(conn)
+        var released = false
 
         conn.stateUpdateHandler = { [weak self] st in
             if case .ready = st { self?.readLoop(conn, buffer: Data(), peer: peer) }
             if case .failed = st { conn.cancel() }
+            if case .cancelled = st, counted, !released {
+                released = true
+                self?.openConnections -= 1
+            }
         }
         conn.start(queue: queue)
     }
@@ -263,20 +301,25 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
                 let rest = Data(buf.dropFirst(consumed))
                 let req = self.isTLS ? DirectBindConfig.withoutIdentityHeaders(parsed) : parsed
                 let keepAlive = req.header("connection")?.lowercased() != "close"
-                if let whois = self.whois {
-                    if self.auditQueue.tryAcquire() {
-                        let log = self.log
-                        let queue = self.auditQueue
+                // The audit runs for each request that reaches the auth check, with the label of the response the
+                // caller got. A health check never reaches this, so it takes no slot.
+                let served: (@Sendable (String) -> Void)? = self.whois.map { hook in
+                    let log = self.log
+                    let queue = self.auditQueue
+                    let onDrop = self.onAuditDrop
+                    return { label in
+                        guard queue.tryAcquire() else {
+                            onDrop?(queue.dropped)
+                            return
+                        }
                         Task {
                             defer { queue.release() }
-                            if let line = await whois(peer.ip, peer.port, req) { log(line) }
+                            if let line = await hook(peer.ip, peer.port, req, label) { log(line) }
                         }
-                    } else {
-                        self.log("direct-bind audit: line dropped, audit queue full (\(self.auditQueue.dropped) dropped)")
                     }
                 }
                 Task {
-                    let resp = await self.endpoint.handle(req, remoteIsLoopback: peer.isLoopback)
+                    let resp = await self.endpoint.handle(req, remoteIsLoopback: peer.isLoopback, served: served)
                     conn.send(content: resp.serialize(keepAlive: keepAlive), completion: .contentProcessed { _ in
                         if keepAlive && !isComplete {
                             self.readLoop(conn, buffer: rest, peer: peer)

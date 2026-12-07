@@ -61,22 +61,29 @@ public actor DirectBindWhoIsCache {
 
     private let cli: String?
     private let runner: FirstRunSetup.TailscaleCommandRunner
+    /// The time source. Tests inject a clock; the daemon uses the system time.
+    private let clock: @Sendable () -> Date
     private var cache: [String: (at: Date, identity: WhoIsIdentity)] = [:]
     private var failures: [String: Date] = [:]
     private var inFlight: [String: Task<WhoIsIdentity?, Never>] = [:]
 
     /// `cli` nil means no Tailscale CLI was found, so every lookup returns nil.
-    public init(cli: String?, runner: @escaping FirstRunSetup.TailscaleCommandRunner) {
+    public init(cli: String?, runner: @escaping FirstRunSetup.TailscaleCommandRunner,
+                clock: @escaping @Sendable () -> Date = { Date() }) {
         self.cli = cli
         self.runner = runner
+        self.clock = clock
     }
 
     /// Entries in both dictionaries, for tests.
     var entryCount: Int { cache.count + failures.count }
 
-    public func lookup(ip: String, now: Date = Date()) async -> WhoIsIdentity? {
-        if let hit = cache[ip], now.timeIntervalSince(hit.at) < Self.ttl { return hit.identity }
-        if let failed = failures[ip], now.timeIntervalSince(failed) < Self.failureTTL { return nil }
+    /// The TTL is measured from the time the answer arrived, not from when the lookup started: a 2 s CLI call
+    /// stores an entry that is 2 s younger than one stamped before the call.
+    public func lookup(ip: String) async -> WhoIsIdentity? {
+        let start = clock()
+        if let hit = cache[ip], start.timeIntervalSince(hit.at) < Self.ttl { return hit.identity }
+        if let failed = failures[ip], start.timeIntervalSince(failed) < Self.failureTTL { return nil }
         // A lookup already running for this address: wait for its result. Only the caller that started it stores
         // the result below.
         if let pending = inFlight[ip] { return await pending.value }
@@ -85,13 +92,14 @@ public actor DirectBindWhoIsCache {
         inFlight[ip] = pending
         let identity = await pending.value
         inFlight[ip] = nil
+        let stored = clock()
         if let identity {
-            cache[ip] = (now, identity)
+            cache[ip] = (stored, identity)
             failures[ip] = nil
         } else {
-            failures[ip] = now
+            failures[ip] = stored
         }
-        prune(now: now)
+        prune(now: stored)
         return identity
     }
 
@@ -154,22 +162,24 @@ final class DirectBindAuditQueue: @unchecked Sendable {
 public final class DirectBindAudit: @unchecked Sendable {
     private let cache: DirectBindWhoIsCache
     private let allowLogins: Set<String>
-    private let auth: AuthPolicy
     private let auditLog: AuditLog?
+    private let log: @Sendable (String) -> Void
 
-    public init(cache: DirectBindWhoIsCache, allowLogins: Set<String>, auth: AuthPolicy, auditLog: AuditLog?) {
+    public init(cache: DirectBindWhoIsCache, allowLogins: Set<String>, auditLog: AuditLog?,
+                log: @escaping @Sendable (String) -> Void = { _ in }) {
         self.cache = cache
         self.allowLogins = Set(allowLogins.map { $0.lowercased() })
-        self.auth = auth
         self.auditLog = auditLog
+        self.log = log
     }
 
-    /// The log line for one request on the direct listener, or nil for the health check. Appends one record.
-    public func record(peerIP: String, peerPort: UInt16, request: HTTPRequest, now: Date = Date()) async -> String? {
+    /// The log line for one request on the direct listener, and one audit record. `served` is the label of the
+    /// response the caller got (`allow`, `deny` or `not-found`), taken from the same decision that produced the
+    /// response, so the audit never makes a second auth decision.
+    public func record(peerIP: String, peerPort: UInt16, request: HTTPRequest, served: String,
+                       now: Date = Date()) async -> String? {
         guard request.path != "/healthz" else { return nil }
-        let id = await cache.lookup(ip: peerIP, now: now)
-        let served: String
-        if case .allow = auth.decide(headers: request.headers, remoteIsLoopback: false) { served = "allow" } else { served = "deny" }
+        let id = await cache.lookup(ip: peerIP)
         let (would, reason) = DirectBindWhoIs.decide(id, allowLogins: allowLogins)
         let tags = (id?.tags ?? []).isEmpty ? "-" : (id?.tags ?? []).joined(separator: ",")
         let line = "direct-bind audit: peer=\(peerIP):\(peerPort) node=\(id?.node ?? "-") user=\(id?.user ?? "-") tags=\(tags) would=\(would) reason=\(reason) served=\(served) enforced=false"
@@ -186,5 +196,18 @@ public final class DirectBindAudit: @unchecked Sendable {
             "ts_epoch_secs": .number(now.timeIntervalSince1970.rounded(.down)),
         ]))
         return line
+    }
+
+    /// Called when the audit queue is full and a record is dropped. Logs and writes a drop record at 1, 2, 4, 8, ...
+    /// The record holds the running total, so after a restart a record with `dropped >= N` means the queue was full
+    /// at least N times. It is a lower bound, not an exact count.
+    public func recordDrop(dropped: Int, now: Date = Date()) {
+        guard dropped > 0, dropped & (dropped - 1) == 0 else { return }
+        log("direct-bind audit: line dropped, audit queue full (\(dropped) dropped so far)")
+        auditLog?.append(.object([
+            "event": .string("direct_bind_audit_dropped"),
+            "dropped": .number(Double(dropped)),
+            "ts_epoch_secs": .number(now.timeIntervalSince1970.rounded(.down)),
+        ]))
     }
 }

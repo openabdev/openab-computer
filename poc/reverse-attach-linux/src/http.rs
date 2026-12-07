@@ -3,9 +3,10 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
@@ -19,7 +20,7 @@ use crate::attach::{
     grant_json, new_grant_id, now_epoch_secs, valid_session, GrantInfo, Registry, GRANT_COUNTER,
 };
 use crate::auth::AuthPolicy;
-use crate::direct_bind::{self, CliFn, Holder, WhoIs};
+use crate::direct_bind::{self, bind_action, BindAction, CliFn, Holder, SlotQueue, WhoIs};
 use crate::mcp::{answer_request, error_response, parse_request_bytes, UPSTREAMS};
 
 /// How often the direct listener retries its bind while no certificate or tailnet address is ready.
@@ -94,8 +95,8 @@ pub fn serve() {
     }
 }
 
-/// Starts the direct listener (openab-computer#257 steps 1 and 2): certificate renewal, and a
-/// thread that binds the tailnet address once a certificate is installed. Returns at once.
+/// Starts the direct listener (openab-computer#257 steps 1 and 2): certificate renewal, and a bind
+/// loop that serves the tailnet address the renewal thread last reported. Returns at once.
 fn start_direct(
     cfg: direct_bind::Config,
     registry: &Registry,
@@ -111,69 +112,112 @@ fn start_direct(
     };
     let cli: Arc<CliFn> = Arc::new(direct_bind::tailscale_cli);
     let holder: Holder = Arc::new(RwLock::new(None));
-    direct_bind::spawn_renewal(holder.clone(), cli.clone(), dir);
-    let whois = Arc::new(WhoIs::new(cli.clone()));
+    let (addr_tx, addr_rx) = mpsc::channel::<Ipv4Addr>();
+    direct_bind::spawn_renewal(holder.clone(), cli.clone(), dir, addr_tx);
+    let whois = Arc::new(WhoIs::new(cli));
     let audit_path = crate::audit::init_from_env();
     let port = cfg.port;
-    let (reg, pol, ses) = (registry.clone(), policy.clone(), sessions.clone());
-    thread::spawn(move || loop {
-        let ready = holder.read().map(|h| h.is_some()).unwrap_or(false);
-        if ready {
-            let bound = direct_bind::tailnet_ipv4(&*cli).and_then(|ip| {
-                TcpListener::bind((ip, port)).map_err(|e| format!("bind port {port}: {e}"))
-            });
-            match bound {
+    let server = DirectServer {
+        holder: holder.clone(),
+        registry: registry.clone(),
+        policy: policy.clone(),
+        sessions: sessions.clone(),
+        whois,
+        audit_path,
+        conns: SlotQueue::new(DIRECT_CONN_CAP),
+    };
+    thread::spawn(move || {
+        // The address the listener serves, and the stop flag of its accept thread.
+        let mut bound: Option<(Ipv4Addr, Arc<AtomicBool>)> = None;
+        let mut latest: Option<Ipv4Addr> = None;
+        loop {
+            match addr_rx.recv_timeout(DIRECT_BIND_RETRY) {
+                Ok(ip) => latest = Some(ip),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            let Some(ip) = latest else { continue };
+            if !server.holder.read().map(|h| h.is_some()).unwrap_or(false) {
+                continue;
+            }
+            let current = bound.as_ref().map(|(b, _)| *b);
+            if bind_action(current, ip) == BindAction::Keep {
+                continue;
+            }
+            if let Some((old, stop)) = bound.take() {
+                stop.store(true, Ordering::SeqCst);
+                eprintln!("direct-bind: tailnet address changed {old} -> {ip}; rebinding");
+            }
+            match TcpListener::bind((ip, port)) {
                 Ok(listener) => {
                     eprintln!("direct-bind: listening on the tailnet address, port {port}");
-                    accept_direct(
-                        listener,
-                        holder.clone(),
-                        reg.clone(),
-                        pol.clone(),
-                        ses.clone(),
-                        whois.clone(),
-                        audit_path.clone(),
-                    );
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let (srv, flag) = (server.clone(), stop.clone());
+                    thread::spawn(move || accept_direct(listener, srv, flag));
+                    bound = Some((ip, stop));
                 }
-                Err(e) => eprintln!("direct-bind: not listening yet: {e}"),
+                Err(e) => eprintln!("direct-bind: not listening yet: bind port {port}: {e}"),
             }
         }
-        thread::sleep(DIRECT_BIND_RETRY);
     });
 }
 
-/// Accepts TLS connections on the tailnet listener for the life of the process. A connection that
-/// arrives before a certificate is installed is dropped.
-pub(crate) fn accept_direct(
-    listener: TcpListener,
-    holder: Holder,
-    registry: Registry,
-    policy: Arc<AuthPolicy>,
-    sessions: Arc<McpSessions>,
-    whois: Arc<WhoIs>,
-    audit_path: Option<PathBuf>,
-) {
-    for stream in listener.incoming() {
-        let tcp = match stream {
-            Ok(s) => s,
+/// The cap on concurrent direct connections. Each accepted connection gets a thread, which can wait
+/// for the TLS handshake and a request for up to 30 seconds, so the count is bounded before the
+/// spawn. A connection past the cap is closed at once.
+pub(crate) const DIRECT_CONN_CAP: usize = 64;
+
+/// Accepts TLS connections on one tailnet listener until `stop` is set. A connection that arrives
+/// before a certificate is installed is dropped.
+pub(crate) fn accept_direct(listener: TcpListener, server: DirectServer, stop: Arc<AtomicBool>) {
+    if let Err(e) = listener.set_nonblocking(true) {
+        eprintln!("direct-bind: accept setup: {e}");
+        return;
+    }
+    while !stop.load(Ordering::SeqCst) {
+        let tcp = match listener.accept() {
+            Ok((s, _)) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
             Err(e) => {
                 eprintln!("direct-bind: accept error: {e}");
+                thread::sleep(Duration::from_millis(50));
                 continue;
             }
         };
+        let _ = tcp.set_nonblocking(false);
         let Ok(peer) = tcp.peer_addr() else {
             continue;
         };
-        let Some(config) = holder.read().unwrap_or_else(|p| p.into_inner()).clone() else {
+        let Some(config) = server
+            .holder
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        else {
             continue;
+        };
+        let Some(slot) = server.conns.try_acquire() else {
+            let n = server.conns.dropped();
+            if direct_bind::logs_drop_at(n) {
+                eprintln!("direct-bind: connection limit reached, {n} refused so far");
+            }
+            continue; // `tcp` is dropped here, which closes the socket.
         };
         let ctx = DirectCtx {
             peer,
-            whois: whois.clone(),
-            audit_path: audit_path.clone(),
+            whois: server.whois.clone(),
+            audit_path: server.audit_path.clone(),
         };
-        let (reg, pol, ses) = (registry.clone(), policy.clone(), sessions.clone());
+        let (reg, pol, ses) = (
+            server.registry.clone(),
+            server.policy.clone(),
+            server.sessions.clone(),
+        );
         thread::spawn(move || {
+            let _slot = slot;
             let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
             let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
             let Ok(conn) = ServerConnection::new(config) else {
@@ -185,6 +229,19 @@ pub(crate) fn accept_direct(
             }
         });
     }
+}
+
+/// Everything an accept loop needs. Cloned for each tailnet listener, so a rebind keeps the same
+/// state and the same connection cap.
+#[derive(Clone)]
+pub(crate) struct DirectServer {
+    pub(crate) holder: Holder,
+    pub(crate) registry: Registry,
+    pub(crate) policy: Arc<AuthPolicy>,
+    pub(crate) sessions: Arc<McpSessions>,
+    pub(crate) whois: Arc<WhoIs>,
+    pub(crate) audit_path: Option<PathBuf>,
+    pub(crate) conns: Arc<SlotQueue>,
 }
 
 /// What a direct connection needs for its WhoIs audit line.
@@ -669,10 +726,12 @@ fn handle_conn<S: Read + Write>(
         return Ok(());
     }
 
+    // One decision per request: the audit records it, and the response below uses it.
+    let decision = policy.check(&req);
     if let Some(d) = direct {
         // The audit runs off the response path: a slow `tailscale whois` must not delay the caller.
         // When every audit slot is taken, the record is dropped and counted, and the response is unchanged.
-        let served = policy.check(&req).is_ok();
+        let served = served_label(&req.method, &route, decision.is_ok());
         if let Some(slot) = d.whois.audit.try_acquire() {
             let d = d.clone();
             let allow = policy.allow_logins().to_vec();
@@ -681,15 +740,22 @@ fn handle_conn<S: Read + Write>(
                 audit_direct(&d, &allow, served)
             });
         } else {
-            // Log the drop count at 1, 2, 4, ... so a flood leaves a bounded trail.
+            // Log the drop count at 1, 2, 4, ... so a flood leaves a bounded trail. The same count
+            // goes to the audit log, so a restart can tell "no traffic" from "queue full".
             let n = d.whois.audit.dropped();
-            if n.is_power_of_two() {
+            if direct_bind::logs_drop_at(n) {
                 eprintln!("direct-bind: audit queue full, {n} audit record(s) dropped so far");
+                if let Some(path) = &d.audit_path {
+                    let record = direct_bind::drop_record(n, now_epoch_secs());
+                    if let Err(e) = crate::audit::append(path, &record) {
+                        eprintln!("audit: could not append to {}: {e}", path.display());
+                    }
+                }
             }
         }
     }
 
-    let principal = match policy.check(&req) {
+    let principal = match decision {
         Ok(principal) => principal,
         Err(reason) => {
             eprintln!("deny {} {} : {reason}", req.method, route);
@@ -734,9 +800,26 @@ fn handle_conn<S: Read + Write>(
     }
 }
 
+/// The `served` value for a direct request: the response class the caller got. `deny` is the 401 from the policy.
+/// `not-found` is the 404 for a route the router does not know. `allow` is a request that passed the policy and
+/// reached a route (the route may still answer 405). Swift uses the same three values.
+fn served_label(method: &str, route: &str, allowed: bool) -> &'static str {
+    if !allowed {
+        return "deny";
+    }
+    let known = route == "/mcp"
+        || (route == "/attach" && (method == "POST" || method == "GET"))
+        || route.starts_with("/attach/");
+    if known {
+        "allow"
+    } else {
+        "not-found"
+    }
+}
+
 /// Logs and audits the WhoIs identity of a direct request. It never changes the response: `served`
-/// is the decision `AuthPolicy` gives, and `enforced` is always false.
-fn audit_direct(d: &DirectCtx, allow: &[String], served: bool) {
+/// is the label of the response the caller got, and `enforced` is always false.
+fn audit_direct(d: &DirectCtx, allow: &[String], served: &str) {
     let id = d.whois.lookup(d.peer.ip());
     let (line, record) = direct_bind::audit_record(
         d.peer,

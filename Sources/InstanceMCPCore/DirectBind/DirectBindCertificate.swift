@@ -156,6 +156,16 @@ public enum DirectBindCertificate {
     // MARK: - files
 
     /// True when the certificate and the key carry the same public key. Only reads the two files.
+    /// Removes `identity-*.p12` files that a run killed between export and import left in `.staging/`. Each one holds
+    /// a private key, and nothing else removes it. A missing staging directory is not an error.
+    public static func sweepStaging(directory: URL) {
+        let staging = directory.appendingPathComponent(".staging")
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: staging.path) else { return }
+        for name in names where name.hasPrefix("identity-") && name.hasSuffix(".p12") {
+            try? FileManager.default.removeItem(at: staging.appendingPathComponent(name))
+        }
+    }
+
     static func publicKeysMatch(certURL: URL, keyURL: URL) throws -> Bool {
         guard let certKey = try openssl(["x509", "-noout", "-pubkey", "-in", certURL.path]),
               let keyKey = try openssl(["pkey", "-pubout", "-in", keyURL.path]),

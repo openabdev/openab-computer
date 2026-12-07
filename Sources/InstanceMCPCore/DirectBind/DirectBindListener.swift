@@ -4,43 +4,51 @@ import Security
 
 /// The direct listener on the tailnet address (openabdev/openab-computer#257 step 1).
 ///
-/// Each identity gets its own listener on the tailnet address and port. A replacement needs the port, and two
-/// listeners cannot bind the same address and port here (measured on macOS), so the working listener is stopped
-/// before the replacement binds. If the replacement fails to bind, the working identity is bound again at once, and
-/// the replacement is retried every 30 seconds. A bind that fails at first start is retried the same way. The
-/// loopback listener that `tailscale serve` uses is never touched.
+/// The listener is stop, bind, retry. A renewed identity or a changed tailnet address stops the serving listener
+/// first, then binds the new one. Two listeners cannot bind the same address and port here (measured on macOS), so
+/// the old one has to be gone before the new one starts. The cost is a gap of a few milliseconds while the new bind
+/// runs. If the bind fails, the port stays closed until the retry, which runs every `bindRetry` seconds. The
+/// requirement this meets: the direct listener is opt-in, and a renewal must not leave the port bound to an old
+/// identity. It does not promise zero-downtime rotation. The loopback listener that `tailscale serve` uses is never
+/// touched.
 ///
 /// All state changes run on one serial queue, so the listener state needs no lock.
 public final class DirectBindListener: @unchecked Sendable {
     public static let bindRetry: TimeInterval = 30
+    /// Direct connections that may be open at once. Past this, a connection is closed before TLS.
+    public static let connectionLimit = 64
 
     private let address: @Sendable () throws -> String
     private let port: UInt16
     private let endpoint: MCPHTTPEndpoint
     private let log: @Sendable (String) -> Void
-    private let whois: @Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest) async -> String?
+    private let whois: @Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ served: String) async -> String?
+    private let onAuditDrop: (@Sendable (Int) -> Void)?
     private let retryDelay: TimeInterval
     private let queue = DispatchQueue(label: "oab-computer.direct-bind")
+    /// Bumped for each identity from `install`. A bind for an older identity is abandoned.
     private var version = 0
+    /// The identity to serve. Set by `install`, cleared when a listener for it is serving.
     private var pending: (version: Int, identity: SecIdentity)?
+    /// The listener that is serving now.
     private var serving: (version: Int, identity: SecIdentity, ip: String, server: LoopbackHTTPServer)?
-    private var candidate: (version: Int, identity: SecIdentity, ip: String, server: LoopbackHTTPServer,
-                            replacing: Bool, rollback: Bool)?
-    /// The listener a replacement stopped, kept for a rollback if the replacement cannot bind.
-    private var previous: (version: Int, identity: SecIdentity, ip: String)?
+    /// The listener that is binding now. At most one.
+    private var starting: (version: Int, identity: SecIdentity, ip: String, server: LoopbackHTTPServer)?
     private var retryScheduled = false
 
-    /// `address` returns the tailnet IPv4 address to bind. It is called for every bind. When it fails, the working
-    /// listener keeps running.
+    /// `address` returns the tailnet IPv4 address to bind. It is called on every bind and on every `tick`. When it
+    /// throws, the listener keeps its current state and the retry runs later.
     public init(address: @escaping @Sendable () throws -> String, port: UInt16, endpoint: MCPHTTPEndpoint,
                 log: @escaping @Sendable (String) -> Void,
-                whois: @escaping @Sendable (String, UInt16, HTTPRequest) async -> String?,
+                whois: @escaping @Sendable (String, UInt16, HTTPRequest, String) async -> String?,
+                onAuditDrop: (@Sendable (Int) -> Void)? = nil,
                 retryDelay: TimeInterval = DirectBindListener.bindRetry) {
         self.address = address
         self.port = port
         self.endpoint = endpoint
         self.log = log
         self.whois = whois
+        self.onAuditDrop = onAuditDrop
         self.retryDelay = retryDelay
     }
 
@@ -53,71 +61,70 @@ public final class DirectBindListener: @unchecked Sendable {
         }
     }
 
-    /// Runs on `queue`. Starts a listener for the newest identity, unless that identity is already serving or a
-    /// listener for it is still starting.
-    private func attempt() {
-        guard let target = pending, candidate == nil, serving?.version != target.version else { return }
-        do {
-            let ip = try address()
-            try start(version: target.version, identity: target.identity, ip: ip, rollback: false)
-        } catch {
-            log("direct-bind: not listening yet: \(error)")
-            scheduleRetry()
+    /// Called after each renewal step. Re-reads the tailnet address: when it differs from the one served, the
+    /// listener is rebound to the new address. When nothing is serving, it tries again now.
+    public func tick() {
+        queue.async {
+            let ip: String
+            do {
+                ip = try self.address()
+            } catch {
+                self.log("direct-bind: not listening yet: \(error)")
+                return
+            }
+            if let serving = self.serving, serving.ip != ip {
+                self.log("direct-bind: tailnet address changed \(serving.ip) -> \(ip); rebinding")
+            }
+            self.attempt()
         }
     }
 
-    /// Runs on `queue`. A replacement stops the working listener first. A rollback does not.
-    private func start(version: Int, identity: SecIdentity, ip: String, rollback: Bool) throws {
-        let replacing = serving != nil && !rollback
-        if !rollback, let old = serving {
-            old.server.stop()
-            serving = nil
-            previous = (old.version, old.identity, old.ip)
+    /// Runs on `queue`. Starts a listener for the newest identity at the current address, unless that listener is
+    /// already serving or a bind is in progress. Stops a serving listener only when it has to be replaced.
+    private func attempt() {
+        guard let target = pending, starting == nil else { return }
+        let ip: String
+        do {
+            ip = try address()
+        } catch {
+            log("direct-bind: not listening yet: \(error)")
+            scheduleRetry()
+            return
         }
-        let server = try LoopbackHTTPServer(host: ip, port: port, endpoint: endpoint, log: log,
-                                            identity: identity, whois: whois)
-        candidate = (version, identity, ip, server, replacing, rollback)
-        server.start { [weak self] state in
-            self?.queue.async { self?.stateChanged(server, state) }
+        if let serving, serving.version == target.version, serving.ip == ip { return }
+        serving?.server.stop()
+        serving = nil
+        do {
+            let server = try LoopbackHTTPServer(host: ip, port: port, endpoint: endpoint, log: log,
+                                                identity: target.identity, whois: whois, onAuditDrop: onAuditDrop,
+                                                connectionLimit: DirectBindListener.connectionLimit)
+            starting = (target.version, target.identity, ip, server)
+            server.start { [weak self] state in
+                self?.queue.async { self?.stateChanged(server, state) }
+            }
+        } catch {
+            log("direct-bind: bind failed: \(error)")
+            scheduleRetry()
         }
     }
 
     /// Runs on `queue`.
     private func stateChanged(_ server: LoopbackHTTPServer, _ state: NWListener.State) {
-        if let candidate, candidate.server === server {
+        if let starting, starting.server === server {
             switch state {
             case .ready:
-                self.candidate = nil
-                if !candidate.rollback, pending?.version != candidate.version {
-                    // A newer identity arrived while this one was starting.
-                    server.stop()
+                self.starting = nil
+                serving = (starting.version, starting.identity, starting.ip, server)
+                log("direct-bind: listening on the tailnet address, port \(port)")
+                if let pending, pending.version != starting.version {
+                    // A newer identity arrived while this one was binding.
                     attempt()
-                    return
-                }
-                serving = (candidate.version, candidate.identity, candidate.ip, server)
-                if candidate.rollback {
-                    log("direct-bind: failed replacement; the working certificate is serving again")
-                    scheduleRetry()
-                } else {
-                    previous = nil
-                    log(candidate.replacing
-                        ? "direct-bind: renewed certificate is serving on the tailnet address, port \(port)"
-                        : "direct-bind: listening on the tailnet address, port \(port)")
                 }
             case .failed(let error), .waiting(let error):
-                // `.waiting` means the address is not usable (for example, not up yet): treat it as a failed bind,
-                // and stop the candidate so it cannot come up later outside the tracked state.
-                self.candidate = nil
+                // `.waiting` means the address is not usable yet, so treat it as a failed bind.
+                self.starting = nil
                 server.stop()
                 log("direct-bind: bind failed: \(error)")
-                if candidate.replacing, let old = previous {
-                    previous = nil
-                    do {
-                        try start(version: old.version, identity: old.identity, ip: old.ip, rollback: true)
-                    } catch {
-                        log("direct-bind: rollback failed: \(error)")
-                    }
-                }
                 scheduleRetry()
             default:
                 break
