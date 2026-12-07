@@ -1259,16 +1259,51 @@ mod tests {
         let holder: Holder = Arc::new(RwLock::new(None));
         let (tx, rx) = std::sync::mpsc::channel::<Ipv4Addr>();
         let (mut last_name, mut loaded) = (None, None);
-        let first = renewal_tick(&*cli, &dir, &mut last_name, &mut loaded, &holder, &tx, server_config);
-        assert_eq!(first, Some(ADDRESS_RETRY_EVERY), "a failed read retries in 30 seconds");
-        assert!(rx.try_recv().is_err(), "nothing is sent when the read failed");
-        let second = renewal_tick(&*cli, &dir, &mut last_name, &mut loaded, &holder, &tx, server_config);
-        assert_eq!(second, Some(RENEW_EVERY), "a successful read and renewal sleep the renewal period");
+        let first = renewal_tick(
+            &*cli,
+            &dir,
+            &mut last_name,
+            &mut loaded,
+            &holder,
+            &tx,
+            server_config,
+        );
+        assert_eq!(
+            first,
+            Some(ADDRESS_RETRY_EVERY),
+            "a failed read retries in 30 seconds"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing is sent when the read failed"
+        );
+        let second = renewal_tick(
+            &*cli,
+            &dir,
+            &mut last_name,
+            &mut loaded,
+            &holder,
+            &tx,
+            server_config,
+        );
+        assert_eq!(
+            second,
+            Some(RENEW_EVERY),
+            "a successful read and renewal sleep the renewal period"
+        );
         assert_eq!(rx.try_recv(), Ok(Ipv4Addr::new(100, 64, 0, 7)));
         assert!(holder.read().unwrap().is_some());
         drop(rx);
         assert_eq!(
-            renewal_tick(&*cli, &dir, &mut last_name, &mut loaded, &holder, &tx, server_config),
+            renewal_tick(
+                &*cli,
+                &dir,
+                &mut last_name,
+                &mut loaded,
+                &holder,
+                &tx,
+                server_config
+            ),
             None,
             "a stopped bind loop ends the renewal thread"
         );

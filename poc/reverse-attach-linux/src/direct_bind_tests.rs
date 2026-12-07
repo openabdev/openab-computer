@@ -404,7 +404,10 @@ fn audit_auth_label_is_the_policy_result() {
     let (status, body) = request(&s, "POST", "/attach", Some(TOKEN), "not json");
     assert_eq!(status, 400, "{body}");
     let recs = audit_records(&s.audit, 4);
-    assert_eq!(recs[3]["auth"], "allow", "an invalid attach body passed auth: {recs:?}");
+    assert_eq!(
+        recs[3]["auth"], "allow",
+        "an invalid attach body passed auth: {recs:?}"
+    );
 
     let headers = [
         ("Authorization", format!("Bearer {TOKEN}")),
