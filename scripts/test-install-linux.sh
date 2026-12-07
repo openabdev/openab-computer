@@ -50,7 +50,10 @@ stub systemctl 'case "$2" in is-active|is-enabled) case " ${STUB_ACTIVE:-} " in 
 stub loginctl 'case "$1" in show-user) echo "${STUB_LINGER:-no}";; esac; exit 0'
 stub sudo 'exit 0'                       # logs the call and does nothing: no test ever runs a root command
 stub fc-list '[ -n "${STUB_NOFONTS:-}" ] || echo "DejaVuSans.ttf: DejaVu Sans:style=Book"'
-stub tailscale '[ "$1 $2" = "status --json" ] && echo '"'"'{"Self":{"UserID":7,"DNSName":"node.example.ts.net."},"User":{"7":{"LoginName":"ci-user"}}}'"'"'
+stub tailscale 'case "$1 $2" in
+  "status --json") echo '"'"'{"Self":{"UserID":7,"DNSName":"node.example.ts.net."},"User":{"7":{"LoginName":"ci-user"}}}'"'"';;
+  "debug prefs") echo "{\"OperatorUser\":\"${STUB_OPERATOR:-}\"}";;
+esac
 exit 0'
 # The installer finds the Wayland socket with `ls /run/user/<uid>`; answer for that path only.
 REAL_LS="$(command -v ls)"
@@ -78,7 +81,8 @@ expect() {
   local base="$home/.local/oab-computer" cfg="$home/.config/oab-computer"
   local got="$home/.config/systemd/user/$unit"
   [ -f "$got" ] || { fail "$name: $unit not written"; return; }
-  sed -e "s|@BASE@|$base|g" -e "s|@CFG@|$cfg|g" -e "s|@LOGIN@|$login|g" -e "s|@PORT@|$port|g" \
+  local serve="${5:-8443}"
+  sed -e "s|@BASE@|$base|g" -e "s|@CFG@|$cfg|g" -e "s|@LOGIN@|$login|g" -e "s|@PORT@|$port|g" -e "s|@SERVE@|$serve|g" \
       "$T/expected-$unit" >"$T/$name/want-$unit"
   diff -u "$T/$name/want-$unit" "$got" || fail "$name: $unit differs from the expected text"
 }
@@ -104,7 +108,11 @@ After=graphical-session.target
 ExecStart=@BASE@/oab-computer
 Environment=BIND=127.0.0.1:@PORT@
 Environment=MCP_TOKEN_FILE=@CFG@/token
-Environment=MCP_ALLOW_LOGIN=@LOGIN@
+Environment=MCP_DIRECT_BIND=1
+Environment=MCP_DIRECT_BIND_PORT=@SERVE@
+Environment=MCP_REQUIRE_USER=@LOGIN@
+Environment=MCP_WHOIS_MODE=enforce
+Environment=MCP_SERVE_IDENTITY=off
 Environment=WAYLAND_DISPLAY=wayland-1
 Environment=XDG_RUNTIME_DIR=/run/user/%U
 Restart=always
@@ -152,7 +160,9 @@ done
 if grep -q '^oab-computer browser' "$T/default/calls"; then fail "default: the binary was asked about the browser with no consent"; fi
 has default "To install the browser later: $T/default/home/.local/oab-computer/oab-computer browser install" out
 has default "sudo loginctl enable-linger" out
-has default "sudo tailscale serve --bg --https=8444 http://127.0.0.1:8795" out
+has default "sudo tailscale set --operator=$(id -un)" out
+lacks default "sudo tailscale serve" out
+has default "direct-bind: the daemon publishes HTTPS on tailnet port 8443 itself" out
 has default "NOT run" out
 no_root_ran default
 tok="$T/default/home/.config/oab-computer/token"
@@ -171,7 +181,8 @@ has managed "STUB PLAN TEXT. Installs to ~/.local/share/oab-computer/playwright.
 p=$(line_of managed "oab-computer browser plan"); f=$(line_of managed "oab-computer browser preflight"); i=$(line_of managed "oab-computer browser install")
 if ! { [ -n "$p" ] && [ -n "$f" ] && [ -n "$i" ] && [ "$p" -lt "$f" ] && [ "$f" -lt "$i" ]; }; then fail "managed: plan, preflight, install not in that order ($p $f $i)"; fi
 lacks managed "enable-linger" out
-has managed "sudo tailscale serve --bg --https=8444 http://127.0.0.1:9000" out
+lacks managed "sudo tailscale serve" out
+has managed "direct-bind: the daemon publishes HTTPS on tailnet port 8443 itself" out
 no_root_ran managed
 has managed "Sign in once" out
 
@@ -191,7 +202,7 @@ for n in none nobrowser; do
 done
 
 # 5. Contradicting flags and bad values exit 64 before anything is written.
-for bad in "--no-browser --browser managed" "--no-browser --yes" "--browser none --yes" "--browser maybe" "--browser" "--port x" "--port" "--allow-login a\$b" "--frobnicate"; do
+for bad in "--no-browser --browser managed" "--no-browser --yes" "--browser none --yes" "--browser maybe" "--browser" "--port x" "--port" "--allow-login a\$b" "--access-mode maybe" "--access-mode" "--frobnicate"; do
   n="bad-$(echo "$bad" | tr -c 'a-z0-9\n' '_')"
   # shellcheck disable=SC2086  # the words are the arguments on purpose
   run_rc "$n" 64 $bad
@@ -210,8 +221,25 @@ done
 run_rc badpair 64 --port 9000 --serve-port ""
 # The ends of the range are fine.
 run portlow --browser none --port 1 --serve-port 65535
-expect portlow oab-computer.service ci-user 1
-has portlow "sudo tailscale serve --bg --https=65535 http://127.0.0.1:1" out
+expect portlow oab-computer.service ci-user 1 65535
+has portlow "direct-bind: the daemon publishes HTTPS on tailnet port 65535 itself" out
+lacks portlow "sudo tailscale serve" out
+
+# Legacy serve mode remains available explicitly and keeps the forwarded-login unit shape.
+run legacyserve --browser none --access-mode serve
+legacyunit="$T/legacyserve/home/.config/systemd/user/oab-computer.service"
+grep -qF 'Environment=MCP_ALLOW_LOGIN=ci-user' "$legacyunit" || fail "legacyserve: unit lacks MCP_ALLOW_LOGIN"
+if grep -qF 'MCP_DIRECT_BIND' "$legacyunit"; then fail "legacyserve: unit enables direct bind"; fi
+has legacyserve "sudo tailscale serve --bg --https=8444 http://127.0.0.1:8795" out
+
+# A direct-mode apply run grants the unprivileged user Tailscale operator access for certificate
+# renewal, but never installs a serve mapping.
+run applydirect --browser none --apply-system-changes
+has applydirect "running: sudo tailscale set --operator=$(id -un)" out
+has applydirect "sudo tailscale set --operator=$(id -un)" calls
+lacks applydirect "sudo tailscale serve" calls
+STUB_OPERATOR=$(id -un) run operatoryes --browser none
+lacks operatoryes "tailscale set --operator" out
 
 # 6. --apply-system-changes: every printed root command runs through sudo, the preflight's actions
 # before the install, linger and tailscale serve after it. The preflight is run again after them.
@@ -222,7 +250,7 @@ has portlow "sudo tailscale serve --bg --https=65535 http://127.0.0.1:1" out
 BS=$'\\'
 AA=oab-computer-chromium-9f3a1c2e
 ACT="printf '%s${BS}${BS}n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile $AA /home/ci/.local/share/oab-computer/playwright/*/chromium/**/chrome flags=(unconfined) {' '  userns,' '}' | sudo tee /etc/apparmor.d/$AA >/dev/null && sudo apparmor_parser -r /etc/apparmor.d/$AA${BS}tprofile for your own data path"
-STUB_ROOT_ACTIONS="$ACT" STUB_NOFONTS=1 STUB_LINGER=no run apply --browser managed --apply-system-changes
+STUB_ROOT_ACTIONS="$ACT" STUB_NOFONTS=1 STUB_LINGER=no run apply --browser managed --apply-system-changes --access-mode serve
 has apply "running: printf" out
 has apply "sudo tee /etc/apparmor.d/$AA" calls
 has apply "sudo apparmor_parser -r /etc/apparmor.d/$AA" calls
@@ -280,7 +308,7 @@ echo "sudo $*" >>"$STUB_LOG"
 case "$*" in *enable-linger*) exit 3;; esac
 exit 0
 EOS
-run_rc applyfail 1 --browser none --apply-system-changes
+run_rc applyfail 1 --browser none --apply-system-changes --access-mode serve
 has applyfail "failed (exit 3): sudo loginctl enable-linger" err
 [ -n "$(line_of applyfail "sudo tailscale serve")" ] || fail "applyfail: the later action did not run"
 stub sudo 'exit 0'
@@ -392,7 +420,7 @@ run ownmarked2 --browser none --headless-seat
 expect ownmarked2 oab-seat.service ci-user 8795
 mkdir -p "$(UNITD ownport)"
 printf '[Service]\nExecStart=/mine\nEnvironment=BIND=127.0.0.1:8123\n' >"$(UNITD ownport)/oab-computer.service"
-run ownport --browser none --port 9001 --apply-system-changes
+run ownport --browser none --port 9001 --apply-system-changes --access-mode serve
 has ownport "kept unit listens on port 8123" err
 has ownport "--https=8444 http://127.0.0.1:8123" out
 

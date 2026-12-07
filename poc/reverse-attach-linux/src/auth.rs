@@ -13,6 +13,16 @@ pub(crate) struct AuthPolicy {
     token: Option<String>,
     allow_logins: Vec<String>,
     insecure_local: bool,
+    /// Whether identity forwarded by `tailscale serve` is trusted on the loopback path.
+    serve_identity: bool,
+}
+
+fn serve_identity_enabled(value: Option<&str>, direct_bind: bool) -> bool {
+    match value {
+        Some("off") | Some("0") | Some("false") => false,
+        Some("on") | Some("1") | Some("true") => true,
+        _ => !direct_bind,
+    }
 }
 
 impl AuthPolicy {
@@ -38,9 +48,17 @@ impl AuthPolicy {
             std::env::var("MCP_INSECURE_LOCAL").as_deref(),
             Ok("1") | Ok("true")
         );
-        Self::new(token, allow_logins, insecure_local)
+        let serve_identity = serve_identity_enabled(
+            std::env::var("MCP_SERVE_IDENTITY").ok().as_deref(),
+            matches!(
+                std::env::var("MCP_DIRECT_BIND").as_deref(),
+                Ok("1") | Ok("true")
+            ),
+        );
+        Self::new_with_serve_identity(token, allow_logins, insecure_local, serve_identity)
     }
 
+    #[cfg(test)]
     /// Refuses a policy with nothing configured, like Swift `validate()`: a
     /// loopback listener behind `tailscale serve` is reachable by the tailnet.
     pub(crate) fn new(
@@ -48,8 +66,18 @@ impl AuthPolicy {
         allow_logins: Vec<String>,
         insecure_local: bool,
     ) -> Result<AuthPolicy, String> {
+        Self::new_with_serve_identity(token, allow_logins, insecure_local, true)
+    }
+
+    fn new_with_serve_identity(
+        token: Option<String>,
+        allow_logins: Vec<String>,
+        insecure_local: bool,
+        serve_identity: bool,
+    ) -> Result<AuthPolicy, String> {
         let allow_logins: Vec<String> = allow_logins.iter().map(|l| l.to_lowercase()).collect();
-        if token.is_none() && allow_logins.is_empty() && !insecure_local {
+        let login_auth_effective = serve_identity && !allow_logins.is_empty();
+        if token.is_none() && !login_auth_effective && !insecure_local {
             return Err(
                 "refusing to start with no auth: set MCP_TOKEN / MCP_TOKEN_FILE and/or \
                         MCP_ALLOW_LOGIN (or MCP_INSECURE_LOCAL=1 for loopback debugging)"
@@ -60,16 +88,21 @@ impl AuthPolicy {
             token,
             allow_logins,
             insecure_local,
+            serve_identity,
         })
     }
 
     pub(crate) fn describe(&self) -> String {
-        format!(
+        let mut out = format!(
             "token={} allow_login={:?} insecure_local={}",
             self.token.is_some(),
             self.allow_logins,
             self.insecure_local
-        )
+        );
+        if !self.serve_identity {
+            out.push_str(" serve_identity=off");
+        }
+        out
     }
 
     /// Adapter from a parsed request to [`AuthPolicy::decide`].
@@ -100,9 +133,25 @@ impl AuthPolicy {
         forwarded: bool,
         remote_is_loopback: bool,
     ) -> Decision {
-        let login = ts_login.map(str::to_lowercase);
-        let via_tailscale = login.is_some() || forwarded;
+        let forwarded_login = ts_login.map(str::to_lowercase);
+        let via_tailscale = forwarded_login.is_some() || forwarded;
+        let login = if self.serve_identity {
+            forwarded_login
+        } else {
+            None
+        };
         let local_ok = remote_is_loopback && !via_tailscale && self.insecure_local;
+
+        if !self.serve_identity {
+            if self.token.is_some() {
+                return self.check_token_only(authorization);
+            }
+            return if local_ok {
+                Decision::Allow("local".into())
+            } else {
+                Decision::Deny("unauthenticated".into())
+            };
+        }
 
         if let Some(expected) = &self.token {
             let Some(auth) = authorization else {
@@ -139,6 +188,26 @@ impl AuthPolicy {
             return Decision::Allow("local".into());
         }
         Decision::Deny("unauthenticated".into())
+    }
+
+    fn check_token_only(&self, authorization: Option<&str>) -> Decision {
+        let Some(expected) = &self.token else {
+            return Decision::Deny("unauthenticated".into());
+        };
+        let Some(auth) = authorization else {
+            return Decision::Deny("missing Authorization header".into());
+        };
+        const PREFIX: &str = "bearer ";
+        let scheme_ok = auth
+            .get(..PREFIX.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(PREFIX));
+        if !scheme_ok {
+            return Decision::Deny("Authorization must be Bearer".into());
+        }
+        if !constant_time_eq(&auth.as_bytes()[PREFIX.len()..], expected.as_bytes()) {
+            return Decision::Deny("bad token".into());
+        }
+        Decision::Allow("token".into())
     }
 }
 
@@ -231,5 +300,49 @@ mod conformance {
             "drift from Swift oracle:\n{}",
             failures.join("\n")
         );
+    }
+}
+
+#[cfg(test)]
+mod serve_identity_tests {
+    use super::*;
+
+    #[test]
+    fn serve_identity_off_makes_the_loopback_path_bearer_or_local_only() {
+        let policy = AuthPolicy::new_with_serve_identity(
+            Some("token".to_string()),
+            vec!["user@example.com".to_string()],
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            policy.decide(None, Some("user@example.com"), true, false),
+            Decision::Deny("missing Authorization header".into())
+        );
+        assert_eq!(
+            policy.decide(Some("Bearer token"), Some("user@example.com"), true, false),
+            Decision::Allow("token".into())
+        );
+        assert!(policy.describe().contains("serve_identity=off"));
+    }
+
+    #[test]
+    fn serve_identity_off_does_not_count_forwarded_logins_as_startup_auth() {
+        assert!(AuthPolicy::new_with_serve_identity(
+            None,
+            vec!["user@example.com".to_string()],
+            false,
+            false,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn direct_bind_downgrades_forwarded_identity_unless_it_is_explicitly_kept() {
+        assert!(!serve_identity_enabled(None, true));
+        assert!(serve_identity_enabled(None, false));
+        assert!(serve_identity_enabled(Some("on"), true));
+        assert!(!serve_identity_enabled(Some("off"), false));
     }
 }
