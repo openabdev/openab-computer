@@ -532,7 +532,7 @@ pub(crate) struct WhoIs {
     pub(crate) audit: Arc<SlotQueue>,
 }
 
-/// Audit threads that may run at once. The Swift side (`DirectBindSlotQueue`) uses the same cap.
+/// Audit threads that may run at once. The Swift side (`DirectBindAuditQueue`) uses the same cap.
 pub(crate) const AUDIT_CAP: usize = 32;
 
 /// Bounds the work that direct requests start: audit threads (cap `AUDIT_CAP`) and connection
@@ -1108,34 +1108,27 @@ mod tests {
     }
 
     #[test]
-    fn gate_map_is_empty_after_two_finishing_lookups_race() {
-        // Two lookups for one address finish at about the same time, 200 times. Each round uses a
-        // fresh WhoIs, so the gate map must be empty after every round. Whether the two lookups
-        // really overlap at `release_gate` depends on scheduling, so this is a regression test: the
-        // explicit drop under the `runs` lock is what keeps the map empty.
-        for round in 0..200 {
-            let cli: Arc<CliFn> = Arc::new(|_: &[&str], _| {
-                thread::sleep(Duration::from_millis(1));
-                Err("boom".to_string())
-            });
-            let w = Arc::new(WhoIs::new(cli));
-            let ip: IpAddr = "100.64.0.7".parse().unwrap();
-            let barrier = Arc::new(std::sync::Barrier::new(2));
-            let workers: Vec<_> = (0..2)
-                .map(|_| {
-                    let (w, b) = (w.clone(), barrier.clone());
-                    thread::spawn(move || {
-                        b.wait();
-                        w.lookup(ip)
-                    })
-                })
-                .collect();
-            for t in workers {
-                assert!(t.join().unwrap().is_none());
-            }
+    fn gate_stays_while_another_clone_is_held_in_either_order() {
+        // Deterministic: the test holds both clones and releases them in each order. The entry must
+        // stay while one clone is still held, and go when the last one is released.
+        for first_is_a in [true, false] {
+            let cli: Arc<CliFn> = Arc::new(|_: &[&str], _| Err("boom".to_string()));
+            let w = WhoIs::new(cli);
+            let ip: IpAddr = "100.64.0.5".parse().unwrap();
+            let gate: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+            w.runs.lock().unwrap().insert(ip, gate.clone());
+            let (a, b) = (gate.clone(), gate.clone());
+            drop(gate); // the map, `a` and `b` hold the gate: count 3
+            let (first, second) = if first_is_a { (a, b) } else { (b, a) };
+            w.release_gate(ip, first);
+            assert!(
+                w.runs.lock().unwrap().contains_key(&ip),
+                "a clone is still held (first_is_a={first_is_a})"
+            );
+            w.release_gate(ip, second);
             assert!(
                 w.runs.lock().unwrap().is_empty(),
-                "gate map kept an entry in round {round}"
+                "the last clone left, so the gate map is empty (first_is_a={first_is_a})"
             );
         }
     }
