@@ -260,3 +260,27 @@ jobs:
           set -euo pipefail
           for _ in $(seq 1 40); do pgrep -f 'slee[p] 30' >/dev/null || break; sleep 1; done
           env -u OAB_RELEASE_VERSION -u EXPECT_AGENT_VERSION bash -c 'cargo build --release && bash smoke.sh'
+
+  linux-hands-node-root:
+    # The owner check and the exec-race fixtures behave differently when euid is 0 (#261). The
+    # other job runs as the runner user, so this one runs the same unit tests as root.
+    name: Linux hands node tests as root (amd64)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: poc/reverse-attach-linux
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: poc/reverse-attach-linux
+      - name: Unit + conformance tests as root
+        # sudo resets HOME, so the toolchain is passed by path. Root reads the runner's rustup
+        # install; the build output stays in this workspace's target directory.
+        run: |
+          set -euo pipefail
+          sudo -E env "PATH=$PATH" \
+            "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+            "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            "$(command -v cargo)" test --release
