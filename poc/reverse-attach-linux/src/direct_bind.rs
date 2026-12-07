@@ -16,6 +16,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -446,6 +447,52 @@ pub(crate) struct WhoIs {
     cli: Arc<CliFn>,
     runs: Mutex<HashMap<IpAddr, Arc<Mutex<()>>>>,
     cache: Mutex<HashMap<IpAddr, WhoIsEntry>>,
+    pub(crate) audit: Arc<AuditQueue>,
+}
+
+/// Audit threads that may run at once. The Swift side (`DirectBindAuditQueue`) uses the same cap.
+pub(crate) const AUDIT_CAP: usize = 32;
+
+/// Bounds the audit work that direct requests start. A request takes a slot before it spawns its
+/// audit thread, and the slot is freed when that audit ends. When no slot is free the audit record
+/// is dropped and counted, and the request is still served.
+pub(crate) struct AuditQueue {
+    cap: usize,
+    running: AtomicUsize,
+    dropped: AtomicU64,
+}
+
+/// One running audit. Dropping it frees the slot.
+pub(crate) struct AuditSlot(Arc<AuditQueue>);
+
+impl AuditQueue {
+    pub(crate) fn new(cap: usize) -> Arc<AuditQueue> {
+        Arc::new(AuditQueue {
+            cap,
+            running: AtomicUsize::new(0),
+            dropped: AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn try_acquire(self: &Arc<Self>) -> Option<AuditSlot> {
+        if self.running.fetch_add(1, Ordering::SeqCst) < self.cap {
+            return Some(AuditSlot(self.clone()));
+        }
+        self.running.fetch_sub(1, Ordering::SeqCst);
+        self.dropped.fetch_add(1, Ordering::SeqCst);
+        None
+    }
+
+    /// Audit records dropped because the queue was full.
+    pub(crate) fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for AuditSlot {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl WhoIs {
@@ -454,6 +501,7 @@ impl WhoIs {
             cli,
             runs: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
+            audit: AuditQueue::new(AUDIT_CAP),
         }
     }
 
@@ -470,16 +518,26 @@ impl WhoIs {
         if let Some(hit) = self.fresh(ip) {
             return hit;
         }
+        // The clone is taken under the `runs` lock, so `release_gate` sees every waiter that holds it.
         let gate = {
             let mut runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
             runs.entry(ip)
                 .or_insert_with(|| Arc::new(Mutex::new(())))
                 .clone()
         };
-        let _run = gate.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(hit) = self.fresh(ip) {
-            return hit;
-        }
+        let id = {
+            let _run = gate.lock().unwrap_or_else(|p| p.into_inner());
+            match self.fresh(ip) {
+                Some(hit) => hit,
+                None => self.query(ip),
+            }
+        };
+        self.release_gate(ip, gate);
+        id
+    }
+
+    /// Runs `tailscale whois` for `ip` and caches the answer, success or failure.
+    fn query(&self, ip: IpAddr) -> Option<Identity> {
         let ip_s = ip.to_string();
         let (ttl, id) = match (*self.cli)(&["whois", "--json", ip_s.as_str()], WHOIS_TIMEOUT)
             .ok()
@@ -493,6 +551,16 @@ impl WhoIs {
         cache.retain(|_, (at, ttl, _)| at.elapsed() < *ttl);
         cache.insert(ip, (Instant::now(), ttl, id.clone()));
         id
+    }
+
+    /// Removes the gate for `ip` when no other caller needs it. The map and this caller's `gate`
+    /// are the only strong references at count 2. Any waiter cloned the gate before this point, so
+    /// its count is above 2 and the gate stays. A removed gate has no waiter and no later clone.
+    fn release_gate(&self, ip: IpAddr, gate: Arc<Mutex<()>>) {
+        let mut runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
+        if Arc::strong_count(&gate) == 2 {
+            runs.remove(&ip);
+        }
     }
 }
 
@@ -705,6 +773,7 @@ mod tests {
             assert!(t.join().unwrap().is_none());
         }
         assert_eq!(*calls.lock().unwrap(), 1);
+        assert!(w.runs.lock().unwrap().is_empty(), "a gate outlived its lookups");
     }
 
     #[test]
@@ -748,6 +817,28 @@ mod tests {
             "the lookup for another address waited behind the blocked one"
         );
         assert!(slow.join().unwrap().is_none());
+    }
+
+    #[test]
+    fn gates_are_removed_once_lookups_finish() {
+        let cli: Arc<CliFn> = Arc::new(|_: &[&str], _| Err("boom".to_string()));
+        let w = WhoIs::new(cli);
+        for ip in ["100.64.0.1", "100.64.0.2", "100.64.0.3"] {
+            assert!(w.lookup(ip.parse().unwrap()).is_none());
+        }
+        assert!(w.runs.lock().unwrap().is_empty(), "a gate outlived its lookup");
+    }
+
+    #[test]
+    fn audit_queue_drops_and_counts_when_full() {
+        let q = AuditQueue::new(2);
+        let a = q.try_acquire().expect("first slot");
+        let _b = q.try_acquire().expect("second slot");
+        assert!(q.try_acquire().is_none(), "a full queue took a third slot");
+        assert_eq!(q.dropped(), 1);
+        drop(a);
+        assert!(q.try_acquire().is_some(), "a freed slot was not reused");
+        assert_eq!(q.dropped(), 1);
     }
 
     #[test]

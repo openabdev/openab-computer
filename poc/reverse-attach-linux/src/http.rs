@@ -671,10 +671,16 @@ fn handle_conn<S: Read + Write>(
 
     if let Some(d) = direct {
         // The audit runs off the response path: a slow `tailscale whois` must not delay the caller.
+        // When every audit slot is taken, the record is dropped and counted, and the response is unchanged.
         let served = policy.check(&req).is_ok();
-        let d = d.clone();
-        let allow = policy.allow_logins().to_vec();
-        thread::spawn(move || audit_direct(&d, &allow, served));
+        if let Some(slot) = d.whois.audit.try_acquire() {
+            let d = d.clone();
+            let allow = policy.allow_logins().to_vec();
+            thread::spawn(move || {
+                let _slot = slot;
+                audit_direct(&d, &allow, served)
+            });
+        }
     }
 
     let principal = match policy.check(&req) {
