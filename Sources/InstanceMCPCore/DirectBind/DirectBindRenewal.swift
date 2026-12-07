@@ -51,7 +51,6 @@ public final class DirectBindRenewal: @unchecked Sendable {
             if let old = fqdn, old != name {
                 log("direct-bind: certificate name changed \(old) -> \(name)")
             }
-            fqdn = name
             let changed = try DirectBindCertificate.issueOrRenew(cli: cli, runner: runner, directory: directory, fqdn: name)
             let bundleURL = DirectBindCertificate.bundleURL(directory: directory, fqdn: name)
             let bytes = try Data(contentsOf: bundleURL)
@@ -61,6 +60,12 @@ public final class DirectBindRenewal: @unchecked Sendable {
                 loaded = bytes
                 log("direct-bind: certificate \(changed ? "issued or renewed" : "loaded"); TLS identity ready")
             }
+            // The listener holds the new identity in memory, so the bundle of the retired name can go. The name is
+            // recorded only after the new identity loaded, so a failed load is retried with the same comparison.
+            if let old = fqdn, old != name {
+                try? FileManager.default.removeItem(at: DirectBindCertificate.bundleURL(directory: directory, fqdn: old))
+            }
+            fqdn = name
             return DirectBindRenewal.renewEvery
         } catch {
             log("direct-bind: certificate not updated: \(error)")
