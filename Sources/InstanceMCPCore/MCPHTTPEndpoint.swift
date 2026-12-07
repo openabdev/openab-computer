@@ -23,9 +23,9 @@ public actor MCPHTTPEndpoint {
         self.path = path; self.server = server; self.auth = auth; self.attach = attach; self.log = log
     }
 
-    /// `served` is called once with the label of the response the caller gets, before the response is returned:
-    /// `not-found` (404, no auth check), `deny` (401) or `allow` (passed the auth check). Health checks are not
-    /// reported. The loopback listener passes no callback, so its behaviour does not change.
+    /// `served` is called once with the policy result for the request: `allow` or `deny`, or `not-found` for a path
+    /// this endpoint does not serve, which never reaches the policy. It is not the status the route returns. Health
+    /// checks are not reported. The loopback listener passes no callback, so its behaviour does not change.
     public func handle(_ req: HTTPRequest, remoteIsLoopback: Bool,
                        served: (@Sendable (String) -> Void)? = nil) async -> HTTPResponse {
         if req.path == "/healthz" { return .text(200, "ok\n") }
@@ -182,6 +182,10 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
     /// Direct connections open now, and the most that may be open at once. Touched only on `queue`. The loopback
     /// listener is not counted.
     private let connectionLimit: Int
+    /// Seconds a direct connection may wait without input (during the handshake, or between requests).
+    private let idleTimeout: TimeInterval
+    /// These counters belong to this listener. A rebind starts a new listener at zero, while connections that the
+    /// old listener accepted still count against the old one until they close.
     private var openConnections = 0
     private var refusedConnections = 0
 
@@ -195,13 +199,15 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
                 identity: SecIdentity? = nil,
                 whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ served: String) async -> String?)? = nil,
                 onAuditDrop: (@Sendable (Int) -> Void)? = nil,
-                connectionLimit: Int = DirectBindListener.connectionLimit) throws {
+                connectionLimit: Int = DirectBindListener.connectionLimit,
+                idleTimeout: TimeInterval = DirectBindListener.idleTimeout) throws {
         self.endpoint = endpoint
         self.log = log
         self.isTLS = identity != nil
         self.whois = whois
         self.onAuditDrop = onAuditDrop
         self.connectionLimit = connectionLimit
+        self.idleTimeout = idleTimeout
         self.listener = try LoopbackHTTPServer.makeListener(host: host, port: port, identity: identity)
     }
 
@@ -257,13 +263,24 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
         let counted = isTLS
         let peer = peerOf(conn)
         var released = false
+        let idle = IdleTimer()
+        // A direct connection that does not finish its handshake, or sends nothing for `idleTimeout`, is closed.
+        // That keeps a silent peer from holding a slot. Loopback connections are not timed.
+        if isTLS { idle.arm(after: idleTimeout, queue: queue) { conn.cancel() } }
 
         conn.stateUpdateHandler = { [weak self] st in
-            if case .ready = st { self?.readLoop(conn, buffer: Data(), peer: peer) }
+            if case .ready = st { self?.readLoop(conn, buffer: Data(), peer: peer, idle: idle) }
             if case .failed = st { conn.cancel() }
-            if case .cancelled = st, counted, !released {
-                released = true
-                self?.openConnections -= 1
+            // `.failed` is followed by `.cancelled`; the flag makes the slot come back exactly once.
+            if counted, !released {
+                switch st {
+                case .failed, .cancelled:
+                    released = true
+                    self?.openConnections -= 1
+                    idle.disarm()
+                default:
+                    break
+                }
             }
         }
         conn.start(queue: queue)
@@ -284,7 +301,8 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
         return Peer(isLoopback: isTLS ? false : isLoopback, ip: "\(host)", port: port.rawValue)
     }
 
-    private func readLoop(_ conn: NWConnection, buffer: Data, peer: Peer) {
+    private func readLoop(_ conn: NWConnection, buffer: Data, peer: Peer, idle: IdleTimer) {
+        if isTLS { idle.arm(after: idleTimeout, queue: queue) { conn.cancel() } }
         conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             var buf = buffer
@@ -293,7 +311,7 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
 
             switch HTTPParser.parse(buf) {
             case .incomplete:
-                if isComplete { conn.cancel() } else { self.readLoop(conn, buffer: buf, peer: peer) }
+                if isComplete { conn.cancel() } else { self.readLoop(conn, buffer: buf, peer: peer, idle: idle) }
             case .invalid(let why):
                 let resp = HTTPResponse.text(400, why + "\n").serialize(keepAlive: false)
                 conn.send(content: resp, completion: .contentProcessed { _ in conn.cancel() })
@@ -301,20 +319,24 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
                 let rest = Data(buf.dropFirst(consumed))
                 let req = self.isTLS ? DirectBindConfig.withoutIdentityHeaders(parsed) : parsed
                 let keepAlive = req.header("connection")?.lowercased() != "close"
-                // The audit runs for each request that reaches the auth check, with the label of the response the
-                // caller got. A health check never reaches this, so it takes no slot.
+                // A request is being answered, so the idle timer stops. The keep-alive path arms it again.
+                idle.disarm()
+                // The audit runs for each request that reaches the auth check, with the policy result `auth`.
+                // A health check never reaches this, so it takes no audit slot. A refused audit reports the
+                // running refusal total from the same locked update that counted it.
                 let served: (@Sendable (String) -> Void)? = self.whois.map { hook in
                     let log = self.log
                     let queue = self.auditQueue
                     let onDrop = self.onAuditDrop
-                    return { label in
-                        guard queue.tryAcquire() else {
-                            onDrop?(queue.dropped)
-                            return
-                        }
-                        Task {
-                            defer { queue.release() }
-                            if let line = await hook(peer.ip, peer.port, req, label) { log(line) }
+                    return { auth in
+                        switch queue.acquire() {
+                        case .acquired:
+                            Task {
+                                defer { queue.release() }
+                                if let line = await hook(peer.ip, peer.port, req, auth) { log(line) }
+                            }
+                        case .refused(let total):
+                            onDrop?(total)
                         }
                     }
                 }
@@ -322,7 +344,7 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
                     let resp = await self.endpoint.handle(req, remoteIsLoopback: peer.isLoopback, served: served)
                     conn.send(content: resp.serialize(keepAlive: keepAlive), completion: .contentProcessed { _ in
                         if keepAlive && !isComplete {
-                            self.readLoop(conn, buffer: rest, peer: peer)
+                            self.readLoop(conn, buffer: rest, peer: peer, idle: idle)
                         } else {
                             conn.cancel()
                         }
@@ -330,5 +352,23 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
                 }
             }
         }
+    }
+}
+
+/// Closes a direct connection that has been idle too long. It is armed while the connection waits for input and
+/// disarmed while a request is answered. Only the connection's queue calls it.
+final class IdleTimer: @unchecked Sendable {
+    private var work: DispatchWorkItem?
+
+    func arm(after seconds: TimeInterval, queue: DispatchQueue, _ onIdle: @escaping @Sendable () -> Void) {
+        work?.cancel()
+        let item = DispatchWorkItem(block: onIdle)
+        work = item
+        queue.asyncAfter(deadline: .now() + seconds, execute: item)
+    }
+
+    func disarm() {
+        work?.cancel()
+        work = nil
     }
 }

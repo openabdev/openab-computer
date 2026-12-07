@@ -126,6 +126,12 @@ public actor DirectBindWhoIsCache {
     }
 }
 
+/// The result of `DirectBindAuditQueue.acquire`.
+enum AcquireResult: Equatable {
+    case acquired
+    case refused(total: Int)
+}
+
 /// Bounds the audit lookups running at once. When the bound is reached the line is dropped and counted, and the
 /// request is still served. Keeps a flood of direct requests from starting an unbounded number of `tailscale whois`
 /// calls.
@@ -140,15 +146,21 @@ final class DirectBindAuditQueue: @unchecked Sendable {
     /// Lines dropped because the queue was full.
     var dropped: Int { lock.lock(); defer { lock.unlock() }; return droppedCount }
 
-    /// True when a slot was taken; the caller must call `release` when its work ends.
-    func tryAcquire() -> Bool {
+    /// Takes a slot, or refuses and counts the refusal. A refusal carries the running total, from the same locked
+    /// update that counted it, so concurrent refusals each get a distinct total.
+    func acquire() -> AcquireResult {
         lock.lock(); defer { lock.unlock() }
         guard active < limit else {
             droppedCount += 1
-            return false
+            return .refused(total: droppedCount)
         }
         active += 1
-        return true
+        return .acquired
+    }
+
+    /// True when a slot was taken; the caller must call `release` when its work ends.
+    func tryAcquire() -> Bool {
+        acquire() == .acquired
     }
 
     func release() {
@@ -173,16 +185,16 @@ public final class DirectBindAudit: @unchecked Sendable {
         self.log = log
     }
 
-    /// The log line for one request on the direct listener, and one audit record. `served` is the label of the
-    /// response the caller got (`allow`, `deny` or `not-found`), taken from the same decision that produced the
-    /// response, so the audit never makes a second auth decision.
-    public func record(peerIP: String, peerPort: UInt16, request: HTTPRequest, served: String,
+    /// The log line for one request on the direct listener, and one audit record. `auth` is the result of the auth
+    /// policy for the request (`allow`, `deny`), or `not-found` for a path that is not served and never reached the
+    /// policy. It is not the status the route returned. The listener passes the same value that the policy gave.
+    public func record(peerIP: String, peerPort: UInt16, request: HTTPRequest, auth: String,
                        now: Date = Date()) async -> String? {
         guard request.path != "/healthz" else { return nil }
         let id = await cache.lookup(ip: peerIP)
         let (would, reason) = DirectBindWhoIs.decide(id, allowLogins: allowLogins)
         let tags = (id?.tags ?? []).isEmpty ? "-" : (id?.tags ?? []).joined(separator: ",")
-        let line = "direct-bind audit: peer=\(peerIP):\(peerPort) node=\(id?.node ?? "-") user=\(id?.user ?? "-") tags=\(tags) would=\(would) reason=\(reason) served=\(served) enforced=false"
+        let line = "direct-bind audit: peer=\(peerIP):\(peerPort) node=\(id?.node ?? "-") user=\(id?.user ?? "-") tags=\(tags) would=\(would) reason=\(reason) auth=\(auth) enforced=false"
         auditLog?.append(.object([
             "event": .string("direct_bind_whois"),
             "peer": .string("\(peerIP):\(peerPort)"),
@@ -191,7 +203,7 @@ public final class DirectBindAudit: @unchecked Sendable {
             "tags": .array((id?.tags ?? []).map { .string($0) }),
             "would": .string(would),
             "reason": .string(reason),
-            "served": .string(served),
+            "auth": .string(auth),
             "enforced": .bool(false),
             "ts_epoch_secs": .number(now.timeIntervalSince1970.rounded(.down)),
         ]))
