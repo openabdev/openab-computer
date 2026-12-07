@@ -1,0 +1,30 @@
+import Foundation
+
+/// Direct-bind mode (openabdev/openab-computer#257, steps 1 and 2). Off unless `--direct-bind` is given.
+/// With it on, the daemon also listens on the node's tailnet IPv4 address and terminates TLS itself. The loopback
+/// listener that `tailscale serve` uses is unchanged.
+public struct DirectBindConfig: Equatable, Sendable {
+    public var enabled: Bool
+    public var port: UInt16
+
+    public init(enabled: Bool = false, port: UInt16 = 8443) {
+        self.enabled = enabled
+        self.port = port
+    }
+
+    /// True for an IPv4 address in `100.64.0.0/10`, the range Tailscale gives nodes. Anything else (loopback, LAN,
+    /// wildcard, text that is not an address) is refused, so the direct listener never binds outside the tailnet.
+    public static func isTailnetIPv4(_ text: String) -> Bool {
+        let octets = text.split(separator: ".", omittingEmptySubsequences: false).compactMap { UInt8($0) }
+        guard octets.count == 4 else { return false }
+        return octets[0] == 100 && (octets[1] & 0xC0) == 64
+    }
+
+    /// The tailnet address from `tailscale ip -4` output: its first line, when that is a tailnet IPv4 address.
+    public static func tailnetIPv4(fromCLIOutput output: Data) -> String? {
+        guard let text = String(data: output, encoding: .utf8),
+              let first = text.split(whereSeparator: \.isNewline).first else { return nil }
+        let candidate = first.trimmingCharacters(in: .whitespaces)
+        return isTailnetIPv4(candidate) ? candidate : nil
+    }
+}

@@ -156,26 +156,64 @@ extension MCPHTTPEndpoint {
 
 /// Loopback HTTP/1.1 server driving an `MCPHTTPEndpoint`. One `NWConnection` per
 /// client; keep-alive honoured; requests on a connection are processed serially.
+///
+/// With `identity` set, the listener speaks TLS and treats every peer as not loopback (direct-bind mode,
+/// openabdev/openab-computer#257). `restart(identity:)` swaps the identity on a live listener. With `whois` set, each
+/// request gets a line from the hook before it is handled. Nothing else changes.
 public final class LoopbackHTTPServer: @unchecked Sendable {
-    private let listener: NWListener
+    private var listener: NWListener
+    private let host: String
+    private let requestedPort: UInt16
     private let endpoint: MCPHTTPEndpoint
     private let queue = DispatchQueue(label: "oab-computer.http", qos: .userInitiated)
     private let log: @Sendable (String) -> Void
+    private let isTLS: Bool
+    private let whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest) async -> String?)?
 
-    public init(host: String, port: UInt16, endpoint: MCPHTTPEndpoint, log: @escaping @Sendable (String) -> Void) throws {
-        let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!)
-        self.listener = try NWListener(using: params)
+    private struct Peer {
+        let isLoopback: Bool
+        let ip: String
+        let port: UInt16
+    }
+
+    public init(host: String, port: UInt16, endpoint: MCPHTTPEndpoint, log: @escaping @Sendable (String) -> Void,
+                identity: SecIdentity? = nil,
+                whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest) async -> String?)? = nil) throws {
+        self.host = host
+        self.requestedPort = port
         self.endpoint = endpoint
         self.log = log
+        self.isTLS = identity != nil
+        self.whois = whois
+        self.listener = try LoopbackHTTPServer.makeListener(host: host, port: port, identity: identity)
+    }
+
+    /// Stops accepting connections. Open connections finish.
+    public func stop() { listener.cancel() }
+
+    /// The bound port once the listener is ready. Differs from the requested one only when port 0 was asked for.
+    public var port: UInt16? { listener.port?.rawValue }
+
+    private static func makeListener(host: String, port: UInt16, identity: SecIdentity?) throws -> NWListener {
+        let params: NWParameters
+        if let identity {
+            params = NWParameters(tls: DirectBindTLS.options(identity: identity), tcp: NWProtocolTCP.Options())
+        } else {
+            params = NWParameters.tcp
+        }
+        params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!)
+        return try NWListener(using: params)
     }
 
     public func start() {
-        listener.stateUpdateHandler = { [log] state in
+        listener.stateUpdateHandler = { [log, isTLS] state in
             switch state {
             case .ready: log("listening")
-            case .failed(let e): log("listener failed: \(e)"); exit(2)
+            case .failed(let e):
+                log("listener failed: \(e)")
+                // A direct listener is optional: losing it must not take the loopback listener down.
+                if !isTLS { exit(2) }
             default: break
             }
         }
@@ -183,25 +221,40 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
         listener.start(queue: queue)
     }
 
+    /// Replaces the listener with one that serves `identity` on the same address. Connections already open finish
+    /// on the old identity.
+    public func restart(identity: SecIdentity) throws {
+        listener.cancel()
+        listener = try LoopbackHTTPServer.makeListener(host: host, port: requestedPort, identity: identity)
+        start()
+    }
+
     private func accept(_ conn: NWConnection) {
-        let isLoopback: Bool
-        if case .hostPort(let host, _) = conn.endpoint {
-            switch host {
-            case .ipv4(let a): isLoopback = a == .loopback
-            case .ipv6(let a): isLoopback = a == .loopback
-            case .name(let n, _): isLoopback = n == "localhost"
-            @unknown default: isLoopback = false
-            }
-        } else { isLoopback = false }
+        let peer = peerOf(conn)
 
         conn.stateUpdateHandler = { [weak self] st in
-            if case .ready = st { self?.readLoop(conn, buffer: Data(), isLoopback: isLoopback) }
+            if case .ready = st { self?.readLoop(conn, buffer: Data(), peer: peer) }
             if case .failed = st { conn.cancel() }
         }
         conn.start(queue: queue)
     }
 
-    private func readLoop(_ conn: NWConnection, buffer: Data, isLoopback: Bool) {
+    private func peerOf(_ conn: NWConnection) -> Peer {
+        guard case .hostPort(let host, let port) = conn.endpoint else {
+            return Peer(isLoopback: false, ip: "", port: 0)
+        }
+        let isLoopback: Bool
+        switch host {
+        case .ipv4(let a): isLoopback = a == .loopback
+        case .ipv6(let a): isLoopback = a == .loopback
+        case .name(let n, _): isLoopback = n == "localhost"
+        @unknown default: isLoopback = false
+        }
+        // The direct listener never treats a peer as local, whatever its address.
+        return Peer(isLoopback: isTLS ? false : isLoopback, ip: "\(host)", port: port.rawValue)
+    }
+
+    private func readLoop(_ conn: NWConnection, buffer: Data, peer: Peer) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             var buf = buffer
@@ -210,18 +263,24 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
 
             switch HTTPParser.parse(buf) {
             case .incomplete:
-                if isComplete { conn.cancel() } else { self.readLoop(conn, buffer: buf, isLoopback: isLoopback) }
+                if isComplete { conn.cancel() } else { self.readLoop(conn, buffer: buf, peer: peer) }
             case .invalid(let why):
                 let resp = HTTPResponse.text(400, why + "\n").serialize(keepAlive: false)
                 conn.send(content: resp, completion: .contentProcessed { _ in conn.cancel() })
             case .request(let req, let consumed):
                 let rest = Data(buf.dropFirst(consumed))
                 let keepAlive = req.header("connection")?.lowercased() != "close"
+                if let whois = self.whois {
+                    let log = self.log
+                    Task {
+                        if let line = await whois(peer.ip, peer.port, req) { log(line) }
+                    }
+                }
                 Task {
-                    let resp = await self.endpoint.handle(req, remoteIsLoopback: isLoopback)
+                    let resp = await self.endpoint.handle(req, remoteIsLoopback: peer.isLoopback)
                     conn.send(content: resp.serialize(keepAlive: keepAlive), completion: .contentProcessed { _ in
                         if keepAlive && !isComplete {
-                            self.readLoop(conn, buffer: rest, isLoopback: isLoopback)
+                            self.readLoop(conn, buffer: rest, peer: peer)
                         } else {
                             conn.cancel()
                         }

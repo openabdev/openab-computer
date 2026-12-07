@@ -36,6 +36,9 @@ struct Options {
     var switchboardRequestedProfile: String? = nil
     /// Let `ui_action` set secure fields through the switchboard (refused by default).
     var switchboardAllowSecureSetValue = false
+    /// Direct-bind mode (openabdev/openab-computer#257): TLS on the tailnet address, audit-only WhoIs. Off by default.
+    var directBind = false
+    var directBindPort: UInt16 = 8443
 }
 
 func usage() -> Never {
@@ -67,6 +70,11 @@ func usage() -> Never {
                       ~/Library/Application Support/oab-computer/playwright). The app runs it as
                       a child process over stdio, with no listener. Without an install the browser
                       tools stay unlisted and the menu says Playwright is not installed.
+      --direct-bind   Also listen on this node's tailnet IPv4 address with TLS, using a certificate from
+                      `tailscale cert`. Each caller's WhoIs identity and the decision the allow list
+                      would give are logged and audited. Audit only: nothing is blocked. Default off.
+      --direct-bind-port <n>
+                      Port of that listener (default 8443).
       --no-attach     Disable the reverse-attach plane (POST/GET /attach, DELETE /attach/{id}):
                       the human-credentialed endpoint through which Connect / Remote lends this
                       Mac to one openab-pty session (this Mac dials the pod; see the ADR).
@@ -124,6 +132,10 @@ while !args.isEmpty {
     case "--no-grant-persistence": opts.persistGrants = false
     case "--public-url": opts.publicURL = next(a)
     case "--no-attach": opts.attach = false
+    case "--direct-bind": opts.directBind = true
+    case "--direct-bind-port":
+        guard let p = UInt16(next(a)), p != 0 else { fputs("bad --direct-bind-port\n", stderr); usage() }
+        opts.directBindPort = p
     case "--switchboard": opts.switchboard = next(a)
     case "--switchboard-secret-file": opts.switchboardSecretFile = next(a)
     case "--switchboard-allow-secure-set-value": opts.switchboardAllowSecureSetValue = true
@@ -407,6 +419,24 @@ do {
     http = try LoopbackHTTPServer(host: opts.host, port: opts.port, endpoint: endpoint, log: log)
 } catch {
     fputs("failed to start listener: \(error)\n", stderr); exit(2)
+}
+// Direct-bind mode (openabdev/openab-computer#257): renewal feeds the listener, which serves TLS on the tailnet
+// address. Only with --direct-bind; the loopback listener above is unchanged and no `tailscale serve` call is made.
+nonisolated(unsafe) var directBindRenewal: DirectBindRenewal? = nil
+if opts.directBind {
+    if let cli = FirstRunSetup.tailscaleCandidates().first {
+        let whoisCache = DirectBindWhoIsCache(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner)
+        let audit = DirectBindAudit(cache: whoisCache, allowLogins: opts.allowLogins, auth: auth, auditLog: auditLog)
+        let directListener = DirectBindListener(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner,
+                                                port: opts.directBindPort, endpoint: endpoint, log: log,
+                                                whois: { ip, port, req in await audit.record(peerIP: ip, peerPort: port, request: req) })
+        directBindRenewal = DirectBindRenewal(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner,
+                                              directory: DirectBindCertificate.directory(), log: log,
+                                              onIdentity: { directListener.install(identity: $0) })
+        directBindRenewal?.start()
+    } else {
+        log("direct-bind: no tailscale CLI found; the direct listener is not started")
+    }
 }
 let startupPermissions = PermissionProbe.current()
 log("oab-computer \(version) starting on http://\(opts.host):\(opts.port)\(opts.path) " +

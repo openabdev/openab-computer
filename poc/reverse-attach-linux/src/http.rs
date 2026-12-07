@@ -3,12 +3,14 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
+use rustls::{ServerConnection, StreamOwned};
 use serde_json::{json, Value};
 
 use crate::attach::client::{dial_loop, mint, DialGrant, DialTuning};
@@ -17,7 +19,11 @@ use crate::attach::{
     grant_json, new_grant_id, now_epoch_secs, valid_session, GrantInfo, Registry, GRANT_COUNTER,
 };
 use crate::auth::AuthPolicy;
+use crate::direct_bind::{self, CliFn, Holder, WhoIs};
 use crate::mcp::{answer_request, error_response, parse_request_bytes, UPSTREAMS};
+
+/// How often the direct listener retries its bind while no certificate or tailnet address is ready.
+const DIRECT_BIND_RETRY: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------------------
 // HTTP control server
@@ -42,6 +48,13 @@ pub fn serve() {
         }
     };
     eprintln!("auth: {}", policy.describe());
+    let direct = match direct_bind::Config::from_env() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
     // The router picks the browser backend (managed child or external listener) and may exit 64.
     let ups = crate::backend::build_for_daemon(&crate::backend::EnvIn::from_env());
     if let Ok(mut g) = UPSTREAMS.lock() {
@@ -58,6 +71,9 @@ pub fn serve() {
     eprintln!("reverse-attach control server listening on {bind}");
     resume_grants(&registry);
     let sessions = Arc::new(McpSessions::default());
+    if let Some(cfg) = direct {
+        start_direct(cfg, &registry, &policy, &sessions);
+    }
 
     for stream in listener.incoming() {
         match stream {
@@ -65,8 +81,10 @@ pub fn serve() {
                 let reg = registry.clone();
                 let pol = policy.clone();
                 let ses = sessions.clone();
+                let peer_is_loopback = s.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
                 thread::spawn(move || {
-                    if let Err(e) = handle_conn(s, reg, pol, &ses) {
+                    if let Err(e) = handle_conn(s, reg, pol, &ses, peer_is_loopback, None) {
                         eprintln!("connection error: {e}");
                     }
                 });
@@ -74,6 +92,106 @@ pub fn serve() {
             Err(e) => eprintln!("accept error: {e}"),
         }
     }
+}
+
+/// Starts the direct listener (openab-computer#257 steps 1 and 2): certificate renewal, and a
+/// thread that binds the tailnet address once a certificate is installed. Returns at once.
+fn start_direct(
+    cfg: direct_bind::Config,
+    registry: &Registry,
+    policy: &Arc<AuthPolicy>,
+    sessions: &Arc<McpSessions>,
+) {
+    let dir = match direct_bind::cert_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    let cli: Arc<CliFn> = Arc::new(direct_bind::tailscale_cli);
+    let holder: Holder = Arc::new(RwLock::new(None));
+    direct_bind::spawn_renewal(holder.clone(), cli.clone(), dir);
+    let whois = Arc::new(WhoIs::new(cli.clone()));
+    let audit_path = crate::audit::init_from_env();
+    let port = cfg.port;
+    let (reg, pol, ses) = (registry.clone(), policy.clone(), sessions.clone());
+    thread::spawn(move || loop {
+        let ready = holder.read().map(|h| h.is_some()).unwrap_or(false);
+        if ready {
+            let bound = direct_bind::tailnet_ipv4(&*cli).and_then(|ip| {
+                TcpListener::bind((ip, port)).map_err(|e| format!("bind port {port}: {e}"))
+            });
+            match bound {
+                Ok(listener) => {
+                    eprintln!("direct-bind: listening on the tailnet address, port {port}");
+                    accept_direct(
+                        listener,
+                        holder.clone(),
+                        reg.clone(),
+                        pol.clone(),
+                        ses.clone(),
+                        whois.clone(),
+                        audit_path.clone(),
+                    );
+                }
+                Err(e) => eprintln!("direct-bind: not listening yet: {e}"),
+            }
+        }
+        thread::sleep(DIRECT_BIND_RETRY);
+    });
+}
+
+/// Accepts TLS connections on the tailnet listener for the life of the process. A connection that
+/// arrives before a certificate is installed is dropped.
+pub(crate) fn accept_direct(
+    listener: TcpListener,
+    holder: Holder,
+    registry: Registry,
+    policy: Arc<AuthPolicy>,
+    sessions: Arc<McpSessions>,
+    whois: Arc<WhoIs>,
+    audit_path: Option<PathBuf>,
+) {
+    for stream in listener.incoming() {
+        let tcp = match stream {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("direct-bind: accept error: {e}");
+                continue;
+            }
+        };
+        let Ok(peer) = tcp.peer_addr() else {
+            continue;
+        };
+        let Some(config) = holder.read().unwrap_or_else(|p| p.into_inner()).clone() else {
+            continue;
+        };
+        let ctx = DirectCtx {
+            peer,
+            whois: whois.clone(),
+            audit_path: audit_path.clone(),
+        };
+        let (reg, pol, ses) = (registry.clone(), policy.clone(), sessions.clone());
+        thread::spawn(move || {
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
+            let Ok(conn) = ServerConnection::new(config) else {
+                return;
+            };
+            let tls = StreamOwned::new(conn, tcp);
+            if let Err(e) = handle_conn(tls, reg, pol, &ses, false, Some(&ctx)) {
+                eprintln!("connection error: {e}");
+            }
+        });
+    }
+}
+
+/// What a direct connection needs for its WhoIs audit line.
+pub(crate) struct DirectCtx {
+    pub(crate) peer: SocketAddr,
+    pub(crate) whois: Arc<WhoIs>,
+    pub(crate) audit_path: Option<PathBuf>,
 }
 
 pub(crate) struct HttpRequest {
@@ -93,9 +211,10 @@ pub(crate) struct HttpRequest {
     pub(crate) mcp_session_id: Option<String>,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-
+fn read_http_request(
+    stream: &mut impl Read,
+    peer_is_loopback: bool,
+) -> Result<HttpRequest, String> {
     let mut buf: Vec<u8> = Vec::new();
     let mut tmp = [0u8; 4096];
 
@@ -150,10 +269,6 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
             }
         }
     }
-    let peer_is_loopback = stream
-        .peer_addr()
-        .map(|a| a.ip().is_loopback())
-        .unwrap_or(false);
 
     // Cap the body before auth runs: an unauthenticated peer must not be able to
     // make us buffer an arbitrary Content-Length. 4 MiB covers every real request
@@ -202,7 +317,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn write_raw(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     status: u16,
     reason: &str,
     content_type: &str,
@@ -381,7 +496,7 @@ pub(crate) fn mcp_route(
     }
 }
 
-fn handle_mcp(stream: &mut TcpStream, req: &HttpRequest, sessions: &McpSessions) {
+fn handle_mcp(stream: &mut impl Write, req: &HttpRequest, sessions: &McpSessions) {
     let reply = mcp_route(
         &req.method,
         req.content_type.as_deref(),
@@ -413,7 +528,7 @@ fn handle_mcp(stream: &mut TcpStream, req: &HttpRequest, sessions: &McpSessions)
     );
 }
 
-fn write_response(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
+fn write_response(stream: &mut impl Write, status: u16, reason: &str, body: &str) {
     let response = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: application/json\r\n\
@@ -529,13 +644,15 @@ fn resume_grants(registry: &Registry) {
     store::save(registry);
 }
 
-fn handle_conn(
-    mut stream: TcpStream,
+fn handle_conn<S: Read + Write>(
+    mut stream: S,
     registry: Registry,
     policy: Arc<AuthPolicy>,
     sessions: &McpSessions,
+    peer_is_loopback: bool,
+    direct: Option<&DirectCtx>,
 ) -> Result<(), String> {
-    let req = read_http_request(&mut stream)?;
+    let req = read_http_request(&mut stream, peer_is_loopback)?;
 
     // Strip query string from path for routing.
     let route = req.path.split('?').next().unwrap_or("").to_string();
@@ -543,6 +660,10 @@ fn handle_conn(
     if req.method == "GET" && route == "/healthz" {
         write_raw(&mut stream, 200, "OK", "text/plain", b"ok", &[]);
         return Ok(());
+    }
+
+    if let Some(d) = direct {
+        audit_direct(d, &req, &policy);
     }
 
     let principal = match policy.check(&req) {
@@ -590,7 +711,27 @@ fn handle_conn(
     }
 }
 
-fn bad_request(stream: &mut TcpStream, message: &str) -> Result<(), String> {
+/// Logs and audits the WhoIs identity of a direct request. It never changes the response: `served`
+/// is the decision `AuthPolicy` gives, and `enforced` is always false.
+fn audit_direct(d: &DirectCtx, req: &HttpRequest, policy: &AuthPolicy) {
+    let served = policy.check(req).is_ok();
+    let id = d.whois.lookup(d.peer.ip());
+    let (line, record) = direct_bind::audit_record(
+        d.peer,
+        id.as_ref(),
+        policy.allow_logins(),
+        served,
+        crate::attach::now_epoch_secs(),
+    );
+    eprintln!("{line}");
+    if let Some(path) = &d.audit_path {
+        if let Err(e) = crate::audit::append(path, &record) {
+            eprintln!("audit: could not append to {}: {e}", path.display());
+        }
+    }
+}
+
+fn bad_request(stream: &mut impl Write, message: &str) -> Result<(), String> {
     let body = json!({ "error": message }).to_string();
     write_response(stream, 400, "Bad Request", &body);
     Ok(())
@@ -616,7 +757,7 @@ pub(crate) fn resolve_attach_profile(
 }
 
 fn handle_attach(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     body: &str,
     registry: Registry,
     principal: &str,
@@ -752,7 +893,7 @@ fn handle_attach(
     Ok(())
 }
 
-fn handle_attachments(stream: &mut TcpStream, registry: Registry) -> Result<(), String> {
+fn handle_attachments(stream: &mut impl Write, registry: Registry) -> Result<(), String> {
     let grants: Vec<Value> = {
         let map = registry
             .lock()
@@ -765,7 +906,7 @@ fn handle_attachments(stream: &mut TcpStream, registry: Registry) -> Result<(), 
 }
 
 fn handle_attachment(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     registry: Registry,
     grant_id: &str,
 ) -> Result<(), String> {
@@ -783,7 +924,7 @@ fn handle_attachment(
 }
 
 fn handle_delete_attachment(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     registry: Registry,
     grant_id: &str,
 ) -> Result<(), String> {
@@ -808,6 +949,7 @@ mod mcp_socket_tests {
     //! `read_http_request` parsed off the wire (the vectors call `mcp_route`
     //! directly).
     use super::*;
+    use std::net::TcpStream;
 
     fn exchange(addr: std::net::SocketAddr, head: &str, body: &str) -> (u16, String, String) {
         exchange_bytes(addr, head, body.as_bytes())
@@ -848,7 +990,7 @@ mod mcp_socket_tests {
         let sessions = Arc::new(McpSessions::default());
         thread::spawn(move || {
             for s in listener.incoming().flatten() {
-                let _ = handle_conn(s, registry.clone(), policy.clone(), &sessions);
+                let _ = handle_conn(s, registry.clone(), policy.clone(), &sessions, true, None);
             }
         });
         let post = "POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json";

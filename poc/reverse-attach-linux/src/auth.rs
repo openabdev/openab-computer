@@ -72,6 +72,11 @@ impl AuthPolicy {
         )
     }
 
+    /// The configured login allow list, lowercased. Empty when none is set.
+    pub(crate) fn allow_logins(&self) -> &[String] {
+        &self.allow_logins
+    }
+
     /// Adapter from a parsed request to [`AuthPolicy::decide`].
     pub(crate) fn check(&self, req: &HttpRequest) -> Result<String, String> {
         match self.decide(
