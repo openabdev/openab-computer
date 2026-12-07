@@ -17,6 +17,8 @@ public final class DirectBindListener: @unchecked Sendable {
     public static let bindRetry: TimeInterval = 30
     /// Direct connections that may be open at once. Past this, a connection is closed before TLS.
     public static let connectionLimit = 64
+    /// Seconds a direct connection may wait without input (a handshake, or the gap between requests).
+    public static let idleTimeout: TimeInterval = 30
 
     private let address: @Sendable () throws -> String
     private let port: UInt16
@@ -28,7 +30,7 @@ public final class DirectBindListener: @unchecked Sendable {
     private let queue = DispatchQueue(label: "oab-computer.direct-bind")
     /// Bumped for each identity from `install`. A bind for an older identity is abandoned.
     private var version = 0
-    /// The identity to serve. Set by `install`, cleared when a listener for it is serving.
+    /// The identity to serve, set by `install` and kept until a newer one replaces it.
     private var pending: (version: Int, identity: SecIdentity)?
     /// The listener that is serving now.
     private var serving: (version: Int, identity: SecIdentity, ip: String, server: LoopbackHTTPServer)?
@@ -57,7 +59,7 @@ public final class DirectBindListener: @unchecked Sendable {
         queue.async {
             self.version += 1
             self.pending = (self.version, identity)
-            self.attempt()
+            self.attempt(ip: self.readAddress())
         }
     }
 
@@ -65,33 +67,35 @@ public final class DirectBindListener: @unchecked Sendable {
     /// listener is rebound to the new address. When nothing is serving, it tries again now.
     public func tick() {
         queue.async {
-            let ip: String
-            do {
-                ip = try self.address()
-            } catch {
-                self.log("direct-bind: not listening yet: \(error)")
-                return
-            }
-            if let serving = self.serving, serving.ip != ip {
-                self.log("direct-bind: tailnet address changed \(serving.ip) -> \(ip); rebinding")
-            }
-            self.attempt()
+            // One read of the address per tick, passed to `attempt`.
+            guard let ip = self.readAddress() else { return }
+            self.attempt(ip: ip)
         }
     }
 
-    /// Runs on `queue`. Starts a listener for the newest identity at the current address, unless that listener is
-    /// already serving or a bind is in progress. Stops a serving listener only when it has to be replaced.
-    private func attempt() {
-        guard let target = pending, starting == nil else { return }
-        let ip: String
+    /// Runs on `queue`. Reads the tailnet address, or logs why it cannot and returns nil.
+    private func readAddress() -> String? {
         do {
-            ip = try address()
+            return try address()
         } catch {
             log("direct-bind: not listening yet: \(error)")
+            return nil
+        }
+    }
+
+    /// Runs on `queue`. Starts a listener for the newest identity at `ip`, unless that listener is already serving or
+    /// a bind is in progress. Stops a serving listener only when it has to be replaced. `ip` is read once by the
+    /// caller; nil means the address is not readable, so the retry runs later.
+    private func attempt(ip: String?) {
+        guard let target = pending, starting == nil else { return }
+        guard let ip else {
             scheduleRetry()
             return
         }
         if let serving, serving.version == target.version, serving.ip == ip { return }
+        if let serving, serving.ip != ip {
+            log("direct-bind: tailnet address changed \(serving.ip) -> \(ip); rebinding")
+        }
         serving?.server.stop()
         serving = nil
         do {
@@ -116,10 +120,9 @@ public final class DirectBindListener: @unchecked Sendable {
                 self.starting = nil
                 serving = (starting.version, starting.identity, starting.ip, server)
                 log("direct-bind: listening on the tailnet address, port \(port)")
-                if let pending, pending.version != starting.version {
-                    // A newer identity arrived while this one was binding.
-                    attempt()
-                }
+                // The address or the identity may have changed while this listener was binding. `attempt` serves the
+                // newest identity at the current address, and does nothing when this listener already matches it.
+                attempt(ip: readAddress())
             case .failed(let error), .waiting(let error):
                 // `.waiting` means the address is not usable yet, so treat it as a failed bind.
                 self.starting = nil
@@ -145,7 +148,7 @@ public final class DirectBindListener: @unchecked Sendable {
         queue.asyncAfter(deadline: .now() + retryDelay) { [weak self] in
             guard let self else { return }
             self.retryScheduled = false
-            self.attempt()
+            self.attempt(ip: self.readAddress())
         }
     }
 }
