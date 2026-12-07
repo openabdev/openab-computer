@@ -88,6 +88,10 @@ final class DirectBindTests: XCTestCase {
         XCTAssertFalse(DirectBindConfig.isTailnetIPv4("0.0.0.0"))
         XCTAssertFalse(DirectBindConfig.isTailnetIPv4("127.0.0.1"))
         XCTAssertFalse(DirectBindConfig.isTailnetIPv4("not an address"))
+        XCTAssertFalse(DirectBindConfig.isTailnetIPv4("100.64.0.bad.7"), "a bad component must not be dropped")
+        XCTAssertFalse(DirectBindConfig.isTailnetIPv4("100.64.0.bad"), "a non-numeric component")
+        XCTAssertFalse(DirectBindConfig.isTailnetIPv4("100.64..7"), "an empty component")
+        XCTAssertFalse(DirectBindConfig.isTailnetIPv4("100.64.0.7.1"), "an extra component")
         XCTAssertEqual(DirectBindConfig.tailnetIPv4(fromCLIOutput: Data("100.64.0.7\n".utf8)), "100.64.0.7")
         XCTAssertNil(DirectBindConfig.tailnetIPv4(fromCLIOutput: Data("192.0.2.5\n".utf8)))
     }
@@ -329,6 +333,24 @@ final class DirectBindTests: XCTestCase {
         XCTAssertEqual(queue.dropped, 1)
     }
 
+    /// Refusals that happen at the same time each get their own running total, so no drop record is written twice
+    /// or skipped.
+    func testDroppedCountsAreNumberedOncePerRefusal() {
+        let queue = DirectBindAuditQueue(limit: 0)
+        let totals = DirectBindCallCounter()
+        let lock = NSLock()
+        var seen: [Int] = []
+        DispatchQueue.concurrentPerform(iterations: 8) { _ in
+            if case .refused(let total) = queue.acquire() {
+                lock.lock(); seen.append(total); lock.unlock()
+                totals.bump()
+            }
+        }
+        XCTAssertEqual(totals.value, 8)
+        XCTAssertEqual(seen.sorted(), Array(1...8))
+        XCTAssertEqual(queue.dropped, 8)
+    }
+
     func testAuditRecordNamesIdentityAndDecisionAndNeverEnforces() async {
         let runner: FirstRunSetup.TailscaleCommandRunner = { _, _, _ in .finished(output: Self.whoisJSON, status: 0) }
         let log = InMemoryAuditLog()
@@ -336,12 +358,12 @@ final class DirectBindTests: XCTestCase {
                                     allowLogins: ["user@example.com"],
                                     auditLog: log)
         let request = HTTPRequest(method: "POST", path: "/mcp", query: "", headers: [:], body: Data())
-        let line = await audit.record(peerIP: "100.64.0.9", peerPort: 5555, request: request, served: "deny")
-        XCTAssertEqual(line, "direct-bind audit: peer=100.64.0.9:5555 node=box user=user@example.com tags=- would=allow reason=matched served=deny enforced=false")
+        let line = await audit.record(peerIP: "100.64.0.9", peerPort: 5555, request: request, auth: "deny")
+        XCTAssertEqual(line, "direct-bind audit: peer=100.64.0.9:5555 node=box user=user@example.com tags=- would=allow reason=matched auth=deny enforced=false")
         XCTAssertEqual(log.entries.first?["event"], .string("direct_bind_whois"))
         XCTAssertEqual(log.entries.first?["enforced"], .bool(false))
         let health = HTTPRequest(method: "GET", path: "/healthz", query: "", headers: [:], body: Data())
-        let none = await audit.record(peerIP: "100.64.0.9", peerPort: 5555, request: health, served: "allow")
+        let none = await audit.record(peerIP: "100.64.0.9", peerPort: 5555, request: health, auth: "allow")
         XCTAssertNil(none)
         XCTAssertEqual(log.entries.count, 1)
     }
@@ -416,6 +438,8 @@ final class DirectBindTests: XCTestCase {
         _ = renewal.step(fqdn: &fqdn, loaded: &loaded)
         _ = renewal.step(fqdn: &fqdn, loaded: &loaded)
         XCTAssertTrue(lines.contains("certificate name changed first.example.ts.net -> second.example.ts.net"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("first.example.ts.net.pem").path),
+                       "the retired name bundle is removed once the new identity loads")
         XCTAssertEqual(lines.count(of: "certificate name changed"), 1)
         XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("second.example.ts.net.pem").path))
         XCTAssertEqual(fqdn, "second.example.ts.net")
@@ -531,6 +555,29 @@ final class DirectBindTests: XCTestCase {
         XCTAssertTrue(after.hasPrefix("HTTP/1.1 200"), after)
     }
 
+    /// The address changes while the listener is still binding. The bind that finishes after the change must not
+    /// serve the stale address: it rebinds to the current one.
+    func testAddressChangeDuringBindIsRebound() async throws {
+        let fixture = try makeCertificate(names: "localhost", prefix: "midbind")
+        let identity = try DirectBindCertificate.identity(bundleURL: try makeBundle(fixture, name: "midbind-bundle"))
+        let port = try freePort()
+        let reads = DirectBindCallCounter()
+        let lines = LogLines()
+        let listener = DirectBindListener(
+            // The first read answers loopback. Every later read answers the wildcard, as if the address moved.
+            address: { reads.bump(); return reads.value == 1 ? "127.0.0.1" : "0.0.0.0" },
+            port: port,
+            endpoint: MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []), auth: AuthPolicy(bearerToken: "x")),
+            log: { lines.add($0) }, whois: { _, _, _, _ in nil }, retryDelay: 0.2)
+        listener.install(identity: identity)
+        // The tick runs before the first bind reports ready, so it sees a listener that is still starting.
+        listener.tick()
+        let rebound = await waitUntil { lines.count(of: "listening on the tailnet address") == 2 }
+        XCTAssertTrue(rebound, "the listener must end up on the new address")
+        let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.health)
+        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 200"), reply)
+    }
+
     /// The tailnet address changes between renewal ticks: the listener rebinds to the new address on the next tick.
     func testAddressChangeRebindsOnTheRenewalTick() async throws {
         let fixture = try makeCertificate(names: "localhost", prefix: "addr")
@@ -602,6 +649,25 @@ final class DirectBindTests: XCTestCase {
         XCTAssertEqual(served.all, ["allow"])
     }
 
+    /// The label is the auth result, not the route's status. An unknown session and an invalid attach body both pass
+    /// auth, so both are audited as `allow` while the responses are 404 and 400.
+    func testUnknownSessionAndInvalidAttachBodyAreAuditedByTheAuthResult() async {
+        let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []),
+                                       auth: AuthPolicy(bearerToken: "x"),
+                                       attach: AttachManager(server: MCPServer(name: "t", version: "0", tools: [])))
+        let served = LogLines()
+        let headers = ["content-type": "application/json", "authorization": "Bearer x"]
+        var unknown = HTTPRequest(method: "POST", path: "/mcp", query: nil,
+                                  headers: headers.merging(["mcp-session-id": "no-such-session"]) { $1 },
+                                  body: Data(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.utf8))
+        let notFound = await endpoint.handle(unknown, remoteIsLoopback: false, served: { served.add($0) })
+        XCTAssertEqual(notFound.status, 404)
+        unknown = HTTPRequest(method: "POST", path: "/attach", query: nil, headers: headers, body: Data("not json".utf8))
+        let badAttach = await endpoint.handle(unknown, remoteIsLoopback: false, served: { served.add($0) })
+        XCTAssertEqual(badAttach.status, 400)
+        XCTAssertEqual(served.all, ["allow", "allow"])
+    }
+
     /// Over the cap, a direct connection is closed before TLS. Once an open one closes, its slot is free again.
     func testConnectionsOverTheCapAreRefusedAndTheSlotFreesOnClose() async throws {
         let fixture = try makeCertificate(names: "localhost", prefix: "cap")
@@ -638,6 +704,39 @@ final class DirectBindTests: XCTestCase {
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         XCTAssertTrue(reply.hasPrefix("HTTP/1.1 200"), "the freed slot must serve a new connection")
+    }
+
+    /// A connection that sends nothing is closed after the idle timeout, and its slot comes back.
+    func testIdleConnectionFreesItsSlot() async throws {
+        let fixture = try makeCertificate(names: "localhost", prefix: "idle")
+        let identity = try DirectBindCertificate.identity(bundleURL: try makeBundle(fixture, name: "idle-bundle"))
+        let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []), auth: AuthPolicy(bearerToken: "x"))
+        let lines = LogLines()
+        let server = try LoopbackHTTPServer(host: "127.0.0.1", port: 0, endpoint: endpoint,
+                                            log: { lines.add($0) }, identity: identity,
+                                            connectionLimit: 1, idleTimeout: 0.5)
+        server.start()
+        defer { server.stop() }
+        let ready = await waitUntil { lines.contains("listening") }
+        XCTAssertTrue(ready)
+        let port = try XCTUnwrap(server.port)
+
+        // One silent socket takes the only slot. After the idle timeout the server closes it.
+        let silent = try rawConnect(port)
+        defer { Darwin.close(silent) }
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        XCTAssertTrue(readsEndOfStream(silent), "an idle connection must be closed by the server")
+
+        var reply = ""
+        for _ in 0..<100 {
+            if let r = try? await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.health),
+               r.hasPrefix("HTTP/1.1 200") {
+                reply = r
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 200"), "the idle slot must be free again")
     }
 
     /// A TLS direct listener on loopback whose audit hook records each `served` label.
@@ -733,6 +832,7 @@ final class DirectBindTests: XCTestCase {
 
     /// One raw request over TLS with `anchor` as the only trusted certificate. Returns the raw response.
     private func tlsExchange(port: UInt16, anchor: SecCertificate, raw: String) async throws -> String {
+        let queue = DispatchQueue(label: "direct-bind.tests.tls")
         let tls = NWProtocolTLS.Options()
         let secOptions = tls.securityProtocolOptions
         sec_protocol_options_set_tls_server_name(secOptions, "localhost")
@@ -741,31 +841,45 @@ final class DirectBindTests: XCTestCase {
             SecTrustSetAnchorCertificates(trust, [anchor] as CFArray)
             SecTrustSetAnchorCertificatesOnly(trust, true)
             complete(SecTrustEvaluateWithError(trust, nil))
-        }, DispatchQueue.global())
+        }, queue)
         let conn = NWConnection(host: NWEndpoint.Host("127.0.0.1"),
                                 port: NWEndpoint.Port(rawValue: port)!,
                                 using: NWParameters(tls: tls, tcp: NWProtocolTCP.Options()))
+        // A connection can report `.waiting` and then `.failed`, or `.ready` and then `.failed`. The continuation is
+        // resumed once; a second resume traps the test runner. Every error path cancels the connection.
+        let once = OnceFlag()
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             conn.stateUpdateHandler = { state in
                 switch state {
-                case .ready: cont.resume()
-                case .failed(let e): cont.resume(throwing: e)
-                case .waiting(let e): cont.resume(throwing: e)
+                case .ready:
+                    if once.take() { cont.resume() }
+                case .failed(let e), .waiting(let e):
+                    conn.cancel()
+                    if once.take() { cont.resume(throwing: e) }
                 default: break
                 }
             }
-            conn.start(queue: DispatchQueue.global())
+            conn.start(queue: queue)
         }
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             conn.send(content: Data(raw.utf8), completion: .contentProcessed { error in
-                if let error { cont.resume(throwing: error) } else { cont.resume() }
+                if let error {
+                    conn.cancel()
+                    cont.resume(throwing: error)
+                } else {
+                    cont.resume()
+                }
             })
         }
         var collected = Data()
         while true {
             let (chunk, done): (Data?, Bool) = try await withCheckedThrowingContinuation { cont in
                 conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, error in
-                    if let error, !isComplete { cont.resume(throwing: error); return }
+                    if let error, !isComplete {
+                        conn.cancel()
+                        cont.resume(throwing: error)
+                        return
+                    }
                     cont.resume(returning: (data, isComplete))
                 }
             }
@@ -774,6 +888,18 @@ final class DirectBindTests: XCTestCase {
         }
         conn.cancel()
         return String(decoding: collected, as: UTF8.self)
+    }
+}
+
+/// Resumes a continuation once: `take` is true for the first caller only.
+private final class OnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    func take() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if done { return false }
+        done = true
+        return true
     }
 }
 
