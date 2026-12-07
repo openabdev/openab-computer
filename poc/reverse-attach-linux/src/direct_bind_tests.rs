@@ -72,12 +72,27 @@ fn start(policy: AuthPolicy, name: &str) -> Server {
     }
 }
 
-/// One request over TLS. Returns (status, body).
+/// One request over TLS with an optional bearer. Returns (status, body).
 fn request(
     s: &Server,
     method: &str,
     path: &str,
     bearer: Option<&str>,
+    body: &str,
+) -> (u16, String) {
+    let mut headers: Vec<(&str, String)> = Vec::new();
+    if let Some(t) = bearer {
+        headers.push(("Authorization", format!("Bearer {t}")));
+    }
+    request_headers(s, method, path, &headers, body)
+}
+
+/// One request over TLS with the given headers. Returns (status, body).
+fn request_headers(
+    s: &Server,
+    method: &str,
+    path: &str,
+    headers: &[(&str, String)],
     body: &str,
 ) -> (u16, String) {
     let tls = ureq::tls::TlsConfig::builder()
@@ -96,14 +111,14 @@ fn request(
     let url = format!("https://127.0.0.1:{}{}", s.addr.port(), path);
     let mut resp = if method == "GET" {
         let mut req = agent.get(&url);
-        if let Some(t) = bearer {
-            req = req.header("Authorization", &format!("Bearer {t}"));
+        for (k, v) in headers {
+            req = req.header(*k, v.as_str());
         }
         req.call().expect("TLS request")
     } else {
         let mut req = agent.post(&url).header("Content-Type", "application/json");
-        if let Some(t) = bearer {
-            req = req.header("Authorization", &format!("Bearer {t}"));
+        for (k, v) in headers {
+            req = req.header(*k, v.as_str());
         }
         req.send(body).expect("TLS request")
     };
@@ -153,12 +168,12 @@ fn direct_tls_serves_health_mcp_and_audits_whois() {
     assert_eq!(recs[0]["node"], "box");
     assert_eq!(recs[0]["user"], "user@example.com");
     assert_eq!(recs[0]["tags"][0], "tag:example");
-    assert_eq!(recs[0]["would"], "deny");
-    assert_eq!(recs[0]["reason"], "allow-list-empty");
+    assert_eq!(recs[0]["would"], "allow");
+    assert_eq!(recs[0]["reason"], "identity-not-required");
     assert_eq!(recs[0]["served"], "allow");
     assert_eq!(recs[0]["enforced"], false);
     assert_eq!(recs[1]["served"], "deny");
-    assert_eq!(recs[1]["would"], "deny");
+    assert_eq!(recs[1]["would"], "allow");
     println!(
         "ok audit: 2 direct_bind_whois records (node=box user=user@example.com, enforced=false)"
     );
@@ -167,9 +182,10 @@ fn direct_tls_serves_health_mcp_and_audits_whois() {
 
 #[test]
 fn an_allow_list_refuses_direct_callers_until_enforcement_exists() {
-    // Direct requests carry no Tailscale-User-Login, so the existing AuthPolicy refuses a
-    // bearer-authorized caller when a login allow list is set. The audit shows the login that
-    // WhoIs resolved and the decision the allow list would give; nothing changes the response.
+    // The listener drops any Tailscale-User-Login the caller sends (see the forged-header test), so
+    // the existing AuthPolicy sees no login and refuses a bearer-authorized caller when a login
+    // allow list is set. The audit shows the login WhoIs resolved and the decision the allow list
+    // would give; nothing changes the response.
     let s = start(
         AuthPolicy::new(
             Some(TOKEN.to_string()),
@@ -222,5 +238,107 @@ fn plain_http_to_the_tls_listener_gets_no_answer() {
         "plain HTTP must not reach the handler"
     );
     println!("ok plain HTTP to the TLS listener: no 200");
+    let _ = std::fs::remove_file(&s.audit);
+}
+
+#[test]
+fn forged_identity_headers_are_dropped_on_the_direct_listener() {
+    // A tailnet peer can send any Tailscale-User-Login or X-Forwarded-For. On the direct listener that
+    // claim must not reach AuthPolicy, so no forged login can pass the allow list or the loopback rule.
+    let forged = |login: &str| {
+        vec![
+            ("Tailscale-User-Login", login.to_string()),
+            ("X-Forwarded-For", "127.0.0.1".to_string()),
+        ]
+    };
+    let headers = |bearer: Option<&str>, login: &str| {
+        let mut h = forged(login);
+        if let Some(t) = bearer {
+            h.push(("Authorization", format!("Bearer {t}")));
+        }
+        h
+    };
+
+    // Allow list only, no bearer: the forged allowed login is ignored, so 401.
+    let s = start(
+        AuthPolicy::new(None, vec!["user@example.com".into()], false).unwrap(),
+        "forged-allow",
+    );
+    let (status, body) = request_headers(
+        &s,
+        "POST",
+        "/mcp",
+        &headers(None, "user@example.com"),
+        INITIALIZE,
+    );
+    assert_eq!(
+        status, 401,
+        "forged allow-list login must be refused: {body}"
+    );
+    let recs = audit_records(&s.audit);
+    assert_eq!(recs[0]["served"], "deny");
+    println!("ok forged Tailscale-User-Login with allow list and no bearer: 401");
+    let _ = std::fs::remove_file(&s.audit);
+
+    // Insecure-local only: a forged login and forwarded header must not make the peer local.
+    let s = start(AuthPolicy::new(None, vec![], true).unwrap(), "forged-local");
+    let (status, body) = request_headers(
+        &s,
+        "POST",
+        "/mcp",
+        &headers(None, "user@example.com"),
+        INITIALIZE,
+    );
+    assert_eq!(
+        status, 401,
+        "forged login must not grant local access: {body}"
+    );
+    println!("ok forged identity headers with insecure-local: 401");
+    let _ = std::fs::remove_file(&s.audit);
+
+    // Token and allow list: a valid bearer with a forged allowed login is refused, because the
+    // login is dropped and the allow list then has no login to match.
+    let s = start(
+        AuthPolicy::new(
+            Some(TOKEN.to_string()),
+            vec!["user@example.com".into()],
+            false,
+        )
+        .unwrap(),
+        "forged-token-allow",
+    );
+    let (status, body) = request_headers(
+        &s,
+        "POST",
+        "/mcp",
+        &headers(Some(TOKEN), "user@example.com"),
+        INITIALIZE,
+    );
+    assert_eq!(
+        status, 401,
+        "forged login must not defeat the allow list: {body}"
+    );
+    println!("ok bearer + forged allowed login with allow list: 401");
+    let _ = std::fs::remove_file(&s.audit);
+
+    // Token only: the bearer still authorizes the request, and the forged login does not become the
+    // principal, so the audit records the request as served with WhoIs identity, not the forged one.
+    let s = start(
+        AuthPolicy::new(Some(TOKEN.to_string()), vec![], false).unwrap(),
+        "forged-token",
+    );
+    let (status, body) = request_headers(
+        &s,
+        "POST",
+        "/mcp",
+        &headers(Some(TOKEN), "someone@example.org"),
+        INITIALIZE,
+    );
+    assert_eq!(status, 200, "bearer still authorizes: {body}");
+    let recs = audit_records(&s.audit);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0]["user"], "user@example.com");
+    assert_eq!(recs[0]["served"], "allow");
+    println!("ok bearer + forged login, token only: 200, audit user is the WhoIs identity");
     let _ = std::fs::remove_file(&s.audit);
 }

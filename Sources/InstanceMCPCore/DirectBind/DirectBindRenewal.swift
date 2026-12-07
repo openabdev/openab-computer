@@ -42,8 +42,8 @@ public final class DirectBindRenewal: @unchecked Sendable {
             }
             let changed = try DirectBindCertificate.issueOrRenew(cli: cli, runner: runner, directory: directory, fqdn: name)
             if changed || !installed {
-                let identity = try DirectBindCertificate.identity(certURL: directory.appendingPathComponent("\(name).crt"),
-                                                                  keyURL: directory.appendingPathComponent("\(name).key"))
+                let identity = try DirectBindCertificate.identity(
+                    bundleURL: DirectBindCertificate.bundleURL(directory: directory, fqdn: name))
                 onIdentity(identity)
                 installed = true
                 log("direct-bind: certificate \(changed ? "issued or renewed" : "loaded"); TLS identity ready")

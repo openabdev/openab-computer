@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -32,6 +32,8 @@ const RETRY_EVERY: Duration = Duration::from_secs(10 * 60);
 const CLI_TIMEOUT: Duration = Duration::from_secs(60);
 const WHOIS_TIMEOUT: Duration = Duration::from_secs(2);
 const WHOIS_TTL: Duration = Duration::from_secs(60);
+/// A failed lookup is remembered this long, so repeated failing requests do not each start a CLI process.
+const WHOIS_FAILURE_TTL: Duration = Duration::from_secs(5);
 
 /// Runs `tailscale <args>` and returns its stdout. The timeout applies to the whole run.
 pub(crate) type CliFn = dyn Fn(&[&str], Duration) -> Result<String, String> + Send + Sync;
@@ -168,12 +170,10 @@ pub(crate) fn valid_fqdn(s: &str) -> bool {
         })
 }
 
-/// `<fqdn>.crt` and `<fqdn>.key` inside `dir`.
-pub(crate) fn cert_paths(dir: &Path, fqdn: &str) -> (PathBuf, PathBuf) {
-    (
-        dir.join(format!("{fqdn}.crt")),
-        dir.join(format!("{fqdn}.key")),
-    )
+/// `<fqdn>.pem` inside `dir`: the certificate chain and the private key in one PEM file. One file
+/// means one rename installs the pair, so no reader can see a new certificate with an old key.
+pub(crate) fn bundle_path(dir: &Path, fqdn: &str) -> PathBuf {
+    dir.join(format!("{fqdn}.pem"))
 }
 
 /// `~/.config/oab-computer/direct-bind`, created with mode 0700 on first use.
@@ -205,6 +205,20 @@ fn set_private(p: &Path) -> Result<(), String> {
         .map_err(|e| format!("chmod {}: {e}", p.display()))
 }
 
+/// Writes `bytes` into a new file with mode 0600 from the start, replacing any old file at `p`.
+fn write_private(p: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let _ = fs::remove_file(p);
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(p)
+        .map_err(|e| format!("create {}: {e}", p.display()))?;
+    f.write_all(bytes)
+        .map_err(|e| format!("write {}: {e}", p.display()))
+}
+
 fn path_str(p: &Path) -> Result<&str, String> {
     p.to_str().ok_or_else(|| "non-UTF-8 path".to_string())
 }
@@ -226,9 +240,9 @@ fn load_pem(
     Ok((certs, key))
 }
 
-/// Runs `tailscale cert` into `.staging/`, then moves the files over the live pair. Returns
-/// `true` when the bytes differ from the live pair (or there was no live pair). On any error the
-/// live files are untouched and the staging files are removed.
+/// Runs `tailscale cert` into `.staging/` and installs the resulting bundle over the live one with a
+/// single rename. Returns `true` when the bytes differ from the live bundle (or there is none). On any
+/// error the live bundle is untouched, and the staging files are removed.
 pub(crate) fn issue_or_renew(cli: &CliFn, dir: &Path, fqdn: &str) -> Result<bool, String> {
     if !valid_fqdn(fqdn) {
         return Err("invalid FQDN for certificate".to_string());
@@ -236,57 +250,73 @@ pub(crate) fn issue_or_renew(cli: &CliFn, dir: &Path, fqdn: &str) -> Result<bool
     ensure_private_dir(dir)?;
     let staging = dir.join(".staging");
     ensure_private_dir(&staging)?;
-    let (stage_crt, stage_key) = cert_paths(&staging, fqdn);
-    let (live_crt, live_key) = cert_paths(dir, fqdn);
+    let stage_crt = staging.join(format!("{fqdn}.crt"));
+    let stage_key = staging.join(format!("{fqdn}.key"));
+    let stage_pem = staging.join(format!("{fqdn}.pem"));
+    let live = bundle_path(dir, fqdn);
 
-    let outcome = issue_into(cli, &stage_crt, &stage_key, fqdn).and_then(|(crt, key)| {
-        let changed = fs::read(&live_crt).ok().as_deref() != Some(&crt[..])
-            || fs::read(&live_key).ok().as_deref() != Some(&key[..]);
-        fs::rename(&stage_crt, &live_crt).map_err(|e| format!("install certificate: {e}"))?;
-        fs::rename(&stage_key, &live_key).map_err(|e| format!("install key: {e}"))?;
+    let outcome = stage_bundle(cli, &stage_crt, &stage_key, &stage_pem, fqdn).and_then(|bundle| {
+        let changed = fs::read(&live).ok().as_deref() != Some(&bundle[..]);
+        fs::rename(&stage_pem, &live).map_err(|e| format!("install certificate bundle: {e}"))?;
         Ok(changed)
     });
-    if outcome.is_err() {
-        let _ = fs::remove_file(&stage_crt);
-        let _ = fs::remove_file(&stage_key);
+    for p in [&stage_crt, &stage_key, &stage_pem] {
+        let _ = fs::remove_file(p);
     }
     outcome
 }
 
-fn issue_into(
+/// Issues into the staging paths and writes the bundle (chain, then key) to `stage_pem`. The bundle
+/// is validated before it is written: it must parse, and the key must match the leaf certificate.
+fn stage_bundle(
     cli: &CliFn,
     crt: &Path,
     key: &Path,
+    pem: &Path,
     fqdn: &str,
-) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let _ = fs::remove_file(crt);
-    let _ = fs::remove_file(key);
-    let crt_s = path_str(crt)?;
-    let key_s = path_str(key)?;
+) -> Result<Vec<u8>, String> {
+    for p in [crt, key, pem] {
+        let _ = fs::remove_file(p);
+    }
     cli(
-        &["cert", "--cert-file", crt_s, "--key-file", key_s, fqdn],
+        &[
+            "cert",
+            "--cert-file",
+            path_str(crt)?,
+            "--key-file",
+            path_str(key)?,
+            fqdn,
+        ],
         CLI_TIMEOUT,
     )
     .map_err(|e| format!("tailscale cert: {e}"))?;
     set_private(crt)?;
     set_private(key)?;
-    let crt_bytes = fs::read(crt).map_err(|e| format!("read certificate: {e}"))?;
-    let key_bytes = fs::read(key).map_err(|e| format!("read key: {e}"))?;
-    load_pem(&crt_bytes, &key_bytes)?;
-    Ok((crt_bytes, key_bytes))
+    let mut bundle = fs::read(crt).map_err(|e| format!("read certificate: {e}"))?;
+    if !bundle.ends_with(b"\n") {
+        bundle.push(b'\n');
+    }
+    bundle.extend_from_slice(&fs::read(key).map_err(|e| format!("read key: {e}"))?);
+    server_config(&bundle)?;
+    write_private(pem, &bundle)?;
+    Ok(bundle)
 }
 
-/// The TLS server config from the live pair in `dir`.
-pub(crate) fn load_server_config(dir: &Path, fqdn: &str) -> Result<Arc<ServerConfig>, String> {
-    let (crt, key) = cert_paths(dir, fqdn);
-    let crt_bytes = fs::read(&crt).map_err(|e| format!("read certificate: {e}"))?;
-    let key_bytes = fs::read(&key).map_err(|e| format!("read key: {e}"))?;
-    let (certs, key) = load_pem(&crt_bytes, &key_bytes)?;
+/// The TLS server config from a PEM bundle. `with_single_cert` rejects a key that does not match
+/// the certificate. Errors never include key bytes.
+fn server_config(pem: &[u8]) -> Result<Arc<ServerConfig>, String> {
+    let (certs, key) = load_pem(pem, pem)?;
     let cfg = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
-        .map_err(|e| format!("TLS config: {e}"))?;
+        .map_err(|e| format!("certificate and key do not match: {e}"))?;
     Ok(Arc::new(cfg))
+}
+
+/// The TLS server config from the live bundle in `dir`.
+pub(crate) fn load_server_config(dir: &Path, fqdn: &str) -> Result<Arc<ServerConfig>, String> {
+    let bundle = fs::read(bundle_path(dir, fqdn)).map_err(|e| format!("read certificate: {e}"))?;
+    server_config(&bundle)
 }
 
 /// One renewal step: issue or renew, load the result, and install it when the bytes changed or
@@ -378,12 +408,13 @@ pub(crate) fn would_decide(
     id: Option<&Identity>,
     allow: &[String],
 ) -> (&'static str, &'static str) {
+    // An empty allow list means the policy does not check identity, so nothing would be denied.
+    if allow.is_empty() {
+        return ("allow", "identity-not-required");
+    }
     let Some(id) = id else {
         return ("deny", "no-whois");
     };
-    if allow.is_empty() {
-        return ("deny", "allow-list-empty");
-    }
     let Some(user) = &id.user else {
         return ("deny", "tagged-node-no-user");
     };
@@ -394,40 +425,57 @@ pub(crate) fn would_decide(
     }
 }
 
-/// Caches `tailscale whois` results per peer address. Successes live for 60 seconds, failures are
-/// not cached.
+/// Caches `tailscale whois` results per peer address. Successes live for 60 seconds, failures for 5.
+/// Runs are serialised, so concurrent misses for one address wait and then read the cache, and a burst
+/// of unauthenticated requests starts at most one CLI process per address per failure window.
+/// One cached lookup: when it was stored, how long it stays fresh, and the identity (None for a failure).
+type WhoIsEntry = (Instant, Duration, Option<Identity>);
+
 pub(crate) struct WhoIs {
     cli: Arc<CliFn>,
-    cache: Mutex<HashMap<IpAddr, (Instant, Identity)>>,
+    run: Mutex<()>,
+    cache: Mutex<HashMap<IpAddr, WhoIsEntry>>,
 }
 
 impl WhoIs {
     pub(crate) fn new(cli: Arc<CliFn>) -> WhoIs {
         WhoIs {
             cli,
+            run: Mutex::new(()),
             cache: Mutex::new(HashMap::new()),
         }
     }
 
+    /// A cached answer that is still fresh: `Some(None)` is a cached failure.
+    fn fresh(&self, ip: IpAddr) -> Option<Option<Identity>> {
+        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache
+            .get(&ip)
+            .filter(|(at, ttl, _)| at.elapsed() < *ttl)
+            .map(|(_, _, id)| id.clone())
+    }
+
     pub(crate) fn lookup(&self, ip: IpAddr) -> Option<Identity> {
-        let cached = {
-            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            cache
-                .get(&ip)
-                .filter(|(at, _)| at.elapsed() < WHOIS_TTL)
-                .map(|(_, id)| id.clone())
-        };
-        if cached.is_some() {
-            return cached;
+        if let Some(hit) = self.fresh(ip) {
+            return hit;
+        }
+        let _run = self.run.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(hit) = self.fresh(ip) {
+            return hit;
         }
         let ip_s = ip.to_string();
-        let out = (*self.cli)(&["whois", "--json", ip_s.as_str()], WHOIS_TIMEOUT).ok()?;
-        let id = parse_whois(&out)?;
+        let (ttl, id) = match (*self.cli)(&["whois", "--json", ip_s.as_str()], WHOIS_TIMEOUT)
+            .ok()
+            .and_then(|out| parse_whois(&out))
+        {
+            Some(id) => (WHOIS_TTL, Some(id)),
+            None => (WHOIS_FAILURE_TTL, None),
+        };
         self.cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(ip, (Instant::now(), id.clone()));
-        Some(id)
+            .insert(ip, (Instant::now(), ttl, id.clone()));
+        id
     }
 }
 
@@ -531,7 +579,7 @@ mod tests {
         assert!(!is_tailnet_ipv4(Ipv4Addr::new(0, 0, 0, 0)));
         assert!(!is_tailnet_ipv4(Ipv4Addr::new(127, 0, 0, 1)));
         let fake =
-            |_: &[&str], _: Duration| -> Result<String, String> { Ok("192.168.0.5\n".to_string()) };
+            |_: &[&str], _: Duration| -> Result<String, String> { Ok("192.0.2.5\n".to_string()) };
         assert!(tailnet_ipv4(&fake).is_err());
         let fake =
             |_: &[&str], _: Duration| -> Result<String, String> { Ok("100.64.0.7\n".to_string()) };
@@ -560,7 +608,11 @@ mod tests {
 
         let allow = vec!["user@example.com".to_string()];
         assert_eq!(would_decide(None, &allow), ("deny", "no-whois"));
-        assert_eq!(would_decide(Some(&id), &[]), ("deny", "allow-list-empty"));
+        assert_eq!(
+            would_decide(Some(&id), &[]),
+            ("allow", "identity-not-required")
+        );
+        assert_eq!(would_decide(None, &[]), ("allow", "identity-not-required"));
         assert_eq!(
             would_decide(Some(&tagged), &allow),
             ("deny", "tagged-node-no-user")
@@ -590,7 +642,7 @@ mod tests {
     }
 
     #[test]
-    fn whois_failures_are_not_cached() {
+    fn whois_failures_are_cached_briefly() {
         let calls = Arc::new(Mutex::new(0u32));
         let c = calls.clone();
         let cli: Arc<CliFn> = Arc::new(move |_: &[&str], _| {
@@ -601,7 +653,34 @@ mod tests {
         let ip: IpAddr = "100.64.0.9".parse().unwrap();
         assert!(w.lookup(ip).is_none());
         assert!(w.lookup(ip).is_none());
-        assert_eq!(*calls.lock().unwrap(), 2);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            1,
+            "a failure is served from the cache"
+        );
+    }
+
+    #[test]
+    fn concurrent_misses_for_one_address_run_the_cli_once() {
+        let calls = Arc::new(Mutex::new(0u32));
+        let c = calls.clone();
+        let cli: Arc<CliFn> = Arc::new(move |_: &[&str], _| {
+            *c.lock().unwrap() += 1;
+            thread::sleep(Duration::from_millis(50));
+            Err("boom".to_string())
+        });
+        let w = Arc::new(WhoIs::new(cli));
+        let ip: IpAddr = "100.64.0.9".parse().unwrap();
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let w = w.clone();
+                thread::spawn(move || w.lookup(ip))
+            })
+            .collect();
+        for t in workers {
+            assert!(t.join().unwrap().is_none());
+        }
+        assert_eq!(*calls.lock().unwrap(), 1);
     }
 
     #[test]
@@ -619,62 +698,75 @@ mod tests {
         assert_eq!(record["would"], "allow");
     }
 
+    /// A runner that writes the given PEM pair to the `--cert-file` and `--key-file` paths.
+    fn pair_runner(crt: Vec<u8>, key: Vec<u8>) -> Arc<CliFn> {
+        Arc::new(move |args: &[&str], _| {
+            let at = |flag: &str| args[args.iter().position(|a| *a == flag).unwrap() + 1];
+            fs::write(at("--cert-file"), &crt).unwrap();
+            fs::write(at("--key-file"), &key).unwrap();
+            Ok(String::new())
+        })
+    }
+
     #[test]
-    fn issued_files_are_private_and_renewal_reports_no_change() {
+    fn issued_bundle_is_private_and_renewal_reports_no_change() {
         let dir = tmp("issue").join("direct-bind");
-        let bytes = self_signed_pem("node.example.ts.net");
-        let cli: Arc<CliFn> = {
-            let bytes = bytes.clone();
-            Arc::new(move |args: &[&str], _| {
-                let crt = args[args.iter().position(|a| *a == "--cert-file").unwrap() + 1];
-                let key = args[args.iter().position(|a| *a == "--key-file").unwrap() + 1];
-                fs::write(crt, &bytes.0).unwrap();
-                fs::write(key, &bytes.1).unwrap();
-                Ok(String::new())
-            })
-        };
+        let (crt, key) = self_signed_pem("node.example.ts.net");
+        let cli = pair_runner(crt, key);
         let fqdn = "node.example.ts.net";
         assert_eq!(issue_or_renew(&*cli, &dir, fqdn), Ok(true));
-        let (crt, key) = cert_paths(&dir, fqdn);
+        let live = bundle_path(&dir, fqdn);
         assert_eq!(
             fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
             0o700
         );
         assert_eq!(
-            fs::metadata(&crt).unwrap().permissions().mode() & 0o777,
+            fs::metadata(&live).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert_eq!(
-            fs::metadata(&key).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert!(!dir.join(format!("{fqdn}.crt")).exists());
+        assert!(!dir.join(format!("{fqdn}.key")).exists());
         assert_eq!(issue_or_renew(&*cli, &dir, fqdn), Ok(false));
         let _ = load_server_config(&dir, fqdn).expect("server config loads");
         let _ = fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]
-    fn a_failed_issue_leaves_the_live_files_alone() {
+    fn a_failed_issue_leaves_the_live_bundle_alone() {
         let dir = tmp("fail");
-        let bytes = self_signed_pem("node.example.ts.net");
-        let good: Arc<CliFn> = {
-            let bytes = bytes.clone();
-            Arc::new(move |args: &[&str], _| {
-                let crt = args[args.iter().position(|a| *a == "--cert-file").unwrap() + 1];
-                let key = args[args.iter().position(|a| *a == "--key-file").unwrap() + 1];
-                fs::write(crt, &bytes.0).unwrap();
-                fs::write(key, &bytes.1).unwrap();
-                Ok(String::new())
-            })
-        };
+        let (crt, key) = self_signed_pem("node.example.ts.net");
         let fqdn = "node.example.ts.net";
-        issue_or_renew(&*good, &dir, fqdn).unwrap();
-        let (crt, _) = cert_paths(&dir, fqdn);
-        let before = fs::read(&crt).unwrap();
-        let bad: Arc<CliFn> = Arc::new(|_: &[&str], _| Err("no certificate".to_string()));
-        assert!(issue_or_renew(&*bad, &dir, fqdn).is_err());
-        assert_eq!(fs::read(&crt).unwrap(), before);
+        issue_or_renew(&*pair_runner(crt, key), &dir, fqdn).unwrap();
+        let live = bundle_path(&dir, fqdn);
+        let before = fs::read(&live).unwrap();
+        // Fault injection: the CLI writes the certificate and then fails before the key is written.
+        let (crt2, _) = self_signed_pem("node.example.ts.net");
+        let partial: Arc<CliFn> = Arc::new(move |args: &[&str], _| {
+            let at = args[args.iter().position(|a| *a == "--cert-file").unwrap() + 1];
+            fs::write(at, &crt2).unwrap();
+            Err("interrupted".to_string())
+        });
+        assert!(issue_or_renew(&*partial, &dir, fqdn).is_err());
+        assert_eq!(fs::read(&live).unwrap(), before);
+        assert!(!dir.join(".staging").join(format!("{fqdn}.pem")).exists());
         assert!(!dir.join(".staging").join(format!("{fqdn}.crt")).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_key_that_does_not_match_the_certificate_is_refused() {
+        let dir = tmp("mismatch");
+        let fqdn = "node.example.ts.net";
+        let (crt, key) = self_signed_pem(fqdn);
+        issue_or_renew(&*pair_runner(crt, key), &dir, fqdn).unwrap();
+        let live = bundle_path(&dir, fqdn);
+        let before = fs::read(&live).unwrap();
+        let (new_crt, _) = self_signed_pem(fqdn);
+        let (_, other_key) = self_signed_pem(fqdn);
+        let mismatched = pair_runner(new_crt, other_key);
+        let err = issue_or_renew(&*mismatched, &dir, fqdn).unwrap_err();
+        assert!(err.contains("do not match"), "{err}");
+        assert_eq!(fs::read(&live).unwrap(), before);
         let _ = fs::remove_dir_all(&dir);
     }
 }

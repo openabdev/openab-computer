@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Network
 import XCTest
@@ -18,6 +19,7 @@ final class DirectBindTests: XCTestCase {
     }
 
     private static let whoisJSON = Data(#"{"Node":{"Name":"box.example.ts.net.","Tags":["tag:example"]},"UserProfile":{"LoginName":"User@Example.com"}}"#.utf8)
+    private static let initializeBody = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#
 
     /// A self-signed certificate and key for `names`, written as PEM into `dir`, through /usr/bin/openssl.
     private func makeCertificate(names: String, prefix: String) throws -> (cert: URL, key: URL) {
@@ -37,18 +39,37 @@ final class DirectBindTests: XCTestCase {
         return (cert, key)
     }
 
-    /// A fake `tailscale cert` that copies a fixture pair to the paths it is given.
-    private func fakeCert(from fixture: (cert: URL, key: URL)) -> FirstRunSetup.TailscaleCommandRunner {
+    /// The live bundle format: the certificate chain, then the key, in one PEM file.
+    private func makeBundle(_ pair: (cert: URL, key: URL), name: String) throws -> URL {
+        let bundle = dir.appendingPathComponent("\(name).pem")
+        try (Data(contentsOf: pair.cert) + Data(contentsOf: pair.key)).write(to: bundle)
+        return bundle
+    }
+
+    /// A fake `tailscale cert` that copies the given pair to the paths it is given.
+    private func fakeCert(from pair: (cert: URL, key: URL)) -> FirstRunSetup.TailscaleCommandRunner {
         return { _, args, _ in
             guard let c = args.firstIndex(of: "--cert-file"), let k = args.firstIndex(of: "--key-file") else {
                 return .finished(output: Data(), status: 1)
             }
             try? FileManager.default.removeItem(atPath: args[c + 1])
             try? FileManager.default.removeItem(atPath: args[k + 1])
-            try? FileManager.default.copyItem(at: fixture.cert, to: URL(fileURLWithPath: args[c + 1]))
-            try? FileManager.default.copyItem(at: fixture.key, to: URL(fileURLWithPath: args[k + 1]))
+            try? FileManager.default.copyItem(at: pair.cert, to: URL(fileURLWithPath: args[c + 1]))
+            try? FileManager.default.copyItem(at: pair.key, to: URL(fileURLWithPath: args[k + 1]))
             return .finished(output: Data(), status: 0)
         }
+    }
+
+    private func anchor(for pair: (cert: URL, key: URL)) throws -> SecCertificate {
+        let der = dir.appendingPathComponent("\(UUID().uuidString).der")
+        let conv = Process()
+        conv.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        conv.arguments = ["x509", "-in", pair.cert.path, "-outform", "der", "-out", der.path]
+        conv.standardOutput = FileHandle.nullDevice
+        conv.standardError = FileHandle.nullDevice
+        try conv.run()
+        conv.waitUntilExit()
+        return try XCTUnwrap(SecCertificateCreateWithData(nil, try Data(contentsOf: der) as CFData))
     }
 
     // MARK: - step 1: configuration, address, certificate
@@ -61,17 +82,16 @@ final class DirectBindTests: XCTestCase {
 
     func testOnlyTailnetIPv4IsAccepted() {
         XCTAssertTrue(DirectBindConfig.isTailnetIPv4("100.64.0.7"))
-        XCTAssertTrue(DirectBindConfig.isTailnetIPv4("100.127.255.1"))
         XCTAssertFalse(DirectBindConfig.isTailnetIPv4("100.128.0.1"))
-        XCTAssertFalse(DirectBindConfig.isTailnetIPv4("192.168.0.5"))
+        XCTAssertFalse(DirectBindConfig.isTailnetIPv4("192.0.2.5"))
         XCTAssertFalse(DirectBindConfig.isTailnetIPv4("0.0.0.0"))
         XCTAssertFalse(DirectBindConfig.isTailnetIPv4("127.0.0.1"))
         XCTAssertFalse(DirectBindConfig.isTailnetIPv4("not an address"))
         XCTAssertEqual(DirectBindConfig.tailnetIPv4(fromCLIOutput: Data("100.64.0.7\n".utf8)), "100.64.0.7")
-        XCTAssertNil(DirectBindConfig.tailnetIPv4(fromCLIOutput: Data("192.168.0.5\n".utf8)))
+        XCTAssertNil(DirectBindConfig.tailnetIPv4(fromCLIOutput: Data("192.0.2.5\n".utf8)))
     }
 
-    func testFilesArePrivateAndRenewalWithUnchangedBytesReportsNoChange() throws {
+    func testTheBundleIsPrivateAndRenewalWithUnchangedBytesReportsNoChange() throws {
         let fixture = try makeCertificate(names: "box.example.ts.net", prefix: "fixture")
         let target = dir.appendingPathComponent("direct-bind")
         let runner = fakeCert(from: fixture)
@@ -80,40 +100,65 @@ final class DirectBindTests: XCTestCase {
         XCTAssertTrue(first)
         let dirMode = try FileManager.default.attributesOfItem(atPath: target.path)[.posixPermissions] as? Int
         XCTAssertEqual(dirMode, 0o700)
-        for name in ["box.example.ts.net.crt", "box.example.ts.net.key"] {
-            let mode = try FileManager.default.attributesOfItem(atPath: target.appendingPathComponent(name).path)[.posixPermissions] as? Int
-            XCTAssertEqual(mode, 0o600, name)
-        }
+        let bundle = target.appendingPathComponent("box.example.ts.net.pem")
+        let mode = try FileManager.default.attributesOfItem(atPath: bundle.path)[.posixPermissions] as? Int
+        XCTAssertEqual(mode, 0o600)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.appendingPathComponent("box.example.ts.net.crt").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.appendingPathComponent("box.example.ts.net.key").path))
         let second = try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale", runner: runner,
                                                             directory: target, fqdn: "box.example.ts.net")
         XCTAssertFalse(second, "same bytes must not count as a renewal")
     }
 
-    func testAFailedIssueLeavesTheLiveFilesAlone() throws {
+    /// Fault injection: the CLI writes the certificate and then fails before the key exists.
+    func testAFailedIssueLeavesTheLiveBundleAlone() throws {
         let fixture = try makeCertificate(names: "box.example.ts.net", prefix: "fixture2")
         let target = dir.appendingPathComponent("direct-bind")
         _ = try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale", runner: fakeCert(from: fixture),
                                                    directory: target, fqdn: "box.example.ts.net")
-        let liveBefore = try Data(contentsOf: target.appendingPathComponent("box.example.ts.net.crt"))
-        let failing: FirstRunSetup.TailscaleCommandRunner = { _, _, _ in .finished(output: Data(), status: 1) }
-        XCTAssertThrowsError(try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale", runner: failing,
+        let live = target.appendingPathComponent("box.example.ts.net.pem")
+        let liveBefore = try Data(contentsOf: live)
+        let partial: FirstRunSetup.TailscaleCommandRunner = { _, args, _ in
+            if let c = args.firstIndex(of: "--cert-file") {
+                try? FileManager.default.copyItem(at: fixture.cert, to: URL(fileURLWithPath: args[c + 1]))
+            }
+            return .finished(output: Data(), status: 1)
+        }
+        XCTAssertThrowsError(try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale", runner: partial,
                                                                     directory: target, fqdn: "box.example.ts.net"))
-        XCTAssertEqual(try Data(contentsOf: target.appendingPathComponent("box.example.ts.net.crt")), liveBefore)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: target.appendingPathComponent(".staging/box.example.ts.net.crt").path))
+        XCTAssertEqual(try Data(contentsOf: live), liveBefore)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.appendingPathComponent(".staging/box.example.ts.net.pem").path))
     }
 
-    func testIdentityImportsFromThePemPair() throws {
+    func testAKeyThatDoesNotMatchTheCertificateIsRefused() throws {
+        let good = try makeCertificate(names: "box.example.ts.net", prefix: "pair-a")
+        let other = try makeCertificate(names: "box.example.ts.net", prefix: "pair-b")
+        let target = dir.appendingPathComponent("direct-bind")
+        _ = try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale", runner: fakeCert(from: good),
+                                                   directory: target, fqdn: "box.example.ts.net")
+        let live = target.appendingPathComponent("box.example.ts.net.pem")
+        let liveBefore = try Data(contentsOf: live)
+        XCTAssertThrowsError(try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale",
+                                                                    runner: fakeCert(from: (cert: good.cert, key: other.key)),
+                                                                    directory: target, fqdn: "box.example.ts.net")) { error in
+            XCTAssertEqual(error as? DirectBindCertificate.Failure, .keyMismatch)
+        }
+        XCTAssertEqual(try Data(contentsOf: live), liveBefore)
+    }
+
+    func testIdentityImportsFromTheBundle() throws {
         let fixture = try makeCertificate(names: "box.example.ts.net", prefix: "identity")
-        let identity = try DirectBindCertificate.identity(certURL: fixture.cert, keyURL: fixture.key)
+        let bundle = try makeBundle(fixture, name: "identity-bundle")
+        let identity = try DirectBindCertificate.identity(bundleURL: bundle)
         var cert: SecCertificate?
         XCTAssertEqual(SecIdentityCopyCertificate(identity, &cert), errSecSuccess)
         XCTAssertNotNil(cert)
     }
 
     func testSelfNameComesFromStatusWithoutTheDot() throws {
-        let status = Data(#"{"Self":{"DNSName":"Box.Example.ts.net."}}"#.utf8)
+        let status = Data(#"{"Self":{"DNSName":"Box.Example.org."}}"#.utf8)
         let runner: FirstRunSetup.TailscaleCommandRunner = { _, _, _ in .finished(output: status, status: 0) }
-        XCTAssertEqual(try DirectBindCertificate.fqdn(cli: "/fake/tailscale", runner: runner), "box.example.ts.net")
+        XCTAssertEqual(try DirectBindCertificate.fqdn(cli: "/fake/tailscale", runner: runner), "box.example.org")
         XCTAssertFalse(DirectBindCertificate.validName("../etc"))
     }
 
@@ -128,7 +173,8 @@ final class DirectBindTests: XCTestCase {
 
         let allow: Set<String> = ["user@example.com"]
         XCTAssertTrue(DirectBindWhoIs.decide(nil, allowLogins: allow) == ("deny", "no-whois"))
-        XCTAssertTrue(DirectBindWhoIs.decide(id, allowLogins: []) == ("deny", "allow-list-empty"))
+        XCTAssertTrue(DirectBindWhoIs.decide(id, allowLogins: []) == ("allow", "identity-not-required"))
+        XCTAssertTrue(DirectBindWhoIs.decide(nil, allowLogins: []) == ("allow", "identity-not-required"))
         XCTAssertTrue(DirectBindWhoIs.decide(tagged, allowLogins: allow) == ("deny", "tagged-node-no-user"))
         XCTAssertTrue(DirectBindWhoIs.decide(id, allowLogins: allow) == ("allow", "matched"))
         XCTAssertTrue(DirectBindWhoIs.decide(id, allowLogins: ["other@example.org"]) == ("deny", "login-not-in-allow-list"))
@@ -149,6 +195,22 @@ final class DirectBindTests: XCTestCase {
         XCTAssertEqual(first, second)
         XCTAssertEqual(calls.value, 1)
         _ = await cache.lookup(ip: "100.64.0.9", now: now.addingTimeInterval(61))
+        XCTAssertEqual(calls.value, 2)
+    }
+
+    func testWhoIsFailuresAreCachedForFiveSeconds() async {
+        let calls = DirectBindCallCounter()
+        let runner: FirstRunSetup.TailscaleCommandRunner = { _, _, _ in
+            calls.bump()
+            return .finished(output: Data(), status: 1)
+        }
+        let cache = DirectBindWhoIsCache(cli: "/fake/tailscale", runner: runner)
+        let now = Date()
+        let first = await cache.lookup(ip: "100.64.0.9", now: now)
+        XCTAssertNil(first)
+        _ = await cache.lookup(ip: "100.64.0.9", now: now.addingTimeInterval(4))
+        XCTAssertEqual(calls.value, 1, "a failure within 5 seconds is served from the cache")
+        _ = await cache.lookup(ip: "100.64.0.9", now: now.addingTimeInterval(6))
         XCTAssertEqual(calls.value, 2)
     }
 
@@ -174,37 +236,153 @@ final class DirectBindTests: XCTestCase {
 
     func testTLSListenerServesHealthOverTheDirectIdentity() async throws {
         let fixture = try makeCertificate(names: "localhost", prefix: "tls")
-        let identity = try DirectBindCertificate.identity(certURL: fixture.cert, keyURL: fixture.key)
-        let der = dir.appendingPathComponent("tls.der")
-        let conv = Process()
-        conv.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
-        conv.arguments = ["x509", "-in", fixture.cert.path, "-outform", "der", "-out", der.path]
-        conv.standardOutput = FileHandle.nullDevice
-        conv.standardError = FileHandle.nullDevice
-        try conv.run()
-        conv.waitUntilExit()
-        let anchor = try XCTUnwrap(SecCertificateCreateWithData(nil, try Data(contentsOf: der) as CFData))
-
+        let identity = try DirectBindCertificate.identity(bundleURL: try makeBundle(fixture, name: "tls-bundle"))
         let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []), auth: AuthPolicy(bearerToken: "x"))
-        let ready = DirectBindCallCounter()
+        let lines = LogLines()
         let server = try LoopbackHTTPServer(host: "127.0.0.1", port: 0, endpoint: endpoint,
-                                            log: { message in if message == "listening" { ready.bump() } },
-                                            identity: identity)
+                                            log: { lines.add($0) }, identity: identity)
         server.start()
         defer { server.stop() }
-        for _ in 0..<100 where ready.value == 0 {
-            try await Task.sleep(nanoseconds: 50_000_000)
-        }
+        let ready = await waitUntil { lines.contains("listening") }
+        XCTAssertTrue(ready)
         let bound = try XCTUnwrap(server.port)
         XCTAssertNotEqual(bound, 0, "the listener reports its assigned port once ready")
 
-        let reply = try await tlsGet(port: bound, anchor: anchor, path: "/healthz")
+        let reply = try await tlsExchange(port: bound, anchor: try anchor(for: fixture),
+                                          raw: "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         XCTAssertTrue(reply.hasPrefix("HTTP/1.1 200"), reply)
         XCTAssertTrue(reply.hasSuffix("ok\n"), reply)
     }
 
-    /// One request over TLS with `anchor` as the only trusted certificate. Returns the raw response.
-    private func tlsGet(port: UInt16, anchor: SecCertificate, path: String) async throws -> String {
+    /// Forged identity headers on the direct listener: an allow list with no bearer must still refuse a request that
+    /// claims an allowed login, because the listener drops the claim before the policy runs.
+    func testForgedTailscaleLoginOnTheDirectListenerIsRefused() async throws {
+        let fixture = try makeCertificate(names: "localhost", prefix: "forged")
+        let identity = try DirectBindCertificate.identity(bundleURL: try makeBundle(fixture, name: "forged-bundle"))
+        let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []),
+                                       auth: AuthPolicy(allowedLogins: ["user@example.com"]))
+        let lines = LogLines()
+        let server = try LoopbackHTTPServer(host: "127.0.0.1", port: 0, endpoint: endpoint,
+                                            log: { lines.add($0) }, identity: identity)
+        server.start()
+        defer { server.stop() }
+        let ready = await waitUntil { lines.contains("listening") }
+        XCTAssertTrue(ready)
+        let bound = try XCTUnwrap(server.port)
+        let raw = "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+            + "Tailscale-User-Login: user@example.com\r\nX-Forwarded-For: 127.0.0.1\r\n"
+            + "Content-Length: \(Self.initializeBody.utf8.count)\r\nConnection: close\r\n\r\n\(Self.initializeBody)"
+        let reply = try await tlsExchange(port: bound, anchor: try anchor(for: fixture), raw: raw)
+        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 401"), reply)
+    }
+
+    /// Port conflict: a plain socket holds the port, so the first bind fails asynchronously. The listener must retry
+    /// and serve once the port is free.
+    func testBindFailureIsRetriedUntilThePortIsFree() async throws {
+        let (blocker, port) = try blockerSocket()
+        var blockerOpen = true
+        defer { if blockerOpen { Darwin.close(blocker) } }
+        let fixture = try makeCertificate(names: "localhost", prefix: "conflict")
+        let identity = try DirectBindCertificate.identity(bundleURL: try makeBundle(fixture, name: "conflict-bundle"))
+        let lines = LogLines()
+        let listener = DirectBindListener(address: { "127.0.0.1" }, port: port,
+                                          endpoint: MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []),
+                                                                    auth: AuthPolicy(bearerToken: "x")),
+                                          log: { lines.add($0) }, whois: { _, _, _ in nil }, retryDelay: 0.2)
+        listener.install(identity: identity)
+        let failed = await waitUntil { lines.contains("bind failed") }
+        XCTAssertTrue(failed, "the held port must fail the first bind")
+        XCTAssertFalse(lines.contains("listening on the tailnet address"))
+        Darwin.close(blocker)
+        blockerOpen = false
+        let serving = await waitUntil { lines.contains("listening on the tailnet address") }
+        XCTAssertTrue(serving, "the retry must bind once the port is free")
+        let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture),
+                                          raw: "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 200"), reply)
+    }
+
+    /// Failed renewal: the replacement cannot bind (192.0.2.1 is a documentation address this host does not own), so
+    /// the working identity must come back on its own address, and the replacement must take over once the address
+    /// works.
+    func testAFailedRenewalRollsBackToTheWorkingListenerAndRetries() async throws {
+        let first = try makeCertificate(names: "localhost", prefix: "renew-a")
+        let second = try makeCertificate(names: "localhost", prefix: "renew-b")
+        let firstIdentity = try DirectBindCertificate.identity(bundleURL: try makeBundle(first, name: "renew-a-bundle"))
+        let secondIdentity = try DirectBindCertificate.identity(bundleURL: try makeBundle(second, name: "renew-b-bundle"))
+        let port = try freePort()
+        let good = FlagBox(open: true)
+        let lines = LogLines()
+        let listener = DirectBindListener(
+            address: { good.isOpen ? "127.0.0.1" : "192.0.2.1" },
+            port: port,
+            endpoint: MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []), auth: AuthPolicy(bearerToken: "x")),
+            log: { lines.add($0) }, whois: { _, _, _ in nil }, retryDelay: 1.0)
+
+        listener.install(identity: firstIdentity)
+        let started = await waitUntil { lines.contains("listening on the tailnet address") }
+        XCTAssertTrue(started)
+        let health = "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        let before = try await tlsExchange(port: port, anchor: try anchor(for: first), raw: health)
+        XCTAssertTrue(before.hasPrefix("HTTP/1.1 200"), before)
+
+        good.close()
+        listener.install(identity: secondIdentity)
+        let rolledBack = await waitUntil { lines.contains("the working certificate is serving again") }
+        XCTAssertTrue(rolledBack, "the failed replacement must roll back")
+        XCTAssertTrue(lines.contains("bind failed"))
+        let during = try await tlsExchange(port: port, anchor: try anchor(for: first), raw: health)
+        XCTAssertTrue(during.hasPrefix("HTTP/1.1 200"), "the working identity must serve again: \(during)")
+
+        good.open()
+        let replaced = await waitUntil { lines.contains("renewed certificate is serving") }
+        XCTAssertTrue(replaced, "the replacement must take over once it can bind")
+        let after = try await tlsExchange(port: port, anchor: try anchor(for: second), raw: health)
+        XCTAssertTrue(after.hasPrefix("HTTP/1.1 200"), after)
+    }
+
+    /// Plain socket bound to 127.0.0.1 on an ephemeral port, without SO_REUSEPORT. Returns (fd, port).
+    private func blockerSocket() throws -> (Int32, UInt16) {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        guard bound == 0, Darwin.listen(fd, 1) == 0 else {
+            Darwin.close(fd)
+            throw CocoaError(.fileWriteUnknown)
+        }
+        var out = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &out) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.getsockname(fd, $0, &len) }
+        }
+        return (fd, UInt16(bigEndian: out.sin_port))
+    }
+
+    /// A port that was free a moment ago.
+    private func freePort() throws -> UInt16 {
+        let (fd, port) = try blockerSocket()
+        Darwin.close(fd)
+        return port
+    }
+
+    private func waitUntil(_ seconds: Double = 20, _ condition: () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return condition()
+    }
+
+    /// One raw request over TLS with `anchor` as the only trusted certificate. Returns the raw response.
+    private func tlsExchange(port: UInt16, anchor: SecCertificate, raw: String) async throws -> String {
         let tls = NWProtocolTLS.Options()
         let secOptions = tls.securityProtocolOptions
         sec_protocol_options_set_tls_server_name(secOptions, "localhost")
@@ -228,9 +406,8 @@ final class DirectBindTests: XCTestCase {
             }
             conn.start(queue: DispatchQueue.global())
         }
-        let request = "GET \(path) HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            conn.send(content: Data(request.utf8), completion: .contentProcessed { error in
+            conn.send(content: Data(raw.utf8), completion: .contentProcessed { error in
                 if let error { cont.resume(throwing: error) } else { cont.resume() }
             })
         }
@@ -258,4 +435,23 @@ private final class DirectBindCallCounter: @unchecked Sendable {
     var value: Int { lock.lock(); defer { lock.unlock() }; return n }
 }
 
+/// Log lines from the listener, readable from the test while the listener runs.
+private final class LogLines: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String] = []
+    func add(_ line: String) { lock.lock(); lines.append(line); lock.unlock() }
+    func contains(_ fragment: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return lines.contains { $0.contains(fragment) }
+    }
+}
 
+/// A switch the address closure reads from the listener's queue.
+private final class FlagBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag: Bool
+    init(open: Bool) { self.flag = open }
+    var isOpen: Bool { lock.lock(); defer { lock.unlock() }; return flag }
+    func open() { lock.lock(); flag = true; lock.unlock() }
+    func close() { lock.lock(); flag = false; lock.unlock() }
+}

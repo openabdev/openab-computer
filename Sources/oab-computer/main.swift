@@ -424,12 +424,15 @@ do {
 // address. Only with --direct-bind; the loopback listener above is unchanged and no `tailscale serve` call is made.
 nonisolated(unsafe) var directBindRenewal: DirectBindRenewal? = nil
 if opts.directBind {
-    if let cli = FirstRunSetup.tailscaleCandidates().first {
+    if !DirectBindCertificate.isSupported {
+        log("direct-bind: needs macOS 15 or later; the direct listener is not started")
+    } else if let cli = FirstRunSetup.tailscaleCandidates().first {
         let whoisCache = DirectBindWhoIsCache(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner)
         let audit = DirectBindAudit(cache: whoisCache, allowLogins: opts.allowLogins, auth: auth, auditLog: auditLog)
-        let directListener = DirectBindListener(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner,
-                                                port: opts.directBindPort, endpoint: endpoint, log: log,
-                                                whois: { ip, port, req in await audit.record(peerIP: ip, peerPort: port, request: req) })
+        let directListener = DirectBindListener(
+            address: { try DirectBindCertificate.tailnetIPv4(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner) },
+            port: opts.directBindPort, endpoint: endpoint, log: log,
+            whois: { ip, port, req in await audit.record(peerIP: ip, peerPort: port, request: req) })
         directBindRenewal = DirectBindRenewal(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner,
                                               directory: DirectBindCertificate.directory(), log: log,
                                               onIdentity: { directListener.install(identity: $0) })

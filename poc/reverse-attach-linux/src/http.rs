@@ -652,7 +652,13 @@ fn handle_conn<S: Read + Write>(
     peer_is_loopback: bool,
     direct: Option<&DirectCtx>,
 ) -> Result<(), String> {
-    let req = read_http_request(&mut stream, peer_is_loopback)?;
+    let mut req = read_http_request(&mut stream, peer_is_loopback)?;
+    if direct.is_some() {
+        // A direct caller is not behind `tailscale serve`, so an identity header it sends is only its own
+        // claim. Drop it before the policy and the audit see the request.
+        req.ts_login = None;
+        req.forwarded_for = None;
+    }
 
     // Strip query string from path for routing.
     let route = req.path.split('?').next().unwrap_or("").to_string();

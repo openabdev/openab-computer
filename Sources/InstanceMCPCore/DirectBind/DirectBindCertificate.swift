@@ -5,9 +5,10 @@ import Security
 
 /// The certificate for the direct listener, from the Tailscale CLI (openabdev/openab-computer#257).
 ///
-/// Files live in `~/.config/oab-computer/direct-bind/`: the directory is 0700, `<fqdn>.crt` and `<fqdn>.key` are
-/// 0600. Issuance writes into `.staging/` first and renames over the live pair, so a failed run leaves the live files
-/// as they were. Nothing here is written into the repository, and no key bytes are logged.
+/// Files live in `~/.config/oab-computer/direct-bind/`. The directory is 0700. The live file is `<fqdn>.pem`, mode
+/// 0600, holding the certificate chain followed by the private key. Issuance writes into `.staging/` and installs the
+/// bundle with a single rename, so the certificate and the key can never be out of step. Nothing here is written into
+/// the repository, and no key bytes are logged.
 public enum DirectBindCertificate {
     public static let cliTimeout: TimeInterval = 60
 
@@ -16,9 +17,11 @@ public enum DirectBindCertificate {
         case noSelfName
         case noTailnetAddress
         case invalidName
+        case keyMismatch
         case io(String)
         case openssl(Int32)
         case importFailed
+        case requiresMacOS15
 
         public var description: String {
             switch self {
@@ -26,9 +29,11 @@ public enum DirectBindCertificate {
             case .noSelfName: return "tailscale status has no usable Self.DNSName"
             case .noTailnetAddress: return "tailscale ip -4 gave no tailnet address"
             case .invalidName: return "invalid certificate name"
+            case .keyMismatch: return "the certificate and the key do not match"
             case .io(let why): return "file operation failed: \(why)"
-            case .openssl(let status): return "openssl pkcs12 exited with \(status)"
+            case .openssl(let status): return "openssl exited with \(status)"
             case .importFailed: return "the PKCS12 identity could not be imported"
+            case .requiresMacOS15: return "direct bind needs macOS 15 or later (earlier systems may keep the key in the keychain)"
             }
         }
     }
@@ -36,6 +41,17 @@ public enum DirectBindCertificate {
     /// `~/.config/oab-computer/direct-bind`.
     public static func directory(home: String = NSHomeDirectory()) -> URL {
         URL(fileURLWithPath: home).appendingPathComponent(".config/oab-computer/direct-bind")
+    }
+
+    /// The live PEM bundle for `fqdn` inside `directory`.
+    public static func bundleURL(directory: URL, fqdn: String) -> URL {
+        directory.appendingPathComponent("\(fqdn).pem")
+    }
+
+    /// False before macOS 15. The identity import keeps the key out of the keychain only from macOS 15 on.
+    public static var isSupported: Bool {
+        if #available(macOS 15.0, *) { return true }
+        return false
     }
 
     /// `Self.DNSName` from `tailscale status --json`, without the trailing dot.
@@ -64,8 +80,8 @@ public enum DirectBindCertificate {
         }
     }
 
-    /// Runs `tailscale cert` into `.staging/`, then installs the pair. Returns `true` when the bytes differ from the
-    /// live pair, or there was no live pair.
+    /// Runs `tailscale cert` into `.staging/` and installs the bundle over the live one with one rename. Returns `true`
+    /// when the bytes differ from the live bundle, or there is none. On any error the live bundle is untouched.
     public static func issueOrRenew(cli: String, runner: FirstRunSetup.TailscaleCommandRunner,
                                     directory: URL, fqdn: String) throws -> Bool {
         guard validName(fqdn) else { throw Failure.invalidName }
@@ -74,33 +90,37 @@ public enum DirectBindCertificate {
         try ensurePrivateDirectory(staging)
         let stageCrt = staging.appendingPathComponent("\(fqdn).crt")
         let stageKey = staging.appendingPathComponent("\(fqdn).key")
-        let liveCrt = directory.appendingPathComponent("\(fqdn).crt")
-        let liveKey = directory.appendingPathComponent("\(fqdn).key")
-        do {
-            for url in [stageCrt, stageKey] { try? FileManager.default.removeItem(at: url) }
-            guard case .finished(_, let status) = runner(cli, ["cert", "--cert-file", stageCrt.path, "--key-file", stageKey.path, fqdn], cliTimeout),
-                  status == 0 else {
-                throw Failure.cliFailed("did not finish")
-            }
-            try setPrivate(stageCrt)
-            try setPrivate(stageKey)
-            let crt = try Data(contentsOf: stageCrt)
-            let key = try Data(contentsOf: stageKey)
-            guard !crt.isEmpty, !key.isEmpty else { throw Failure.cliFailed("empty output") }
-            let changed = (try? Data(contentsOf: liveCrt)) != crt || (try? Data(contentsOf: liveKey)) != key
-            try rename(stageCrt, liveCrt)
-            try rename(stageKey, liveKey)
-            return changed
-        } catch {
-            for url in [stageCrt, stageKey] { try? FileManager.default.removeItem(at: url) }
-            throw error
+        let stagePem = staging.appendingPathComponent("\(fqdn).pem")
+        let live = bundleURL(directory: directory, fqdn: fqdn)
+        let scratch = [stageCrt, stageKey, stagePem]
+        defer { for url in scratch { try? FileManager.default.removeItem(at: url) } }
+        for url in scratch { try? FileManager.default.removeItem(at: url) }
+
+        guard case .finished(_, let status) = runner(cli, ["cert", "--cert-file", stageCrt.path, "--key-file", stageKey.path, fqdn], cliTimeout),
+              status == 0 else {
+            throw Failure.cliFailed("did not finish")
         }
+        try setPrivate(stageCrt)
+        try setPrivate(stageKey)
+        guard try publicKeysMatch(certURL: stageCrt, keyURL: stageKey) else { throw Failure.keyMismatch }
+        let crt = try Data(contentsOf: stageCrt)
+        let key = try Data(contentsOf: stageKey)
+        guard !crt.isEmpty, !key.isEmpty else { throw Failure.cliFailed("empty output") }
+        var bundle = crt
+        if bundle.last != UInt8(ascii: "\n") { bundle.append(UInt8(ascii: "\n")) }
+        bundle.append(key)
+        try writePrivate(bundle, to: stagePem)
+        let changed = (try? Data(contentsOf: live)) != bundle
+        try rename(stagePem, live)
+        return changed
     }
 
-    /// The `SecIdentity` for the pair. The PKCS12 is made in `.staging/` with the system openssl, the passphrase is
-    /// random and reaches openssl only through its environment, and the file is deleted after the import.
-    public static func identity(certURL: URL, keyURL: URL) throws -> SecIdentity {
-        let staging = certURL.deletingLastPathComponent().appendingPathComponent(".staging")
+    /// The `SecIdentity` for the live bundle. The PKCS12 is made in `.staging/` with the system openssl, the passphrase
+    /// is random and reaches openssl only through its environment, and the file is deleted after the import. Refused
+    /// before macOS 15, where the import cannot keep the key out of the default keychain.
+    public static func identity(bundleURL: URL) throws -> SecIdentity {
+        guard #available(macOS 15.0, *) else { throw Failure.requiresMacOS15 }
+        let staging = bundleURL.deletingLastPathComponent().appendingPathComponent(".staging")
         try ensurePrivateDirectory(staging)
         let p12 = staging.appendingPathComponent("identity-\(UUID().uuidString).p12")
         let pass = UUID().uuidString
@@ -111,7 +131,7 @@ public enum DirectBindCertificate {
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
-        process.arguments = ["pkcs12", "-export", "-inkey", keyURL.path, "-in", certURL.path, "-out", p12.path,
+        process.arguments = ["pkcs12", "-export", "-in", bundleURL.path, "-out", p12.path,
                              "-passout", "env:OAB_DIRECT_P12_PASS",
                              "-keypbe", "PBE-SHA1-3DES", "-certpbe", "PBE-SHA1-3DES", "-macalg", "sha1"]
         process.environment = ["OAB_DIRECT_P12_PASS": pass]
@@ -124,10 +144,7 @@ public enum DirectBindCertificate {
 
         let data = try Data(contentsOf: p12)
         var items: CFArray?
-        var options: [String: Any] = [kSecImportExportPassphrase as String: pass]
-        // Keeps the imported key out of the keychain. The key is only available from macOS 15; on 14 the
-        // identity may be added to the default keychain.
-        if #available(macOS 15.0, *) { options[kSecImportToMemoryOnly as String] = true }
+        let options: [String: Any] = [kSecImportExportPassphrase as String: pass, kSecImportToMemoryOnly as String: true]
         guard SecPKCS12Import(data as CFData, options as CFDictionary, &items) == errSecSuccess,
               let array = items as? [[String: Any]],
               let identity = array.first?[kSecImportItemIdentity as String] else {
@@ -137,6 +154,31 @@ public enum DirectBindCertificate {
     }
 
     // MARK: - files
+
+    /// True when the certificate and the key carry the same public key. Only reads the two files.
+    static func publicKeysMatch(certURL: URL, keyURL: URL) throws -> Bool {
+        guard let certKey = try openssl(["x509", "-noout", "-pubkey", "-in", certURL.path]),
+              let keyKey = try openssl(["pkey", "-pubout", "-in", keyURL.path]),
+              !certKey.isEmpty else { return false }
+        return certKey == keyKey
+    }
+
+    /// Runs the system openssl with an empty environment and returns stdout, or nil on a non-zero exit. Stderr is
+    /// discarded, so no key text reaches a log.
+    static func openssl(_ args: [String]) throws -> Data? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        process.arguments = args
+        process.environment = [:]
+        let stdout = Pipe()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = stdout
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { throw Failure.openssl(-1) }
+        let data = stdout.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return process.terminationStatus == 0 ? data : nil
+    }
 
     static func ensurePrivateDirectory(_ url: URL) throws {
         let fm = FileManager.default
@@ -151,6 +193,14 @@ public enum DirectBindCertificate {
     static func setPrivate(_ url: URL) throws {
         do { try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path) }
         catch { throw Failure.io("chmod: \(error.localizedDescription)") }
+    }
+
+    /// Writes `data` into a new file with mode 0600 from the start, replacing any old file.
+    static func writePrivate(_ data: Data, to url: URL) throws {
+        try? FileManager.default.removeItem(at: url)
+        guard FileManager.default.createFile(atPath: url.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+            throw Failure.io("cannot write \(url.lastPathComponent)")
+        }
     }
 
     static func rename(_ from: URL, _ to: URL) throws {

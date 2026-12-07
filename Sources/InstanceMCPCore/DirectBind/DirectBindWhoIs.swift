@@ -36,21 +36,25 @@ public enum DirectBindWhoIs {
 
     /// The decision the allow list would give: `(decision, reason)`. The same table as the Rust daemon.
     public static func decide(_ id: WhoIsIdentity?, allowLogins: Set<String>) -> (decision: String, reason: String) {
+        // An empty allow list means the policy does not check identity, so nothing would be denied.
+        if allowLogins.isEmpty { return ("allow", "identity-not-required") }
         guard let id else { return ("deny", "no-whois") }
-        if allowLogins.isEmpty { return ("deny", "allow-list-empty") }
         guard let user = id.user else { return ("deny", "tagged-node-no-user") }
         return allowLogins.contains(user) ? ("allow", "matched") : ("deny", "login-not-in-allow-list")
     }
 }
 
-/// Runs `tailscale whois` for a peer address, caching successes for 60 seconds. Failures are not cached.
+/// Runs `tailscale whois` for a peer address, caching successes for 60 seconds and failures for 5. The actor runs
+/// one lookup at a time, so concurrent misses for an address wait and then read the cache.
 public actor DirectBindWhoIsCache {
     public static let ttl: TimeInterval = 60
+    public static let failureTTL: TimeInterval = 5
     public static let timeout: TimeInterval = 2
 
     private let cli: String?
     private let runner: FirstRunSetup.TailscaleCommandRunner
     private var cache: [String: (at: Date, identity: WhoIsIdentity)] = [:]
+    private var failures: [String: Date] = [:]
 
     /// `cli` nil means no Tailscale CLI was found, so every lookup returns nil.
     public init(cli: String?, runner: @escaping FirstRunSetup.TailscaleCommandRunner) {
@@ -60,11 +64,16 @@ public actor DirectBindWhoIsCache {
 
     public func lookup(ip: String, now: Date = Date()) -> WhoIsIdentity? {
         if let hit = cache[ip], now.timeIntervalSince(hit.at) < Self.ttl { return hit.identity }
+        if let failed = failures[ip], now.timeIntervalSince(failed) < Self.failureTTL { return nil }
         guard let cli,
               case .finished(let out, let status) = runner(cli, ["whois", "--json", ip], Self.timeout),
               status == 0,
-              let identity = DirectBindWhoIs.parse(out) else { return nil }
+              let identity = DirectBindWhoIs.parse(out) else {
+            failures[ip] = now
+            return nil
+        }
         cache[ip] = (now, identity)
+        failures[ip] = nil
         return identity
     }
 }

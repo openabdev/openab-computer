@@ -157,13 +157,11 @@ extension MCPHTTPEndpoint {
 /// Loopback HTTP/1.1 server driving an `MCPHTTPEndpoint`. One `NWConnection` per
 /// client; keep-alive honoured; requests on a connection are processed serially.
 ///
-/// With `identity` set, the listener speaks TLS and treats every peer as not loopback (direct-bind mode,
-/// openabdev/openab-computer#257). `restart(identity:)` swaps the identity on a live listener. With `whois` set, each
-/// request gets a line from the hook before it is handled. Nothing else changes.
+/// With `identity` set, the listener speaks TLS, treats every peer as not loopback, and drops the Tailscale identity
+/// headers from each request (direct-bind mode, openabdev/openab-computer#257). With `whois` set, each request gets a
+/// line from the hook before it is handled. Nothing else changes.
 public final class LoopbackHTTPServer: @unchecked Sendable {
-    private var listener: NWListener
-    private let host: String
-    private let requestedPort: UInt16
+    private let listener: NWListener
     private let endpoint: MCPHTTPEndpoint
     private let queue = DispatchQueue(label: "oab-computer.http", qos: .userInitiated)
     private let log: @Sendable (String) -> Void
@@ -179,8 +177,6 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
     public init(host: String, port: UInt16, endpoint: MCPHTTPEndpoint, log: @escaping @Sendable (String) -> Void,
                 identity: SecIdentity? = nil,
                 whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest) async -> String?)? = nil) throws {
-        self.host = host
-        self.requestedPort = port
         self.endpoint = endpoint
         self.log = log
         self.isTLS = identity != nil
@@ -206,27 +202,21 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
         return try NWListener(using: params)
     }
 
-    public func start() {
+    /// Starts accepting. `onState` sees every state change after it is logged, so the owner can act on `.ready` or
+    /// `.failed`. A failed direct listener is not fatal; only the loopback listener exits the process.
+    public func start(onState: (@Sendable (NWListener.State) -> Void)? = nil) {
         listener.stateUpdateHandler = { [log, isTLS] state in
             switch state {
             case .ready: log("listening")
             case .failed(let e):
                 log("listener failed: \(e)")
-                // A direct listener is optional: losing it must not take the loopback listener down.
                 if !isTLS { exit(2) }
             default: break
             }
+            onState?(state)
         }
         listener.newConnectionHandler = { [weak self] conn in self?.accept(conn) }
         listener.start(queue: queue)
-    }
-
-    /// Replaces the listener with one that serves `identity` on the same address. Connections already open finish
-    /// on the old identity.
-    public func restart(identity: SecIdentity) throws {
-        listener.cancel()
-        listener = try LoopbackHTTPServer.makeListener(host: host, port: requestedPort, identity: identity)
-        start()
     }
 
     private func accept(_ conn: NWConnection) {
@@ -267,8 +257,9 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
             case .invalid(let why):
                 let resp = HTTPResponse.text(400, why + "\n").serialize(keepAlive: false)
                 conn.send(content: resp, completion: .contentProcessed { _ in conn.cancel() })
-            case .request(let req, let consumed):
+            case .request(let parsed, let consumed):
                 let rest = Data(buf.dropFirst(consumed))
+                let req = self.isTLS ? DirectBindConfig.withoutIdentityHeaders(parsed) : parsed
                 let keepAlive = req.header("connection")?.lowercased() != "close"
                 if let whois = self.whois {
                     let log = self.log

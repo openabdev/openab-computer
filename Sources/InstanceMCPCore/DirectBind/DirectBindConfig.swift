@@ -12,6 +12,20 @@ public struct DirectBindConfig: Equatable, Sendable {
         self.port = port
     }
 
+    /// Identity headers that `tailscale serve` sets on the loopback path. A caller on the direct listener is not
+    /// behind `tailscale serve`, so these are its own claims. They are removed before the policy and the audit see
+    /// the request.
+    public static let identityHeaders: Set<String> = [
+        "tailscale-user-login", "tailscale-user-name", "tailscale-app-capabilities", "x-forwarded-for",
+    ]
+
+    /// The request with the identity headers removed.
+    public static func withoutIdentityHeaders(_ request: HTTPRequest) -> HTTPRequest {
+        var stripped = request
+        stripped.headers = request.headers.filter { !identityHeaders.contains($0.key) }
+        return stripped
+    }
+
     /// True for an IPv4 address in `100.64.0.0/10`, the range Tailscale gives nodes. Anything else (loopback, LAN,
     /// wildcard, text that is not an address) is refused, so the direct listener never binds outside the tailnet.
     public static func isTailnetIPv4(_ text: String) -> Bool {
