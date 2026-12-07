@@ -680,6 +680,12 @@ fn handle_conn<S: Read + Write>(
                 let _slot = slot;
                 audit_direct(&d, &allow, served)
             });
+        } else {
+            // Log the drop count at 1, 2, 4, ... so a flood leaves a bounded trail.
+            let n = d.whois.audit.dropped();
+            if n.is_power_of_two() {
+                eprintln!("direct-bind: audit queue full, {n} audit record(s) dropped so far");
+            }
         }
     }
 

@@ -773,7 +773,10 @@ mod tests {
             assert!(t.join().unwrap().is_none());
         }
         assert_eq!(*calls.lock().unwrap(), 1);
-        assert!(w.runs.lock().unwrap().is_empty(), "a gate outlived its lookups");
+        assert!(
+            w.runs.lock().unwrap().is_empty(),
+            "a gate outlived its lookups"
+        );
     }
 
     #[test]
@@ -826,7 +829,10 @@ mod tests {
         for ip in ["100.64.0.1", "100.64.0.2", "100.64.0.3"] {
             assert!(w.lookup(ip.parse().unwrap()).is_none());
         }
-        assert!(w.runs.lock().unwrap().is_empty(), "a gate outlived its lookup");
+        assert!(
+            w.runs.lock().unwrap().is_empty(),
+            "a gate outlived its lookup"
+        );
     }
 
     #[test]
