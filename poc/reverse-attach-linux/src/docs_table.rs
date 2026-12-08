@@ -52,7 +52,7 @@ const FLAGS: &[Flag] = &[
     f(INSTALLER, "`--browser MODE`", "`managed` shows what is downloaded and then downloads and installs the pinned browser without asking (the flag is the consent); `none` skips it. Without either, a terminal gets the question and no terminal means nothing is downloaded: the installer prints the command to run later.", &[]),
     f(INSTALLER, "`--no-browser`", "Same as `--browser none`. Cannot be combined with `--browser managed` or `--yes`.", &[]),
     f(INSTALLER, "`--yes`", "Agrees to the browser download without asking. It runs no root action.", &[]),
-    f(INSTALLER, "`--apply-system-changes`", "Runs the root actions the installer prints (linger, `tailscale serve` in serve mode, `tailscale set --operator` in direct mode, the AppArmor profile, missing libraries, fonts), each with `sudo`. Without it they are only printed.", &[]),
+    f(INSTALLER, "`--apply-system-changes`", "Runs the root actions the installer prints (linger, `tailscale serve` in legacy serve mode, `tailscale set --operator` in direct mode, the AppArmor profile, missing libraries, fonts), each with `sudo`. Without it they are only printed.", &[]),
     f(INSTALLER, "`--headless-seat`", "No desktop on this node: run sway headless as the user unit `oab-seat.service`. sway must already be installed (`apt-get install sway`); the installer exits 78 if it is missing.", &[]),
     f(INSTALLER, "`--port N`", "The daemon's loopback port. Default 8795.", &[]),
     f(INSTALLER, "`--serve-port N`", "The tailnet HTTPS port: direct-bind uses it directly, legacy `tailscale serve` publishes it. Default 8443 in direct mode and 8444 in legacy serve mode.", &[]),

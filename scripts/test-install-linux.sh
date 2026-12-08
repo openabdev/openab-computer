@@ -86,9 +86,9 @@ expect() {
   local base="$home/.local/oab-computer" cfg="$home/.config/oab-computer"
   local got="$home/.config/systemd/user/$unit"
   [ -f "$got" ] || { fail "$name: $unit not written"; return; }
-  local serve="${5:-8443}"
+  local serve="${5:-8443}" expected="${6:-$unit}"
   sed -e "s|@BASE@|$base|g" -e "s|@CFG@|$cfg|g" -e "s|@LOGIN@|$login|g" -e "s|@PORT@|$port|g" -e "s|@SERVE@|$serve|g" \
-      "$T/expected-$unit" >"$T/$name/want-$unit"
+      "$T/expected-$expected" >"$T/$name/want-$unit"
   diff -u "$T/$name/want-$unit" "$got" || fail "$name: $unit differs from the expected text"
 }
 has() { grep -qF -- "$2" "$T/$1/$3" || fail "$1: $3 lacks: $2"; }
@@ -113,11 +113,37 @@ After=graphical-session.target
 ExecStart=@BASE@/oab-computer
 Environment=BIND=127.0.0.1:@PORT@
 Environment=MCP_TOKEN_FILE=@CFG@/token
+# MCP_REQUIRE_USER labels the audit decision only (audit mode; enforce is refused): it does not gate access.
 Environment=MCP_DIRECT_BIND=1
 Environment=MCP_DIRECT_BIND_PORT=@SERVE@
 Environment=MCP_REQUIRE_USER=@LOGIN@
 Environment=MCP_WHOIS_MODE=audit
 Environment=MCP_SERVE_IDENTITY=off
+Environment=WAYLAND_DISPLAY=wayland-1
+Environment=XDG_RUNTIME_DIR=/run/user/%U
+Restart=always
+RestartSec=2
+# Exit 64 means a configuration the daemon refuses (for example a non-loopback upstream URL):
+# restarting cannot fix it, so systemd must not loop on it.
+# Exit 78 means a replaced or revoked Switchboard attach; only an operator should restart it.
+RestartPreventExitStatus=64 78
+# Apps opened via `bash` belong to the desktop, not to this daemon: a restart must not kill them.
+KillMode=process
+
+[Install]
+WantedBy=default.target
+EOF
+cat >"$T/expected-serve-oab-computer.service" <<'EOF'
+# oab-computer-installer: this unit is written by install-linux.sh and rewritten on every run. Remove this line to keep your own edits.
+[Unit]
+Description=oab-computer (Linux hands node: /mcp + /attach)
+After=graphical-session.target
+
+[Service]
+ExecStart=@BASE@/oab-computer
+Environment=BIND=127.0.0.1:@PORT@
+Environment=MCP_TOKEN_FILE=@CFG@/token
+Environment=MCP_ALLOW_LOGIN=@LOGIN@
 Environment=WAYLAND_DISPLAY=wayland-1
 Environment=XDG_RUNTIME_DIR=/run/user/%U
 Restart=always
@@ -151,30 +177,31 @@ RestartSec=2
 WantedBy=default.target
 EOF
 
-# 1. Defaults, no terminal: units, token, no browser unit, no upstream line, nothing downloaded, the
-# root actions printed and not run.
-run default --headless-seat
-expect default oab-computer.service ci-user 8795
-expect default oab-seat.service ci-user 8795
-no_old_browser default
+# 1. Direct-injected defaults (run_rc pins --access-mode direct), no terminal: units, token, no browser
+# unit, no upstream line, nothing downloaded, the root actions printed and not run.
+# The true no-flag default is serve; see `servedefault` below.
+run directdefault --headless-seat
+expect directdefault oab-computer.service ci-user 8795
+expect directdefault oab-seat.service ci-user 8795
+no_old_browser directdefault
 for want in "systemctl --user enable --now oab-seat.service" \
             "systemctl --user enable --now oab-computer.service" \
             "systemctl --user restart oab-computer.service"; do
-  grep -qF "$want" "$T/default/calls" || fail "default: no call: $want"
+  grep -qF "$want" "$T/directdefault/calls" || fail "directdefault: no call: $want"
 done
-if grep -q '^oab-computer browser' "$T/default/calls"; then fail "default: the binary was asked about the browser with no consent"; fi
-has default "To install the browser later: $T/default/home/.local/oab-computer/oab-computer browser install" out
-has default "sudo loginctl enable-linger" out
-has default "sudo tailscale set --operator=$(id -un)" out
-lacks default "sudo tailscale serve" out
-has default "direct-bind: the daemon publishes HTTPS on tailnet port 8443 itself" out
-has default "NOT run" out
-no_root_ran default
-tok="$T/default/home/.config/oab-computer/token"
-if [ ! -s "$tok" ] || [ "$(stat -c %a "$tok")" != 600 ]; then fail "default: token missing or not mode 600"; fi
-grep -qF '# Apps opened via `bash` belong to the desktop' "$T/default/home/.config/systemd/user/oab-computer.service" || fail "default: KillMode comment mangled"
-for t in "$T/default/home/.local/oab-computer"/*; do
-  case "$t" in */oab-computer) ;; *) fail "default: unexpected file in the install dir: $t";; esac
+if grep -q '^oab-computer browser' "$T/directdefault/calls"; then fail "directdefault: the binary was asked about the browser with no consent"; fi
+has directdefault "To install the browser later: $T/directdefault/home/.local/oab-computer/oab-computer browser install" out
+has directdefault "sudo loginctl enable-linger" out
+has directdefault "sudo tailscale set --operator=$(id -un)" out
+lacks directdefault "sudo tailscale serve" out
+has directdefault "direct-bind: the daemon publishes HTTPS on tailnet port 8443 itself" out
+has directdefault "NOT run" out
+no_root_ran directdefault
+tok="$T/directdefault/home/.config/oab-computer/token"
+if [ ! -s "$tok" ] || [ "$(stat -c %a "$tok")" != 600 ]; then fail "directdefault: token missing or not mode 600"; fi
+grep -qF '# Apps opened via `bash` belong to the desktop' "$T/directdefault/home/.config/systemd/user/oab-computer.service" || fail "directdefault: KillMode comment mangled"
+for t in "$T/directdefault/home/.local/oab-computer"/*; do
+  case "$t" in */oab-computer) ;; *) fail "directdefault: unexpected file in the install dir: $t";; esac
 done
 
 # 2. --browser managed: the plan text verbatim, then preflight, then install, in that order. An
@@ -238,12 +265,11 @@ if grep -qF 'MCP_DIRECT_BIND' "$legacyunit"; then fail "legacyserve: unit enable
 if grep -qF "MCP_SERVE_IDENTITY" "$legacyunit"; then fail "legacyserve: unit changes serve identity (must match main)"; fi
 # No flag at all: the installer default must be the serve unit on 8444, with no direct bind.
 NO_MODE_INJECT=1 run servedefault --browser none
-servedunit="$T/servedefault/home/.config/systemd/user/oab-computer.service"
-if grep -qF "MCP_DIRECT_BIND" "$servedunit"; then fail "servedefault: unit enables direct bind"; fi
+# Byte-for-byte: no direct-bind lines, no MCP_SERVE_IDENTITY/MCP_WHOIS_MODE/MCP_REQUIRE_USER, loopback BIND.
+expect servedefault oab-computer.service ci-user 8795 8444 serve-oab-computer.service
 has servedefault "sudo tailscale serve --bg --https=8444 http://127.0.0.1:8795" out
 lacks servedefault "tailscale set --operator" out
-grep -qF "Environment=MCP_ALLOW_LOGIN=ci-user" "$servedunit" || fail "servedefault: unit lacks MCP_ALLOW_LOGIN"
-if grep -qF "MCP_SERVE_IDENTITY" "$servedunit"; then fail "servedefault: unit writes MCP_SERVE_IDENTITY"; fi
+lacks servedefault "direct-bind:" out
 has legacyserve "sudo tailscale serve --bg --https=8444 http://127.0.0.1:8795" out
 
 # A direct-mode apply run grants the unprivileged user Tailscale operator access for certificate
@@ -454,7 +480,7 @@ fi
 # installed here, and verify rejects a missing executable.
 if command -v systemd-analyze >/dev/null; then
   mkdir -p "$T/rt"; chmod 700 "$T/rt"   # a private runtime dir: verify never needs the real user manager
-  for name in default managed; do
+  for name in directdefault managed; do
     if ! out="$(HOME="$T/$name/home" XDG_RUNTIME_DIR="$T/rt" systemd-analyze --user verify "$T/$name/home/.config/systemd/user/oab-computer.service" 2>&1)" || [ -n "$out" ]; then
       echo "$out" >&2; fail "$name: systemd-analyze verify"
     fi

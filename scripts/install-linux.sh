@@ -21,7 +21,7 @@
 #                         publishes it on port 8444. direct: the daemon binds the tailnet address and
 #                         terminates TLS itself on port 8443 (opt-in; WhoIs is recorded in audit mode only).
 # --apply-system-changes  run the root actions this script prints, each with sudo (linger,
-#                         `tailscale serve` in serve mode, `tailscale set --operator` in direct mode, the AppArmor profile, missing libraries, fonts).
+#                         `tailscale serve` in legacy serve mode, `tailscale set --operator` in direct mode, the AppArmor profile, missing libraries, fonts).
 #                         Without it they are only printed. Nothing here runs sudo by itself.
 # --headless-seat         for a server install with no desktop (Ubuntu Server, a mini PC in a
 #                         closet): needs sway already installed (apt-get install sway; exit 78
