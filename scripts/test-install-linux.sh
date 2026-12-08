@@ -67,9 +67,13 @@ export STUB_LOG="$LOG"
 run_rc() {
   local name="$1" want="$2" rc=0; shift 2
   local home="$T/$name/home"
+  # The installer defaults to serve. Cases written for the direct unit pin direct mode here, unless
+  # the case names --access-mode itself.
+  local mode_arg=(--access-mode direct)
+  for a in "$@"; do [ "$a" = --access-mode ] && mode_arg=(); done
   mkdir -p "$home"
   : >"$LOG"
-  (cd "$PKG" && HOME="$home" USER="${USER:-$(id -un)}" PATH="$STUBS:$PATH" ./install-linux.sh "$@") </dev/null >"$T/$name/out" 2>"$T/$name/err" || rc=$?
+  (cd "$PKG" && HOME="$home" USER="${USER:-$(id -un)}" PATH="$STUBS:$PATH" ./install-linux.sh "${mode_arg[@]}" "$@") </dev/null >"$T/$name/out" 2>"$T/$name/err" || rc=$?
   cp "$LOG" "$T/$name/calls"
   if [ "$rc" != "$want" ]; then cat "$T/$name/out" "$T/$name/err" >&2; fail "$name: exit $rc, wanted $want"; fi
 }
@@ -111,7 +115,7 @@ Environment=MCP_TOKEN_FILE=@CFG@/token
 Environment=MCP_DIRECT_BIND=1
 Environment=MCP_DIRECT_BIND_PORT=@SERVE@
 Environment=MCP_REQUIRE_USER=@LOGIN@
-Environment=MCP_WHOIS_MODE=enforce
+Environment=MCP_WHOIS_MODE=audit
 Environment=MCP_SERVE_IDENTITY=off
 Environment=WAYLAND_DISPLAY=wayland-1
 Environment=XDG_RUNTIME_DIR=/run/user/%U

@@ -43,7 +43,9 @@ pub(crate) type TlsHolder = Arc<RwLock<Option<Arc<ServerConfig>>>>;
 pub(crate) enum WhoIsMode {
     /// Log the first-hand identity and what would happen, but do not use it in authorization.
     Audit,
-    /// Reject callers that do not satisfy the configured user/tag binding with 403.
+    /// Reject callers that do not satisfy the configured user/tag binding with 403. Not reachable
+    /// from configuration in this build (step 3 follow-up); kept so the decision logic is tested.
+    #[cfg_attr(not(test), allow(dead_code))]
     Enforce,
 }
 
