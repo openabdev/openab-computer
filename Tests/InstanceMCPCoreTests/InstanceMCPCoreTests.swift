@@ -186,7 +186,7 @@ final class AuthPolicyTests: XCTestCase {
     func testLoginAllowlistCaseInsensitive() {
         let p = AuthPolicy(allowedLogins: ["Owner@Example.com"])
         XCTAssertEqual(p.decide(headers: ["tailscale-user-login": "owner@example.com"], remoteIsLoopback: true), .allow(principal: "owner@example.com"))
-        XCTAssertEqual(p.decide(headers: ["tailscale-user-login": "other@example.com"], remoteIsLoopback: true), .deny(reason: "login other@example.com not allowed"))
+        XCTAssertEqual(p.decide(headers: ["tailscale-user-login": "other@example.com"], remoteIsLoopback: true), .forbidden(reason: "login other@example.com not allowed"))
     }
 
     func testLoginRequiredWhenAllowlistSet() {
@@ -214,6 +214,20 @@ final class AuthPolicyTests: XCTestCase {
                                   remoteIsLoopback: false) {
             XCTFail("a wrong bearer must be refused even with an allowed login")
         }
+    }
+
+    /// Loopback with --allow-login: a valid bearer with no login header is refused, because loopback has no identity
+    /// source a bearer can stand in for. A login header that is on the list passes, and one that is not gets 403.
+    func testLoopbackWithAllowLoginRefusesAValidBearerWithNoLogin() {
+        let p = AuthPolicy(allowedLogins: ["a@b"], bearerToken: "t")
+        if case .allow = p.decide(headers: ["authorization": "Bearer t"], remoteIsLoopback: true) {
+            XCTFail("loopback with --allow-login must refuse a bearer-only request")
+        }
+        if case .allow = p.decide(headers: ["authorization": "Bearer t", "x-forwarded-for": "100.1.2.3"], remoteIsLoopback: true) {
+            XCTFail("loopback request forwarded by tailscale serve with no login must be refused")
+        }
+        XCTAssertEqual(p.decide(headers: ["authorization": "Bearer t", "tailscale-user-login": "x@y"], remoteIsLoopback: true),
+                       .forbidden(reason: "login x@y not allowed"))
     }
 
     func testEmptyBearerTokenFailsValidation() {

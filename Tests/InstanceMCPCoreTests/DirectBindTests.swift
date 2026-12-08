@@ -557,12 +557,12 @@ final class DirectBindTests: XCTestCase {
         XCTAssertTrue(reply.hasPrefix("HTTP/1.1 200"), reply)
     }
 
-    /// A valid bearer with a WhoIs login that is not on the allow list is refused.
+    /// A valid bearer with a WhoIs login that is not on the allow list is refused with 403.
     func testValidBearerAndDisallowedLoginAreRefusedOnTheDirectListener() async throws {
         let (server, port, fixture) = try await verifiedDirectListener(prefix: "login-bad", login: "evil@example.com")
         defer { server.stop() }
         let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.mcpRaw(bearer: "x"))
-        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 401"), reply)
+        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 403"), reply)
     }
 
     /// An invalid bearer is refused even when the WhoIs login is allowed.

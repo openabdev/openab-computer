@@ -40,7 +40,7 @@ public actor MCPHTTPEndpoint {
             if let auditLabel {
                 switch auth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback) {
                 case .allow: auditLabel("allow")
-                case .deny: auditLabel("deny")
+                case .deny, .forbidden: auditLabel("deny")
                 }
             }
             return .text(404, "not found\n")
@@ -51,6 +51,10 @@ public actor MCPHTTPEndpoint {
             auditLabel?("deny")
             log("deny \(req.method) \(req.path) from \(req.headers["x-forwarded-for"] ?? "local"): \(why)")
             return .text(401, "unauthorized\n")
+        case .forbidden(let why):
+            auditLabel?("deny")
+            log("deny \(req.method) \(req.path) from \(req.headers["x-forwarded-for"] ?? "local"): \(why)")
+            return .text(403, "forbidden\n")
         case .allow(let who):
             if isAttach {
                 auditLabel?("allow")

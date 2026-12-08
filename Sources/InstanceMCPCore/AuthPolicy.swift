@@ -23,7 +23,10 @@ public struct AuthPolicy: Sendable, Equatable {
 
     public enum Decision: Equatable, Sendable {
         case allow(principal: String)
+        /// The request has no valid identity or bearer: 401.
         case deny(reason: String)
+        /// The bearer passed, and the login is not on the allow list: 403. Same on every path, matching the Rust build.
+        case forbidden(reason: String)
     }
 
     public struct ValidationError: Error, CustomStringConvertible {
@@ -65,6 +68,8 @@ public struct AuthPolicy: Sendable, Equatable {
             }
         }
 
+        // Loopback has no trusted identity source of its own. A bearer alone never passes an allow list: with
+        // --allow-login, a loopback request needs a login header (stamped by `tailscale serve`) or it is refused.
         if !allowedLogins.isEmpty {
             guard let login else {
                 if remoteIsLoopback && !viaTailscale && allowLocalUnauthenticated {
@@ -73,7 +78,7 @@ public struct AuthPolicy: Sendable, Equatable {
                 return .deny(reason: "no Tailscale identity on request")
             }
             guard allowedLogins.contains(login) else {
-                return .deny(reason: "login \(login) not allowed")
+                return .forbidden(reason: "login \(login) not allowed")
             }
             return .allow(principal: login)
         }
