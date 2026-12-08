@@ -167,28 +167,27 @@ final class DirectBindAuditQueue: @unchecked Sendable {
 /// The audit line and audit record for each direct request (openabdev/openab-computer#257 step 2). The line is what
 /// the daemon logs; the record goes to the audit log. `auth` is the auth policy result for the same request.
 public final class DirectBindAudit: @unchecked Sendable {
-    private let cache: DirectBindWhoIsCache
     private let allowLogins: Set<String>
     private let auditLog: AuditLog?
     private let log: @Sendable (String) -> Void
 
-    public init(cache: DirectBindWhoIsCache, allowLogins: Set<String>, auditLog: AuditLog?,
+    public init(allowLogins: Set<String>, auditLog: AuditLog?,
                 log: @escaping @Sendable (String) -> Void = { _ in }) {
-        self.cache = cache
         self.allowLogins = Set(allowLogins.map { $0.lowercased() })
         self.auditLog = auditLog
         self.log = log
     }
 
-    /// The log line for one request on the direct listener, and one audit record. `auth` is the auth policy result:
+    /// The log line for one request on the direct listener, and one audit record. `identity` is the WhoIs result the
+    /// listener already looked up for this request (the same value that fed the auth check), so no second lookup runs.
+    /// `auth` is the auth policy result:
     /// `allow` or `deny` (including on an unknown path), or `not-found` for an MCP session this daemon does not hold
     /// (the request passed the policy). It is not the status the route returns. The listener passes the same value
     /// that the endpoint gave. On an unauthenticated unknown path the Swift direct listener returns 404 while Rust
     /// returns 401; both audit it as `deny`.
     public func record(peerIP: String, peerPort: UInt16, request: HTTPRequest, auth: String,
-                       now: Date = Date()) async -> String? {
+                       identity id: WhoIsIdentity?, now: Date = Date()) -> String? {
         guard request.path != "/healthz" else { return nil }
-        let id = await cache.lookup(ip: peerIP)
         let (would, reason) = DirectBindWhoIs.decide(id, allowLogins: allowLogins)
         let tags = (id?.tags ?? []).isEmpty ? "-" : (id?.tags ?? []).joined(separator: ",")
         let line = "direct-bind audit: peer=\(peerIP):\(peerPort) node=\(id?.node ?? "-") user=\(id?.user ?? "-") tags=\(tags) would=\(would) reason=\(reason) auth=\(auth) enforced=\(allowLogins.isEmpty ? "false" : "true")"

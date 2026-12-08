@@ -24,8 +24,8 @@ public final class DirectBindListener: @unchecked Sendable {
     private let port: UInt16
     private let endpoint: MCPHTTPEndpoint
     private let log: @Sendable (String) -> Void
-    private let identify: @Sendable (_ peerIP: String) async -> String?
-    private let whois: @Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ auditLabel: String) async -> String?
+    private let identify: @Sendable (_ peerIP: String) async -> WhoIsIdentity?
+    private let whois: @Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ auditLabel: String, _ identity: WhoIsIdentity?) async -> String?
     private let onAuditDrop: (@Sendable (Int) -> Void)?
     private let retryDelay: TimeInterval
     private let queue = DispatchQueue(label: "oab-computer.direct-bind")
@@ -45,8 +45,8 @@ public final class DirectBindListener: @unchecked Sendable {
     /// throws, the listener keeps its current state and the retry runs later.
     public init(address: @escaping @Sendable () throws -> String, port: UInt16, endpoint: MCPHTTPEndpoint,
                 log: @escaping @Sendable (String) -> Void,
-                identify: @escaping @Sendable (String) async -> String? = { _ in nil },
-                whois: @escaping @Sendable (String, UInt16, HTTPRequest, String) async -> String?,
+                identify: @escaping @Sendable (String) async -> WhoIsIdentity? = { _ in nil },
+                whois: @escaping @Sendable (String, UInt16, HTTPRequest, String, WhoIsIdentity?) async -> String?,
                 onAuditDrop: (@Sendable (Int) -> Void)? = nil,
                 retryDelay: TimeInterval = DirectBindListener.bindRetry) {
         self.address = address

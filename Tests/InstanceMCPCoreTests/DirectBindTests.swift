@@ -358,18 +358,16 @@ final class DirectBindTests: XCTestCase {
     }
 
     func testAuditRecordNamesIdentityAndDecision() async {
-        let runner: FirstRunSetup.TailscaleCommandRunner = { _, _, _ in .finished(output: Self.whoisJSON, status: 0) }
         let log = InMemoryAuditLog()
-        let audit = DirectBindAudit(cache: DirectBindWhoIsCache(cli: "/fake/tailscale", runner: runner),
-                                    allowLogins: ["user@example.com"],
-                                    auditLog: log)
+        let audit = DirectBindAudit(allowLogins: ["user@example.com"], auditLog: log)
         let request = HTTPRequest(method: "POST", path: "/mcp", query: "", headers: [:], body: Data())
-        let line = await audit.record(peerIP: "100.64.0.9", peerPort: 5555, request: request, auth: "deny")
+        let id = DirectBindWhoIs.parse(Self.whoisJSON)
+        let line = audit.record(peerIP: "100.64.0.9", peerPort: 5555, request: request, auth: "deny", identity: id)
         XCTAssertEqual(line, "direct-bind audit: peer=100.64.0.9:5555 node=box user=user@example.com tags=- would=allow reason=matched auth=deny enforced=true")
         XCTAssertEqual(log.entries.first?["event"], .string("direct_bind_whois"))
         XCTAssertEqual(log.entries.first?["enforced"], .bool(true))
         let health = HTTPRequest(method: "GET", path: "/healthz", query: "", headers: [:], body: Data())
-        let none = await audit.record(peerIP: "100.64.0.9", peerPort: 5555, request: health, auth: "allow")
+        let none = audit.record(peerIP: "100.64.0.9", peerPort: 5555, request: health, auth: "allow", identity: id)
         XCTAssertNil(none)
         XCTAssertEqual(log.entries.count, 1)
     }
@@ -379,8 +377,7 @@ final class DirectBindTests: XCTestCase {
     func testDropRecordIsWrittenAtEachPowerOfTwo() {
         let log = InMemoryAuditLog()
         let lines = LogLines()
-        let audit = DirectBindAudit(cache: DirectBindWhoIsCache(cli: nil, runner: { _, _, _ in .finished(output: Data(), status: 1) }),
-                                    allowLogins: [], auditLog: log, log: { lines.add($0) })
+        let audit = DirectBindAudit(allowLogins: [], auditLog: log, log: { lines.add($0) })
         for n in 1...9 { audit.recordDrop(dropped: n) }
         let dropped = log.entries
             .filter { $0["event"] == .string("direct_bind_audit_dropped") }
@@ -545,7 +542,7 @@ final class DirectBindTests: XCTestCase {
         let lines = LogLines()
         let server = try LoopbackHTTPServer(host: "127.0.0.1", port: 0, endpoint: endpoint,
                                             log: { lines.add($0) }, identity: identity,
-                                            identify: { _ in login })
+                                            identify: { _ in login.map { WhoIsIdentity(node: "box", user: $0, tags: []) } })
         server.start()
         let ready = await waitUntil { lines.contains("listening") }
         XCTAssertTrue(ready)
@@ -596,7 +593,7 @@ final class DirectBindTests: XCTestCase {
         let listener = DirectBindListener(address: { "127.0.0.1" }, port: port,
                                           endpoint: MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []),
                                                                     auth: AuthPolicy(bearerToken: "x")),
-                                          log: { lines.add($0) }, whois: { _, _, _, _ in nil }, retryDelay: 0.2)
+                                          log: { lines.add($0) }, whois: { _, _, _, _, _ in nil }, retryDelay: 0.2)
         listener.install(identity: identity)
         let failed = await waitUntil { lines.contains("bind failed") }
         XCTAssertTrue(failed, "the held port must fail the first bind")
@@ -624,7 +621,7 @@ final class DirectBindTests: XCTestCase {
             address: { good.isOpen ? "127.0.0.1" : "192.0.2.1" },
             port: port,
             endpoint: MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []), auth: AuthPolicy(bearerToken: "x")),
-            log: { lines.add($0) }, whois: { _, _, _, _ in nil }, retryDelay: 1.0)
+            log: { lines.add($0) }, whois: { _, _, _, _, _ in nil }, retryDelay: 1.0)
 
         listener.install(identity: firstIdentity)
         let started = await waitUntil { lines.contains("listening on the tailnet address") }
@@ -663,7 +660,7 @@ final class DirectBindTests: XCTestCase {
             address: { reads.bump(); return reads.value == 1 ? "127.0.0.1" : "0.0.0.0" },
             port: port,
             endpoint: MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []), auth: AuthPolicy(bearerToken: "x")),
-            log: { lines.add($0) }, whois: { _, _, _, _ in nil }, retryDelay: 0.2)
+            log: { lines.add($0) }, whois: { _, _, _, _, _ in nil }, retryDelay: 0.2)
         listener.install(identity: identity)
         // The tick runs before the first bind reports ready, so it sees a listener that is still starting.
         listener.tick()
@@ -684,7 +681,7 @@ final class DirectBindTests: XCTestCase {
             address: { loopback.isOpen ? "127.0.0.1" : "0.0.0.0" },
             port: port,
             endpoint: MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []), auth: AuthPolicy(bearerToken: "x")),
-            log: { lines.add($0) }, whois: { _, _, _, _ in nil }, retryDelay: 0.2)
+            log: { lines.add($0) }, whois: { _, _, _, _, _ in nil }, retryDelay: 0.2)
         listener.install(identity: identity)
         let started = await waitUntil { lines.contains("listening on the tailnet address") }
         XCTAssertTrue(started)
@@ -874,7 +871,7 @@ final class DirectBindTests: XCTestCase {
         let served = LogLines()
         let server = try LoopbackHTTPServer(host: "127.0.0.1", port: 0, endpoint: endpoint,
                                             log: { lines.add($0) }, identity: identity,
-                                            whois: { _, _, _, label in served.add(label); return nil })
+                                            whois: { _, _, _, label, _ in served.add(label); return nil })
         server.start()
         let ready = await waitUntil { lines.contains("listening") }
         XCTAssertTrue(ready)

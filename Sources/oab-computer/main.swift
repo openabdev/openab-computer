@@ -435,12 +435,12 @@ if opts.directBind {
         log("direct-bind: needs macOS 15 or later; the direct listener is not started")
     } else if let cli = FirstRunSetup.tailscaleCandidates().first {
         let whoisCache = DirectBindWhoIsCache(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner)
-        let audit = DirectBindAudit(cache: whoisCache, allowLogins: opts.allowLogins, auditLog: auditLog, log: log)
+        let audit = DirectBindAudit(allowLogins: opts.allowLogins, auditLog: auditLog, log: log)
         let directListener = DirectBindListener(
             address: { try DirectBindCertificate.tailnetIPv4(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner) },
             port: opts.directBindPort, endpoint: endpoint, log: log,
-            identify: { ip in await whoisCache.lookup(ip: ip)?.user },
-            whois: { ip, port, req, auth in await audit.record(peerIP: ip, peerPort: port, request: req, auth: auth) },
+            identify: { ip in await whoisCache.lookup(ip: ip) },
+            whois: { ip, port, req, auth, id in audit.record(peerIP: ip, peerPort: port, request: req, auth: auth, identity: id) },
             onAuditDrop: { audit.recordDrop(dropped: $0) })
         directBindRenewal = DirectBindRenewal(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner,
                                               directory: DirectBindCertificate.directory(), log: log,

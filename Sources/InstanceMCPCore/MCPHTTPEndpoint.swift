@@ -197,8 +197,8 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "oab-computer.http", qos: .userInitiated)
     private let log: @Sendable (String) -> Void
     private let isTLS: Bool
-    private let whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ auditLabel: String) async -> String?)?
-    private let identify: (@Sendable (_ peerIP: String) async -> String?)?
+    private let whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ auditLabel: String, _ identity: WhoIsIdentity?) async -> String?)?
+    private let identify: (@Sendable (_ peerIP: String) async -> WhoIsIdentity?)?
     /// Bounds the audit lookups in flight (openabdev/openab-computer#257 step 2).
     private let auditQueue = DirectBindAuditQueue(limit: 32)
     private let onAuditDrop: (@Sendable (Int) -> Void)?
@@ -220,8 +220,8 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
 
     public init(host: String, port: UInt16, endpoint: MCPHTTPEndpoint, log: @escaping @Sendable (String) -> Void,
                 identity: SecIdentity? = nil,
-                identify: (@Sendable (_ peerIP: String) async -> String?)? = nil,
-                whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ auditLabel: String) async -> String?)? = nil,
+                identify: (@Sendable (_ peerIP: String) async -> WhoIsIdentity?)? = nil,
+                whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ auditLabel: String, _ identity: WhoIsIdentity?) async -> String?)? = nil,
                 onAuditDrop: (@Sendable (Int) -> Void)? = nil,
                 connectionLimit: Int = DirectBindListener.connectionLimit,
                 idleTimeout: TimeInterval = DirectBindListener.idleTimeout) throws {
@@ -342,13 +342,15 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
     }
 
     /// The request as the direct listener checks it: the client's identity headers removed, and the login from
-    /// `identify` set in their place.
-    private func directRequest(_ parsed: HTTPRequest, peerIP: String) async -> HTTPRequest {
+    /// `identify` set in their place. `identify` runs once per request; the returned identity is also what the audit
+    /// line names, so auth and audit see the same lookup.
+    private func directRequest(_ parsed: HTTPRequest, peerIP: String) async -> (HTTPRequest, WhoIsIdentity?) {
         var req = DirectBindConfig.withoutIdentityHeaders(parsed)
-        if let identify, let login = await identify(peerIP) {
+        let identity = await identify?(peerIP)
+        if let login = identity?.user {
             req.headers["tailscale-user-login"] = login
         }
-        return req
+        return (req, identity)
     }
 
     private func readLoop(_ conn: NWConnection, buffer: Data, peer: Peer, idle: IdleTimer) {
@@ -373,7 +375,7 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
                 Task {
                     // On the direct listener the client's identity headers are dropped, and the login is the one
                     // `tailscale whois` reports for the peer. Without it the request has no login, so an allow list refuses it.
-                    let req = self.isTLS ? await self.directRequest(parsed, peerIP: peer.ip) : parsed
+                    let (req, identity) = self.isTLS ? await self.directRequest(parsed, peerIP: peer.ip) : (parsed, nil)
                     // The audit runs for each request that reaches the auth check, with the policy result `auth`.
                     // A health check never reaches this, so it takes no audit slot. A refused audit reports the
                     // running refusal total from the same locked update that counted it.
@@ -386,7 +388,7 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
                             case .acquired:
                                 Task {
                                     defer { queue.release() }
-                                    if let line = await hook(peer.ip, peer.port, req, auth) { log(line) }
+                                    if let line = await hook(peer.ip, peer.port, req, auth, identity) { log(line) }
                                 }
                             case .refused(let total):
                                 onDrop?(total)
