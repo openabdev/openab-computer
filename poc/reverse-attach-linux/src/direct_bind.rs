@@ -567,6 +567,12 @@ impl SlotQueue {
         Err(self.dropped.fetch_add(1, Ordering::SeqCst) + 1)
     }
 
+    /// Audit records dropped because the queue was full. Only the tests read it.
+    #[cfg(test)]
+    pub(crate) fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::SeqCst)
+    }
+
     /// Slots held right now.
     #[cfg(test)]
     pub(crate) fn running(&self) -> usize {
