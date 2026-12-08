@@ -179,7 +179,7 @@ steps 3 to 5 describe what it did. After a successful browser install it restart
 The installer does not run `sudo` unless you pass `--apply-system-changes`. It collects each action that needs root, prints the
 exact command and why, and runs them only with `--apply-system-changes`, in this order: the
 AppArmor profile and missing libraries (before the browser install, so its health check sees them),
-then fonts, the direct-mode Tailscale operator grant and linger at the end. In optional legacy `--access-mode serve` installs, `tailscale serve` is the final root action. `scripts/install-linux.sh` is the only entry
+then fonts, the direct-mode Tailscale operator grant and linger at the end. In the default `--access-mode serve` install, `tailscale serve` is the final root action. `scripts/install-linux.sh` is the only entry
 point for `--apply-system-changes`; `oab-computer browser ...` never runs a root action and refuses
 the flag.
 
@@ -421,7 +421,7 @@ the profile and output folders stay. `remove` refuses while a managed browser is
 
 The managed browser has no TCP or UDP port and does not use `8794`. The daemon listens on
 `127.0.0.1:8795`; in direct mode it also listens on the node's tailnet IPv4 at the chosen
-HTTPS port (8443 in the installer default). Legacy serve mode instead publishes loopback through
+HTTPS port (8443, the direct-mode default, with `--access-mode direct`). Serve mode, the installer default, publishes loopback through
 `tailscale serve --https=8444`. Chromium and Playwright hold two Unix listening sockets in the child's own `0700` temporary
 directory. They are not TCP or UDP ports, but they are listeners: another process of the same user
 can connect to them and drive the managed browser, so the claim "no socket of any kind" is not made.
@@ -582,7 +582,7 @@ To change it, edit that file and run `OAB_UPDATE_DOCS=1 cargo test --release doc
 | Command | Flag | What it does |
 | --- | --- | --- |
 | `scripts/install-linux.sh` | `--allow-login LOGIN` | The Tailscale login that may use this node. In direct mode it becomes the first-hand WhoIs user binding; in legacy serve mode it is matched against the forwarded header. Default: the login this node is signed in with. |
-| `scripts/install-linux.sh` | `--access-mode MODE` | `serve` (the default) keeps the legacy `tailscale serve` forwarding path. `direct` makes the daemon bind the tailnet address and terminate TLS itself (opt-in; the operator grant and direct-mode defaults are a follow-up). |
+| `scripts/install-linux.sh` | `--access-mode MODE` | `serve` (the default) keeps the legacy `tailscale serve` forwarding path on port 8444. `direct` makes the daemon bind the tailnet address and terminate TLS itself on port 8443 (opt-in; WhoIs is audit only). |
 | `scripts/install-linux.sh` | `--browser MODE` | `managed` shows what is downloaded and then downloads and installs the pinned browser without asking (the flag is the consent); `none` skips it. Without either, a terminal gets the question and no terminal means nothing is downloaded: the installer prints the command to run later. |
 | `scripts/install-linux.sh` | `--no-browser` | Same as `--browser none`. Cannot be combined with `--browser managed` or `--yes`. |
 | `scripts/install-linux.sh` | `--yes` | Agrees to the browser download without asking. It runs no root action. |
@@ -705,7 +705,11 @@ ss -ltn 'sport = :5900'                  # must print no listener line
 
 ## 5. Expose it
 
-With `--access-mode direct`, the installer unit sets `MCP_DIRECT_BIND=1`, which makes the daemon bind
+The installer default is serve. The daemon listens on loopback `127.0.0.1:8795`, and the printed root action `sudo tailscale serve --bg --https=8444 http://127.0.0.1:8795` publishes it at `https://<host>.<tailnet>.ts.net:8444`.
+
+Configured checks are AND-combined, exactly like the Swift daemon: a request must carry the bearer **and** arrive with an allow-listed `Tailscale-User-Login`. That header is only trustworthy because `BIND` is loopback and `tailscale serve` overwrites it; never bind to a LAN or tailnet address. A loopback request without the header is refused (`deny … no Tailscale-User-Login header` in `journalctl --user -u oab-computer`), which is why even local `POST /attach` goes through the `https://…:8444` URL.
+
+Direct mode is opt-in with `--access-mode direct`. Its installer unit sets `MCP_DIRECT_BIND=1`, which makes the daemon bind
 the node's tailnet IPv4 address on the chosen HTTPS port, obtain `https://<host>.<tailnet>.ts.net`
 certificate material with `tailscale cert`, and renew it in the background. No `tailscale serve`
 mapping or root publish action is needed. Because `tailscale cert` is a privileged LocalAPI operation,
@@ -720,7 +724,7 @@ direct TLS connection is not ready yet, inspect `journalctl --user -u oab-comput
 ```sh
 tailscale ip -4                 # the address the daemon binds
 tailscale status --json | python3 -c 'import sys,json; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))'
-# https://<host>.<tailnet>.ts.net:8443 (tailnet only), TLS terminated by oab-computer itself
+# direct mode (--access-mode direct): https://<host>.<tailnet>.ts.net:8443 (tailnet only), TLS terminated by oab-computer itself
 ```
 
 Only the daemon is exposed on the tailnet. The managed browser has no port. A host that still runs
@@ -729,16 +733,16 @@ can reach it and call every browser tool, including `browser_run_code_unsafe` (a
 code). Turn that unit off after the cutover (see
 [Upgrading a host that already has a browser unit](#upgrading-a-host-that-already-has-a-browser-unit)).
 
-The legacy proxy shape remains available for an operator who explicitly installs with
-`--access-mode serve`. In that mode the installer prints the `sudo tailscale serve --bg ...`
-root action as before, and the daemon uses `MCP_ALLOW_LOGIN` against the forwarded header. New
-installs should prefer direct mode: WhoIs identity there is first-hand rather than proxy-supplied.
+Direct mode records WhoIs identity first-hand rather than from a proxy-supplied header, but in this
+build it does not enforce that identity: the bearer is the only gate. Enforcement is a follow-up.
 
 ## 6. Verify from another tailnet machine
 
+Default serve install (port 8444). After `--access-mode direct`, use port 8443 instead.
+
 ```sh
 TOKEN=$(ssh <host> 'cat ~/.config/oab-computer/token')
-U=https://<host>.<tailnet>.ts.net:8443
+U=https://<host>.<tailnet>.ts.net:8444
 curl -s $U/healthz                                                  # ok
 curl -s -o /dev/null -w '%{http_code}\n' -X POST $U/mcp -H 'Authorization: Bearer nope' -d '{}'   # 401
 curl -s -X POST $U/mcp -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
@@ -749,7 +753,7 @@ curl -s -X POST $U/mcp -H "Authorization: Bearer $TOKEN" -H 'Content-Type: appli
 Expect the local tools plus 32 `browser_*` (with the managed browser installed; the daemon must have been restarted after the install, which the installer does) (owner surface; direct `/mcp` is always owner).
 
 **OpenAB Connect Screens pane:** Add a Mac screen with Name `<host>`, URL
-`https://<host>.<tailnet>.ts.net:8443/mcp`, Display `0`, the token above, Max FPS `1`. Frames are
+`https://<host>.<tailnet>.ts.net:8444/mcp` (direct mode: `:8443`), Display `0`, the token above, Max FPS `1`. Frames are
 JPEG, encoded in the daemon because Debian's `grim` has no libjpeg: about 50 KB for a 1080p
 desktop at Connect's quality 0.6, against about 2 MB as PNG.
 
@@ -938,9 +942,9 @@ What a box with no desktop needed beyond the Pi, all handled by `install-linux.s
   404s the initialize too and the browser tools never come back after a Playwright restart.
   Fixed in the daemon; symptom was `tools/list` shrinking to the local tools. External path
   only.
-- **The loopback daemon is bearer-only in a direct-mode install**; use the direct
-  `https://<host>.<tailnet>.ts.net:8443` URL for the same first-hand WhoIs path that other
-  tailnet callers use.
+- **The loopback daemon is bearer-only in a direct-mode install** (`MCP_SERVE_IDENTITY=off`); use
+  the direct `https://<host>.<tailnet>.ts.net:8443` URL that other tailnet callers use. In the
+  default serve install, `POST /attach` on loopback needs the `https://…:8444` URL (see section 5).
 - **`pkill -f` inside `ssh host 'sh -c …'` kills the `sh -c`** whose command line matches.
   Use `pkill -x <name>` — but `-x` matches at most 15 characters of the process name, so
   `pkill -x oab-computer` silently matches nothing.

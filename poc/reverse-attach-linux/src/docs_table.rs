@@ -48,7 +48,7 @@ const fn f(
 
 const FLAGS: &[Flag] = &[
     f(INSTALLER, "`--allow-login LOGIN`", "The Tailscale login that may use this node. In direct mode it becomes the first-hand WhoIs user binding; in legacy serve mode it is matched against the forwarded header. Default: the login this node is signed in with.", &[]),
-    f(INSTALLER, "`--access-mode MODE`", "`serve` (the default) keeps the legacy `tailscale serve` forwarding path. `direct` makes the daemon bind the tailnet address and terminate TLS itself (opt-in; the operator grant and direct-mode defaults are a follow-up).", &[]),
+    f(INSTALLER, "`--access-mode MODE`", "`serve` (the default) keeps the legacy `tailscale serve` forwarding path on port 8444. `direct` makes the daemon bind the tailnet address and terminate TLS itself on port 8443 (opt-in; WhoIs is audit only).", &[]),
     f(INSTALLER, "`--browser MODE`", "`managed` shows what is downloaded and then downloads and installs the pinned browser without asking (the flag is the consent); `none` skips it. Without either, a terminal gets the question and no terminal means nothing is downloaded: the installer prints the command to run later.", &[]),
     f(INSTALLER, "`--no-browser`", "Same as `--browser none`. Cannot be combined with `--browser managed` or `--yes`.", &[]),
     f(INSTALLER, "`--yes`", "Agrees to the browser download without asking. It runs no root action.", &[]),

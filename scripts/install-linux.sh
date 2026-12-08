@@ -17,8 +17,9 @@
 #                         means nothing is downloaded.
 # --no-browser            same as --browser none (kept for existing automation)
 # --yes                   agree to the browser download without asking. Runs no root action.
-# --access-mode direct|serve  serve (default): the daemon binds the tailnet address and terminates
-#                         TLS itself. serve: legacy `tailscale serve` forwarding mode.
+# --access-mode direct|serve  serve (default): the daemon listens on loopback and `tailscale serve`
+#                         publishes it on port 8444. direct: the daemon binds the tailnet address and
+#                         terminates TLS itself on port 8443 (opt-in; WhoIs is recorded in audit mode only).
 # --apply-system-changes  run the root actions this script prints, each with sudo (linger,
 #                         `tailscale serve` in serve mode, the AppArmor profile, missing libraries, fonts).
 #                         Without it they are only printed. Nothing here runs sudo by itself.
@@ -263,9 +264,9 @@ if [ ! -s "$CFG/token" ]; then
   echo "generated bearer token at $CFG/token"
 fi
 
-# Direct bind is the primary standalone path: the daemon itself binds the tailnet address,
-# terminates TLS, and checks callers with first-hand WhoIs. The legacy serve mode keeps the
-# forwarded-header identity path for operators who explicitly ask for it.
+# Serve is the default: the daemon listens on loopback and `tailscale serve` forwards to it, with
+# forwarded-header identity. Direct bind is opt-in (`--access-mode direct`): the daemon binds the
+# tailnet address itself and records first-hand WhoIs in audit mode only.
 if [ "$ACCESS_MODE" = direct ]; then
   ACCESS_ENV="Environment=MCP_DIRECT_BIND=1
 Environment=MCP_DIRECT_BIND_PORT=$SERVE_PORT

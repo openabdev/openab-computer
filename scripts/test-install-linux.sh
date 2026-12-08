@@ -70,6 +70,7 @@ run_rc() {
   # The installer defaults to serve. Cases written for the direct unit pin direct mode here, unless
   # the case names --access-mode itself.
   local mode_arg=(--access-mode direct)
+  [ "${NO_MODE_INJECT:-0}" = 1 ] && mode_arg=()
   for a in "$@"; do [ "$a" = --access-mode ] && mode_arg=(); done
   mkdir -p "$home"
   : >"$LOG"
@@ -235,6 +236,12 @@ legacyunit="$T/legacyserve/home/.config/systemd/user/oab-computer.service"
 grep -qF 'Environment=MCP_ALLOW_LOGIN=ci-user' "$legacyunit" || fail "legacyserve: unit lacks MCP_ALLOW_LOGIN"
 if grep -qF 'MCP_DIRECT_BIND' "$legacyunit"; then fail "legacyserve: unit enables direct bind"; fi
 if grep -qF "MCP_SERVE_IDENTITY" "$legacyunit"; then fail "legacyserve: unit changes serve identity (must match main)"; fi
+# No flag at all: the installer default must be the serve unit on 8444, with no direct bind.
+NO_MODE_INJECT=1 run servedefault --browser none
+servedunit="$T/servedefault/home/.config/systemd/user/oab-computer.service"
+if grep -qF "MCP_DIRECT_BIND" "$servedunit"; then fail "servedefault: unit enables direct bind"; fi
+has servedefault "sudo tailscale serve --bg --https=8444 http://127.0.0.1:8795" out
+lacks servedefault "sudo tailscale set --operator" calls
 has legacyserve "sudo tailscale serve --bg --https=8444 http://127.0.0.1:8795" out
 
 # A direct-mode apply run grants the unprivileged user Tailscale operator access for certificate
