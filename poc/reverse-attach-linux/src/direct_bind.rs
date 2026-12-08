@@ -30,8 +30,8 @@ use serde_json::{json, Value};
 pub(crate) const DEFAULT_PORT: u16 = 8443;
 const RENEW_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
 const RETRY_EVERY: Duration = Duration::from_secs(10 * 60);
-/// How often the bind loop checks for a new address, and how soon the renewal thread retries a failed
-/// address read. `http.rs` uses it as the bind loop's receive timeout.
+/// How often the address thread reads the tailnet address. It runs apart from certificate renewal, so a
+/// changed address is noticed within this period. `http.rs` uses it as the bind loop's receive timeout.
 pub(crate) const ADDRESS_RETRY_EVERY: Duration = Duration::from_secs(30);
 const CLI_TIMEOUT: Duration = Duration::from_secs(60);
 const WHOIS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -349,40 +349,47 @@ pub(crate) fn renew_once(
         *holder.write().unwrap_or_else(|p| p.into_inner()) = Some(cfg);
         *loaded = Some(bundle);
     }
-    // The listener holds the new identity in memory now, so the bundle of the retired name can go.
-    // A failed step returns above, so the old bundle stays until the new one is serving.
-    if let Some(old) = prev.filter(|p| *p != name) {
-        let _ = fs::remove_file(bundle_path(dir, &old));
-    }
+    // The listener holds the live identity in memory now, so bundles of retired names can go. A failed step
+    // returns above, so an old bundle stays until the new one is serving. A restart can leave a retired name's
+    // bundle behind, which the in-process removal never sees, so the sweep covers the directory.
+    sweep_retired_bundles(dir, &bundle_path(dir, &name));
     *last_name = Some(name);
     Ok(changed)
 }
 
-/// How long the renewal thread sleeps after a step. Twelve hours only when the certificate was renewed and
-/// the tailnet address was read. A failed address read waits `ADDRESS_RETRY_EVERY`, the bind loop's own
-/// interval, so the listener is not left unbound for a renewal period. A failed certificate step waits
-/// ten minutes.
-pub(crate) fn renewal_wait(renewed: bool, address_read: bool) -> Duration {
-    if !address_read {
-        ADDRESS_RETRY_EVERY
-    } else if renewed {
+/// Removes every `*.pem` in `dir` except `live`. Errors are ignored: a bundle that stays is retried on the next run.
+fn sweep_retired_bundles(dir: &Path, live: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "pem") && path != live {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// How long the renewal thread sleeps after a certificate step: twelve hours after a renewal, ten minutes after
+/// a failed step. The tailnet address is read on its own schedule (`address_tick`), so this wait depends only on
+/// the certificate result.
+pub(crate) fn renewal_wait(renewed: bool) -> Duration {
+    if renewed {
         RENEW_EVERY
     } else {
         RETRY_EVERY
     }
 }
 
-/// One renewal step: renew, read the tailnet address, send it on `addr_tx`, and return how long to
-/// sleep. `None` when the bind loop has stopped.
+/// One certificate step. Returns how long to sleep before the next one.
 pub(crate) fn renewal_tick(
     cli: &CliFn,
     dir: &Path,
     last_name: &mut Option<String>,
     loaded: &mut Option<Vec<u8>>,
     holder: &Holder,
-    addr_tx: &std::sync::mpsc::Sender<Ipv4Addr>,
     load: impl Fn(&[u8]) -> Result<Arc<ServerConfig>, String>,
-) -> Option<Duration> {
+) -> Duration {
     let step = renew_once(cli, dir, last_name, loaded, holder, load);
     match &step {
         Ok(changed) => {
@@ -392,43 +399,50 @@ pub(crate) fn renewal_tick(
         }
         Err(e) => eprintln!("direct-bind: certificate not updated: {e}"),
     }
-    let address = tailnet_ipv4(cli);
-    match &address {
-        Ok(ip) => {
-            if addr_tx.send(*ip).is_err() {
-                return None;
-            }
-        }
-        Err(e) => eprintln!("direct-bind: tailnet address not read: {e}"),
-    }
-    Some(renewal_wait(step.is_ok(), address.is_ok()))
+    renewal_wait(step.is_ok())
 }
 
-/// Starts the renewal thread: at once, then every 12 hours. After a failure it retries every 10
-/// minutes, or every 30 seconds when the address read failed. A failed attempt keeps the installed
-/// identity. After each attempt it reads the tailnet IPv4 and sends it on `addr_tx`, so the bind loop
-/// follows an address change on the same tick.
+/// One address read: sends the tailnet address on `addr_tx` when it reads. A failed read sends nothing, so the
+/// bind loop keeps the last good address. `false` when the bind loop has stopped.
+pub(crate) fn address_tick(cli: &CliFn, addr_tx: &std::sync::mpsc::Sender<Ipv4Addr>) -> bool {
+    match tailnet_ipv4(cli) {
+        Ok(ip) => addr_tx.send(ip).is_ok(),
+        Err(e) => {
+            eprintln!("direct-bind: tailnet address not read: {e}");
+            true
+        }
+    }
+}
+
+/// Starts two threads. The certificate thread runs at once, then every 12 hours, or every 10 minutes after a
+/// failed step. A failed step keeps the installed identity. The address thread reads the tailnet IPv4 every
+/// `ADDRESS_RETRY_EVERY` and sends it on `addr_tx`, and it stops when the bind loop does. Neither waits on the
+/// other, so a slow or failing certificate step does not delay an address change.
 pub(crate) fn spawn_renewal(
     holder: Holder,
     cli: Arc<CliFn>,
     dir: PathBuf,
     addr_tx: std::sync::mpsc::Sender<Ipv4Addr>,
 ) {
+    let address_cli = cli.clone();
+    thread::spawn(move || loop {
+        if !address_tick(&*address_cli, &addr_tx) {
+            return;
+        }
+        thread::sleep(ADDRESS_RETRY_EVERY);
+    });
     thread::spawn(move || {
         let mut last_name: Option<String> = None;
         let mut loaded: Option<Vec<u8>> = None;
         loop {
-            let Some(wait) = renewal_tick(
+            let wait = renewal_tick(
                 &*cli,
                 &dir,
                 &mut last_name,
                 &mut loaded,
                 &holder,
-                &addr_tx,
                 server_config,
-            ) else {
-                return;
-            };
+            );
             thread::sleep(wait);
         }
     });
@@ -463,7 +477,7 @@ pub(crate) struct Identity {
 
 pub(crate) fn parse_whois(json: &str) -> Option<Identity> {
     let v: Value = serde_json::from_str(json).ok()?;
-    let full = v.pointer("/Node/Name")?.as_str()?.trim_end_matches('.');
+    let full = v.pointer("/Node/Name")?.as_str()?.trim_matches('.');
     let node = full
         .split('.')
         .next()
@@ -560,11 +574,22 @@ impl SlotQueue {
     /// Takes a slot, or refuses and counts the refusal. A refusal returns the running total, from the same
     /// atomic update that counted it, so concurrent refusals each see a distinct number.
     pub(crate) fn try_acquire(self: &Arc<Self>) -> Result<Slot, u64> {
-        if self.running.fetch_add(1, Ordering::SeqCst) < self.cap {
-            return Ok(Slot(self.clone()));
+        // The check and the increment are one compare-and-swap, so a refused caller never raises `running`.
+        let mut held = self.running.load(Ordering::SeqCst);
+        loop {
+            if held >= self.cap {
+                return Err(self.dropped.fetch_add(1, Ordering::SeqCst) + 1);
+            }
+            match self.running.compare_exchange_weak(
+                held,
+                held + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Ok(Slot(self.clone())),
+                Err(now) => held = now,
+            }
         }
-        self.running.fetch_sub(1, Ordering::SeqCst);
-        Err(self.dropped.fetch_add(1, Ordering::SeqCst) + 1)
     }
 
     /// Audit records dropped because the queue was full. Only the tests read it.
@@ -683,6 +708,10 @@ impl WhoIs {
 /// - `not-found`: the request passed auth but named an MCP session this daemon does not hold (404).
 ///
 /// The status of the response is not part of this field. `enforced` is always false.
+///
+/// An unknown path differs from the Swift build. Swift labels it `not-found` before the auth check. Rust runs auth
+/// first, so the label is `allow` or `deny`, and the unknown path then answers 404. The two builds therefore give
+/// different `auth` values for the same unknown-path request. This is documented, not changed.
 pub(crate) fn audit_record(
     peer: SocketAddr,
     id: Option<&Identity>,
@@ -808,6 +837,10 @@ mod tests {
         assert_eq!(tagged.user, None);
         assert_eq!(tagged.tags, vec!["tag:example".to_string()]);
         assert!(parse_whois("not json").is_none());
+        // Dots at both ends are trimmed, as the Swift parser does, so the audit names match.
+        let dotted = parse_whois(r#"{"Node":{"Name":".a.b."}}"#).expect("identity");
+        assert_eq!(dotted.node, "a");
+        assert!(parse_whois(r#"{"Node":{"Name":"..."}}"#).is_none());
 
         let allow = vec!["user@example.com".to_string()];
         assert_eq!(would_decide(None, &allow), ("deny", "no-whois"));
@@ -1228,86 +1261,95 @@ mod tests {
     }
 
     #[test]
-    fn the_renewal_wait_follows_the_failed_step() {
-        assert_eq!(renewal_wait(true, true), RENEW_EVERY);
-        assert_eq!(renewal_wait(true, false), ADDRESS_RETRY_EVERY);
-        assert_eq!(renewal_wait(false, true), RETRY_EVERY);
-        assert_eq!(renewal_wait(false, false), ADDRESS_RETRY_EVERY);
+    fn the_renewal_wait_follows_the_certificate_step_only() {
+        assert_eq!(renewal_wait(true), RENEW_EVERY);
+        assert_eq!(renewal_wait(false), RETRY_EVERY);
     }
 
     #[test]
     fn a_failed_address_read_is_retried_and_a_later_read_is_sent() {
-        let dir = tmp("address-retry");
-        let (crt, key) = self_signed_pem("a.example.ts.net");
         let ip_reads = AtomicUsize::new(0);
-        // The first `ip -4` fails. Every later one answers a tailnet address.
-        let cli: Arc<CliFn> = Arc::new(move |args: &[&str], _| match args[0] {
-            "status" => Ok(r#"{"Self":{"DNSName":"a.example.ts.net."}}"#.to_string()),
-            "ip" => {
-                if ip_reads.fetch_add(1, Ordering::SeqCst) == 0 {
-                    Err("no address yet".to_string())
-                } else {
-                    Ok("100.64.0.7\n".to_string())
-                }
-            }
-            _ => {
-                let at = |flag: &str| args[args.iter().position(|a| *a == flag).unwrap() + 1];
-                fs::write(at("--cert-file"), &crt).unwrap();
-                fs::write(at("--key-file"), &key).unwrap();
-                Ok(String::new())
+        // The first `ip -4` fails. Every later one answers a tailnet address. Any other command fails the test,
+        // so an address read that also ran `tailscale cert` would be caught.
+        let cli: Arc<CliFn> = Arc::new(move |args: &[&str], _| {
+            assert_eq!(args[0], "ip", "an address read runs only `tailscale ip`");
+            if ip_reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err("no address yet".to_string())
+            } else {
+                Ok("100.64.0.7\n".to_string())
             }
         });
-        let holder: Holder = Arc::new(RwLock::new(None));
         let (tx, rx) = std::sync::mpsc::channel::<Ipv4Addr>();
-        let (mut last_name, mut loaded) = (None, None);
-        let first = renewal_tick(
-            &*cli,
-            &dir,
-            &mut last_name,
-            &mut loaded,
-            &holder,
-            &tx,
-            server_config,
-        );
-        assert_eq!(
-            first,
-            Some(ADDRESS_RETRY_EVERY),
-            "a failed read retries in 30 seconds"
+        assert!(
+            address_tick(&*cli, &tx),
+            "a failed read keeps the thread running"
         );
         assert!(
             rx.try_recv().is_err(),
             "nothing is sent when the read failed"
         );
-        let second = renewal_tick(
+        assert!(address_tick(&*cli, &tx));
+        assert_eq!(rx.try_recv(), Ok(Ipv4Addr::new(100, 64, 0, 7)));
+        drop(rx);
+        assert!(
+            !address_tick(&*cli, &tx),
+            "a stopped bind loop ends the address thread"
+        );
+    }
+
+    #[test]
+    fn a_failed_certificate_step_does_not_stop_address_reads() {
+        let dir = tmp("cert-fails");
+        // `cert` always fails, so the renewal step fails, while the address read keeps working.
+        let cli: Arc<CliFn> = Arc::new(|args: &[&str], _| match args[0] {
+            "status" => Ok(r#"{"Self":{"DNSName":"a.example.ts.net."}}"#.to_string()),
+            "ip" => Ok("100.64.0.9\n".to_string()),
+            _ => Err("certificate refused".to_string()),
+        });
+        let holder: Holder = Arc::new(RwLock::new(None));
+        let (mut last_name, mut loaded) = (None, None);
+        let wait = renewal_tick(
             &*cli,
             &dir,
             &mut last_name,
             &mut loaded,
             &holder,
-            &tx,
             server_config,
         );
         assert_eq!(
-            second,
-            Some(RENEW_EVERY),
-            "a successful read and renewal sleep the renewal period"
+            wait, RETRY_EVERY,
+            "a failed certificate step retries in 10 minutes"
         );
-        assert_eq!(rx.try_recv(), Ok(Ipv4Addr::new(100, 64, 0, 7)));
-        assert!(holder.read().unwrap().is_some());
-        drop(rx);
-        assert_eq!(
-            renewal_tick(
-                &*cli,
-                &dir,
-                &mut last_name,
-                &mut loaded,
-                &holder,
-                &tx,
-                server_config
-            ),
-            None,
-            "a stopped bind loop ends the renewal thread"
-        );
+        let (tx, rx) = std::sync::mpsc::channel::<Ipv4Addr>();
+        assert!(address_tick(&*cli, &tx));
+        assert_eq!(rx.try_recv(), Ok(Ipv4Addr::new(100, 64, 0, 9)));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_retired_bundle_left_by_a_restart_is_swept() {
+        let dir = tmp("sweep");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("old.example.ts.net.pem"), b"stale").unwrap();
+        let (crt, key) = self_signed_pem("node.example.ts.net");
+        let cli = pair_runner(crt, key);
+        let holder: Holder = Arc::new(RwLock::new(None));
+        renew_once(&*cli, &dir, &mut None, &mut None, &holder, server_config).unwrap();
+        assert!(
+            !dir.join("old.example.ts.net.pem").exists(),
+            "a bundle of a retired name is removed at the next step"
+        );
+        assert!(bundle_path(&dir, "node.example.ts.net").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refused_caller_leaves_the_running_count_at_the_cap() {
+        let q = SlotQueue::new(1);
+        let held = q.try_acquire().expect("the first slot");
+        assert!(q.try_acquire().is_err());
+        assert_eq!(q.running(), 1);
+        drop(held);
+        assert_eq!(q.running(), 0);
     }
 }
