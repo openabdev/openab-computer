@@ -664,18 +664,45 @@ final class DirectBindTests: XCTestCase {
         XCTAssertEqual(served.all, ["allow"], "the health check must not be audited")
     }
 
-    func testUnknownRouteIsAuditedByAuthResult() async throws {
+    func testUnknownRouteReturns404AndAuditsByAuthResult() async throws {
         let (server, port, fixture, served) = try await servedListener(prefix: "notfound")
         defer { server.stop() }
         let authed = "GET /nope HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer x\r\nConnection: close\r\n\r\n"
-        let reply404 = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: authed)
-        XCTAssertTrue(reply404.hasPrefix("HTTP/1.1 404"), reply404)
+        let replyAuthed404 = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: authed)
+        XCTAssertTrue(replyAuthed404.hasPrefix("HTTP/1.1 404"), replyAuthed404)
         let unauthed = "GET /nope HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-        let reply401 = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: unauthed)
-        XCTAssertTrue(reply401.hasPrefix("HTTP/1.1 401"), reply401)
-        let audited = await waitUntil { served.all.count >= 2 }
+        let replyUnauthed404 = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: unauthed)
+        XCTAssertTrue(replyUnauthed404.hasPrefix("HTTP/1.1 404"), replyUnauthed404)
+        let replyKnown401 = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.mcpRaw(bearer: nil))
+        XCTAssertTrue(replyKnown401.hasPrefix("HTTP/1.1 401"), replyKnown401)
+        let audited = await waitUntil { served.all.count >= 3 }
         XCTAssertTrue(audited)
-        XCTAssertEqual(served.all, ["allow", "deny"])
+        XCTAssertEqual(served.all, ["allow", "deny", "deny"])
+    }
+
+    /// Loopback (`tailscale serve`) shares `MCPHTTPEndpoint` and must keep path-first responses: unknown paths return
+    /// 404 without auth or with an invalid token, while known paths without valid auth return 401.
+    func testLoopbackUnknownPathReturns404AndKnownPathReturns401() async {
+        let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []),
+                                       auth: AuthPolicy(bearerToken: "x", insecureLocal: false))
+        let noAuthUnknown = HTTPRequest(method: "GET", path: "/nope", query: nil, headers: [:], body: Data())
+        let badTokenUnknown = HTTPRequest(method: "GET", path: "/nope", query: nil,
+                                          headers: ["authorization": "Bearer wrong"], body: Data())
+        let noAuthKnown = HTTPRequest(method: "POST", path: "/mcp", query: nil,
+                                      headers: ["content-type": "application/json"], body: Data())
+        let badTokenKnown = HTTPRequest(method: "POST", path: "/mcp", query: nil,
+                                        headers: ["content-type": "application/json", "authorization": "Bearer wrong"],
+                                        body: Data())
+
+        let r1 = await endpoint.handle(noAuthUnknown, remoteIsLoopback: true)
+        let r2 = await endpoint.handle(badTokenUnknown, remoteIsLoopback: true)
+        let r3 = await endpoint.handle(noAuthKnown, remoteIsLoopback: true)
+        let r4 = await endpoint.handle(badTokenKnown, remoteIsLoopback: true)
+
+        XCTAssertEqual(r1.status, 404)
+        XCTAssertEqual(r2.status, 404)
+        XCTAssertEqual(r3.status, 401)
+        XCTAssertEqual(r4.status, 401)
     }
 
     func testDeniedRequestIsAuditedAsDeny() async throws {
