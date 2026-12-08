@@ -134,9 +134,9 @@ enum AcquireResult: Equatable {
     case refused(total: Int)
 }
 
-/// Bounds the audit lookups running at once. When the bound is reached the line is dropped and counted, and the
-/// request is still served. Keeps a flood of direct requests from starting an unbounded number of `tailscale whois`
-/// calls.
+/// Bounds the audit lookups running at once. When the bound is reached the audit line and record for that request are
+/// dropped and counted, and the request is still served. Only audit lookups are bounded here; the auth lookup in
+/// `DirectBindWhoIsCache` is not.
 final class DirectBindAuditQueue: @unchecked Sendable {
     private let lock = NSLock()
     private let limit: Int

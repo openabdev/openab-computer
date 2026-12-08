@@ -381,8 +381,8 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
                     // On the direct listener the client's identity headers are dropped, and the login is the one
                     // `tailscale whois` reports for the peer. Without it the request has no login, so an allow list refuses it.
                     let (req, identity) = self.isTLS ? await self.directRequest(parsed, peerIP: peer.ip) : (parsed, nil)
-                    // The audit runs for each request that reaches the auth check, with the policy result `auth`.
-                    // A health check never reaches this, so it takes no audit slot. A refused audit reports the
+                    // The audit runs for each request except a health check, with the policy result `auth`. Unknown
+                    // paths are audited too, before the auth check. A health check takes no audit slot. A refused audit reports the
                     // running refusal total from the same locked update that counted it.
                     let auditLabel: (@Sendable (String) -> Void)? = self.whois.map { hook in
                         let log = self.log

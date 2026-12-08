@@ -71,9 +71,10 @@ func usage() -> Never {
                       a child process over stdio, with no listener. Without an install the browser
                       tools stay unlisted and the menu says Playwright is not installed.
       --direct-bind   Also listen on this node's tailnet IPv4 address with TLS, using a certificate from
-                      `tailscale cert`. A request is served only when its bearer matches --token and its
-                      login from `tailscale whois` is on the --allow-login list. Each caller's identity is
-                      also logged and audited. Default off. Requires --token (a login alone never authorizes).
+                      `tailscale cert`. A request is served only when its bearer matches --token. With
+                      --allow-login, its login from `tailscale whois` must also be on that list. Each caller's
+                      identity is also logged and audited. Default off. Requires --token (a login alone never
+                      authorizes).
       --direct-bind-port <n>
                       Port of that listener (default 8443).
       --no-attach     Disable the reverse-attach plane (POST/GET /attach, DELETE /attach/{id}):

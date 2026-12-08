@@ -239,7 +239,8 @@ final class AuthPolicyTests: XCTestCase {
         XCTAssertEqual(direct.status, 403)
     }
 
-    /// The startup refusal: `--direct-bind` with `--allow-login` needs `--token`. Other combinations start.
+    /// The startup refusal: `--direct-bind` needs `--token`, with or without `--allow-login`. Without `--direct-bind`
+    /// nothing is refused here.
     func testDirectBindWithAllowLoginNeedsToken() {
         XCTAssertNotNil(AuthPolicy(allowedLogins: ["a@b"]).directBindRefusal(directBind: true))
         XCTAssertNil(AuthPolicy(allowedLogins: ["a@b"], bearerToken: "t").directBindRefusal(directBind: true))
