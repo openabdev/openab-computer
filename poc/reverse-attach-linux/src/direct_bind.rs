@@ -1327,6 +1327,39 @@ mod tests {
     }
 
     #[test]
+    fn spawn_renewal_reads_the_address_while_the_certificate_step_fails() {
+        let dir = tmp("spawn-cert-fails");
+        let cert_calls = Arc::new(AtomicUsize::new(0));
+        let counted = cert_calls.clone();
+        // `cert` always fails and is counted, so the renewal thread runs its failing step on its own. The address
+        // thread still delivers the address.
+        let cli: Arc<CliFn> = Arc::new(move |args: &[&str], _| match args[0] {
+            "status" => Ok(r#"{"Self":{"DNSName":"a.example.ts.net."}}"#.to_string()),
+            "ip" => Ok("100.64.0.9\n".to_string()),
+            _ => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Err("certificate refused".to_string())
+            }
+        });
+        let holder: Holder = Arc::new(RwLock::new(None));
+        let (tx, rx) = std::sync::mpsc::channel::<Ipv4Addr>();
+        spawn_renewal(holder, cli, dir, tx);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(Ipv4Addr::new(100, 64, 0, 9)),
+            "the address is sent while the certificate step fails"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while cert_calls.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            cert_calls.load(Ordering::SeqCst) >= 1,
+            "the certificate step ran and failed"
+        );
+    }
+
+    #[test]
     fn a_retired_bundle_left_by_a_restart_is_swept() {
         let dir = tmp("sweep");
         fs::create_dir_all(&dir).unwrap();
