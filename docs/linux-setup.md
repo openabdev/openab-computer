@@ -586,7 +586,7 @@ To change it, edit that file and run `OAB_UPDATE_DOCS=1 cargo test --release doc
 | Command | Flag | What it does |
 | --- | --- | --- |
 | `scripts/install-linux.sh` | `--allow-login LOGIN` | The Tailscale login that may use this node. In direct mode it becomes the first-hand WhoIs user binding; in legacy serve mode it is matched against the forwarded header. Default: the login this node is signed in with. |
-| `scripts/install-linux.sh` | `--access-mode MODE` | `direct` (the default) makes the daemon bind the tailnet address, terminate TLS itself and enforce first-hand WhoIs identity. `serve` keeps the legacy `tailscale serve` forwarding path. |
+| `scripts/install-linux.sh` | `--access-mode MODE` | `serve` (the default) keeps the legacy `tailscale serve` forwarding path. `direct` makes the daemon bind the tailnet address and terminate TLS itself (opt-in; the operator grant and direct-mode defaults are a follow-up). |
 | `scripts/install-linux.sh` | `--browser MODE` | `managed` shows what is downloaded and then downloads and installs the pinned browser without asking (the flag is the consent); `none` skips it. Without either, a terminal gets the question and no terminal means nothing is downloaded: the installer prints the command to run later. |
 | `scripts/install-linux.sh` | `--no-browser` | Same as `--browser none`. Cannot be combined with `--browser managed` or `--yes`. |
 | `scripts/install-linux.sh` | `--yes` | Agrees to the browser download without asking. It runs no root action. |
