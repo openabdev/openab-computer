@@ -20,6 +20,7 @@ mod catalog;
 mod child;
 mod consent;
 mod containment;
+mod direct_bind;
 #[cfg(test)]
 mod docs_table;
 mod download;

@@ -17,8 +17,11 @@
 #                         means nothing is downloaded.
 # --no-browser            same as --browser none (kept for existing automation)
 # --yes                   agree to the browser download without asking. Runs no root action.
+# --access-mode direct|serve  serve (default): the daemon listens on loopback and `tailscale serve`
+#                         publishes it on port 8444. direct: the daemon binds the tailnet address and
+#                         terminates TLS itself on port 8443 (opt-in; WhoIs is recorded in audit mode only).
 # --apply-system-changes  run the root actions this script prints, each with sudo (linger,
-#                         tailscale serve, the AppArmor profile, missing libraries, fonts).
+#                         `tailscale serve` in serve mode, the AppArmor profile, missing libraries, fonts).
 #                         Without it they are only printed. Nothing here runs sudo by itself.
 # --headless-seat         for a server install with no desktop (Ubuntu Server, a mini PC in a
 #                         closet): needs sway already installed (apt-get install sway; exit 78
@@ -30,7 +33,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 BASE="$HOME/.local/oab-computer"
 CFG="$HOME/.config/oab-computer"
 UNITS="$HOME/.config/systemd/user"
-ALLOW_LOGIN=""; BROWSER_MODE=""; NO_BROWSER=0; YES=0; APPLY=0; PORT=8795; SERVE_PORT=8444; HEADLESS_SEAT=0
+ALLOW_LOGIN=""; BROWSER_MODE=""; NO_BROWSER=0; YES=0; APPLY=0; PORT=8795; SERVE_PORT=""; SERVE_PORT_SET=0; HEADLESS_SEAT=0; ACCESS_MODE=serve
 USER="${USER:-$(id -un)}"
 
 usage_err() { echo "install-linux.sh: $*" >&2; exit 64; }
@@ -42,13 +45,18 @@ while [ $# -gt 0 ]; do
     --no-browser) NO_BROWSER=1; shift;;
     --yes) YES=1; shift;;
     --apply-system-changes) APPLY=1; shift;;
+    --access-mode) val $# "$1"; ACCESS_MODE="$2"; shift 2;;
     --headless-seat) HEADLESS_SEAT=1; shift;;   # no desktop on this box: run a headless sway as the seat
     --port) val $# "$1"; PORT="$2"; shift 2;;
-    --serve-port) val $# "$1"; SERVE_PORT="$2"; shift 2;;
+    --serve-port) val $# "$1"; SERVE_PORT="$2"; SERVE_PORT_SET=1; shift 2;;
     *) echo "unknown arg: $1" >&2; exit 64;;
   esac
 done
 case "$BROWSER_MODE" in ""|managed|none) ;; *) usage_err "--browser takes managed or none, not '$BROWSER_MODE'";; esac
+case "$ACCESS_MODE" in direct|serve) ;; *) usage_err "--access-mode takes direct or serve, not '$ACCESS_MODE'";; esac
+if [ "$SERVE_PORT_SET" = 0 ]; then
+  if [ "$ACCESS_MODE" = direct ]; then SERVE_PORT=8443; else SERVE_PORT=8444; fi
+fi
 [ "$NO_BROWSER" = 0 ] || [ "$BROWSER_MODE" != managed ] || usage_err "--no-browser and --browser managed contradict each other"
 [ "$NO_BROWSER" = 0 ] || [ "$YES" = 0 ] || usage_err "--no-browser and --yes contradict each other"
 [ "$BROWSER_MODE" != none ] || [ "$YES" = 0 ] || usage_err "--browser none and --yes contradict each other"
@@ -256,6 +264,19 @@ if [ ! -s "$CFG/token" ]; then
   echo "generated bearer token at $CFG/token"
 fi
 
+# Serve is the default: the daemon listens on loopback and `tailscale serve` forwards to it, with
+# forwarded-header identity. Direct bind is opt-in (`--access-mode direct`): the daemon binds the
+# tailnet address itself and records first-hand WhoIs in audit mode only.
+if [ "$ACCESS_MODE" = direct ]; then
+  ACCESS_ENV="Environment=MCP_DIRECT_BIND=1
+Environment=MCP_DIRECT_BIND_PORT=$SERVE_PORT
+Environment=MCP_REQUIRE_USER=$ALLOW_LOGIN
+Environment=MCP_WHOIS_MODE=audit
+Environment=MCP_SERVE_IDENTITY=off"
+else
+  ACCESS_ENV="Environment=MCP_ALLOW_LOGIN=$ALLOW_LOGIN"
+fi
+
 # The daemon unit. It carries no MCP_UPSTREAM line and there is no browser unit: the managed browser
 # is started by the daemon as a transient unit. A unit from an older install that still has the line
 # is left byte for byte as it is (this script did not write that line now, and the person doing the
@@ -278,7 +299,7 @@ After=graphical-session.target
 ExecStart=$BASE/oab-computer
 Environment=BIND=127.0.0.1:$PORT
 Environment=MCP_TOKEN_FILE=$CFG/token
-Environment=MCP_ALLOW_LOGIN=$ALLOW_LOGIN
+$ACCESS_ENV
 Environment=WAYLAND_DISPLAY=$WL
 Environment=XDG_RUNTIME_DIR=/run/user/%U
 Restart=always
@@ -400,10 +421,20 @@ if [ "$BROWSER_READY" = 1 ] && [ "$INSTANCE_UNIT_LIVE" = 0 ]; then
 fi
 
 # ---- the remaining root actions: printed, or run with --apply-system-changes -----------------------
+if [ "$ACCESS_MODE" = direct ]; then
+  OPERATOR=$(tailscale debug prefs 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("OperatorUser", ""))' 2>/dev/null || true)
+  if [ "$OPERATOR" != "$USER" ]; then
+    want_root "sudo tailscale set --operator=$USER" "lets the unprivileged daemon fetch and renew its own tailscale HTTPS certificate"
+  fi
+fi
 if [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null || true)" != yes ]; then
   want_root "sudo loginctl enable-linger $USER" "the daemon (and the browser it starts) keep running after you log out and start again at boot"
 fi
-want_root "sudo tailscale serve --bg --https=$SERVE_PORT http://127.0.0.1:$PORT" "publishes the daemon to your tailnet over HTTPS (tailnet only)"
+if [ "$ACCESS_MODE" = serve ]; then
+  want_root "sudo tailscale serve --bg --https=$SERVE_PORT http://127.0.0.1:$PORT" "publishes the daemon to your tailnet over HTTPS (tailnet only; legacy forwarded identity mode)"
+else
+  echo "direct-bind: the daemon publishes HTTPS on tailnet port $SERVE_PORT itself; no tailscale serve root action is needed"
+fi
 flush_root
 
 sleep 1
@@ -415,7 +446,7 @@ else
 fi
 DNS=$(tailscale status --json | python3 -c 'import sys,json;print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
 echo "MCP URL : https://$DNS:$SERVE_PORT/mcp"
-echo "token   : $CFG/token   (allow-login: $ALLOW_LOGIN)"
+if [ "$ACCESS_MODE" = direct ]; then echo "token   : $CFG/token   (require-user: $ALLOW_LOGIN)"; else echo "token   : $CFG/token   (allow-login: $ALLOW_LOGIN)"; fi
 echo "lend    : POST https://$DNS:$SERVE_PORT/attach   (see docs/linux-setup.md)"
 if [ "$BROWSER_READY" = 1 ]; then
   echo "Sign in once (a login that the browser keeps): ssh -t <this node> '$BASE/oab-computer browser signin'   (see docs/linux-setup.md)"
