@@ -83,6 +83,7 @@ final class DirectBindTests: XCTestCase {
 
     func testOnlyTailnetIPv4IsAccepted() {
         XCTAssertTrue(DirectBindConfig.isTailnetIPv4("100.64.0.7"))
+        XCTAssertTrue(DirectBindConfig.isTailnetIPv4("100.127.255.255"), "the top of the range is inside")
         XCTAssertFalse(DirectBindConfig.isTailnetIPv4("100.128.0.1"))
         XCTAssertFalse(DirectBindConfig.isTailnetIPv4("192.0.2.5"))
         XCTAssertFalse(DirectBindConfig.isTailnetIPv4("0.0.0.0"))
