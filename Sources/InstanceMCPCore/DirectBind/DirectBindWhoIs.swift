@@ -53,9 +53,11 @@ public enum DirectBindWhoIs {
 /// Step 3 contract (openabdev/openab-computer#257): step 3 must fail closed on every non-success result (no identity,
 /// a failed or timed-out CLI call, or no CLI). It must not reuse this positive cache without node-key-based
 /// invalidation or a much shorter TTL. It must pass the verified identity into the shared `AuthPolicy` decision rather
-/// than enforcing `DirectBindWhoIs.decide` directly.
+/// than enforcing `DirectBindWhoIs.decide` directly. The positive TTL is 5 s, so a removed or retagged node loses its
+/// login within 5 s on the direct listener. The one lookup per request also feeds the audit line, so audit uses the
+/// same 5 s answer. Trade-off: about one `tailscale whois` call per active peer every 5 s.
 public actor DirectBindWhoIsCache {
-    public static let ttl: TimeInterval = 60
+    public static let ttl: TimeInterval = 5
     public static let failureTTL: TimeInterval = 5
     public static let timeout: TimeInterval = 2
 

@@ -223,8 +223,27 @@ final class DirectBindTests: XCTestCase {
         XCTAssertNotNil(first)
         XCTAssertEqual(first, second)
         XCTAssertEqual(calls.value, 1)
-        clock.advance(31)
+        clock.advance(3)
         _ = await cache.lookup(ip: "100.64.0.9")
+        XCTAssertEqual(calls.value, 2)
+    }
+
+    /// A removed node's login stops being accepted once the 5 s positive TTL expires. The first lookup sees the node;
+    /// after it is removed, WhoIs fails, and a lookup past the TTL asks the CLI again and gets no identity.
+    func testRemovedNodeLoginIsNotAcceptedAfterTheAuthTTL() async {
+        let calls = DirectBindCallCounter()
+        let runner: FirstRunSetup.TailscaleCommandRunner = { _, _, _ in
+            calls.bump()
+            return calls.value == 1 ? .finished(output: Self.whoisJSON, status: 0) : .finished(output: Data(), status: 1)
+        }
+        let clock = DirectBindClock(Date())
+        let cache = DirectBindWhoIsCache(cli: "/fake/tailscale", runner: runner, clock: { clock.now })
+        XCTAssertNotNil(await cache.lookup(ip: "100.64.0.9"))
+        clock.advance(4)
+        XCTAssertNotNil(await cache.lookup(ip: "100.64.0.9"), "within the 5 s TTL the cached login is still served")
+        XCTAssertEqual(calls.value, 1)
+        clock.advance(2)
+        XCTAssertNil(await cache.lookup(ip: "100.64.0.9"), "past the 5 s TTL the removed node is no longer accepted")
         XCTAssertEqual(calls.value, 2)
     }
 
@@ -264,6 +283,24 @@ final class DirectBindTests: XCTestCase {
         clock.advance(2)
         _ = await cache.lookup(ip: "100.64.0.9")
         XCTAssertEqual(calls.value, 2, "the failure is 6 s old, past its TTL")
+    }
+
+    /// A retagged node's old user login stops being accepted once the 5 s positive TTL expires: after the retag, WhoIs
+    /// reports a tagged node with no user, so the request is refused.
+    func testRetaggedNodeLoginIsNotAcceptedAfterTheAuthTTL() async {
+        let calls = DirectBindCallCounter()
+        let tagged = Data(#"{"Node":{"Name":"box.example.ts.net.","Tags":["tag:x"]},"UserProfile":{"LoginName":"tagged-devices"}}"#.utf8)
+        let runner: FirstRunSetup.TailscaleCommandRunner = { _, _, _ in
+            calls.bump()
+            return .finished(output: calls.value == 1 ? Self.whoisJSON : tagged, status: 0)
+        }
+        let clock = DirectBindClock(Date())
+        let cache = DirectBindWhoIsCache(cli: "/fake/tailscale", runner: runner, clock: { clock.now })
+        XCTAssertEqual(await cache.lookup(ip: "100.64.0.9")?.user, "user@example.com")
+        clock.advance(6)
+        let after = await cache.lookup(ip: "100.64.0.9")
+        XCTAssertNil(after?.user, "after the TTL the retagged node has no user, so it is refused")
+        XCTAssertEqual(calls.value, 2)
     }
 
     func testWhoIsConcurrentMissesShareOneRunnerCall() async {
