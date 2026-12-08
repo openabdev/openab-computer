@@ -93,7 +93,7 @@ final class DirectBindTests: XCTestCase {
         XCTAssertFalse(DirectBindConfig.isTailnetIPv4("100.64..7"), "an empty component")
         XCTAssertFalse(DirectBindConfig.isTailnetIPv4("100.64.0.7.1"), "an extra component")
         XCTAssertFalse(DirectBindConfig.isTailnetIPv4("+100.64.0.1"), "a sign is not canonical decimal")
-        XCTAssertFalse(DirectBindConfig.isTailnetIPv4("100.64.0.01"), "a leading zero on the last octet")
+        XCTAssertFalse(DirectBindConfig.isTailnetIPv4("100.064.0.1"), "a leading zero is not canonical decimal")
         XCTAssertFalse(DirectBindConfig.isTailnetIPv4("100.0064.0.1"), "more than three digits")
         XCTAssertTrue(DirectBindConfig.isTailnetIPv4("100.64.0.0"), "zero is a valid octet")
         XCTAssertFalse(DirectBindConfig.isTailnetIPv4("100.128.0.0"), "just past 100.64.0.0/10")
