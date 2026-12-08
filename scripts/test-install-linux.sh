@@ -480,7 +480,7 @@ fi
 # installed here, and verify rejects a missing executable.
 if command -v systemd-analyze >/dev/null; then
   mkdir -p "$T/rt"; chmod 700 "$T/rt"   # a private runtime dir: verify never needs the real user manager
-  for name in directdefault managed; do
+  for name in directdefault managed servedefault legacyserve; do
     if ! out="$(HOME="$T/$name/home" XDG_RUNTIME_DIR="$T/rt" systemd-analyze --user verify "$T/$name/home/.config/systemd/user/oab-computer.service" 2>&1)" || [ -n "$out" ]; then
       echo "$out" >&2; fail "$name: systemd-analyze verify"
     fi

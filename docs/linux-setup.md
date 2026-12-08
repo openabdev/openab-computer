@@ -54,7 +54,7 @@ flowchart LR
     mcp --> hands
 ```
 
-One systemd **user** unit with linger enabled. In the default legacy serve mode the daemon listens on loopback and `tailscale serve` publishes it. With `--access-mode direct`, the same daemon binds the node's tailnet IPv4 address, terminates TLS itself with a certificate from `tailscale cert`, and records the caller's identity first-hand through `tailscale whois` in the audit file; the loopback listener remains for local control. The browser is a managed child of the
+One systemd **user** unit with linger enabled. In legacy serve mode (the default) the daemon listens on loopback and `tailscale serve` publishes it. With `--access-mode direct`, the same daemon binds the node's tailnet IPv4 address, terminates TLS itself with a certificate from `tailscale cert`, and records the caller's identity first-hand through `tailscale whois` in the audit file; the loopback listener remains for local control. The browser is a managed child of the
 daemon with no listening port of its own, the same shape as macOS
 ([#119](https://github.com/openabdev/openab-computer/issues/119),
 [ADR](adr/linux-browser-tier.md)). The installer writes no browser unit and no `MCP_UPSTREAM` line.
@@ -416,7 +416,7 @@ the profile and output folders stay. `remove` refuses while a managed browser is
 
 The managed browser has no TCP or UDP port and does not use `8794`. The daemon listens on
 `127.0.0.1:8795`; in direct mode it also listens on the node's tailnet IPv4 at the chosen
-HTTPS port (8443, the direct-mode default, with `--access-mode direct`). Serve mode, the installer default, publishes loopback through
+HTTPS port (8443, the direct-mode default, with `--access-mode direct`). Legacy serve mode, the installer default, publishes loopback through
 `tailscale serve --https=8444`. Chromium and Playwright hold two Unix listening sockets in the child's own `0700` temporary
 directory. They are not TCP or UDP ports, but they are listeners: another process of the same user
 can connect to them and drive the managed browser, so the claim "no socket of any kind" is not made.
@@ -700,7 +700,7 @@ ss -ltn 'sport = :5900'                  # must print no listener line
 
 ## 5. Expose it
 
-The installer default is serve. The daemon listens on loopback `127.0.0.1:8795`, and the printed root action `sudo tailscale serve --bg --https=8444 http://127.0.0.1:8795` publishes it at `https://<host>.<tailnet>.ts.net:8444`.
+The installer default is legacy serve mode (`--access-mode serve`). The daemon listens on loopback `127.0.0.1:8795`, and the printed root action `sudo tailscale serve --bg --https=8444 http://127.0.0.1:8795` publishes it at `https://<host>.<tailnet>.ts.net:8444`.
 
 Configured checks are AND-combined, exactly like the Swift daemon: a request must carry the bearer **and** arrive with an allow-listed `Tailscale-User-Login`. That header is only trustworthy because `BIND` is loopback and `tailscale serve` overwrites it; never bind to a LAN or tailnet address. A loopback request without the header is refused (`deny … no Tailscale-User-Login header` in `journalctl --user -u oab-computer`), which is why even local `POST /attach` goes through the `https://…:8444` URL.
 
@@ -942,7 +942,7 @@ What a box with no desktop needed beyond the Pi, all handled by `install-linux.s
   only.
 - **The loopback daemon is bearer-only in a direct-mode install** (`MCP_SERVE_IDENTITY=off`); use
   the direct `https://<host>.<tailnet>.ts.net:8443` URL that other tailnet callers use. In the
-  default serve install, `POST /attach` on loopback needs the `https://…:8444` URL (see section 5).
+  legacy serve mode install, `POST /attach` on loopback needs the `https://…:8444` URL (see section 5).
 - **`pkill -f` inside `ssh host 'sh -c …'` kills the `sh -c`** whose command line matches.
   Use `pkill -x <name>` — but `-x` matches at most 15 characters of the process name, so
   `pkill -x oab-computer` silently matches nothing.
