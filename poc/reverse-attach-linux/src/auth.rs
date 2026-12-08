@@ -19,10 +19,7 @@ pub(crate) struct AuthPolicy {
 
 fn serve_identity_enabled(value: Option<&str>) -> bool {
     // Default on, as on main. The installer's direct unit writes off explicitly.
-    match value {
-        Some("off") | Some("0") | Some("false") => false,
-        _ => true,
-    }
+    !matches!(value, Some("off") | Some("0") | Some("false"))
 }
 
 impl AuthPolicy {
