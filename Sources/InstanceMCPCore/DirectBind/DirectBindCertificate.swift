@@ -5,10 +5,14 @@ import Security
 
 /// The certificate for the direct listener, from the Tailscale CLI (openabdev/openab-computer#257).
 ///
-/// Files live in `~/.config/oab-computer/direct-bind/`. The directory is 0700. The live file is `<fqdn>.pem`, mode
-/// 0600, holding the certificate chain followed by the private key. Issuance writes into `.staging/` and installs the
-/// bundle with a single rename, so the certificate and the key can never be out of step. Nothing here is written into
-/// the repository, and no key bytes are logged.
+/// Files live in `~/.config/oab-computer/direct-bind/` (or the `--state-dir` equivalent). The directory is 0700. The
+/// live file is `<fqdn>.pem`, mode 0600, holding the certificate chain followed by the private key. The bundle is
+/// assembled in `.staging/` and installed with a single rename, so the certificate and the key can never be out of
+/// step. Nothing here is written into the repository, and no key bytes are logged.
+///
+/// The Tailscale CLI is sandboxed and cannot write into the directory above. It writes its certificate and key into
+/// `cliStagingDirectory()` (`~/.kube/oab-computer-direct-bind/`), the one home-relative write grant in its
+/// entitlements, and this code reads them from there. See `cliStagingDirectory()` for the reasoning.
 public enum DirectBindCertificate {
     public static let cliTimeout: TimeInterval = 60
 
@@ -41,6 +45,20 @@ public enum DirectBindCertificate {
     /// `~/.config/oab-computer/direct-bind`.
     public static func directory(home: String = NSHomeDirectory()) -> URL {
         URL(fileURLWithPath: home).appendingPathComponent(".config/oab-computer/direct-bind")
+    }
+
+    /// Where the sandboxed Tailscale CLI writes `tailscale cert` output: `~/.kube/oab-computer-direct-bind`.
+    ///
+    /// Measured from the app's entitlements (`codesign -d --entitlements -`, read only, 2026-12): Tailscale.app is
+    /// sandboxed (`com.apple.security.app-sandbox`). Its file grants are `files.downloads.read-write` (`~/Downloads`),
+    /// `files.user-selected.read-write` (files chosen in a panel) and one home-relative temporary exception,
+    /// `temporary-exception.files.home-relative-path.read-write` = `/.kube/`. Nothing else under home is writable, so
+    /// `~/.config`, `~/Library/Application Support` and `/tmp` all refuse the CLI's writes ("operation not permitted").
+    /// `~/.kube/` is the choice: it needs no TCC prompt when this unsandboxed daemon reads it, unlike `~/Downloads`
+    /// or another app's container. Its contents are deleted after each run. The grant is an exception Tailscale may
+    /// remove; then the issue step fails and logs the CLI exit status. Staging must not be shared by two daemons.
+    public static func cliStagingDirectory(home: String = NSHomeDirectory()) -> URL {
+        URL(fileURLWithPath: home).appendingPathComponent(".kube/oab-computer-direct-bind")
     }
 
     /// The live PEM bundle for `fqdn` inside `directory`.
@@ -80,31 +98,34 @@ public enum DirectBindCertificate {
         }
     }
 
-    /// Runs `tailscale cert` into `.staging/` and installs the bundle over the live one with one rename. Returns `true`
-    /// when the bytes differ from the live bundle, or there is none. On any error the live bundle is untouched.
+    /// Runs `tailscale cert` with its output in `cliStaging`, then assembles the bundle in `directory/.staging/` and
+    /// installs it over the live one with one rename. Returns `true` when the bytes differ from the live bundle, or
+    /// there is none. On any error the live bundle is untouched. A failed CLI run throws `cliFailed` with its exit
+    /// status and stderr.
     public static func issueOrRenew(cli: String, runner: FirstRunSetup.TailscaleCommandRunner,
-                                    directory: URL, fqdn: String) throws -> Bool {
+                                    directory: URL, fqdn: String, cliStaging: URL) throws -> Bool {
         guard validName(fqdn) else { throw Failure.invalidName }
         try ensurePrivateDirectory(directory)
         let staging = directory.appendingPathComponent(".staging")
         try ensurePrivateDirectory(staging)
-        let stageCrt = staging.appendingPathComponent("\(fqdn).crt")
-        let stageKey = staging.appendingPathComponent("\(fqdn).key")
+        try ensurePrivateDirectory(cliStaging)
+        let cliCrt = cliStaging.appendingPathComponent("\(fqdn).crt")
+        let cliKey = cliStaging.appendingPathComponent("\(fqdn).key")
         let stagePem = staging.appendingPathComponent("\(fqdn).pem")
         let live = bundleURL(directory: directory, fqdn: fqdn)
-        let scratch = [stageCrt, stageKey, stagePem]
+        let scratch = [cliCrt, cliKey, stagePem]
         defer { for url in scratch { try? FileManager.default.removeItem(at: url) } }
         for url in scratch { try? FileManager.default.removeItem(at: url) }
 
-        guard case .finished(_, let status) = runner(cli, ["cert", "--cert-file", stageCrt.path, "--key-file", stageKey.path, fqdn], cliTimeout),
-              status == 0 else {
-            throw Failure.cliFailed("did not finish")
+        let run = runner(cli, ["cert", "--cert-file", cliCrt.path, "--key-file", cliKey.path, fqdn], cliTimeout)
+        guard case .finished(_, let status) = run, status == 0 else {
+            throw Failure.cliFailed(describe(run))
         }
-        try setPrivate(stageCrt)
-        try setPrivate(stageKey)
-        guard try publicKeysMatch(certURL: stageCrt, keyURL: stageKey) else { throw Failure.keyMismatch }
-        let crt = try Data(contentsOf: stageCrt)
-        let key = try Data(contentsOf: stageKey)
+        try setPrivate(cliCrt)
+        try setPrivate(cliKey)
+        guard try publicKeysMatch(certURL: cliCrt, keyURL: cliKey) else { throw Failure.keyMismatch }
+        let crt = try Data(contentsOf: cliCrt)
+        let key = try Data(contentsOf: cliKey)
         guard !crt.isEmpty, !key.isEmpty else { throw Failure.cliFailed("empty output") }
         var bundle = crt
         if bundle.last != UInt8(ascii: "\n") { bundle.append(UInt8(ascii: "\n")) }
@@ -154,6 +175,24 @@ public enum DirectBindCertificate {
     }
 
     // MARK: - files
+
+    /// One line for a failed CLI run: the exit status and the first 400 characters of its output (stderr, appended by
+    /// the runner for a failing exit). A run that timed out or did not start says so. No key bytes are in the output.
+    static func describe(_ run: FirstRunSetup.TailscaleRun) -> String {
+        switch run {
+        case .finished(let output, let status):
+            let text = String(decoding: output, as: UTF8.self)
+                .split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " | ")
+            return "exit status \(status): \(text.isEmpty ? "no output" : String(text.prefix(400)))"
+        case .timeout:
+            return "timed out after \(Int(cliTimeout)) seconds"
+        case .launchFailed:
+            return "the CLI could not be started"
+        }
+    }
 
     /// Removes `identity-*.p12` files that a run killed between export and import left in `.staging/`. Each one holds
     /// a private key, and nothing else removes it. A missing staging directory is not an error.

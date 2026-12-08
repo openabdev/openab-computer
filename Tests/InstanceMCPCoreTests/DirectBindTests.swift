@@ -9,6 +9,9 @@ import XCTest
 final class DirectBindTests: XCTestCase {
     private var dir: URL!
 
+    /// The CLI's output directory for these tests: inside the temporary directory, never `~/.kube`.
+    private var cliStage: URL { dir.appendingPathComponent("cli-staging") }
+
     override func setUpWithError() throws {
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("direct-bind-tests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -107,7 +110,7 @@ final class DirectBindTests: XCTestCase {
         let target = dir.appendingPathComponent("direct-bind")
         let runner = fakeCert(from: fixture)
         let first = try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale", runner: runner,
-                                                           directory: target, fqdn: "box.example.ts.net")
+                                                           directory: target, fqdn: "box.example.ts.net", cliStaging: cliStage)
         XCTAssertTrue(first)
         let dirMode = try FileManager.default.attributesOfItem(atPath: target.path)[.posixPermissions] as? Int
         XCTAssertEqual(dirMode, 0o700)
@@ -117,7 +120,7 @@ final class DirectBindTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: target.appendingPathComponent("box.example.ts.net.crt").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: target.appendingPathComponent("box.example.ts.net.key").path))
         let second = try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale", runner: runner,
-                                                            directory: target, fqdn: "box.example.ts.net")
+                                                            directory: target, fqdn: "box.example.ts.net", cliStaging: cliStage)
         XCTAssertFalse(second, "same bytes must not count as a renewal")
     }
 
@@ -126,7 +129,7 @@ final class DirectBindTests: XCTestCase {
         let fixture = try makeCertificate(names: "box.example.ts.net", prefix: "fixture2")
         let target = dir.appendingPathComponent("direct-bind")
         _ = try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale", runner: fakeCert(from: fixture),
-                                                   directory: target, fqdn: "box.example.ts.net")
+                                                   directory: target, fqdn: "box.example.ts.net", cliStaging: cliStage)
         let live = target.appendingPathComponent("box.example.ts.net.pem")
         let liveBefore = try Data(contentsOf: live)
         let partial: FirstRunSetup.TailscaleCommandRunner = { _, args, _ in
@@ -136,7 +139,7 @@ final class DirectBindTests: XCTestCase {
             return .finished(output: Data(), status: 1)
         }
         XCTAssertThrowsError(try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale", runner: partial,
-                                                                    directory: target, fqdn: "box.example.ts.net"))
+                                                                    directory: target, fqdn: "box.example.ts.net", cliStaging: cliStage))
         XCTAssertEqual(try Data(contentsOf: live), liveBefore)
         XCTAssertFalse(FileManager.default.fileExists(atPath: target.appendingPathComponent(".staging/box.example.ts.net.pem").path))
     }
@@ -146,12 +149,12 @@ final class DirectBindTests: XCTestCase {
         let other = try makeCertificate(names: "box.example.ts.net", prefix: "pair-b")
         let target = dir.appendingPathComponent("direct-bind")
         _ = try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale", runner: fakeCert(from: good),
-                                                   directory: target, fqdn: "box.example.ts.net")
+                                                   directory: target, fqdn: "box.example.ts.net", cliStaging: cliStage)
         let live = target.appendingPathComponent("box.example.ts.net.pem")
         let liveBefore = try Data(contentsOf: live)
         XCTAssertThrowsError(try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale",
                                                                     runner: fakeCert(from: (cert: good.cert, key: other.key)),
-                                                                    directory: target, fqdn: "box.example.ts.net")) { error in
+                                                                    directory: target, fqdn: "box.example.ts.net", cliStaging: cliStage)) { error in
             XCTAssertEqual(error as? DirectBindCertificate.Failure, .keyMismatch)
         }
         XCTAssertEqual(try Data(contentsOf: live), liveBefore)
@@ -186,6 +189,43 @@ final class DirectBindTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: other.path))
         // A missing staging directory is not an error.
         DirectBindCertificate.sweepStaging(directory: dir.appendingPathComponent("never-created"))
+    }
+
+    /// `--state-dir` moves the bundle and the audit file under the given directory, and nothing is written to the
+    /// home directory the defaults would use.
+    func testStateDirectoryMovesTheBundleAndTheAudit() throws {
+        let fixture = try makeCertificate(names: "box.example.ts.net", prefix: "state-dir")
+        let state = dir.appendingPathComponent("state").path
+        let home = dir.appendingPathComponent("home").path
+        let target = StatePaths.directBindDirectory(stateDirectory: state, home: home)
+        XCTAssertEqual(target.path, state + "/direct-bind")
+        XCTAssertTrue(try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale", runner: fakeCert(from: fixture),
+                                                             directory: target, fqdn: "box.example.ts.net", cliStaging: cliStage))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: state + "/direct-bind/box.example.ts.net.pem"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home + "/.config/oab-computer/direct-bind"))
+
+        let audit = FileAuditLog(url: StatePaths.auditURL(stateDirectory: state))
+        audit.append(.object(["event": .string("test")]))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: state + "/audit.jsonl"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home + "/Library/Application Support/oab-computer/audit.jsonl"))
+    }
+
+    /// A failed `tailscale cert` run is logged with its exit status and its stderr, not only as the catch-all text.
+    func testCLIFailureLogsExitStatusAndStderr() {
+        let runner: FirstRunSetup.TailscaleCommandRunner = { _, args, _ in
+            if args.first == "status" {
+                return .finished(output: Data(#"{"Self":{"DNSName":"box.example.ts.net."}}"#.utf8), status: 0)
+            }
+            return .finished(output: Data("Error: no certificate for this node\n".utf8), status: 2)
+        }
+        let lines = LogLines()
+        let renewal = DirectBindRenewal(cli: "/fake/tailscale", runner: runner, directory: dir, cliStaging: cliStage,
+                                        log: { lines.add($0) }, onIdentity: { _ in })
+        var fqdn: String?
+        var loaded: Data?
+        XCTAssertEqual(renewal.step(fqdn: &fqdn, loaded: &loaded), DirectBindRenewal.retryEvery)
+        XCTAssertTrue(lines.contains("certificate not updated: tailscale cert: exit status 2: Error: no certificate for this node"),
+                      "\(lines.all)")
     }
 
     // MARK: - step 2: WhoIs audit
@@ -441,7 +481,7 @@ final class DirectBindTests: XCTestCase {
         let loads = DirectBindCallCounter()
         let installs = DirectBindCallCounter()
         let renewal = DirectBindRenewal(
-            cli: "/fake/tailscale", runner: runner, directory: dir, log: { _ in },
+            cli: "/fake/tailscale", runner: runner, directory: dir, cliStaging: cliStage, log: { _ in },
             onIdentity: { _ in installs.bump() },
             loadIdentity: { url in
                 loads.bump()
@@ -475,7 +515,7 @@ final class DirectBindTests: XCTestCase {
             return copy(cli, args, timeout)
         }
         let lines = LogLines()
-        let renewal = DirectBindRenewal(cli: "/fake/tailscale", runner: runner, directory: dir,
+        let renewal = DirectBindRenewal(cli: "/fake/tailscale", runner: runner, directory: dir, cliStaging: cliStage,
                                         log: { lines.add($0) }, onIdentity: { _ in })
         var fqdn: String?
         var loaded: Data?
@@ -498,7 +538,7 @@ final class DirectBindTests: XCTestCase {
             return .finished(output: Data(), status: 1)
         }
         let ticks = DirectBindCallCounter()
-        let renewal = DirectBindRenewal(cli: "/fake/tailscale", runner: runner, directory: dir, log: { _ in },
+        let renewal = DirectBindRenewal(cli: "/fake/tailscale", runner: runner, directory: dir, cliStaging: cliStage, log: { _ in },
                                         onIdentity: { _ in }, onTick: { ticks.bump() }, addressEvery: 0.02)
         renewal.start()
         try await Task.sleep(nanoseconds: 300_000_000)
@@ -520,7 +560,7 @@ final class DirectBindTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let stale = dir.appendingPathComponent("old.example.ts.net.pem")
         try Data("stale".utf8).write(to: stale)
-        let renewal = DirectBindRenewal(cli: "/fake/tailscale", runner: runner, directory: dir,
+        let renewal = DirectBindRenewal(cli: "/fake/tailscale", runner: runner, directory: dir, cliStaging: cliStage,
                                         log: { _ in }, onIdentity: { _ in })
         var fqdn: String?
         var loaded: Data?
