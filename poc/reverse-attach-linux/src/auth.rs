@@ -48,7 +48,8 @@ impl AuthPolicy {
             std::env::var("MCP_INSECURE_LOCAL").as_deref(),
             Ok("1") | Ok("true")
         );
-        let serve_identity = serve_identity_enabled(std::env::var("MCP_SERVE_IDENTITY").ok().as_deref());
+        let serve_identity =
+            serve_identity_enabled(std::env::var("MCP_SERVE_IDENTITY").ok().as_deref());
         // Dual mode: direct requests carry no forwarded login, so a login allow-list would refuse
         // every direct caller. Refuse the combination at startup instead.
         let direct_bind = matches!(
@@ -348,8 +349,14 @@ mod serve_identity_tests {
     fn dual_mode_direct_bearer_request_is_allowed_and_bad_bearer_denied() {
         // Direct listener: forwarded headers are stripped before auth, so only the bearer decides.
         let p = AuthPolicy::new_with_serve_identity(Some("t".into()), vec![], false, true).unwrap();
-        assert!(matches!(p.decide(Some("Bearer t"), None, false, false), Decision::Allow(_)));
-        assert!(matches!(p.decide(Some("Bearer x"), None, false, false), Decision::Deny(_)));
+        assert!(matches!(
+            p.decide(Some("Bearer t"), None, false, false),
+            Decision::Allow(_)
+        ));
+        assert!(matches!(
+            p.decide(Some("Bearer x"), None, false, false),
+            Decision::Deny(_)
+        ));
     }
 
     #[test]

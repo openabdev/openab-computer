@@ -1271,11 +1271,17 @@ mod direct_tests {
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
-            serve_one(s, direct_ctx(WhoIsMode::Audit, addr)).join().unwrap();
+            serve_one(s, direct_ctx(WhoIsMode::Audit, addr))
+                .join()
+                .unwrap();
         });
         let mut client = TcpStream::connect(addr).unwrap();
         // No Authorization header: the 404 must come before any auth check.
-        write!(client, "GET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+        write!(
+            client,
+            "GET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
         let mut raw = String::new();
         client.read_to_string(&mut raw).unwrap();
         server.join().unwrap();
