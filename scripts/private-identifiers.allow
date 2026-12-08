@@ -6,4 +6,4 @@ host README.md  # the word "black" in "an idle Mac returns black screenshots" (d
 host docs/operators.md  # same: "solid black" screenshot
 host poc/reverse-attach-linux/src/platform/linux/seat.rs  # Rust test variable named black (a blank output)
 host poc/reverse-attach-linux/src/jobs/tests.rs  # Rust test variable p1 (first poll)
-ip Tests/InstanceMCPCoreTests/DirectBindTests.swift  # 100.127.255.255, the top of the tailnet range, in the isTailnetIPv4 boundary test (owner decision)
+ip Tests/InstanceMCPCoreTests/DirectBindTests.swift 100.127.255.255  # the top of the tailnet range, in the isTailnetIPv4 boundary test (owner-approved, #257); no other literal is exempt

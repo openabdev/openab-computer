@@ -63,8 +63,8 @@ public final class DirectBindListener: @unchecked Sendable {
         }
     }
 
-    /// Called every `DirectBindRenewal.addressEvery` seconds. Re-reads the tailnet address: when it differs from the one served, the
-    /// listener is rebound to the new address. When nothing is serving, it tries again now.
+    /// Called every `DirectBindRenewal.addressEvery` seconds. Re-reads the tailnet address: when it differs from the one
+    /// served, the listener is rebound to the new address. When nothing is serving, it tries again now.
     public func tick() {
         queue.async {
             // One read of the address per tick, passed to `attempt`.

@@ -425,6 +425,7 @@ pub(crate) fn spawn_renewal(
     addr_tx: std::sync::mpsc::Sender<Ipv4Addr>,
 ) {
     let address_cli = cli.clone();
+    let install_tx = addr_tx.clone();
     thread::spawn(move || loop {
         if !address_tick(&*address_cli, &addr_tx) {
             return;
@@ -435,6 +436,7 @@ pub(crate) fn spawn_renewal(
         let mut last_name: Option<String> = None;
         let mut loaded: Option<Vec<u8>> = None;
         loop {
+            let first_identity = loaded.is_none();
             let wait = renewal_tick(
                 &*cli,
                 &dir,
@@ -443,6 +445,11 @@ pub(crate) fn spawn_renewal(
                 &holder,
                 server_config,
             );
+            // The bind loop ignores an address until an identity is installed, so an address read before the first
+            // install would wait for the next address tick (30 s). Reading it again now wakes the bind loop at once.
+            if first_identity && loaded.is_some() && !address_tick(&*cli, &install_tx) {
+                return;
+            }
             thread::sleep(wait);
         }
     });
@@ -1398,6 +1405,44 @@ mod tests {
         );
         assert!(bundle_path(&dir, "node.example.ts.net").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_address_is_sent_again_once_the_first_identity_is_installed() {
+        let dir = tmp("first-install").join("direct-bind");
+        let (crt, key) = self_signed_pem("node.example.ts.net");
+        // The certificate step is slow, so the address thread's first read reaches the channel before any identity
+        // exists. The second read must come from the install, well inside the 30 s address period.
+        let cli: Arc<CliFn> = Arc::new(move |args: &[&str], _| match args[0] {
+            "status" => {
+                thread::sleep(Duration::from_millis(300));
+                Ok(STATUS.to_string())
+            }
+            "ip" => Ok("100.64.0.9\n".to_string()),
+            _ => {
+                let at = |flag: &str| args[args.iter().position(|a| *a == flag).unwrap() + 1];
+                fs::write(at("--cert-file"), &crt).unwrap();
+                fs::write(at("--key-file"), &key).unwrap();
+                Ok(String::new())
+            }
+        });
+        let holder: Holder = Arc::new(RwLock::new(None));
+        let (tx, rx) = std::sync::mpsc::channel::<Ipv4Addr>();
+        spawn_renewal(holder.clone(), cli, dir.clone(), tx);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(Ipv4Addr::new(100, 64, 0, 9))
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(Ipv4Addr::new(100, 64, 0, 9)),
+            "the install wakes the bind loop with the address"
+        );
+        assert!(
+            holder.read().unwrap().is_some(),
+            "the identity is installed"
+        );
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]
