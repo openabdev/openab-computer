@@ -218,13 +218,35 @@ final class DirectBindTests: XCTestCase {
         let clock = DirectBindClock(Date())
         let cache = DirectBindWhoIsCache(cli: "/fake/tailscale", runner: runner, clock: { clock.now })
         let first = await cache.lookup(ip: "100.64.0.9")
-        clock.advance(30)
+        clock.advance(3)
         let second = await cache.lookup(ip: "100.64.0.9")
         XCTAssertNotNil(first)
         XCTAssertEqual(first, second)
         XCTAssertEqual(calls.value, 1)
-        clock.advance(31)
+        clock.advance(3)
         _ = await cache.lookup(ip: "100.64.0.9")
+        XCTAssertEqual(calls.value, 2)
+    }
+
+    /// A removed node's login stops being accepted once the 5 s positive TTL expires. The first lookup sees the node;
+    /// after it is removed, WhoIs fails, and a lookup past the TTL asks the CLI again and gets no identity.
+    func testRemovedNodeLoginIsNotAcceptedAfterTheAuthTTL() async {
+        let calls = DirectBindCallCounter()
+        let runner: FirstRunSetup.TailscaleCommandRunner = { _, _, _ in
+            calls.bump()
+            return calls.value == 1 ? .finished(output: Self.whoisJSON, status: 0) : .finished(output: Data(), status: 1)
+        }
+        let clock = DirectBindClock(Date())
+        let cache = DirectBindWhoIsCache(cli: "/fake/tailscale", runner: runner, clock: { clock.now })
+        let first = await cache.lookup(ip: "100.64.0.9")
+        XCTAssertNotNil(first)
+        clock.advance(4)
+        let within = await cache.lookup(ip: "100.64.0.9")
+        XCTAssertNotNil(within, "within the 5 s TTL the cached login is still served")
+        XCTAssertEqual(calls.value, 1)
+        clock.advance(2)
+        let past = await cache.lookup(ip: "100.64.0.9")
+        XCTAssertNil(past, "past the 5 s TTL the removed node is no longer accepted")
         XCTAssertEqual(calls.value, 2)
     }
 
@@ -264,6 +286,25 @@ final class DirectBindTests: XCTestCase {
         clock.advance(2)
         _ = await cache.lookup(ip: "100.64.0.9")
         XCTAssertEqual(calls.value, 2, "the failure is 6 s old, past its TTL")
+    }
+
+    /// A retagged node's old user login stops being accepted once the 5 s positive TTL expires: after the retag, WhoIs
+    /// reports a tagged node with no user, so the request is refused.
+    func testRetaggedNodeLoginIsNotAcceptedAfterTheAuthTTL() async {
+        let calls = DirectBindCallCounter()
+        let tagged = Data(#"{"Node":{"Name":"box.example.ts.net.","Tags":["tag:x"]},"UserProfile":{"LoginName":"tagged-devices"}}"#.utf8)
+        let runner: FirstRunSetup.TailscaleCommandRunner = { _, _, _ in
+            calls.bump()
+            return .finished(output: calls.value == 1 ? Self.whoisJSON : tagged, status: 0)
+        }
+        let clock = DirectBindClock(Date())
+        let cache = DirectBindWhoIsCache(cli: "/fake/tailscale", runner: runner, clock: { clock.now })
+        let before = await cache.lookup(ip: "100.64.0.9")
+        XCTAssertEqual(before?.user, "user@example.com")
+        clock.advance(6)
+        let after = await cache.lookup(ip: "100.64.0.9")
+        XCTAssertNil(after?.user, "after the TTL the retagged node has no user, so it is refused")
+        XCTAssertEqual(calls.value, 2)
     }
 
     func testWhoIsConcurrentMissesShareOneRunnerCall() async {
@@ -316,13 +357,13 @@ final class DirectBindTests: XCTestCase {
         _ = await cache.lookup(ip: "100.64.0.2")
         let before = await cache.entryCount
         XCTAssertEqual(before, 2)
-        // The failure for .2 is past its 5 s TTL and goes; the success for .1 is still fresh.
+        // The failure for .2 and the success for .1 are both past their 5 s TTL and go; only .3 remains.
         clock.advance(6)
         _ = await cache.lookup(ip: "100.64.0.3")
         let mid = await cache.entryCount
-        XCTAssertEqual(mid, 2)
-        // Now .1 (61 s old) and .3 (55 s old) are both expired; only the new .4 entry remains.
-        clock.advance(55)
+        XCTAssertEqual(mid, 1)
+        // Now .3 (6 s old) is expired; only the new .4 entry remains.
+        clock.advance(6)
         _ = await cache.lookup(ip: "100.64.0.4")
         let after = await cache.entryCount
         XCTAssertEqual(after, 1)
@@ -357,19 +398,17 @@ final class DirectBindTests: XCTestCase {
         XCTAssertEqual(queue.dropped, 8)
     }
 
-    func testAuditRecordNamesIdentityAndDecisionAndNeverEnforces() async {
-        let runner: FirstRunSetup.TailscaleCommandRunner = { _, _, _ in .finished(output: Self.whoisJSON, status: 0) }
+    func testAuditRecordNamesIdentityAndDecision() async {
         let log = InMemoryAuditLog()
-        let audit = DirectBindAudit(cache: DirectBindWhoIsCache(cli: "/fake/tailscale", runner: runner),
-                                    allowLogins: ["user@example.com"],
-                                    auditLog: log)
+        let audit = DirectBindAudit(allowLogins: ["user@example.com"], auditLog: log)
         let request = HTTPRequest(method: "POST", path: "/mcp", query: "", headers: [:], body: Data())
-        let line = await audit.record(peerIP: "100.64.0.9", peerPort: 5555, request: request, auth: "deny")
-        XCTAssertEqual(line, "direct-bind audit: peer=100.64.0.9:5555 node=box user=user@example.com tags=- would=allow reason=matched auth=deny enforced=false")
+        let id = DirectBindWhoIs.parse(Self.whoisJSON)
+        let line = audit.record(peerIP: "100.64.0.9", peerPort: 5555, request: request, auth: "deny", identity: id)
+        XCTAssertEqual(line, "direct-bind audit: peer=100.64.0.9:5555 node=box user=user@example.com tags=- would=allow reason=matched auth=deny enforced=true")
         XCTAssertEqual(log.entries.first?["event"], .string("direct_bind_whois"))
-        XCTAssertEqual(log.entries.first?["enforced"], .bool(false))
+        XCTAssertEqual(log.entries.first?["enforced"], .bool(true))
         let health = HTTPRequest(method: "GET", path: "/healthz", query: "", headers: [:], body: Data())
-        let none = await audit.record(peerIP: "100.64.0.9", peerPort: 5555, request: health, auth: "allow")
+        let none = audit.record(peerIP: "100.64.0.9", peerPort: 5555, request: health, auth: "allow", identity: id)
         XCTAssertNil(none)
         XCTAssertEqual(log.entries.count, 1)
     }
@@ -379,8 +418,7 @@ final class DirectBindTests: XCTestCase {
     func testDropRecordIsWrittenAtEachPowerOfTwo() {
         let log = InMemoryAuditLog()
         let lines = LogLines()
-        let audit = DirectBindAudit(cache: DirectBindWhoIsCache(cli: nil, runner: { _, _, _ in .finished(output: Data(), status: 1) }),
-                                    allowLogins: [], auditLog: log, log: { lines.add($0) })
+        let audit = DirectBindAudit(allowLogins: [], auditLog: log, log: { lines.add($0) })
         for n in 1...9 { audit.recordDrop(dropped: n) }
         let dropped = log.entries
             .filter { $0["event"] == .string("direct_bind_audit_dropped") }
@@ -535,6 +573,66 @@ final class DirectBindTests: XCTestCase {
         XCTAssertTrue(reply.hasPrefix("HTTP/1.1 401"), reply)
     }
 
+    /// The direct listener as the app wires it with `--allow-login` and `--token`: the login for each peer comes from
+    /// `identify` (`tailscale whois`), and the client's own identity headers are dropped.
+    private func verifiedDirectListener(prefix: String, login: String?) async throws -> (LoopbackHTTPServer, UInt16, (cert: URL, key: URL)) {
+        let fixture = try makeCertificate(names: "localhost", prefix: prefix)
+        let identity = try DirectBindCertificate.identity(bundleURL: try makeBundle(fixture, name: "\(prefix)-bundle"))
+        let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []),
+                                       auth: AuthPolicy(allowedLogins: ["user@example.com"], bearerToken: "x"))
+        let lines = LogLines()
+        let server = try LoopbackHTTPServer(host: "127.0.0.1", port: 0, endpoint: endpoint,
+                                            log: { lines.add($0) }, identity: identity,
+                                            identify: { _ in login.map { WhoIsIdentity(node: "box", user: $0, tags: []) } })
+        server.start()
+        let ready = await waitUntil { lines.contains("listening") }
+        XCTAssertTrue(ready)
+        return (server, try XCTUnwrap(server.port), fixture)
+    }
+
+    /// A valid bearer and an allowed WhoIs login pass on the direct listener.
+    func testValidBearerAndAllowedLoginPassOnTheDirectListener() async throws {
+        let (server, port, fixture) = try await verifiedDirectListener(prefix: "login-ok", login: "user@example.com")
+        defer { server.stop() }
+        let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.mcpRaw(bearer: "x"))
+        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 200"), reply)
+    }
+
+    /// A valid bearer with a WhoIs login that is not on the allow list is refused with 403.
+    func testValidBearerAndDisallowedLoginAreRefusedOnTheDirectListener() async throws {
+        let (server, port, fixture) = try await verifiedDirectListener(prefix: "login-bad", login: "evil@example.com")
+        defer { server.stop() }
+        let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.mcpRaw(bearer: "x"))
+        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 403"), reply)
+    }
+
+    /// A client that sends an allowed `Tailscale-User-Login` header with a valid bearer gets no credit for it on the
+    /// direct listener: the header is dropped, and WhoIs reports no login for this peer, so the request is refused.
+    func testClientSuppliedLoginHeaderIsIgnoredOnTheDirectListener() async throws {
+        let (server, port, fixture) = try await verifiedDirectListener(prefix: "spoof", login: nil)
+        defer { server.stop() }
+        let raw = Self.mcpRaw(bearer: "x").replacingOccurrences(
+            of: "Content-Length:", with: "Tailscale-User-Login: user@example.com\r\nContent-Length:")
+        let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: raw)
+        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 401"), reply)
+    }
+
+    /// An invalid bearer is refused even when the WhoIs login is allowed.
+    func testInvalidBearerIsRefusedOnTheDirectListener() async throws {
+        let (server, port, fixture) = try await verifiedDirectListener(prefix: "bearer-bad", login: "user@example.com")
+        defer { server.stop() }
+        let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.mcpRaw(bearer: "wrong"))
+        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 401"), reply)
+    }
+
+    /// A valid bearer with no WhoIs login (lookup failed, or a tagged node) is refused.
+    func testMissingLoginIsRefusedOnTheDirectListener() async throws {
+        let (server, port, fixture) = try await verifiedDirectListener(prefix: "login-none", login: nil)
+        defer { server.stop() }
+        let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.mcpRaw(bearer: "x"))
+        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 401"), reply)
+    }
+
     /// Port conflict: a plain socket holds the port, so the first bind fails asynchronously. The listener must retry
     /// and serve once the port is free.
     func testBindFailureIsRetriedUntilThePortIsFree() async throws {
@@ -547,7 +645,7 @@ final class DirectBindTests: XCTestCase {
         let listener = DirectBindListener(address: { "127.0.0.1" }, port: port,
                                           endpoint: MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []),
                                                                     auth: AuthPolicy(bearerToken: "x")),
-                                          log: { lines.add($0) }, whois: { _, _, _, _ in nil }, retryDelay: 0.2)
+                                          log: { lines.add($0) }, whois: { _, _, _, _, _ in nil }, retryDelay: 0.2)
         listener.install(identity: identity)
         let failed = await waitUntil { lines.contains("bind failed") }
         XCTAssertTrue(failed, "the held port must fail the first bind")
@@ -575,7 +673,7 @@ final class DirectBindTests: XCTestCase {
             address: { good.isOpen ? "127.0.0.1" : "192.0.2.1" },
             port: port,
             endpoint: MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []), auth: AuthPolicy(bearerToken: "x")),
-            log: { lines.add($0) }, whois: { _, _, _, _ in nil }, retryDelay: 1.0)
+            log: { lines.add($0) }, whois: { _, _, _, _, _ in nil }, retryDelay: 1.0)
 
         listener.install(identity: firstIdentity)
         let started = await waitUntil { lines.contains("listening on the tailnet address") }
@@ -614,7 +712,7 @@ final class DirectBindTests: XCTestCase {
             address: { reads.bump(); return reads.value == 1 ? "127.0.0.1" : "0.0.0.0" },
             port: port,
             endpoint: MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []), auth: AuthPolicy(bearerToken: "x")),
-            log: { lines.add($0) }, whois: { _, _, _, _ in nil }, retryDelay: 0.2)
+            log: { lines.add($0) }, whois: { _, _, _, _, _ in nil }, retryDelay: 0.2)
         listener.install(identity: identity)
         // The tick runs before the first bind reports ready, so it sees a listener that is still starting.
         listener.tick()
@@ -635,7 +733,7 @@ final class DirectBindTests: XCTestCase {
             address: { loopback.isOpen ? "127.0.0.1" : "0.0.0.0" },
             port: port,
             endpoint: MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []), auth: AuthPolicy(bearerToken: "x")),
-            log: { lines.add($0) }, whois: { _, _, _, _ in nil }, retryDelay: 0.2)
+            log: { lines.add($0) }, whois: { _, _, _, _, _ in nil }, retryDelay: 0.2)
         listener.install(identity: identity)
         let started = await waitUntil { lines.contains("listening on the tailnet address") }
         XCTAssertTrue(started)
@@ -825,7 +923,7 @@ final class DirectBindTests: XCTestCase {
         let served = LogLines()
         let server = try LoopbackHTTPServer(host: "127.0.0.1", port: 0, endpoint: endpoint,
                                             log: { lines.add($0) }, identity: identity,
-                                            whois: { _, _, _, label in served.add(label); return nil })
+                                            whois: { _, _, _, label, _ in served.add(label); return nil })
         server.start()
         let ready = await waitUntil { lines.contains("listening") }
         XCTAssertTrue(ready)

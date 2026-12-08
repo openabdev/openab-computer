@@ -186,7 +186,7 @@ final class AuthPolicyTests: XCTestCase {
     func testLoginAllowlistCaseInsensitive() {
         let p = AuthPolicy(allowedLogins: ["Owner@Example.com"])
         XCTAssertEqual(p.decide(headers: ["tailscale-user-login": "owner@example.com"], remoteIsLoopback: true), .allow(principal: "owner@example.com"))
-        XCTAssertEqual(p.decide(headers: ["tailscale-user-login": "other@example.com"], remoteIsLoopback: true), .deny(reason: "login other@example.com not allowed"))
+        XCTAssertEqual(p.decide(headers: ["tailscale-user-login": "other@example.com"], remoteIsLoopback: true), .forbidden(reason: "login other@example.com not allowed"))
     }
 
     func testLoginRequiredWhenAllowlistSet() {
@@ -195,6 +195,70 @@ final class AuthPolicyTests: XCTestCase {
         if case .allow = p.decide(headers: [:], remoteIsLoopback: true) { XCTFail("must deny") }
         // With X-Forwarded-For but no login (a tailnet peer not logged in) → deny.
         if case .allow = p.decide(headers: ["x-forwarded-for": "100.1.2.3"], remoteIsLoopback: true) { XCTFail("must deny") }
+    }
+
+    /// Allow list and bearer both configured: a valid bearer with no login is refused, and so is a valid bearer with
+    /// a login that is not on the list. Both checks must pass.
+    func testAllowLoginWithTokenNeedsBothTheBearerAndTheLogin() {
+        let p = AuthPolicy(allowedLogins: ["a@b"], bearerToken: "t")
+        XCTAssertEqual(p.decide(headers: ["authorization": "Bearer t", "tailscale-user-login": "a@b"],
+                                remoteIsLoopback: false), .allow(principal: "a@b"))
+        XCTAssertEqual(p.decide(headers: ["authorization": "Bearer t"], remoteIsLoopback: false),
+                       .deny(reason: "no Tailscale identity on request"))
+        XCTAssertEqual(p.decide(headers: ["authorization": "Bearer t", "tailscale-user-login": "x@y"],
+                                remoteIsLoopback: false), .forbidden(reason: "login x@y not allowed"))
+        XCTAssertEqual(p.decide(headers: ["authorization": "Bearer wrong", "tailscale-user-login": "a@b"],
+                                remoteIsLoopback: false), .deny(reason: "bad token"))
+    }
+
+    /// Loopback with --allow-login: a valid bearer with no login header is refused, because loopback has no identity
+    /// source a bearer can stand in for. A login header that is on the list passes. A login that is not on the list is
+    /// `forbidden`, which the endpoint maps to 401 on loopback and 403 on the direct listener.
+    func testLoopbackWithAllowLoginRefusesAValidBearerWithNoLogin() {
+        let p = AuthPolicy(allowedLogins: ["a@b"], bearerToken: "t")
+        if case .allow = p.decide(headers: ["authorization": "Bearer t"], remoteIsLoopback: true) {
+            XCTFail("loopback with --allow-login must refuse a bearer-only request")
+        }
+        if case .allow = p.decide(headers: ["authorization": "Bearer t", "x-forwarded-for": "100.1.2.3"], remoteIsLoopback: true) {
+            XCTFail("loopback request forwarded by tailscale serve with no login must be refused")
+        }
+        XCTAssertEqual(p.decide(headers: ["authorization": "Bearer t", "tailscale-user-login": "x@y"], remoteIsLoopback: true),
+                       .forbidden(reason: "login x@y not allowed"))
+    }
+
+    /// Loopback keeps 401 for a login outside the allow list, and the direct listener answers 403 for the same refusal.
+    func testLoopbackAnswers401AndDirectAnswers403ForADisallowedLogin() async {
+        let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []),
+                                       auth: AuthPolicy(allowedLogins: ["a@b"], bearerToken: "t"))
+        let req = HTTPRequest(method: "POST", path: "/mcp", query: nil,
+                              headers: ["content-type": "application/json", "authorization": "Bearer t",
+                                        "tailscale-user-login": "x@y"], body: Data())
+        let loopback = await endpoint.handle(req, remoteIsLoopback: true)
+        let direct = await endpoint.handle(req, remoteIsLoopback: false, direct: true)
+        XCTAssertEqual(loopback.status, 401)
+        XCTAssertEqual(direct.status, 403)
+    }
+
+    /// The startup refusal: `--direct-bind` needs `--token`, with or without `--allow-login`. Without `--direct-bind`
+    /// nothing is refused here.
+    func testDirectBindWithAllowLoginNeedsToken() {
+        XCTAssertNotNil(AuthPolicy(allowedLogins: ["a@b"]).directBindRefusal(directBind: true))
+        XCTAssertNil(AuthPolicy(allowedLogins: ["a@b"], bearerToken: "t").directBindRefusal(directBind: true))
+        XCTAssertNil(AuthPolicy(bearerToken: "t").directBindRefusal(directBind: true))
+        XCTAssertNil(AuthPolicy(allowedLogins: ["a@b"]).directBindRefusal(directBind: false))
+    }
+
+    /// Regression: `--direct-bind` without `--token` must not start, even with `--insecure-local` and no
+    /// `--allow-login`. Without a bearer, a WhoIs login alone would authorize `/mcp` on the direct listener.
+    func testDirectBindWithoutTokenIsRefusedEvenWithoutAllowLogin() {
+        let loginOnly = AuthPolicy(allowLocalUnauthenticated: true)
+        XCTAssertNotNil(loginOnly.directBindRefusal(directBind: true))
+        XCTAssertNotNil(AuthPolicy(allowedLogins: ["a@b"], allowLocalUnauthenticated: true).directBindRefusal(directBind: true))
+        XCTAssertNil(loginOnly.directBindRefusal(directBind: false))
+    }
+
+    func testEmptyBearerTokenFailsValidation() {
+        XCTAssertThrowsError(try AuthPolicy(allowedLogins: ["a@b"], bearerToken: "").validate())
     }
 
     func testInsecureLocalOnlyForBareLoopback() {

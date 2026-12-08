@@ -36,7 +36,7 @@ struct Options {
     var switchboardRequestedProfile: String? = nil
     /// Let `ui_action` set secure fields through the switchboard (refused by default).
     var switchboardAllowSecureSetValue = false
-    /// Direct-bind mode (openabdev/openab-computer#257): TLS on the tailnet address, audit-only WhoIs. Off by default.
+    /// Direct-bind mode (openabdev/openab-computer#257): TLS on the tailnet address, WhoIs login enforced against --allow-login. Off by default.
     var directBind = false
     var directBindPort: UInt16 = 8443
 }
@@ -71,11 +71,10 @@ func usage() -> Never {
                       a child process over stdio, with no listener. Without an install the browser
                       tools stay unlisted and the menu says Playwright is not installed.
       --direct-bind   Also listen on this node's tailnet IPv4 address with TLS, using a certificate from
-                      `tailscale cert`. Each caller's WhoIs identity and the decision the allow list
-                      would give are logged and audited. The WhoIs audit blocks nothing yet. Default off.
-                      With --allow-login set, every direct request is refused, because the direct listener
-                      drops the Tailscale identity headers and no login can be checked. Until step 3, the
-                      direct listener serves token-only configurations.
+                      `tailscale cert`. A request is served only when its bearer matches --token. With
+                      --allow-login, its login from `tailscale whois` must also be on that list. Each caller's
+                      identity is also logged and audited. Default off. Requires --token (a login alone never
+                      authorizes).
       --direct-bind-port <n>
                       Port of that listener (default 8443).
       --no-attach     Disable the reverse-attach plane (POST/GET /attach, DELETE /attach/{id}):
@@ -127,7 +126,10 @@ while !args.isEmpty {
         opts.port = p
     case "--path": opts.path = next(a)
     case "--allow-login": opts.allowLogins.insert(next(a))
-    case "--token": opts.token = next(a)
+    case "--token":
+        let t = next(a)
+        guard !t.isEmpty else { fputs("--token is empty\n", stderr); usage() }
+        opts.token = t
     case "--token-file": opts.tokenFile = next(a)
     case "--insecure-local": opts.insecureLocal = true
     case "--quiet": opts.quiet = true
@@ -276,6 +278,9 @@ if let raw = opts.switchboard {
 
 let auth = AuthPolicy(allowedLogins: opts.allowLogins, bearerToken: opts.token, allowLocalUnauthenticated: opts.insecureLocal)
 do { try auth.validate() } catch { fputs("\(error)\n", stderr); exit(64) }
+if let refusal = auth.directBindRefusal(directBind: opts.directBind) {
+    fputs("\(refusal)\n", stderr); exit(64)
+}
 
 let fmt = ISO8601DateFormatter()
 nonisolated(unsafe) var statusItem: StatusItemController? = nil
@@ -427,19 +432,16 @@ do {
 // address. Only with --direct-bind; the loopback listener above is unchanged and no `tailscale serve` call is made.
 nonisolated(unsafe) var directBindRenewal: DirectBindRenewal? = nil
 if opts.directBind {
-    if !opts.allowLogins.isEmpty {
-        log("direct-bind: --allow-login is set, so requests on the direct listener that rely on a login are refused; "
-            + "the listener drops the Tailscale identity headers. Use --token for direct clients until step 3.")
-    }
     if !DirectBindCertificate.isSupported {
         log("direct-bind: needs macOS 15 or later; the direct listener is not started")
     } else if let cli = FirstRunSetup.tailscaleCandidates().first {
         let whoisCache = DirectBindWhoIsCache(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner)
-        let audit = DirectBindAudit(cache: whoisCache, allowLogins: opts.allowLogins, auditLog: auditLog, log: log)
+        let audit = DirectBindAudit(allowLogins: opts.allowLogins, auditLog: auditLog, log: log)
         let directListener = DirectBindListener(
             address: { try DirectBindCertificate.tailnetIPv4(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner) },
             port: opts.directBindPort, endpoint: endpoint, log: log,
-            whois: { ip, port, req, auth in await audit.record(peerIP: ip, peerPort: port, request: req, auth: auth) },
+            identify: { ip in await whoisCache.lookup(ip: ip) },
+            whois: { ip, port, req, auth, id in audit.record(peerIP: ip, peerPort: port, request: req, auth: auth, identity: id) },
             onAuditDrop: { audit.recordDrop(dropped: $0) })
         directBindRenewal = DirectBindRenewal(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner,
                                               directory: DirectBindCertificate.directory(), log: log,

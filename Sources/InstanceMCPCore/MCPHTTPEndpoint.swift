@@ -32,7 +32,8 @@ public actor MCPHTTPEndpoint {
     /// unauthenticated unknown path the Swift direct listener therefore returns 404 (audited as `deny`), whereas the
     /// Rust build runs auth first and returns 401 (also audited as `deny`). Aligning that response is deferred to
     /// step 3 in #257.
-    public func handle(_ req: HTTPRequest, remoteIsLoopback: Bool,
+    /// `direct` is true on the direct TLS listener. There a login outside the allow list gets 403; loopback keeps 401.
+    public func handle(_ req: HTTPRequest, remoteIsLoopback: Bool, direct: Bool = false,
                        auditLabel: (@Sendable (String) -> Void)? = nil) async -> HTTPResponse {
         if req.path == "/healthz" { return .text(200, "ok\n") }
         let isAttach = attach != nil && (req.path == "/attach" || req.path.hasPrefix("/attach/"))
@@ -40,7 +41,7 @@ public actor MCPHTTPEndpoint {
             if let auditLabel {
                 switch auth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback) {
                 case .allow: auditLabel("allow")
-                case .deny: auditLabel("deny")
+                case .deny, .forbidden: auditLabel("deny")
                 }
             }
             return .text(404, "not found\n")
@@ -51,6 +52,10 @@ public actor MCPHTTPEndpoint {
             auditLabel?("deny")
             log("deny \(req.method) \(req.path) from \(req.headers["x-forwarded-for"] ?? "local"): \(why)")
             return .text(401, "unauthorized\n")
+        case .forbidden(let why):
+            auditLabel?("deny")
+            log("deny \(req.method) \(req.path) from \(req.headers["x-forwarded-for"] ?? "local"): \(why)")
+            return direct ? .text(403, "forbidden\n") : .text(401, "unauthorized\n")
         case .allow(let who):
             if isAttach {
                 auditLabel?("allow")
@@ -187,15 +192,18 @@ extension MCPHTTPEndpoint {
 /// client; keep-alive honoured; requests on a connection are processed serially.
 ///
 /// With `identity` set, the listener speaks TLS, treats every peer as not loopback, and drops the Tailscale identity
-/// headers from each request (direct-bind mode, openabdev/openab-computer#257). With `whois` set, each request gets a
-/// line from the hook before it is handled. Nothing else changes.
+/// headers from each request (direct-bind mode, openabdev/openab-computer#257). With `identify` set, each request gets
+/// the login that `identify` returns for its peer as `tailscale-user-login` (nil leaves it unset, which the policy
+/// refuses when an allow list is configured). With `whois` set, each request gets a line from the hook before it is
+/// handled. Nothing else changes.
 public final class LoopbackHTTPServer: @unchecked Sendable {
     private let listener: NWListener
     private let endpoint: MCPHTTPEndpoint
     private let queue = DispatchQueue(label: "oab-computer.http", qos: .userInitiated)
     private let log: @Sendable (String) -> Void
     private let isTLS: Bool
-    private let whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ auditLabel: String) async -> String?)?
+    private let whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ auditLabel: String, _ identity: WhoIsIdentity?) async -> String?)?
+    private let identify: (@Sendable (_ peerIP: String) async -> WhoIsIdentity?)?
     /// Bounds the audit lookups in flight (openabdev/openab-computer#257 step 2).
     private let auditQueue = DirectBindAuditQueue(limit: 32)
     private let onAuditDrop: (@Sendable (Int) -> Void)?
@@ -217,7 +225,8 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
 
     public init(host: String, port: UInt16, endpoint: MCPHTTPEndpoint, log: @escaping @Sendable (String) -> Void,
                 identity: SecIdentity? = nil,
-                whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ auditLabel: String) async -> String?)? = nil,
+                identify: (@Sendable (_ peerIP: String) async -> WhoIsIdentity?)? = nil,
+                whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ auditLabel: String, _ identity: WhoIsIdentity?) async -> String?)? = nil,
                 onAuditDrop: (@Sendable (Int) -> Void)? = nil,
                 connectionLimit: Int = DirectBindListener.connectionLimit,
                 idleTimeout: TimeInterval = DirectBindListener.idleTimeout) throws {
@@ -225,6 +234,7 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
         self.log = log
         self.isTLS = identity != nil
         self.whois = whois
+        self.identify = identify
         self.onAuditDrop = onAuditDrop
         self.connectionLimit = connectionLimit
         self.idleTimeout = idleTimeout
@@ -336,6 +346,18 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
         })
     }
 
+    /// The request as the direct listener checks it: the client's identity headers removed, and the login from
+    /// `identify` set in their place. `identify` runs once per request; the returned identity is also what the audit
+    /// line names, so auth and audit see the same lookup.
+    private func directRequest(_ parsed: HTTPRequest, peerIP: String) async -> (HTTPRequest, WhoIsIdentity?) {
+        var req = DirectBindConfig.withoutIdentityHeaders(parsed)
+        let identity = await identify?(peerIP)
+        if let login = identity?.user {
+            req.headers["tailscale-user-login"] = login
+        }
+        return (req, identity)
+    }
+
     private func readLoop(_ conn: NWConnection, buffer: Data, peer: Peer, idle: IdleTimer) {
         if isTLS { idle.arm(after: idleTimeout, queue: queue) { conn.cancel() } }
         conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
@@ -352,31 +374,34 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
                 self.send(conn, resp, idle: idle) { conn.cancel() }
             case .request(let parsed, let consumed):
                 let rest = Data(buf.dropFirst(consumed))
-                let req = self.isTLS ? DirectBindConfig.withoutIdentityHeaders(parsed) : parsed
-                let keepAlive = req.header("connection")?.lowercased() != "close"
+                let keepAlive = parsed.header("connection")?.lowercased() != "close"
                 // A request is being answered, so the idle timer stops. The keep-alive path arms it again.
                 idle.disarm()
-                // The audit runs for each request that reaches the auth check, with the policy result `auth`.
-                // A health check never reaches this, so it takes no audit slot. A refused audit reports the
-                // running refusal total from the same locked update that counted it.
-                let auditLabel: (@Sendable (String) -> Void)? = self.whois.map { hook in
-                    let log = self.log
-                    let queue = self.auditQueue
-                    let onDrop = self.onAuditDrop
-                    return { auth in
-                        switch queue.acquire() {
-                        case .acquired:
-                            Task {
-                                defer { queue.release() }
-                                if let line = await hook(peer.ip, peer.port, req, auth) { log(line) }
+                Task {
+                    // On the direct listener the client's identity headers are dropped, and the login is the one
+                    // `tailscale whois` reports for the peer. Without it the request has no login, so an allow list refuses it.
+                    let (req, identity) = self.isTLS ? await self.directRequest(parsed, peerIP: peer.ip) : (parsed, nil)
+                    // The audit runs for each request except a health check, with the policy result `auth`. Unknown
+                    // paths are audited too, before the auth check. A health check takes no audit slot. A refused audit reports the
+                    // running refusal total from the same locked update that counted it.
+                    let auditLabel: (@Sendable (String) -> Void)? = self.whois.map { hook in
+                        let log = self.log
+                        let queue = self.auditQueue
+                        let onDrop = self.onAuditDrop
+                        return { auth in
+                            switch queue.acquire() {
+                            case .acquired:
+                                Task {
+                                    defer { queue.release() }
+                                    if let line = await hook(peer.ip, peer.port, req, auth, identity) { log(line) }
+                                }
+                            case .refused(let total):
+                                onDrop?(total)
                             }
-                        case .refused(let total):
-                            onDrop?(total)
                         }
                     }
-                }
-                Task {
-                    let resp = await self.endpoint.handle(req, remoteIsLoopback: peer.isLoopback, auditLabel: auditLabel)
+                    let resp = await self.endpoint.handle(req, remoteIsLoopback: peer.isLoopback, direct: self.isTLS,
+                                                          auditLabel: auditLabel)
                     self.queue.async {
                         self.send(conn, resp.serialize(keepAlive: keepAlive), idle: idle) {
                             if keepAlive && !isComplete {

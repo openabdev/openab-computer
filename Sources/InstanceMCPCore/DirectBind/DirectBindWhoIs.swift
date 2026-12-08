@@ -15,8 +15,8 @@ public struct WhoIsIdentity: Equatable, Sendable {
     }
 }
 
-/// Audit-mode WhoIs for direct requests. Nothing here blocks a request: `decide` only names the decision the
-/// login allow list would give, and the caller logs it with `enforced=false`.
+/// WhoIs for direct requests. The listener takes the login from `tailscale whois` and checks it against the allow
+/// list. `decide` names that decision for the audit line.
 public enum DirectBindWhoIs {
     /// `Node.Name` gives the node, `UserProfile.LoginName` the user and `Node.Tags` the tags. Nil when `Node.Name`
     /// is missing.
@@ -46,16 +46,18 @@ public enum DirectBindWhoIs {
     }
 }
 
-/// Runs `tailscale whois` for a peer address, caching successes for 60 seconds and failures for 5. The blocking CLI
+/// Runs `tailscale whois` for a peer address, caching successes and failures for 5 seconds each. The blocking CLI
 /// call runs on a global dispatch queue, not on the actor, so one slow lookup does not hold up lookups for other
 /// addresses. Concurrent misses for one address share a single in-flight lookup.
 ///
 /// Step 3 contract (openabdev/openab-computer#257): step 3 must fail closed on every non-success result (no identity,
 /// a failed or timed-out CLI call, or no CLI). It must not reuse this positive cache without node-key-based
 /// invalidation or a much shorter TTL. It must pass the verified identity into the shared `AuthPolicy` decision rather
-/// than enforcing `DirectBindWhoIs.decide` directly.
+/// than enforcing `DirectBindWhoIs.decide` directly. The positive TTL is 5 s, so a removed or retagged node loses its
+/// login within 5 s on the direct listener. The one lookup per request also feeds the audit line, so audit uses the
+/// same 5 s answer. Trade-off: about one `tailscale whois` call per active peer every 5 s.
 public actor DirectBindWhoIsCache {
-    public static let ttl: TimeInterval = 60
+    public static let ttl: TimeInterval = 5
     public static let failureTTL: TimeInterval = 5
     public static let timeout: TimeInterval = 2
 
@@ -132,9 +134,9 @@ enum AcquireResult: Equatable {
     case refused(total: Int)
 }
 
-/// Bounds the audit lookups running at once. When the bound is reached the line is dropped and counted, and the
-/// request is still served. Keeps a flood of direct requests from starting an unbounded number of `tailscale whois`
-/// calls.
+/// Bounds the audit lookups running at once. When the bound is reached the audit line and record for that request are
+/// dropped and counted, and the request is still served. Only audit lookups are bounded here; the auth lookup in
+/// `DirectBindWhoIsCache` is not.
 final class DirectBindAuditQueue: @unchecked Sendable {
     private let lock = NSLock()
     private let limit: Int
@@ -167,31 +169,30 @@ final class DirectBindAuditQueue: @unchecked Sendable {
 /// The audit line and audit record for each direct request (openabdev/openab-computer#257 step 2). The line is what
 /// the daemon logs; the record goes to the audit log. `auth` is the auth policy result for the same request.
 public final class DirectBindAudit: @unchecked Sendable {
-    private let cache: DirectBindWhoIsCache
     private let allowLogins: Set<String>
     private let auditLog: AuditLog?
     private let log: @Sendable (String) -> Void
 
-    public init(cache: DirectBindWhoIsCache, allowLogins: Set<String>, auditLog: AuditLog?,
+    public init(allowLogins: Set<String>, auditLog: AuditLog?,
                 log: @escaping @Sendable (String) -> Void = { _ in }) {
-        self.cache = cache
         self.allowLogins = Set(allowLogins.map { $0.lowercased() })
         self.auditLog = auditLog
         self.log = log
     }
 
-    /// The log line for one request on the direct listener, and one audit record. `auth` is the auth policy result:
+    /// The log line for one request on the direct listener, and one audit record. `identity` is the WhoIs result the
+    /// listener already looked up for this request (the same value that fed the auth check), so no second lookup runs.
+    /// `auth` is the auth policy result:
     /// `allow` or `deny` (including on an unknown path), or `not-found` for an MCP session this daemon does not hold
     /// (the request passed the policy). It is not the status the route returns. The listener passes the same value
     /// that the endpoint gave. On an unauthenticated unknown path the Swift direct listener returns 404 while Rust
     /// returns 401; both audit it as `deny`.
     public func record(peerIP: String, peerPort: UInt16, request: HTTPRequest, auth: String,
-                       now: Date = Date()) async -> String? {
+                       identity id: WhoIsIdentity?, now: Date = Date()) -> String? {
         guard request.path != "/healthz" else { return nil }
-        let id = await cache.lookup(ip: peerIP)
         let (would, reason) = DirectBindWhoIs.decide(id, allowLogins: allowLogins)
         let tags = (id?.tags ?? []).isEmpty ? "-" : (id?.tags ?? []).joined(separator: ",")
-        let line = "direct-bind audit: peer=\(peerIP):\(peerPort) node=\(id?.node ?? "-") user=\(id?.user ?? "-") tags=\(tags) would=\(would) reason=\(reason) auth=\(auth) enforced=false"
+        let line = "direct-bind audit: peer=\(peerIP):\(peerPort) node=\(id?.node ?? "-") user=\(id?.user ?? "-") tags=\(tags) would=\(would) reason=\(reason) auth=\(auth) enforced=\(allowLogins.isEmpty ? "false" : "true")"
         auditLog?.append(.object([
             "event": .string("direct_bind_whois"),
             "peer": .string("\(peerIP):\(peerPort)"),
@@ -201,7 +202,7 @@ public final class DirectBindAudit: @unchecked Sendable {
             "would": .string(would),
             "reason": .string(reason),
             "auth": .string(auth),
-            "enforced": .bool(false),
+            "enforced": .bool(!allowLogins.isEmpty),
             "ts_epoch_secs": .number(now.timeIntervalSince1970.rounded(.down)),
         ]))
         return line
