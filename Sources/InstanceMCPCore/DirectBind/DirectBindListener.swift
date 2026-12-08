@@ -24,6 +24,7 @@ public final class DirectBindListener: @unchecked Sendable {
     private let port: UInt16
     private let endpoint: MCPHTTPEndpoint
     private let log: @Sendable (String) -> Void
+    private let identify: @Sendable (_ peerIP: String) async -> String?
     private let whois: @Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ auditLabel: String) async -> String?
     private let onAuditDrop: (@Sendable (Int) -> Void)?
     private let retryDelay: TimeInterval
@@ -44,6 +45,7 @@ public final class DirectBindListener: @unchecked Sendable {
     /// throws, the listener keeps its current state and the retry runs later.
     public init(address: @escaping @Sendable () throws -> String, port: UInt16, endpoint: MCPHTTPEndpoint,
                 log: @escaping @Sendable (String) -> Void,
+                identify: @escaping @Sendable (String) async -> String? = { _ in nil },
                 whois: @escaping @Sendable (String, UInt16, HTTPRequest, String) async -> String?,
                 onAuditDrop: (@Sendable (Int) -> Void)? = nil,
                 retryDelay: TimeInterval = DirectBindListener.bindRetry) {
@@ -51,6 +53,7 @@ public final class DirectBindListener: @unchecked Sendable {
         self.port = port
         self.endpoint = endpoint
         self.log = log
+        self.identify = identify
         self.whois = whois
         self.onAuditDrop = onAuditDrop
         self.retryDelay = retryDelay
@@ -118,7 +121,8 @@ public final class DirectBindListener: @unchecked Sendable {
         serving = nil
         do {
             let server = try LoopbackHTTPServer(host: ip, port: port, endpoint: endpoint, log: log,
-                                                identity: target.identity, whois: whois, onAuditDrop: onAuditDrop,
+                                                identity: target.identity, identify: identify, whois: whois,
+                                                onAuditDrop: onAuditDrop,
                                                 connectionLimit: DirectBindListener.connectionLimit)
             starting = (target.version, target.identity, ip, server)
             server.start { [weak self] state in

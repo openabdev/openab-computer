@@ -15,8 +15,8 @@ public struct WhoIsIdentity: Equatable, Sendable {
     }
 }
 
-/// Audit-mode WhoIs for direct requests. Nothing here blocks a request: `decide` only names the decision the
-/// login allow list would give, and the caller logs it with `enforced=false`.
+/// WhoIs for direct requests. The listener takes the login from `tailscale whois` and checks it against the allow
+/// list. `decide` names that decision for the audit line.
 public enum DirectBindWhoIs {
     /// `Node.Name` gives the node, `UserProfile.LoginName` the user and `Node.Tags` the tags. Nil when `Node.Name`
     /// is missing.
@@ -191,7 +191,7 @@ public final class DirectBindAudit: @unchecked Sendable {
         let id = await cache.lookup(ip: peerIP)
         let (would, reason) = DirectBindWhoIs.decide(id, allowLogins: allowLogins)
         let tags = (id?.tags ?? []).isEmpty ? "-" : (id?.tags ?? []).joined(separator: ",")
-        let line = "direct-bind audit: peer=\(peerIP):\(peerPort) node=\(id?.node ?? "-") user=\(id?.user ?? "-") tags=\(tags) would=\(would) reason=\(reason) auth=\(auth) enforced=false"
+        let line = "direct-bind audit: peer=\(peerIP):\(peerPort) node=\(id?.node ?? "-") user=\(id?.user ?? "-") tags=\(tags) would=\(would) reason=\(reason) auth=\(auth) enforced=\(allowLogins.isEmpty ? "false" : "true")"
         auditLog?.append(.object([
             "event": .string("direct_bind_whois"),
             "peer": .string("\(peerIP):\(peerPort)"),
@@ -201,7 +201,7 @@ public final class DirectBindAudit: @unchecked Sendable {
             "would": .string(would),
             "reason": .string(reason),
             "auth": .string(auth),
-            "enforced": .bool(false),
+            "enforced": .bool(!allowLogins.isEmpty),
             "ts_epoch_secs": .number(now.timeIntervalSince1970.rounded(.down)),
         ]))
         return line

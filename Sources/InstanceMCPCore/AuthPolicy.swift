@@ -35,15 +35,18 @@ public struct AuthPolicy: Sendable, Equatable {
             throw ValidationError(description:
                 "refusing to start with no auth: set --allow-login and/or --token (or --insecure-local for loopback-only debugging)")
         }
+        if bearerToken == "" {
+            throw ValidationError(description: "--token is empty")
+        }
     }
 
     /// `headers` keys are case-insensitive; caller passes them lowercased.
     /// `remoteIsLoopback` is true when the TCP peer is 127.0.0.1/::1 — always the case
     /// behind `tailscale serve`, so it alone proves nothing.
-    /// `direct` is true on the direct (TLS) listener, which drops the Tailscale identity headers. There a request
-    /// with a valid bearer passes even when `allowedLogins` is set (token-only, the installed shape with
-    /// `--allow-login` and `--token`). Without a bearer it is still refused. Loopback is not affected.
-    public func decide(headers: [String: String], remoteIsLoopback: Bool, direct: Bool = false) -> Decision {
+    /// On the direct (TLS) listener the caller replaces `tailscale-user-login` with the login from `tailscale whois`
+    /// for the peer, and drops any login the client sent (openabdev/openab-computer#257). The same two checks then
+    /// apply there: a valid bearer and an allowed login.
+    public func decide(headers: [String: String], remoteIsLoopback: Bool) -> Decision {
         let login = headers["tailscale-user-login"]?.lowercased()
         let viaTailscale = login != nil || headers["x-forwarded-for"] != nil
 

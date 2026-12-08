@@ -71,11 +71,9 @@ func usage() -> Never {
                       a child process over stdio, with no listener. Without an install the browser
                       tools stay unlisted and the menu says Playwright is not installed.
       --direct-bind   Also listen on this node's tailnet IPv4 address with TLS, using a certificate from
-                      `tailscale cert`. Each caller's WhoIs identity and the decision the allow list
-                      would give are logged and audited. The WhoIs audit blocks nothing yet. Default off.
-                      With --allow-login set, the direct listener accepts only requests with the --token
-                      bearer, because it drops the Tailscale identity headers and no login can be checked.
-                      Until step 3, the direct listener serves token-only configurations.
+                      `tailscale cert`. A request is served only when its bearer matches --token and its
+                      login from `tailscale whois` is on the --allow-login list. Each caller's identity is
+                      also logged and audited. Default off. Requires --token when --allow-login is set.
       --direct-bind-port <n>
                       Port of that listener (default 8443).
       --no-attach     Disable the reverse-attach plane (POST/GET /attach, DELETE /attach/{id}):
@@ -127,7 +125,10 @@ while !args.isEmpty {
         opts.port = p
     case "--path": opts.path = next(a)
     case "--allow-login": opts.allowLogins.insert(next(a))
-    case "--token": opts.token = next(a)
+    case "--token":
+        let t = next(a)
+        guard !t.isEmpty else { fputs("--token is empty\n", stderr); usage() }
+        opts.token = t
     case "--token-file": opts.tokenFile = next(a)
     case "--insecure-local": opts.insecureLocal = true
     case "--quiet": opts.quiet = true
@@ -276,6 +277,9 @@ if let raw = opts.switchboard {
 
 let auth = AuthPolicy(allowedLogins: opts.allowLogins, bearerToken: opts.token, allowLocalUnauthenticated: opts.insecureLocal)
 do { try auth.validate() } catch { fputs("\(error)\n", stderr); exit(64) }
+if opts.directBind && !opts.allowLogins.isEmpty && opts.token == nil {
+    fputs("--direct-bind with --allow-login needs --token: the direct listener requires both\n", stderr); exit(64)
+}
 
 let fmt = ISO8601DateFormatter()
 nonisolated(unsafe) var statusItem: StatusItemController? = nil
@@ -427,15 +431,6 @@ do {
 // address. Only with --direct-bind; the loopback listener above is unchanged and no `tailscale serve` call is made.
 nonisolated(unsafe) var directBindRenewal: DirectBindRenewal? = nil
 if opts.directBind {
-    if !opts.allowLogins.isEmpty {
-        if opts.token == nil {
-            log("direct-bind: --allow-login is set without --token, so the direct listener refuses every request; "
-                + "it drops the Tailscale identity headers and no login is checked. Add --token for direct clients until step 3.")
-        } else {
-            log("direct-bind: --allow-login is set, so the direct listener accepts only the --token bearer; "
-                + "it drops the Tailscale identity headers and no login is checked until step 3.")
-        }
-    }
     if !DirectBindCertificate.isSupported {
         log("direct-bind: needs macOS 15 or later; the direct listener is not started")
     } else if let cli = FirstRunSetup.tailscaleCandidates().first {
@@ -444,6 +439,7 @@ if opts.directBind {
         let directListener = DirectBindListener(
             address: { try DirectBindCertificate.tailnetIPv4(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner) },
             port: opts.directBindPort, endpoint: endpoint, log: log,
+            identify: { ip in await whoisCache.lookup(ip: ip)?.user },
             whois: { ip, port, req, auth in await audit.record(peerIP: ip, peerPort: port, request: req, auth: auth) },
             onAuditDrop: { audit.recordDrop(dropped: $0) })
         directBindRenewal = DirectBindRenewal(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner,

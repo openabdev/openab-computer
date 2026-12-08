@@ -357,7 +357,7 @@ final class DirectBindTests: XCTestCase {
         XCTAssertEqual(queue.dropped, 8)
     }
 
-    func testAuditRecordNamesIdentityAndDecisionAndNeverEnforces() async {
+    func testAuditRecordNamesIdentityAndDecision() async {
         let runner: FirstRunSetup.TailscaleCommandRunner = { _, _, _ in .finished(output: Self.whoisJSON, status: 0) }
         let log = InMemoryAuditLog()
         let audit = DirectBindAudit(cache: DirectBindWhoIsCache(cli: "/fake/tailscale", runner: runner),
@@ -365,9 +365,9 @@ final class DirectBindTests: XCTestCase {
                                     auditLog: log)
         let request = HTTPRequest(method: "POST", path: "/mcp", query: "", headers: [:], body: Data())
         let line = await audit.record(peerIP: "100.64.0.9", peerPort: 5555, request: request, auth: "deny")
-        XCTAssertEqual(line, "direct-bind audit: peer=100.64.0.9:5555 node=box user=user@example.com tags=- would=allow reason=matched auth=deny enforced=false")
+        XCTAssertEqual(line, "direct-bind audit: peer=100.64.0.9:5555 node=box user=user@example.com tags=- would=allow reason=matched auth=deny enforced=true")
         XCTAssertEqual(log.entries.first?["event"], .string("direct_bind_whois"))
-        XCTAssertEqual(log.entries.first?["enforced"], .bool(false))
+        XCTAssertEqual(log.entries.first?["enforced"], .bool(true))
         let health = HTTPRequest(method: "GET", path: "/healthz", query: "", headers: [:], body: Data())
         let none = await audit.record(peerIP: "100.64.0.9", peerPort: 5555, request: health, auth: "allow")
         XCTAssertNil(none)
@@ -535,44 +535,52 @@ final class DirectBindTests: XCTestCase {
         XCTAssertTrue(reply.hasPrefix("HTTP/1.1 401"), reply)
     }
 
-    /// Installed shape (`--allow-login` and `--token`, token-only on the direct listener). The direct listener drops
-    /// the Tailscale identity headers, so the bearer is the only check that can pass. A valid bearer must pass, and
-    /// a wrong or missing bearer must be refused.
-    private func installedShapeDirectListener(prefix: String) async throws -> (LoopbackHTTPServer, UInt16, (cert: URL, key: URL)) {
+    /// The direct listener as the app wires it with `--allow-login` and `--token`: the login for each peer comes from
+    /// `identify` (`tailscale whois`), and the client's own identity headers are dropped.
+    private func verifiedDirectListener(prefix: String, login: String?) async throws -> (LoopbackHTTPServer, UInt16, (cert: URL, key: URL)) {
         let fixture = try makeCertificate(names: "localhost", prefix: prefix)
         let identity = try DirectBindCertificate.identity(bundleURL: try makeBundle(fixture, name: "\(prefix)-bundle"))
         let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []),
                                        auth: AuthPolicy(allowedLogins: ["user@example.com"], bearerToken: "x"))
         let lines = LogLines()
         let server = try LoopbackHTTPServer(host: "127.0.0.1", port: 0, endpoint: endpoint,
-                                            log: { lines.add($0) }, identity: identity)
+                                            log: { lines.add($0) }, identity: identity,
+                                            identify: { _ in login })
         server.start()
         let ready = await waitUntil { lines.contains("listening") }
         XCTAssertTrue(ready)
         return (server, try XCTUnwrap(server.port), fixture)
     }
 
-    /// Installed shape, token only: a request with the valid bearer and no login header passes on the direct listener.
-    func testInstalledShapeValidBearerPassesOnTheDirectListener() async throws {
-        let (server, port, fixture) = try await installedShapeDirectListener(prefix: "installed-ok")
+    /// A valid bearer and an allowed WhoIs login pass on the direct listener.
+    func testValidBearerAndAllowedLoginPassOnTheDirectListener() async throws {
+        let (server, port, fixture) = try await verifiedDirectListener(prefix: "login-ok", login: "user@example.com")
         defer { server.stop() }
         let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.mcpRaw(bearer: "x"))
         XCTAssertTrue(reply.hasPrefix("HTTP/1.1 200"), reply)
     }
 
-    /// Installed shape, token only: a wrong bearer is refused on the direct listener.
-    func testInstalledShapeInvalidBearerIsRefusedOnTheDirectListener() async throws {
-        let (server, port, fixture) = try await installedShapeDirectListener(prefix: "installed-bad")
+    /// A valid bearer with a WhoIs login that is not on the allow list is refused.
+    func testValidBearerAndDisallowedLoginAreRefusedOnTheDirectListener() async throws {
+        let (server, port, fixture) = try await verifiedDirectListener(prefix: "login-bad", login: "evil@example.com")
+        defer { server.stop() }
+        let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.mcpRaw(bearer: "x"))
+        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 401"), reply)
+    }
+
+    /// An invalid bearer is refused even when the WhoIs login is allowed.
+    func testInvalidBearerIsRefusedOnTheDirectListener() async throws {
+        let (server, port, fixture) = try await verifiedDirectListener(prefix: "bearer-bad", login: "user@example.com")
         defer { server.stop() }
         let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.mcpRaw(bearer: "wrong"))
         XCTAssertTrue(reply.hasPrefix("HTTP/1.1 401"), reply)
     }
 
-    /// Installed shape, token only: a request with no bearer is refused on the direct listener.
-    func testInstalledShapeMissingBearerIsRefusedOnTheDirectListener() async throws {
-        let (server, port, fixture) = try await installedShapeDirectListener(prefix: "installed-none")
+    /// A valid bearer with no WhoIs login (lookup failed, or a tagged node) is refused.
+    func testMissingLoginIsRefusedOnTheDirectListener() async throws {
+        let (server, port, fixture) = try await verifiedDirectListener(prefix: "login-none", login: nil)
         defer { server.stop() }
-        let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.mcpRaw(bearer: nil))
+        let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.mcpRaw(bearer: "x"))
         XCTAssertTrue(reply.hasPrefix("HTTP/1.1 401"), reply)
     }
 
