@@ -1360,6 +1360,30 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_address_reaches_the_bind_loop_in_order() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = reads.clone();
+        let cli: Arc<CliFn> = Arc::new(move |args: &[&str], _| match args[0] {
+            "ip" => {
+                let n = counted.fetch_add(1, Ordering::SeqCst);
+                Ok(if n == 0 {
+                    "100.64.0.7\n"
+                } else {
+                    "100.64.0.9\n"
+                }
+                .to_string())
+            }
+            _ => Err("only `tailscale ip -4` is expected".to_string()),
+        });
+        let (tx, rx) = std::sync::mpsc::channel::<Ipv4Addr>();
+        assert!(address_tick(&*cli, &tx));
+        assert!(address_tick(&*cli, &tx));
+        assert_eq!(rx.try_recv(), Ok(Ipv4Addr::new(100, 64, 0, 7)));
+        assert_eq!(rx.try_recv(), Ok(Ipv4Addr::new(100, 64, 0, 9)));
+        assert!(rx.try_recv().is_err(), "no further address is sent");
+    }
+
+    #[test]
     fn a_retired_bundle_left_by_a_restart_is_swept() {
         let dir = tmp("sweep");
         fs::create_dir_all(&dir).unwrap();
