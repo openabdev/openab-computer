@@ -24,7 +24,7 @@ public final class DirectBindListener: @unchecked Sendable {
     private let port: UInt16
     private let endpoint: MCPHTTPEndpoint
     private let log: @Sendable (String) -> Void
-    private let whois: @Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ served: String) async -> String?
+    private let whois: @Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ auditLabel: String) async -> String?
     private let onAuditDrop: (@Sendable (Int) -> Void)?
     private let retryDelay: TimeInterval
     private let queue = DispatchQueue(label: "oab-computer.direct-bind")
@@ -63,7 +63,7 @@ public final class DirectBindListener: @unchecked Sendable {
         }
     }
 
-    /// Called after each renewal step. Re-reads the tailnet address: when it differs from the one served, the
+    /// Called every `DirectBindRenewal.addressEvery` seconds. Re-reads the tailnet address: when it differs from the one served, the
     /// listener is rebound to the new address. When nothing is serving, it tries again now.
     public func tick() {
         queue.async {

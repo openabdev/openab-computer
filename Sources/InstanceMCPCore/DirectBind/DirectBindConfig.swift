@@ -29,12 +29,20 @@ public struct DirectBindConfig: Equatable, Sendable {
     /// True for an IPv4 address in `100.64.0.0/10`, the range Tailscale gives nodes. Anything else (loopback, LAN,
     /// wildcard, text that is not an address) is refused, so the direct listener never binds outside the tailnet.
     public static func isTailnetIPv4(_ text: String) -> Bool {
-        // Every component must parse. `compactMap` would drop a bad one and keep the other three.
+        // Each component is canonical decimal: 1 to 3 ASCII digits, no sign, no leading zero, and a value up to 255.
+        // `UInt8(_:)` alone accepts `+100` and `064`, which the Rust build (`Ipv4Addr`) refuses. Every component must
+        // pass, so a bad one is never dropped.
         let parts = text.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 4, let a = UInt8(parts[0]), let b = UInt8(parts[1]), UInt8(parts[2]) != nil, UInt8(parts[3]) != nil else {
-            return false
+        guard parts.count == 4 else { return false }
+        var octets: [UInt8] = []
+        for part in parts {
+            guard (1...3).contains(part.count), part.allSatisfy({ ("0"..."9").contains($0) }),
+                  part.count == 1 || part.first != "0", let octet = UInt8(part) else {
+                return false
+            }
+            octets.append(octet)
         }
-        return a == 100 && (b & 0xC0) == 64
+        return octets[0] == 100 && (octets[1] & 0xC0) == 64
     }
 
     /// The tailnet address from `tailscale ip -4` output: its first line, when that is a tailnet IPv4 address.

@@ -165,6 +165,15 @@ public enum DirectBindCertificate {
         }
     }
 
+    /// Removes every `*.pem` bundle in `directory` except `live`. A name retired across a restart leaves its bundle
+    /// behind, and the in-process removal never sees it. Errors are ignored; the next run tries again.
+    public static func sweepRetiredBundles(directory: URL, keeping live: URL) {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
+        for name in names where name.hasSuffix(".pem") && name != live.lastPathComponent {
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+        }
+    }
+
     /// True when the certificate and the key carry the same public key. Only reads the two files.
     static func publicKeysMatch(certURL: URL, keyURL: URL) throws -> Bool {
         guard let certKey = try openssl(["x509", "-noout", "-pubkey", "-in", certURL.path]),

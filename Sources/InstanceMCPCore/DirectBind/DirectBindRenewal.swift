@@ -6,11 +6,14 @@ import Security
 /// It reads the node name and issues or renews at start, then every 12 hours. The CLI returns Tailscale's cached
 /// certificate until renewal is due, so most runs change nothing. After a failure it retries every 10 minutes, and a
 /// failure keeps the identity already installed. `onIdentity` runs when the bundle on disk differs from the bytes
-/// last loaded, so a load that failed after the bundle was written is retried on the next run. `onTick` runs after
-/// every step, so the listener can follow a changed tailnet address on the same schedule.
+/// last loaded, so a load that failed after the bundle was written is retried on the next run. `onTick` runs every
+/// `addressEvery` seconds on its own schedule, so the listener follows a changed tailnet address without waiting for
+/// a renewal step, and a failing certificate step does not delay it.
 public final class DirectBindRenewal: @unchecked Sendable {
     public static let renewEvery: TimeInterval = 12 * 60 * 60
     public static let retryEvery: TimeInterval = 10 * 60
+    /// How often `onTick` runs: the tailnet address is read at this interval.
+    public static let addressEvery: TimeInterval = 30
 
     private let cli: String
     private let runner: FirstRunSetup.TailscaleCommandRunner
@@ -18,12 +21,14 @@ public final class DirectBindRenewal: @unchecked Sendable {
     private let log: @Sendable (String) -> Void
     private let onIdentity: @Sendable (SecIdentity) -> Void
     private let onTick: @Sendable () -> Void
+    private let addressEvery: TimeInterval
     private let loadIdentity: @Sendable (URL) throws -> SecIdentity
     private var task: Task<Void, Never>?
 
     public init(cli: String, runner: @escaping FirstRunSetup.TailscaleCommandRunner, directory: URL,
                 log: @escaping @Sendable (String) -> Void, onIdentity: @escaping @Sendable (SecIdentity) -> Void,
                 onTick: @escaping @Sendable () -> Void = {},
+                addressEvery: TimeInterval = DirectBindRenewal.addressEvery,
                 loadIdentity: @escaping @Sendable (URL) throws -> SecIdentity = { try DirectBindCertificate.identity(bundleURL: $0) }) {
         self.cli = cli
         self.runner = runner
@@ -31,6 +36,7 @@ public final class DirectBindRenewal: @unchecked Sendable {
         self.log = log
         self.onIdentity = onIdentity
         self.onTick = onTick
+        self.addressEvery = addressEvery
         self.loadIdentity = loadIdentity
     }
 
@@ -60,11 +66,11 @@ public final class DirectBindRenewal: @unchecked Sendable {
                 loaded = bytes
                 log("direct-bind: certificate \(changed ? "issued or renewed" : "loaded"); TLS identity ready")
             }
-            // The listener holds the new identity in memory, so the bundle of the retired name can go. The name is
-            // recorded only after the new identity loaded, so a failed load is retried with the same comparison.
-            if let old = fqdn, old != name {
-                try? FileManager.default.removeItem(at: DirectBindCertificate.bundleURL(directory: directory, fqdn: old))
-            }
+            // The listener holds the new identity in memory, so bundles of retired names can go. The name is recorded
+            // only after the new identity loaded, so a failed load is retried with the same comparison. A restart can
+            // leave a retired name's bundle behind, which the sweep also covers.
+            DirectBindCertificate.sweepRetiredBundles(directory: directory,
+                                                      keeping: DirectBindCertificate.bundleURL(directory: directory, fqdn: name))
             fqdn = name
             return DirectBindRenewal.renewEvery
         } catch {
@@ -73,12 +79,19 @@ public final class DirectBindRenewal: @unchecked Sendable {
         }
     }
 
+    /// Runs the certificate steps, and beside them the address reads. The two schedules do not wait on each other.
     private func run() async {
+        let addressTask = Task.detached { [self] in
+            while !Task.isCancelled {
+                onTick()
+                try? await Task.sleep(nanoseconds: UInt64(addressEvery * 1_000_000_000))
+            }
+        }
+        defer { addressTask.cancel() }
         var fqdn: String?
         var loaded: Data?
         while !Task.isCancelled {
             let wait = step(fqdn: &fqdn, loaded: &loaded)
-            onTick()
             try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
         }
     }

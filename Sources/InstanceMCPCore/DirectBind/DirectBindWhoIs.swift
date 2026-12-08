@@ -147,7 +147,7 @@ final class DirectBindAuditQueue: @unchecked Sendable {
     var dropped: Int { lock.lock(); defer { lock.unlock() }; return droppedCount }
 
     /// Takes a slot, or refuses and counts the refusal. A refusal carries the running total, from the same locked
-    /// update that counted it, so concurrent refusals each get a distinct total.
+    /// update that counted it, so concurrent refusals each get a distinct total. A taken slot must be released.
     func acquire() -> AcquireResult {
         lock.lock(); defer { lock.unlock() }
         guard active < limit else {
@@ -158,11 +158,6 @@ final class DirectBindAuditQueue: @unchecked Sendable {
         return .acquired
     }
 
-    /// True when a slot was taken; the caller must call `release` when its work ends.
-    func tryAcquire() -> Bool {
-        acquire() == .acquired
-    }
-
     func release() {
         lock.lock(); defer { lock.unlock() }
         active -= 1
@@ -170,7 +165,7 @@ final class DirectBindAuditQueue: @unchecked Sendable {
 }
 
 /// The audit line and audit record for each direct request (openabdev/openab-computer#257 step 2). The line is what
-/// the daemon logs; the record goes to the audit log. `served` is what `AuthPolicy` decides for the same request.
+/// the daemon logs; the record goes to the audit log. `auth` is the auth policy result for the same request.
 public final class DirectBindAudit: @unchecked Sendable {
     private let cache: DirectBindWhoIsCache
     private let allowLogins: Set<String>

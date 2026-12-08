@@ -23,35 +23,39 @@ public actor MCPHTTPEndpoint {
         self.path = path; self.server = server; self.auth = auth; self.attach = attach; self.log = log
     }
 
-    /// `served` is called once with the audit label for the request: `allow` or `deny` from the policy, `not-found` for
-    /// a path this endpoint does not serve (which never reaches the policy), or `not-found` for an MCP session this
-    /// endpoint does not hold. It is not the status the route returns. Health checks are not reported. The loopback
-    /// listener passes no callback, so its behaviour does not change.
+    /// `auditLabel` is called once with the audit label for the request: `allow` or `deny` from the policy, `not-found`
+    /// for a path this endpoint does not serve, or `not-found` for an MCP session this endpoint does not hold. It is
+    /// not the status the route returns. Health checks are not reported. The loopback listener passes no callback, so
+    /// its behaviour does not change.
+    ///
+    /// An unknown path differs from the Rust build. It is labelled `not-found` here before the auth check, while Rust
+    /// runs auth first and labels it `allow` or `deny`. The same unknown-path request therefore has a different `auth`
+    /// value in each build. This is documented, not changed.
     public func handle(_ req: HTTPRequest, remoteIsLoopback: Bool,
-                       served: (@Sendable (String) -> Void)? = nil) async -> HTTPResponse {
+                       auditLabel: (@Sendable (String) -> Void)? = nil) async -> HTTPResponse {
         if req.path == "/healthz" { return .text(200, "ok\n") }
         let isAttach = attach != nil && (req.path == "/attach" || req.path.hasPrefix("/attach/"))
         guard req.path == path || isAttach else {
-            served?("not-found")
+            auditLabel?("not-found")
             return .text(404, "not found\n")
         }
 
         switch auth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback) {
         case .deny(let why):
-            served?("deny")
+            auditLabel?("deny")
             log("deny \(req.method) \(req.path) from \(req.headers["x-forwarded-for"] ?? "local"): \(why)")
             return .text(401, "unauthorized\n")
         case .allow(let who):
             if isAttach {
-                served?("allow")
+                auditLabel?("allow")
                 return await attachRoute(req, principal: who)
             }
             if req.method == "POST" {
                 let (resp, label) = await post(req, principal: who)
-                served?(label)
+                auditLabel?(label)
                 return resp
             }
-            served?("allow")
+            auditLabel?("allow")
             switch req.method {
             case "DELETE":
                 if let sid = req.header("mcp-session-id") { sessions.remove(sid) }
@@ -185,7 +189,7 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "oab-computer.http", qos: .userInitiated)
     private let log: @Sendable (String) -> Void
     private let isTLS: Bool
-    private let whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ served: String) async -> String?)?
+    private let whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ auditLabel: String) async -> String?)?
     /// Bounds the audit lookups in flight (openabdev/openab-computer#257 step 2).
     private let auditQueue = DirectBindAuditQueue(limit: 32)
     private let onAuditDrop: (@Sendable (Int) -> Void)?
@@ -207,7 +211,7 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
 
     public init(host: String, port: UInt16, endpoint: MCPHTTPEndpoint, log: @escaping @Sendable (String) -> Void,
                 identity: SecIdentity? = nil,
-                whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ served: String) async -> String?)? = nil,
+                whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ auditLabel: String) async -> String?)? = nil,
                 onAuditDrop: (@Sendable (Int) -> Void)? = nil,
                 connectionLimit: Int = DirectBindListener.connectionLimit,
                 idleTimeout: TimeInterval = DirectBindListener.idleTimeout) throws {
@@ -311,6 +315,20 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
         return Peer(isLoopback: isTLS ? false : isLoopback, ip: "\(host)", port: port.rawValue)
     }
 
+    /// Sends `data`, then runs `then` once it has gone out. A direct connection arms its idle timer for the write, so
+    /// a peer that stops reading is closed when the timer fires. A failed send is logged and closes the connection.
+    private func send(_ conn: NWConnection, _ data: Data, idle: IdleTimer, then: @escaping () -> Void) {
+        if isTLS { idle.arm(after: idleTimeout, queue: queue) { conn.cancel() } }
+        conn.send(content: data, completion: .contentProcessed { [log] error in
+            if let error {
+                log("send failed: \(error)")
+                conn.cancel()
+                return
+            }
+            then()
+        })
+    }
+
     private func readLoop(_ conn: NWConnection, buffer: Data, peer: Peer, idle: IdleTimer) {
         if isTLS { idle.arm(after: idleTimeout, queue: queue) { conn.cancel() } }
         conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
@@ -324,7 +342,7 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
                 if isComplete { conn.cancel() } else { self.readLoop(conn, buffer: buf, peer: peer, idle: idle) }
             case .invalid(let why):
                 let resp = HTTPResponse.text(400, why + "\n").serialize(keepAlive: false)
-                conn.send(content: resp, completion: .contentProcessed { _ in conn.cancel() })
+                self.send(conn, resp, idle: idle) { conn.cancel() }
             case .request(let parsed, let consumed):
                 let rest = Data(buf.dropFirst(consumed))
                 let req = self.isTLS ? DirectBindConfig.withoutIdentityHeaders(parsed) : parsed
@@ -334,7 +352,7 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
                 // The audit runs for each request that reaches the auth check, with the policy result `auth`.
                 // A health check never reaches this, so it takes no audit slot. A refused audit reports the
                 // running refusal total from the same locked update that counted it.
-                let served: (@Sendable (String) -> Void)? = self.whois.map { hook in
+                let auditLabel: (@Sendable (String) -> Void)? = self.whois.map { hook in
                     let log = self.log
                     let queue = self.auditQueue
                     let onDrop = self.onAuditDrop
@@ -351,14 +369,14 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
                     }
                 }
                 Task {
-                    let resp = await self.endpoint.handle(req, remoteIsLoopback: peer.isLoopback, served: served)
-                    conn.send(content: resp.serialize(keepAlive: keepAlive), completion: .contentProcessed { _ in
+                    let resp = await self.endpoint.handle(req, remoteIsLoopback: peer.isLoopback, auditLabel: auditLabel)
+                    self.send(conn, resp.serialize(keepAlive: keepAlive), idle: idle) {
                         if keepAlive && !isComplete {
                             self.readLoop(conn, buffer: rest, peer: peer, idle: idle)
                         } else {
                             conn.cancel()
                         }
-                    })
+                    }
                 }
             }
         }

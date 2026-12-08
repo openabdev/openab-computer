@@ -92,6 +92,13 @@ final class DirectBindTests: XCTestCase {
         XCTAssertFalse(DirectBindConfig.isTailnetIPv4("100.64.0.bad"), "a non-numeric component")
         XCTAssertFalse(DirectBindConfig.isTailnetIPv4("100.64..7"), "an empty component")
         XCTAssertFalse(DirectBindConfig.isTailnetIPv4("100.64.0.7.1"), "an extra component")
+        XCTAssertFalse(DirectBindConfig.isTailnetIPv4("+100.64.0.1"), "a sign is not canonical decimal")
+        XCTAssertFalse(DirectBindConfig.isTailnetIPv4("100.064.0.1"), "a leading zero is not canonical decimal")
+        XCTAssertFalse(DirectBindConfig.isTailnetIPv4("100.64.0.01"), "a leading zero on the last octet")
+        XCTAssertFalse(DirectBindConfig.isTailnetIPv4("100.0064.0.1"), "more than three digits")
+        XCTAssertTrue(DirectBindConfig.isTailnetIPv4("100.64.0.0"), "zero is a valid octet")
+        XCTAssertTrue(DirectBindConfig.isTailnetIPv4("100.127.255.255"), "the top of 100.64.0.0/10")
+        XCTAssertFalse(DirectBindConfig.isTailnetIPv4("100.128.0.0"), "just past 100.64.0.0/10")
         XCTAssertEqual(DirectBindConfig.tailnetIPv4(fromCLIOutput: Data("100.64.0.7\n".utf8)), "100.64.0.7")
         XCTAssertNil(DirectBindConfig.tailnetIPv4(fromCLIOutput: Data("192.0.2.5\n".utf8)))
     }
@@ -324,12 +331,12 @@ final class DirectBindTests: XCTestCase {
 
     func testAuditQueueDropsAndCountsWhenFull() {
         let queue = DirectBindAuditQueue(limit: 2)
-        XCTAssertTrue(queue.tryAcquire())
-        XCTAssertTrue(queue.tryAcquire())
-        XCTAssertFalse(queue.tryAcquire())
+        XCTAssertEqual(queue.acquire(), .acquired)
+        XCTAssertEqual(queue.acquire(), .acquired)
+        XCTAssertEqual(queue.acquire(), .refused(total: 1))
         XCTAssertEqual(queue.dropped, 1)
         queue.release()
-        XCTAssertTrue(queue.tryAcquire())
+        XCTAssertEqual(queue.acquire(), .acquired)
         XCTAssertEqual(queue.dropped, 1)
     }
 
@@ -443,6 +450,46 @@ final class DirectBindTests: XCTestCase {
         XCTAssertEqual(lines.count(of: "certificate name changed"), 1)
         XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("second.example.ts.net.pem").path))
         XCTAssertEqual(fqdn, "second.example.ts.net")
+    }
+
+    /// The tailnet address is read on its own schedule. A certificate step that keeps failing does not stop the reads,
+    /// and the reads do not run the certificate step: the CLI is asked for `status` once, by the first step.
+    func testAddressReadsContinueWhileTheCertificateStepFails() async throws {
+        let statusCalls = DirectBindCallCounter()
+        let runner: FirstRunSetup.TailscaleCommandRunner = { _, args, _ in
+            if args.first == "status" { statusCalls.bump() }
+            return .finished(output: Data(), status: 1)
+        }
+        let ticks = DirectBindCallCounter()
+        let renewal = DirectBindRenewal(cli: "/fake/tailscale", runner: runner, directory: dir, log: { _ in },
+                                        onIdentity: { _ in }, onTick: { ticks.bump() }, addressEvery: 0.02)
+        renewal.start()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        renewal.stop()
+        XCTAssertGreaterThanOrEqual(ticks.value, 5)
+        XCTAssertEqual(statusCalls.value, 1, "the certificate step runs once; its retry is ten minutes away")
+    }
+
+    /// A bundle of a name retired across a restart is swept by the next step. The live bundle is kept.
+    func testRetiredBundleLeftByARestartIsSwept() throws {
+        let pair = try makeCertificate(names: "box.example.ts.net", prefix: "sweep")
+        let copy = fakeCert(from: pair)
+        let runner: FirstRunSetup.TailscaleCommandRunner = { cli, args, timeout in
+            if args.first == "status" {
+                return .finished(output: Data(#"{"Self":{"DNSName":"box.example.ts.net."}}"#.utf8), status: 0)
+            }
+            return copy(cli, args, timeout)
+        }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let stale = dir.appendingPathComponent("old.example.ts.net.pem")
+        try Data("stale".utf8).write(to: stale)
+        let renewal = DirectBindRenewal(cli: "/fake/tailscale", runner: runner, directory: dir,
+                                        log: { _ in }, onIdentity: { _ in })
+        var fqdn: String?
+        var loaded: Data?
+        _ = renewal.step(fqdn: &fqdn, loaded: &loaded)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("box.example.ts.net.pem").path))
     }
 
     // MARK: - TLS listener on loopback
@@ -661,10 +708,10 @@ final class DirectBindTests: XCTestCase {
         var unknown = HTTPRequest(method: "POST", path: "/mcp", query: nil,
                                   headers: headers.merging(["mcp-session-id": "no-such-session"]) { $1 },
                                   body: Data(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.utf8))
-        let notFound = await endpoint.handle(unknown, remoteIsLoopback: false, served: { served.add($0) })
+        let notFound = await endpoint.handle(unknown, remoteIsLoopback: false, auditLabel: { served.add($0) })
         XCTAssertEqual(notFound.status, 404)
         unknown = HTTPRequest(method: "POST", path: "/attach", query: nil, headers: headers, body: Data("not json".utf8))
-        let badAttach = await endpoint.handle(unknown, remoteIsLoopback: false, served: { served.add($0) })
+        let badAttach = await endpoint.handle(unknown, remoteIsLoopback: false, auditLabel: { served.add($0) })
         XCTAssertEqual(badAttach.status, 400)
         XCTAssertEqual(served.all, ["not-found", "allow"])
     }
