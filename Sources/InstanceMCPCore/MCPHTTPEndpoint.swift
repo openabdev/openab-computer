@@ -23,22 +23,13 @@ public actor MCPHTTPEndpoint {
         self.path = path; self.server = server; self.auth = auth; self.attach = attach; self.log = log
     }
 
-    /// `auditLabel` is called once with the audit label for the request: `allow` or `deny` from the policy, `not-found`
-    /// for a path this endpoint does not serve, or `not-found` for an MCP session this endpoint does not hold. It is
-    /// not the status the route returns. Health checks are not reported. The loopback listener passes no callback, so
+    /// `auditLabel` is called once with the audit label for the request: `allow` or `deny` from the policy (including
+    /// `allow` for an unknown path that passed auth), or `not-found` for an MCP session this endpoint does not hold. It
+    /// is not the status the route returns. Health checks are not reported. The loopback listener passes no callback, so
     /// its behaviour does not change.
-    ///
-    /// An unknown path differs from the Rust build. It is labelled `not-found` here before the auth check, while Rust
-    /// runs auth first and labels it `allow` or `deny`. The same unknown-path request therefore has a different `auth`
-    /// value in each build. This is documented, not changed.
     public func handle(_ req: HTTPRequest, remoteIsLoopback: Bool,
                        auditLabel: (@Sendable (String) -> Void)? = nil) async -> HTTPResponse {
         if req.path == "/healthz" { return .text(200, "ok\n") }
-        let isAttach = attach != nil && (req.path == "/attach" || req.path.hasPrefix("/attach/"))
-        guard req.path == path || isAttach else {
-            auditLabel?("not-found")
-            return .text(404, "not found\n")
-        }
 
         switch auth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback) {
         case .deny(let why):
@@ -46,6 +37,11 @@ public actor MCPHTTPEndpoint {
             log("deny \(req.method) \(req.path) from \(req.headers["x-forwarded-for"] ?? "local"): \(why)")
             return .text(401, "unauthorized\n")
         case .allow(let who):
+            let isAttach = attach != nil && (req.path == "/attach" || req.path.hasPrefix("/attach/"))
+            guard req.path == path || isAttach else {
+                auditLabel?("allow")
+                return .text(404, "not found\n")
+            }
             if isAttach {
                 auditLabel?("allow")
                 return await attachRoute(req, principal: who)

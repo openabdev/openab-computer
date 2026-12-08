@@ -439,7 +439,7 @@ if opts.directBind {
         let directListener = DirectBindListener(
             address: { try DirectBindCertificate.tailnetIPv4(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner) },
             port: opts.directBindPort, endpoint: endpoint, log: log,
-            whois: { ip, port, req, served in await audit.record(peerIP: ip, peerPort: port, request: req, auth: served) },
+            whois: { ip, port, req, auth in await audit.record(peerIP: ip, peerPort: port, request: req, auth: auth) },
             onAuditDrop: { audit.recordDrop(dropped: $0) })
         directBindRenewal = DirectBindRenewal(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner,
                                               directory: DirectBindCertificate.directory(), log: log,

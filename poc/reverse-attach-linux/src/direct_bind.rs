@@ -757,10 +757,6 @@ impl WhoIs {
 /// - `not-found`: the request passed auth but named an MCP session this daemon does not hold (404).
 ///
 /// The status of the response is not part of this field. `enforced` is always false.
-///
-/// An unknown path differs from the Swift build. Swift labels it `not-found` before the auth check. Rust runs auth
-/// first, so the label is `allow` or `deny`, and the unknown path then answers 404. The two builds therefore give
-/// different `auth` values for the same unknown-path request. This is documented, not changed.
 pub(crate) fn audit_record(
     peer: SocketAddr,
     id: Option<&Identity>,

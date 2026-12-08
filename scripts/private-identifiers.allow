@@ -1,5 +1,5 @@
-# Intentional exceptions for scripts/check-no-private-identifiers.sh. Format: <pattern> <path>  # reason
-# Patterns: host tailnet tsnet ip email login token. Keep this list short.
+# Intentional exceptions for scripts/check-no-private-identifiers.sh. Format: <pattern> <path> [literal]  # reason
+# Patterns: host tailnet tsnet ip email login token. [literal] applies only to ip. Keep this list short.
 login .mailmap  # git author mapping: maps the old commit email to the GitHub noreply identity
 email .mailmap  # same
 host README.md  # the word "black" in "an idle Mac returns black screenshots" (display sleep), not a host

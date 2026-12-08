@@ -664,15 +664,18 @@ final class DirectBindTests: XCTestCase {
         XCTAssertEqual(served.all, ["allow"], "the health check must not be audited")
     }
 
-    func testUnknownRouteIsAuditedAsNotFound() async throws {
+    func testUnknownRouteIsAuditedByAuthResult() async throws {
         let (server, port, fixture, served) = try await servedListener(prefix: "notfound")
         defer { server.stop() }
-        let raw = "GET /nope HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer x\r\nConnection: close\r\n\r\n"
-        let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: raw)
-        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 404"), reply)
-        let audited = await waitUntil { served.all.count >= 1 }
+        let authed = "GET /nope HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer x\r\nConnection: close\r\n\r\n"
+        let reply404 = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: authed)
+        XCTAssertTrue(reply404.hasPrefix("HTTP/1.1 404"), reply404)
+        let unauthed = "GET /nope HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        let reply401 = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: unauthed)
+        XCTAssertTrue(reply401.hasPrefix("HTTP/1.1 401"), reply401)
+        let audited = await waitUntil { served.all.count >= 2 }
         XCTAssertTrue(audited)
-        XCTAssertEqual(served.all, ["not-found"])
+        XCTAssertEqual(served.all, ["allow", "deny"])
     }
 
     func testDeniedRequestIsAuditedAsDeny() async throws {

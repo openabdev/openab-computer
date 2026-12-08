@@ -158,11 +158,6 @@ final class DirectBindAuditQueue: @unchecked Sendable {
         return .acquired
     }
 
-    /// True when a slot was taken; the caller must call `release` when its work ends.
-    func tryAcquire() -> Bool {
-        acquire() == .acquired
-    }
-
     func release() {
         lock.lock(); defer { lock.unlock() }
         active -= 1
@@ -186,8 +181,8 @@ public final class DirectBindAudit: @unchecked Sendable {
     }
 
     /// The log line for one request on the direct listener, and one audit record. `auth` is the auth policy result:
-    /// `allow` or `deny`. It is `not-found` for a path this endpoint does not serve (the policy is not asked), and for
-    /// an MCP session this daemon does not hold (the request passed the policy). It is not the status the route
+    /// `allow` or `deny`. It is `not-found` for an MCP session this daemon does not hold (the request passed the
+    /// policy). It is not the status the route returns.
     /// returned. The listener passes the same value that the endpoint gave. The Rust build audits an unknown path after
     /// its auth check, as `allow` or `deny`, so the two builds label that path differently.
     public func record(peerIP: String, peerPort: UInt16, request: HTTPRequest, auth: String,

@@ -96,7 +96,7 @@ pub fn serve() {
 }
 
 /// Starts the direct listener (openab-computer#257 steps 1 and 2): certificate renewal, and a bind
-/// loop that serves the tailnet address the renewal thread last reported. Returns at once.
+/// loop that serves the tailnet address the address thread last reported. Returns at once.
 fn start_direct(
     cfg: direct_bind::Config,
     registry: &Registry,

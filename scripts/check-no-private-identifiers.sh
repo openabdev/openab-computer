@@ -3,7 +3,7 @@
 # a real-looking tailnet or LAN address, a personal email or login, or a token-looking string.
 # Use placeholders instead: <host>.<tailnet>.ts.net, 100.64.0.x, 192.0.2.x, 198.51.100.x,
 # user@example.com. Intentional exceptions are explicit, one per line, in
-# scripts/private-identifiers.allow ("<pattern> <path>  # reason").
+# scripts/private-identifiers.allow ("<pattern> <path> [literal]  # reason"; literal applies only to ip).
 # Usage: scripts/check-no-private-identifiers.sh [root]   (root: a git checkout or a plain directory)
 set -uo pipefail
 ROOT="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
