@@ -241,7 +241,9 @@ NO_MODE_INJECT=1 run servedefault --browser none
 servedunit="$T/servedefault/home/.config/systemd/user/oab-computer.service"
 if grep -qF "MCP_DIRECT_BIND" "$servedunit"; then fail "servedefault: unit enables direct bind"; fi
 has servedefault "sudo tailscale serve --bg --https=8444 http://127.0.0.1:8795" out
-lacks servedefault "sudo tailscale set --operator" calls
+lacks servedefault "tailscale set --operator" out
+grep -qF "Environment=MCP_ALLOW_LOGIN=ci-user" "$servedunit" || fail "servedefault: unit lacks MCP_ALLOW_LOGIN"
+if grep -qF "MCP_SERVE_IDENTITY" "$servedunit"; then fail "servedefault: unit writes MCP_SERVE_IDENTITY"; fi
 has legacyserve "sudo tailscale serve --bg --https=8444 http://127.0.0.1:8795" out
 
 # A direct-mode apply run grants the unprivileged user Tailscale operator access for certificate

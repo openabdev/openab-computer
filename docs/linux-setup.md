@@ -234,11 +234,7 @@ After=graphical-session.target
 ExecStart=%h/.local/oab-computer/oab-computer
 Environment=BIND=127.0.0.1:8795
 Environment=MCP_TOKEN_FILE=%h/.config/oab-computer/token
-Environment=MCP_DIRECT_BIND=1
-Environment=MCP_DIRECT_BIND_PORT=8443
-Environment=MCP_REQUIRE_USER=$LOGIN
-Environment=MCP_WHOIS_MODE=audit
-Environment=MCP_SERVE_IDENTITY=off
+Environment=MCP_ALLOW_LOGIN=$LOGIN
 Environment=WAYLAND_DISPLAY=wayland-0
 Environment=XDG_RUNTIME_DIR=/run/user/%U
 Restart=always
@@ -254,15 +250,14 @@ EOF
 systemctl --user daemon-reload
 systemctl --user enable --now oab-computer.service
 sudo loginctl enable-linger "$USER"      # keep user units alive without a login shell
-sudo tailscale set --operator="$USER"    # let the unprivileged daemon fetch and renew its certificate
 
 curl -s 127.0.0.1:8795/healthz           # ok
 curl -s -o /dev/null -w '%{http_code}\n' -X POST 127.0.0.1:8795/mcp -d '{}'   # 401
 ```
 
-On the direct tailnet listener a request must carry the bearer. The daemon asks `tailscaled` for the first-hand WhoIs identity of the caller's tailnet address and writes it to the audit file. With `MCP_WHOIS_MODE=enforce` (which requires `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG` to be set, otherwise startup is refused), the daemon answers 403 on the direct listener when the first-hand WhoIs identity does not match `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG` (after bearer authentication; invalid bearer still returns 401). With the default `MCP_WHOIS_MODE=audit`, `MCP_REQUIRE_USER` and `MCP_REQUIRE_TAG` only label the audit decision. No proxy-supplied header is trusted. `MCP_SERVE_IDENTITY=off` keeps the loopback listener bearer-only even if a legacy
-`tailscale serve` mapping still exists. Never bind the plain HTTP `BIND` listener to a LAN
-or tailnet address.
+Configured checks are AND-combined, exactly like the Swift daemon; section 5 describes the serve path.
+
+Direct mode is opt-in with `--access-mode direct`. Then replace the `MCP_ALLOW_LOGIN` line in the unit with `MCP_DIRECT_BIND=1`, `MCP_DIRECT_BIND_PORT=8443`, `MCP_REQUIRE_USER=$LOGIN`, `MCP_WHOIS_MODE=audit` and `MCP_SERVE_IDENTITY=off`, and run `sudo tailscale set --operator="$USER"` so the daemon can renew its certificate. On the direct tailnet listener a request must carry the bearer. The daemon asks `tailscaled` for the first-hand WhoIs identity of the caller's tailnet address and writes it to the audit file. With `MCP_WHOIS_MODE=enforce` (which requires `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG` to be set, otherwise startup is refused), the daemon answers 403 on the direct listener when the first-hand WhoIs identity does not match `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG` (after bearer authentication; invalid bearer still returns 401). With the default `MCP_WHOIS_MODE=audit`, `MCP_REQUIRE_USER` and `MCP_REQUIRE_TAG` only label the audit decision. No proxy-supplied header is trusted. `MCP_SERVE_IDENTITY=off` keeps the loopback listener bearer-only even if a legacy `tailscale serve` mapping still exists. Never bind the plain HTTP `BIND` listener to a LAN or tailnet address.
 
 The unit has no `MCP_UPSTREAM` line. The managed browser needs none. If one is there (an older
 installer wrote it), a managed install wins over it and the daemon logs one
@@ -586,7 +581,7 @@ To change it, edit that file and run `OAB_UPDATE_DOCS=1 cargo test --release doc
 | `scripts/install-linux.sh` | `--browser MODE` | `managed` shows what is downloaded and then downloads and installs the pinned browser without asking (the flag is the consent); `none` skips it. Without either, a terminal gets the question and no terminal means nothing is downloaded: the installer prints the command to run later. |
 | `scripts/install-linux.sh` | `--no-browser` | Same as `--browser none`. Cannot be combined with `--browser managed` or `--yes`. |
 | `scripts/install-linux.sh` | `--yes` | Agrees to the browser download without asking. It runs no root action. |
-| `scripts/install-linux.sh` | `--apply-system-changes` | Runs the root actions the installer prints (linger, `tailscale serve` in legacy serve mode, the AppArmor profile, missing libraries, fonts), each with `sudo`. Without it they are only printed. |
+| `scripts/install-linux.sh` | `--apply-system-changes` | Runs the root actions the installer prints (linger, `tailscale serve` in serve mode, `tailscale set --operator` in direct mode, the AppArmor profile, missing libraries, fonts), each with `sudo`. Without it they are only printed. |
 | `scripts/install-linux.sh` | `--headless-seat` | No desktop on this node: run sway headless as the user unit `oab-seat.service`. sway must already be installed (`apt-get install sway`); the installer exits 78 if it is missing. |
 | `scripts/install-linux.sh` | `--port N` | The daemon's loopback port. Default 8795. |
 | `scripts/install-linux.sh` | `--serve-port N` | The tailnet HTTPS port: direct-bind uses it directly, legacy `tailscale serve` publishes it. Default 8443 in direct mode and 8444 in legacy serve mode. |
@@ -617,8 +612,8 @@ To change it, edit that file and run `OAB_UPDATE_DOCS=1 cargo test --release doc
 | `MCP_DIRECT_BIND` | daemon | `1` or `true` enables the standalone tailnet listener: the daemon binds the node's tailnet IPv4, terminates TLS with a `tailscale cert` certificate, and identifies callers with first-hand WhoIs. |
 | `MCP_DIRECT_BIND_PORT` | daemon | Tailnet HTTPS port for direct bind. Default 8443. |
 | `MCP_WHOIS_MODE` | daemon | `audit` (default) records the first-hand WhoIs decision without enforcing it; `enforce` requires `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG` and rejects callers that do not match with HTTP 403 after bearer authentication. |
-| `MCP_REQUIRE_USER` | daemon | Comma list of Tailscale user logins allowed on the direct-bind listener. Users and tags are alternatives: one match is enough. |
-| `MCP_REQUIRE_TAG` | daemon | Comma list of Tailscale tags allowed on the direct-bind listener. |
+| `MCP_REQUIRE_USER` | daemon | Comma list of Tailscale user logins for the direct-bind listener (records the WhoIs binding under `MCP_WHOIS_MODE=audit`; enforced under `MCP_WHOIS_MODE=enforce`). Users and tags are alternatives: one match is enough. |
+| `MCP_REQUIRE_TAG` | daemon | Comma list of Tailscale tags for the direct-bind listener (records the WhoIs binding under `MCP_WHOIS_MODE=audit`; enforced under `MCP_WHOIS_MODE=enforce`). |
 | `MCP_DIRECT_AUDIT_FILE` | daemon | Append-only JSONL WhoIs audit file for direct-bind requests. `off` disables the file; stderr audit logging remains. Default: `$XDG_CONFIG_HOME` or `~/.config` under `oab-computer/direct-whois.jsonl`. |
 | `MCP_INSECURE_LOCAL` | daemon | `1` or `true` lets the daemon start with no token and no login set. It is for loopback debugging only; never set it on a node reachable through `tailscale serve`. |
 | `MCP_AUDIT_FILE` | daemon | Where the audit log is written. Default: `$XDG_STATE_HOME` or `~/.local/state`. |
@@ -764,7 +759,7 @@ desktop at Connect's quality 0.6, against about 2 MB as PNG.
 ```mermaid
 sequenceDiagram
     participant H as Human, CLI or Connect
-    participant N as hands node port 8443
+    participant N as hands node port 8444 (direct: 8443)
     participant R as openab-pty runtime port 8090
     participant A as agent in the session
     H->>N: POST /attach with runtime, session, profile, ttl_secs, admin_credential
@@ -817,7 +812,8 @@ systemctl --user status oab-computer
 oab-computer browser status                       # the managed browser: state, containment, display
 journalctl --user -u oab-computer -f            # one line per deny / upstream error
 systemctl --user restart oab-computer           # grants are in memory: re-lend afterwards
-systemctl --user stop oab-computer                    # stop exposing and using the node
+sudo tailscale serve --https=8444 off               # stop publishing (serve mode)
+systemctl --user stop oab-computer                    # stop the daemon and the node (direct: also the tailnet listener)
 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/user/$(id -u) wlr-randr    # outputs the tools see
 ```
 
