@@ -17,6 +17,15 @@ pub(crate) struct AuthPolicy {
     serve_identity: bool,
 }
 
+/// Dual mode with a login allow-list cannot authorize direct callers (they carry no forwarded login).
+pub(crate) fn direct_serve_login_conflict(
+    direct_bind: bool,
+    serve_identity: bool,
+    allow_logins: &[String],
+) -> bool {
+    direct_bind && serve_identity && !allow_logins.is_empty()
+}
+
 fn serve_identity_enabled(value: Option<&str>) -> bool {
     // Default on, as on main. The installer's direct unit writes off explicitly.
     !matches!(value, Some("off") | Some("0") | Some("false"))
@@ -60,15 +69,6 @@ impl AuthPolicy {
             );
         }
         Self::new_with_serve_identity(token, allow_logins, insecure_local, serve_identity)
-    }
-
-    /// Dual mode with a login allow-list cannot authorize direct callers (they carry no forwarded login).
-    pub(crate) fn direct_serve_login_conflict(
-        direct_bind: bool,
-        serve_identity: bool,
-        allow_logins: &[String],
-    ) -> bool {
-        direct_bind && serve_identity && !allow_logins.is_empty()
     }
 
     #[cfg(test)]
