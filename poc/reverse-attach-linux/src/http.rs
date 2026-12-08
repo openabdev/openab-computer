@@ -119,7 +119,7 @@ fn start_direct(
     let cli: Arc<CliFn> = Arc::new(direct_bind::tailscale_cli);
     let holder: Holder = Arc::new(RwLock::new(None));
     let (addr_tx, addr_rx) = mpsc::channel::<Ipv4Addr>();
-    direct_bind::spawn_renewal(holder.clone(), cli.clone(), dir, addr_tx);
+    let renewal = direct_bind::spawn_renewal(holder.clone(), cli.clone(), dir, addr_tx);
     let whois = Arc::new(WhoIs::new(cli));
     let audit_path = crate::audit::init_from_env();
     let port = cfg.port;
@@ -135,6 +135,7 @@ fn start_direct(
         conns,
     };
     thread::spawn(move || {
+        let _renewal = renewal;
         // The address the listener serves, and the stop flag of its accept thread.
         let mut bound: Option<(Ipv4Addr, Arc<AtomicBool>)> = None;
         let mut latest: Option<Ipv4Addr> = None;

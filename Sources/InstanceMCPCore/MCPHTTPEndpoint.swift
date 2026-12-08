@@ -370,11 +370,13 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
                 }
                 Task {
                     let resp = await self.endpoint.handle(req, remoteIsLoopback: peer.isLoopback, auditLabel: auditLabel)
-                    self.send(conn, resp.serialize(keepAlive: keepAlive), idle: idle) {
-                        if keepAlive && !isComplete {
-                            self.readLoop(conn, buffer: rest, peer: peer, idle: idle)
-                        } else {
-                            conn.cancel()
+                    self.queue.async {
+                        self.send(conn, resp.serialize(keepAlive: keepAlive), idle: idle) {
+                            if keepAlive && !isComplete {
+                                self.readLoop(conn, buffer: rest, peer: peer, idle: idle)
+                            } else {
+                                conn.cancel()
+                            }
                         }
                     }
                 }

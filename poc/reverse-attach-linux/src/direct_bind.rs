@@ -17,7 +17,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -418,24 +418,63 @@ pub(crate) fn address_tick(cli: &CliFn, addr_tx: &std::sync::mpsc::Sender<Ipv4Ad
 /// failed step. A failed step keeps the installed identity. The address thread reads the tailnet IPv4 every
 /// `ADDRESS_RETRY_EVERY` and sends it on `addr_tx`, and it stops when the bind loop does. Neither waits on the
 /// other, so a slow or failing certificate step does not delay an address change.
+/// Stops both renewal threads when dropped.
+#[must_use]
+pub(crate) struct RenewalGuard {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for RenewalGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.stop;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cv.notify_all();
+        }
+    }
+}
+
+/// Sleeps for `dur`, returning `true` if a stop was requested before `dur` elapsed.
+fn wait_or_stop(stop: &(Mutex<bool>, Condvar), dur: Duration) -> bool {
+    let (lock, cv) = stop;
+    let Ok(guard) = lock.lock() else {
+        return true;
+    };
+    if *guard {
+        return true;
+    }
+    let (guard, _) = cv
+        .wait_timeout_while(guard, dur, |stopped| !*stopped)
+        .unwrap_or_else(|p| p.into_inner());
+    *guard
+}
+
 pub(crate) fn spawn_renewal(
     holder: Holder,
     cli: Arc<CliFn>,
     dir: PathBuf,
     addr_tx: std::sync::mpsc::Sender<Ipv4Addr>,
-) {
+) -> RenewalGuard {
+    let stop = Arc::new((Mutex::new(false), Condvar::new()));
     let address_cli = cli.clone();
     let install_tx = addr_tx.clone();
+    let addr_stop = stop.clone();
     thread::spawn(move || loop {
         if !address_tick(&*address_cli, &addr_tx) {
             return;
         }
-        thread::sleep(ADDRESS_RETRY_EVERY);
+        if wait_or_stop(&addr_stop, ADDRESS_RETRY_EVERY) {
+            return;
+        }
     });
+    let cert_stop = stop.clone();
     thread::spawn(move || {
         let mut last_name: Option<String> = None;
         let mut loaded: Option<Vec<u8>> = None;
         loop {
+            if wait_or_stop(&cert_stop, Duration::ZERO) {
+                return;
+            }
             let first_identity = loaded.is_none();
             let wait = renewal_tick(
                 &*cli,
@@ -450,9 +489,12 @@ pub(crate) fn spawn_renewal(
             if first_identity && loaded.is_some() && !address_tick(&*cli, &install_tx) {
                 return;
             }
-            thread::sleep(wait);
+            if wait_or_stop(&cert_stop, wait) {
+                return;
+            }
         }
     });
+    RenewalGuard { stop }
 }
 
 /// What the bind loop does with the address the renewal thread reported.
@@ -1350,7 +1392,7 @@ mod tests {
         });
         let holder: Holder = Arc::new(RwLock::new(None));
         let (tx, rx) = std::sync::mpsc::channel::<Ipv4Addr>();
-        spawn_renewal(holder, cli, dir, tx);
+        let _renewal = spawn_renewal(holder, cli, dir, tx);
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(5)),
             Ok(Ipv4Addr::new(100, 64, 0, 9)),
@@ -1428,7 +1470,7 @@ mod tests {
         });
         let holder: Holder = Arc::new(RwLock::new(None));
         let (tx, rx) = std::sync::mpsc::channel::<Ipv4Addr>();
-        spawn_renewal(holder.clone(), cli, dir.clone(), tx);
+        let _renewal = spawn_renewal(holder.clone(), cli, dir.clone(), tx);
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(5)),
             Ok(Ipv4Addr::new(100, 64, 0, 9))

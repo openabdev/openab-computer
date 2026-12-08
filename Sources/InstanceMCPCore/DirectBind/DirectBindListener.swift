@@ -28,6 +28,8 @@ public final class DirectBindListener: @unchecked Sendable {
     private let onAuditDrop: (@Sendable (Int) -> Void)?
     private let retryDelay: TimeInterval
     private let queue = DispatchQueue(label: "oab-computer.direct-bind")
+    private let addressQueue = DispatchQueue(label: "oab-computer.direct-bind.address")
+    private var addressReadInFlight = false
     /// Bumped for each identity from `install`. A bind for an older identity is abandoned.
     private var version = 0
     /// The identity to serve, set by `install` and kept until a newer one replaces it.
@@ -59,7 +61,7 @@ public final class DirectBindListener: @unchecked Sendable {
         queue.async {
             self.version += 1
             self.pending = (self.version, identity)
-            self.attempt(ip: self.readAddress())
+            self.triggerAddressRead()
         }
     }
 
@@ -67,13 +69,29 @@ public final class DirectBindListener: @unchecked Sendable {
     /// served, the listener is rebound to the new address. When nothing is serving, it tries again now.
     public func tick() {
         queue.async {
-            // One read of the address per tick, passed to `attempt`.
-            guard let ip = self.readAddress() else { return }
-            self.attempt(ip: ip)
+            self.triggerAddressRead()
         }
     }
 
-    /// Runs on `queue`. Reads the tailnet address, or logs why it cannot and returns nil.
+    /// Runs on `queue`. Coalesces address reads and runs the blocking `address()` call off `queue`.
+    private func triggerAddressRead() {
+        guard !addressReadInFlight else { return }
+        addressReadInFlight = true
+        addressQueue.async { [weak self] in
+            guard let self else { return }
+            let ip = self.readAddress()
+            self.queue.async {
+                self.addressReadInFlight = false
+                if let ip {
+                    self.attempt(ip: ip)
+                } else if self.serving == nil && self.starting == nil {
+                    self.scheduleRetry()
+                }
+            }
+        }
+    }
+
+    /// Runs on `addressQueue`. Reads the tailnet address, or logs why it cannot and returns nil.
     private func readAddress() -> String? {
         do {
             return try address()
@@ -120,9 +138,8 @@ public final class DirectBindListener: @unchecked Sendable {
                 self.starting = nil
                 serving = (starting.version, starting.identity, starting.ip, server)
                 log("direct-bind: listening on the tailnet address, port \(port)")
-                // The address or the identity may have changed while this listener was binding. `attempt` serves the
-                // newest identity at the current address, and does nothing when this listener already matches it.
-                attempt(ip: readAddress())
+                // The address or the identity may have changed while this listener was binding.
+                triggerAddressRead()
             case .failed(let error), .waiting(let error):
                 // `.waiting` means the address is not usable yet, so treat it as a failed bind.
                 self.starting = nil
@@ -148,7 +165,7 @@ public final class DirectBindListener: @unchecked Sendable {
         queue.asyncAfter(deadline: .now() + retryDelay) { [weak self] in
             guard let self else { return }
             self.retryScheduled = false
-            self.attempt(ip: self.readAddress())
+            self.triggerAddressRead()
         }
     }
 }
