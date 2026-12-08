@@ -73,7 +73,7 @@ func usage() -> Never {
       --direct-bind   Also listen on this node's tailnet IPv4 address with TLS, using a certificate from
                       `tailscale cert`. A request is served only when its bearer matches --token and its
                       login from `tailscale whois` is on the --allow-login list. Each caller's identity is
-                      also logged and audited. Default off. Requires --token when --allow-login is set.
+                      also logged and audited. Default off. Requires --token (a login alone never authorizes).
       --direct-bind-port <n>
                       Port of that listener (default 8443).
       --no-attach     Disable the reverse-attach plane (POST/GET /attach, DELETE /attach/{id}):

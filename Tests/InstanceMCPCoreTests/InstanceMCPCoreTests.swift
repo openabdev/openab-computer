@@ -247,6 +247,15 @@ final class AuthPolicyTests: XCTestCase {
         XCTAssertNil(AuthPolicy(allowedLogins: ["a@b"]).directBindRefusal(directBind: false))
     }
 
+    /// Regression: `--direct-bind` without `--token` must not start, even with `--insecure-local` and no
+    /// `--allow-login`. Without a bearer, a WhoIs login alone would authorize `/mcp` on the direct listener.
+    func testDirectBindWithoutTokenIsRefusedEvenWithoutAllowLogin() {
+        let loginOnly = AuthPolicy(allowLocalUnauthenticated: true)
+        XCTAssertNotNil(loginOnly.directBindRefusal(directBind: true))
+        XCTAssertNotNil(AuthPolicy(allowedLogins: ["a@b"], allowLocalUnauthenticated: true).directBindRefusal(directBind: true))
+        XCTAssertNil(loginOnly.directBindRefusal(directBind: false))
+    }
+
     func testEmptyBearerTokenFailsValidation() {
         XCTAssertThrowsError(try AuthPolicy(allowedLogins: ["a@b"], bearerToken: "").validate())
     }

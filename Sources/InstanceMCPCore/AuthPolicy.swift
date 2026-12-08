@@ -34,11 +34,11 @@ public struct AuthPolicy: Sendable, Equatable {
         public let description: String
     }
 
-    /// The startup refusal for `--direct-bind` with `--allow-login` and no `--token`: the direct listener needs both
-    /// checks, so it refuses to start without the bearer. nil when the combination is fine.
+    /// The startup refusal for `--direct-bind` without `--token`. The direct listener needs a bearer, and a WhoIs login
+    /// alone never authorizes a request there. nil when the combination is fine.
     public func directBindRefusal(directBind: Bool) -> String? {
-        guard directBind, !allowedLogins.isEmpty, bearerToken == nil else { return nil }
-        return "--direct-bind with --allow-login needs --token: the direct listener requires both"
+        guard directBind, bearerToken == nil else { return nil }
+        return "--direct-bind needs --token: the direct listener requires a bearer, and a tailnet login alone is not enough"
     }
 
     public func validate() throws {
