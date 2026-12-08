@@ -741,7 +741,7 @@ fn handle_conn(
                 id.as_ref(),
                 &ctx.cfg,
                 false,
-                false,
+                "not-found",
                 now_epoch_secs(),
             );
             eprintln!("{line}");
@@ -762,7 +762,7 @@ fn handle_conn(
             id.as_ref(),
             &ctx.cfg,
             served,
-            auth_allowed,
+            if auth_allowed { "allow" } else { "deny" },
             now_epoch_secs(),
         );
         eprintln!("{line}");
@@ -1263,6 +1263,40 @@ mod direct_tests {
             "GET /attach HTTP/1.1\r\nHost: x\r\n{auth}Content-Length: 0\r\nConnection: close\r\n\r\n"
         )
         .unwrap();
+    }
+
+    #[test]
+    fn direct_unknown_path_audit_record_is_not_found_and_deny() {
+        let path = std::env::temp_dir().join(format!(
+            "oab-audit-{}-{}.jsonl",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut ctx = direct_ctx(WhoIsMode::Audit, addr);
+        Arc::get_mut(&mut ctx).unwrap().audit_path = Some(path.clone());
+        let server = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            serve_one(s, ctx).join().unwrap();
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        write!(
+            client,
+            "GET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).unwrap();
+        server.join().unwrap();
+        assert_eq!(raw.split_whitespace().nth(1).unwrap(), "404");
+        let log = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let rec: serde_json::Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+        assert_eq!(rec["decision"], "deny");
+        assert_eq!(rec["auth"], "not-found");
+        assert_eq!(rec["served"], "deny");
     }
 
     #[test]

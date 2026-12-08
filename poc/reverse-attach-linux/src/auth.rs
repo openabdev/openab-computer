@@ -53,13 +53,22 @@ impl AuthPolicy {
             std::env::var("MCP_DIRECT_BIND").as_deref(),
             Ok("1") | Ok("true")
         );
-        if direct_bind && serve_identity && !allow_logins.is_empty() {
+        if direct_serve_login_conflict(direct_bind, serve_identity, &allow_logins) {
             return Err(
                 "MCP_SERVE_IDENTITY=on with MCP_DIRECT_BIND and MCP_ALLOW_LOGIN is not supported"
                     .to_string(),
             );
         }
         Self::new_with_serve_identity(token, allow_logins, insecure_local, serve_identity)
+    }
+
+    /// Dual mode with a login allow-list cannot authorize direct callers (they carry no forwarded login).
+    pub(crate) fn direct_serve_login_conflict(
+        direct_bind: bool,
+        serve_identity: bool,
+        allow_logins: &[String],
+    ) -> bool {
+        direct_bind && serve_identity && !allow_logins.is_empty()
     }
 
     #[cfg(test)]
@@ -340,6 +349,15 @@ mod serve_identity_tests {
             false,
         )
         .is_err());
+    }
+
+    #[test]
+    fn direct_serve_login_conflict_only_when_all_three_are_set() {
+        let users = vec!["a.com".to_string()];
+        assert!(direct_serve_login_conflict(true, true, &users));
+        assert!(!direct_serve_login_conflict(true, false, &users));
+        assert!(!direct_serve_login_conflict(false, true, &users));
+        assert!(!direct_serve_login_conflict(true, true, &[]));
     }
 
     #[test]

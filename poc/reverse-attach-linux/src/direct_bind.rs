@@ -288,7 +288,9 @@ fn load_pem(
 }
 
 /// Runs `tailscale cert` into `.staging`, validates the pair, then renames it over the live pair.
-/// Returns whether the bytes changed. Errors leave the live files alone.
+/// Returns whether the bytes changed. Known gap (follow-up): the two files are renamed one after
+/// the other and the pair is checked only after both are live, so a crash between the renames or a
+/// mismatched pair can sit on disk until the next renewal. The in-memory config keeps serving.
 pub(crate) fn issue_or_renew(cli: &CliFn, dir: &Path, fqdn: &str) -> Result<bool, String> {
     if !valid_fqdn(fqdn) {
         return Err("invalid certificate FQDN".to_string());
@@ -515,12 +517,12 @@ pub(crate) fn audit_record(
     id: Option<&Identity>,
     cfg: &Config,
     served: bool,
-    auth_allowed: bool,
+    auth_label: &str,
     ts_epoch_secs: u64,
 ) -> (String, Value) {
     let (allowed, reason) = binding_decision(id, cfg);
     let would = if allowed { "allow" } else { "deny" };
-    let auth = if auth_allowed { "allow" } else { "deny" };
+    let auth = auth_label;
     let enforced = cfg.mode == WhoIsMode::Enforce;
     let node = id.map(|i| i.node.as_str()).unwrap_or("-");
     let user = id.and_then(|i| i.user.as_deref()).unwrap_or("-");
@@ -591,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn config_defaults_to_off_and_enforce_when_on() {
+    fn config_defaults_to_off_and_audit_and_refuses_enforce() {
         assert_eq!(Config::from_values(None, None, None, None, None), Ok(None));
         let c = Config::from_values(
             Some("1"),
@@ -679,7 +681,7 @@ mod tests {
     fn audit_record_carries_identity_decision_and_enforcement_shape() {
         let id = parse_whois(WHOIS_USER).unwrap();
         let cfg = cfg(&["user@example.com"], &[], WhoIsMode::Enforce);
-        let (line, record) = audit_record("100.64.0.2:1234", Some(&id), &cfg, true, true, 42);
+        let (line, record) = audit_record("100.64.0.2:1234", Some(&id), &cfg, true, "allow", 42);
         assert!(line.contains("node=node"));
         assert!(line.contains("user=user@example.com"));
         assert!(line.contains("would=allow auth=allow"));
