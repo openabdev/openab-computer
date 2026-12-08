@@ -177,6 +177,7 @@ fn append_audit(path: Option<&std::path::Path>, record: &Value) {
 /// Accept loop for the standalone listener. Binding and certificate startup are retried inside
 /// the process: Tailscale may not be up when the user service starts, but later readiness must not
 /// require a daemon restart.
+#[allow(clippy::too_many_arguments)]
 fn accept_direct(
     cfg: direct_bind::Config,
     holder: TlsHolder,
