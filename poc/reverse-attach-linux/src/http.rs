@@ -731,9 +731,21 @@ fn handle_conn(
 
     // Direct listener: an unknown path is a 404 before the auth check (owner decision, path-first).
     // The serve and loopback paths keep their auth-first order.
-    if direct.is_some() {
+    if let Some(ctx) = direct.as_deref() {
         let known = route == "/mcp" || route == "/attach" || route.starts_with("/attach/");
         if !known {
+            // Aligned with Swift: an unknown path is audited as a deny before the 404.
+            let id = ctx.whois.lookup(ctx.peer.ip());
+            let (line, record) = direct_bind::audit_record(
+                &ctx.peer.to_string(),
+                id.as_ref(),
+                &ctx.cfg,
+                false,
+                false,
+                now_epoch_secs(),
+            );
+            eprintln!("{line}");
+            append_audit(ctx.audit_path.as_deref(), &record);
             write_response(&mut stream, 404, "Not Found", "{\"error\":\"not found\"}");
             return Ok(());
         }
@@ -1251,6 +1263,23 @@ mod direct_tests {
             "GET /attach HTTP/1.1\r\nHost: x\r\n{auth}Content-Length: 0\r\nConnection: close\r\n\r\n"
         )
         .unwrap();
+    }
+
+    #[test]
+    fn direct_unknown_path_is_404_before_auth_and_audited_as_deny() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            serve_one(s, direct_ctx(WhoIsMode::Audit, addr)).join().unwrap();
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        // No Authorization header: the 404 must come before any auth check.
+        write!(client, "GET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).unwrap();
+        server.join().unwrap();
+        assert_eq!(raw.split_whitespace().nth(1).unwrap(), "404");
     }
 
     fn plain_roundtrip(mode: WhoIsMode) -> u16 {

@@ -528,9 +528,9 @@ pub(crate) fn audit_record(
         .filter(|i| !i.tags.is_empty())
         .map(|i| i.tags.join(","))
         .unwrap_or_else(|| "-".to_string());
+    let final_decision = if served { "allow" } else { "deny" };
     let line = format!(
-        "direct-bind whois: peer={peer} node={node} user={user} tags={tags} would={would} auth={auth} reason={reason} enforced={enforced} served={}",
-        if served { "allow" } else { "deny" }
+        "direct-bind whois: peer={peer} node={node} user={user} tags={tags} decision={final_decision} would={would} auth={auth} reason={reason} enforced={enforced} served={final_decision}"
     );
     let record = json!({
         "event": "direct_bind_whois",
@@ -539,6 +539,7 @@ pub(crate) fn audit_record(
         "node_id": id.and_then(|i| i.node_id.clone()),
         "user": id.and_then(|i| i.user.clone()),
         "tags": id.map(|i| i.tags.clone()).unwrap_or_default(),
+        "decision": final_decision,
         "would": would,
         "auth": auth,
         "reason": reason,
