@@ -218,7 +218,7 @@ final class DirectBindTests: XCTestCase {
         let clock = DirectBindClock(Date())
         let cache = DirectBindWhoIsCache(cli: "/fake/tailscale", runner: runner, clock: { clock.now })
         let first = await cache.lookup(ip: "100.64.0.9")
-        clock.advance(30)
+        clock.advance(3)
         let second = await cache.lookup(ip: "100.64.0.9")
         XCTAssertNotNil(first)
         XCTAssertEqual(first, second)
@@ -357,13 +357,13 @@ final class DirectBindTests: XCTestCase {
         _ = await cache.lookup(ip: "100.64.0.2")
         let before = await cache.entryCount
         XCTAssertEqual(before, 2)
-        // The failure for .2 is past its 5 s TTL and goes; the success for .1 is still fresh.
+        // The failure for .2 and the success for .1 are both past their 5 s TTL and go; only .3 remains.
         clock.advance(6)
         _ = await cache.lookup(ip: "100.64.0.3")
         let mid = await cache.entryCount
-        XCTAssertEqual(mid, 2)
-        // Now .1 (61 s old) and .3 (55 s old) are both expired; only the new .4 entry remains.
-        clock.advance(55)
+        XCTAssertEqual(mid, 1)
+        // Now .3 (6 s old) is expired; only the new .4 entry remains.
+        clock.advance(6)
         _ = await cache.lookup(ip: "100.64.0.4")
         let after = await cache.entryCount
         XCTAssertEqual(after, 1)
