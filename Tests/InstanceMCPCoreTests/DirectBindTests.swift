@@ -238,12 +238,15 @@ final class DirectBindTests: XCTestCase {
         }
         let clock = DirectBindClock(Date())
         let cache = DirectBindWhoIsCache(cli: "/fake/tailscale", runner: runner, clock: { clock.now })
-        XCTAssertNotNil(await cache.lookup(ip: "100.64.0.9"))
+        let first = await cache.lookup(ip: "100.64.0.9")
+        XCTAssertNotNil(first)
         clock.advance(4)
-        XCTAssertNotNil(await cache.lookup(ip: "100.64.0.9"), "within the 5 s TTL the cached login is still served")
+        let within = await cache.lookup(ip: "100.64.0.9")
+        XCTAssertNotNil(within, "within the 5 s TTL the cached login is still served")
         XCTAssertEqual(calls.value, 1)
         clock.advance(2)
-        XCTAssertNil(await cache.lookup(ip: "100.64.0.9"), "past the 5 s TTL the removed node is no longer accepted")
+        let past = await cache.lookup(ip: "100.64.0.9")
+        XCTAssertNil(past, "past the 5 s TTL the removed node is no longer accepted")
         XCTAssertEqual(calls.value, 2)
     }
 
@@ -296,7 +299,8 @@ final class DirectBindTests: XCTestCase {
         }
         let clock = DirectBindClock(Date())
         let cache = DirectBindWhoIsCache(cli: "/fake/tailscale", runner: runner, clock: { clock.now })
-        XCTAssertEqual(await cache.lookup(ip: "100.64.0.9")?.user, "user@example.com")
+        let before = await cache.lookup(ip: "100.64.0.9")
+        XCTAssertEqual(before?.user, "user@example.com")
         clock.advance(6)
         let after = await cache.lookup(ip: "100.64.0.9")
         XCTAssertNil(after?.user, "after the TTL the retagged node has no user, so it is refused")
