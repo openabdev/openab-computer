@@ -67,9 +67,6 @@ public struct AuthPolicy: Sendable, Equatable {
 
         if !allowedLogins.isEmpty {
             guard let login else {
-                // The bearer above already passed when one is configured, so a direct request reaching here with a
-                // bearer is a valid token. Step 3 (WhoIs enforcement) is what would add a login check here.
-                if direct && bearerToken != nil { return .allow(principal: "token") }
                 if remoteIsLoopback && !viaTailscale && allowLocalUnauthenticated {
                     return .allow(principal: "local")
                 }
