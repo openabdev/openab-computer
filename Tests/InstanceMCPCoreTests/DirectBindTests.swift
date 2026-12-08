@@ -565,6 +565,17 @@ final class DirectBindTests: XCTestCase {
         XCTAssertTrue(reply.hasPrefix("HTTP/1.1 403"), reply)
     }
 
+    /// A client that sends an allowed `Tailscale-User-Login` header with a valid bearer gets no credit for it on the
+    /// direct listener: the header is dropped, and WhoIs reports no login for this peer, so the request is refused.
+    func testClientSuppliedLoginHeaderIsIgnoredOnTheDirectListener() async throws {
+        let (server, port, fixture) = try await verifiedDirectListener(prefix: "spoof", login: nil)
+        defer { server.stop() }
+        let raw = Self.mcpRaw(bearer: "x").replacingOccurrences(
+            of: "Content-Length:", with: "Tailscale-User-Login: user@example.com\r\nContent-Length:")
+        let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: raw)
+        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 401"), reply)
+    }
+
     /// An invalid bearer is refused even when the WhoIs login is allowed.
     func testInvalidBearerIsRefusedOnTheDirectListener() async throws {
         let (server, port, fixture) = try await verifiedDirectListener(prefix: "bearer-bad", login: "user@example.com")

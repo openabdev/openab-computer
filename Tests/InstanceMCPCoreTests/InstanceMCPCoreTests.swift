@@ -203,17 +203,12 @@ final class AuthPolicyTests: XCTestCase {
         let p = AuthPolicy(allowedLogins: ["a@b"], bearerToken: "t")
         XCTAssertEqual(p.decide(headers: ["authorization": "Bearer t", "tailscale-user-login": "a@b"],
                                 remoteIsLoopback: false), .allow(principal: "a@b"))
-        if case .allow = p.decide(headers: ["authorization": "Bearer t"], remoteIsLoopback: false) {
-            XCTFail("a valid bearer with no login must be refused")
-        }
-        if case .allow = p.decide(headers: ["authorization": "Bearer t", "tailscale-user-login": "x@y"],
-                                  remoteIsLoopback: false) {
-            XCTFail("a valid bearer with a login not on the list must be refused")
-        }
-        if case .allow = p.decide(headers: ["authorization": "Bearer wrong", "tailscale-user-login": "a@b"],
-                                  remoteIsLoopback: false) {
-            XCTFail("a wrong bearer must be refused even with an allowed login")
-        }
+        XCTAssertEqual(p.decide(headers: ["authorization": "Bearer t"], remoteIsLoopback: false),
+                       .deny(reason: "no Tailscale identity on request"))
+        XCTAssertEqual(p.decide(headers: ["authorization": "Bearer t", "tailscale-user-login": "x@y"],
+                                remoteIsLoopback: false), .forbidden(reason: "login x@y not allowed"))
+        XCTAssertEqual(p.decide(headers: ["authorization": "Bearer wrong", "tailscale-user-login": "a@b"],
+                                remoteIsLoopback: false), .deny(reason: "bad token"))
     }
 
     /// Loopback with --allow-login: a valid bearer with no login header is refused, because loopback has no identity
