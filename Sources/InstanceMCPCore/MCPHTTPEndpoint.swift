@@ -23,9 +23,10 @@ public actor MCPHTTPEndpoint {
         self.path = path; self.server = server; self.auth = auth; self.attach = attach; self.log = log
     }
 
-    /// `served` is called once with the policy result for the request: `allow` or `deny`, or `not-found` for a path
-    /// this endpoint does not serve, which never reaches the policy. It is not the status the route returns. Health
-    /// checks are not reported. The loopback listener passes no callback, so its behaviour does not change.
+    /// `served` is called once with the audit label for the request: `allow` or `deny` from the policy, `not-found` for
+    /// a path this endpoint does not serve (which never reaches the policy), or `not-found` for an MCP session this
+    /// endpoint does not hold. It is not the status the route returns. Health checks are not reported. The loopback
+    /// listener passes no callback, so its behaviour does not change.
     public func handle(_ req: HTTPRequest, remoteIsLoopback: Bool,
                        served: (@Sendable (String) -> Void)? = nil) async -> HTTPResponse {
         if req.path == "/healthz" { return .text(200, "ok\n") }
@@ -41,10 +42,17 @@ public actor MCPHTTPEndpoint {
             log("deny \(req.method) \(req.path) from \(req.headers["x-forwarded-for"] ?? "local"): \(why)")
             return .text(401, "unauthorized\n")
         case .allow(let who):
+            if isAttach {
+                served?("allow")
+                return await attachRoute(req, principal: who)
+            }
+            if req.method == "POST" {
+                let (resp, label) = await post(req, principal: who)
+                served?(label)
+                return resp
+            }
             served?("allow")
-            if isAttach { return await attachRoute(req, principal: who) }
             switch req.method {
-            case "POST": return await post(req, principal: who)
             case "DELETE":
                 if let sid = req.header("mcp-session-id") { sessions.remove(sid) }
                 return .init(status: 204)
@@ -56,14 +64,16 @@ public actor MCPHTTPEndpoint {
         }
     }
 
-    private func post(_ req: HTTPRequest, principal: String) async -> HTTPResponse {
+    /// Handles a POST to `/mcp`. The label is `not-found` for an unknown session and `allow` for every other
+    /// response, because the request passed auth in each case.
+    private func post(_ req: HTTPRequest, principal: String) async -> (HTTPResponse, String) {
         guard req.header("content-type")?.lowercased().hasPrefix("application/json") == true else {
-            return .text(415, "Content-Type must be application/json\n")
+            return (.text(415, "Content-Type must be application/json\n"), "allow")
         }
         let parsed = MCPServer.parse(req.body)
         let rpc: JSONRPCRequest
         switch parsed {
-        case .failure(let e): return .json(400, JSONRPCResponse(id: .null, error: e))
+        case .failure(let e): return (.json(400, JSONRPCResponse(id: .null, error: e)), "allow")
         case .success(let r): rpc = r
         }
 
@@ -78,7 +88,7 @@ public actor MCPHTTPEndpoint {
         } else if let sid {
             guard sessions.contains(sid) else {
                 // Spec: unknown session ⇒ 404 so the client re-initializes.
-                return .text(404, "unknown session\n")
+                return (.text(404, "unknown session\n"), "not-found")
             }
         } else {
             // Be lenient: stateless clients (curl probes) still work; the daemon has no per-session state yet.
@@ -87,7 +97,7 @@ public actor MCPHTTPEndpoint {
         guard let response = await server.withBrowserConnection(
             key: sid ?? "http:\(principal)",
             override: req.header("oab-browser-backend").flatMap { BrowserPreference(rawValue: $0) }).handle(rpc) else {
-            return .init(status: 202, headers: extraHeaders)   // notification
+            return (.init(status: 202, headers: extraHeaders), "allow")   // notification
         }
         if rpc.method == "tools/call" {
             let name = rpc.params?["name"]?.stringValue ?? "?"
@@ -95,7 +105,7 @@ public actor MCPHTTPEndpoint {
         }
         var resp = HTTPResponse.json(200, response)
         resp.headers.append(contentsOf: extraHeaders)
-        return resp
+        return (resp, "allow")
     }
 }
 

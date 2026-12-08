@@ -649,8 +649,9 @@ final class DirectBindTests: XCTestCase {
         XCTAssertEqual(served.all, ["allow"])
     }
 
-    /// The label is the auth result, not the route's status. An unknown session and an invalid attach body both pass
-    /// auth, so both are audited as `allow` while the responses are 404 and 400.
+    /// The label is the auth result, not the route's status. An unknown session is `not-found` (the request passed
+    /// auth and named a session this daemon does not hold). An invalid attach body passed auth, so it is `allow`
+    /// while the response is 400.
     func testUnknownSessionAndInvalidAttachBodyAreAuditedByTheAuthResult() async {
         let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []),
                                        auth: AuthPolicy(bearerToken: "x"),
@@ -665,7 +666,7 @@ final class DirectBindTests: XCTestCase {
         unknown = HTTPRequest(method: "POST", path: "/attach", query: nil, headers: headers, body: Data("not json".utf8))
         let badAttach = await endpoint.handle(unknown, remoteIsLoopback: false, served: { served.add($0) })
         XCTAssertEqual(badAttach.status, 400)
-        XCTAssertEqual(served.all, ["allow", "allow"])
+        XCTAssertEqual(served.all, ["not-found", "allow"])
     }
 
     /// Over the cap, a direct connection is closed before TLS. Once an open one closes, its slot is free again.

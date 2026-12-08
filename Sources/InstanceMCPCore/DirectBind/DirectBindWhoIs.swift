@@ -185,9 +185,10 @@ public final class DirectBindAudit: @unchecked Sendable {
         self.log = log
     }
 
-    /// The log line for one request on the direct listener, and one audit record. `auth` is the result of the auth
-    /// policy for the request (`allow`, `deny`), or `not-found` for a path that is not served and never reached the
-    /// policy. It is not the status the route returned. The listener passes the same value that the policy gave.
+    /// The log line for one request on the direct listener, and one audit record. `auth` is the auth policy result:
+    /// `allow` or `deny`. It is `not-found` for a path this endpoint does not serve (the policy is not asked), and for
+    /// an MCP session this daemon does not hold (the request passed the policy). It is not the status the route
+    /// returned. The listener passes the same value that the endpoint gave.
     public func record(peerIP: String, peerPort: UInt16, request: HTTPRequest, auth: String,
                        now: Date = Date()) async -> String? {
         guard request.path != "/healthz" else { return nil }
