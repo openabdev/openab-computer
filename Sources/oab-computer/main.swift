@@ -277,8 +277,8 @@ if let raw = opts.switchboard {
 
 let auth = AuthPolicy(allowedLogins: opts.allowLogins, bearerToken: opts.token, allowLocalUnauthenticated: opts.insecureLocal)
 do { try auth.validate() } catch { fputs("\(error)\n", stderr); exit(64) }
-if opts.directBind && !opts.allowLogins.isEmpty && opts.token == nil {
-    fputs("--direct-bind with --allow-login needs --token: the direct listener requires both\n", stderr); exit(64)
+if let refusal = auth.directBindRefusal(directBind: opts.directBind) {
+    fputs("\(refusal)\n", stderr); exit(64)
 }
 
 let fmt = ISO8601DateFormatter()

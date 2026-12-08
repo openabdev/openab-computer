@@ -217,7 +217,8 @@ final class AuthPolicyTests: XCTestCase {
     }
 
     /// Loopback with --allow-login: a valid bearer with no login header is refused, because loopback has no identity
-    /// source a bearer can stand in for. A login header that is on the list passes, and one that is not gets 403.
+    /// source a bearer can stand in for. A login header that is on the list passes. A login that is not on the list is
+    /// `forbidden`, which the endpoint maps to 401 on loopback and 403 on the direct listener.
     func testLoopbackWithAllowLoginRefusesAValidBearerWithNoLogin() {
         let p = AuthPolicy(allowedLogins: ["a@b"], bearerToken: "t")
         if case .allow = p.decide(headers: ["authorization": "Bearer t"], remoteIsLoopback: true) {
@@ -228,6 +229,27 @@ final class AuthPolicyTests: XCTestCase {
         }
         XCTAssertEqual(p.decide(headers: ["authorization": "Bearer t", "tailscale-user-login": "x@y"], remoteIsLoopback: true),
                        .forbidden(reason: "login x@y not allowed"))
+    }
+
+    /// Loopback keeps 401 for a login outside the allow list, and the direct listener answers 403 for the same refusal.
+    func testLoopbackAnswers401AndDirectAnswers403ForADisallowedLogin() async {
+        let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []),
+                                       auth: AuthPolicy(allowedLogins: ["a@b"], bearerToken: "t"))
+        let req = HTTPRequest(method: "POST", path: "/mcp", query: nil,
+                              headers: ["content-type": "application/json", "authorization": "Bearer t",
+                                        "tailscale-user-login": "x@y"], body: Data())
+        let loopback = await endpoint.handle(req, remoteIsLoopback: true)
+        let direct = await endpoint.handle(req, remoteIsLoopback: false, direct: true)
+        XCTAssertEqual(loopback.status, 401)
+        XCTAssertEqual(direct.status, 403)
+    }
+
+    /// The startup refusal: `--direct-bind` with `--allow-login` needs `--token`. Other combinations start.
+    func testDirectBindWithAllowLoginNeedsToken() {
+        XCTAssertNotNil(AuthPolicy(allowedLogins: ["a@b"]).directBindRefusal(directBind: true))
+        XCTAssertNil(AuthPolicy(allowedLogins: ["a@b"], bearerToken: "t").directBindRefusal(directBind: true))
+        XCTAssertNil(AuthPolicy(bearerToken: "t").directBindRefusal(directBind: true))
+        XCTAssertNil(AuthPolicy(allowedLogins: ["a@b"]).directBindRefusal(directBind: false))
     }
 
     func testEmptyBearerTokenFailsValidation() {

@@ -25,12 +25,20 @@ public struct AuthPolicy: Sendable, Equatable {
         case allow(principal: String)
         /// The request has no valid identity or bearer: 401.
         case deny(reason: String)
-        /// The bearer passed, and the login is not on the allow list: 403. Same on every path, matching the Rust build.
+        /// The bearer passed, and the login is not on the allow list. The direct listener answers 403; loopback answers
+        /// 401, as it always has (`MCPHTTPEndpoint.handle`).
         case forbidden(reason: String)
     }
 
     public struct ValidationError: Error, CustomStringConvertible {
         public let description: String
+    }
+
+    /// The startup refusal for `--direct-bind` with `--allow-login` and no `--token`: the direct listener needs both
+    /// checks, so it refuses to start without the bearer. nil when the combination is fine.
+    public func directBindRefusal(directBind: Bool) -> String? {
+        guard directBind, !allowedLogins.isEmpty, bearerToken == nil else { return nil }
+        return "--direct-bind with --allow-login needs --token: the direct listener requires both"
     }
 
     public func validate() throws {

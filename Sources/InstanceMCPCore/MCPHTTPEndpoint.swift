@@ -32,7 +32,8 @@ public actor MCPHTTPEndpoint {
     /// unauthenticated unknown path the Swift direct listener therefore returns 404 (audited as `deny`), whereas the
     /// Rust build runs auth first and returns 401 (also audited as `deny`). Aligning that response is deferred to
     /// step 3 in #257.
-    public func handle(_ req: HTTPRequest, remoteIsLoopback: Bool,
+    /// `direct` is true on the direct TLS listener. There a login outside the allow list gets 403; loopback keeps 401.
+    public func handle(_ req: HTTPRequest, remoteIsLoopback: Bool, direct: Bool = false,
                        auditLabel: (@Sendable (String) -> Void)? = nil) async -> HTTPResponse {
         if req.path == "/healthz" { return .text(200, "ok\n") }
         let isAttach = attach != nil && (req.path == "/attach" || req.path.hasPrefix("/attach/"))
@@ -54,7 +55,7 @@ public actor MCPHTTPEndpoint {
         case .forbidden(let why):
             auditLabel?("deny")
             log("deny \(req.method) \(req.path) from \(req.headers["x-forwarded-for"] ?? "local"): \(why)")
-            return .text(403, "forbidden\n")
+            return direct ? .text(403, "forbidden\n") : .text(401, "unauthorized\n")
         case .allow(let who):
             if isAttach {
                 auditLabel?("allow")
@@ -399,7 +400,8 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
                             }
                         }
                     }
-                    let resp = await self.endpoint.handle(req, remoteIsLoopback: peer.isLoopback, auditLabel: auditLabel)
+                    let resp = await self.endpoint.handle(req, remoteIsLoopback: peer.isLoopback, direct: self.isTLS,
+                                                          auditLabel: auditLabel)
                     self.queue.async {
                         self.send(conn, resp.serialize(keepAlive: keepAlive), idle: idle) {
                             if keepAlive && !isComplete {
