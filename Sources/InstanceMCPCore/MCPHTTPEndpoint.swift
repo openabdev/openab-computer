@@ -23,19 +23,46 @@ public actor MCPHTTPEndpoint {
         self.path = path; self.server = server; self.auth = auth; self.attach = attach; self.log = log
     }
 
-    public func handle(_ req: HTTPRequest, remoteIsLoopback: Bool) async -> HTTPResponse {
+    /// `auditLabel` is called once with the audit label for the request: `allow` or `deny` from the policy (including
+    /// on an unknown path when `auditLabel` is provided), or `not-found` for an MCP session this endpoint does not
+    /// hold. It is not the status the route returns. Health checks are not reported.
+    ///
+    /// Unknown paths are matched before the auth gate so the loopback (`tailscale serve`) listener's behaviour does
+    /// not change: an unknown path returns 404 regardless of auth, and loopback passes no `auditLabel` callback. On an
+    /// unauthenticated unknown path the Swift direct listener therefore returns 404 (audited as `deny`), whereas the
+    /// Rust build runs auth first and returns 401 (also audited as `deny`). Aligning that response is deferred to
+    /// step 3 in #257.
+    public func handle(_ req: HTTPRequest, remoteIsLoopback: Bool,
+                       auditLabel: (@Sendable (String) -> Void)? = nil) async -> HTTPResponse {
         if req.path == "/healthz" { return .text(200, "ok\n") }
         let isAttach = attach != nil && (req.path == "/attach" || req.path.hasPrefix("/attach/"))
-        guard req.path == path || isAttach else { return .text(404, "not found\n") }
+        guard req.path == path || isAttach else {
+            if let auditLabel {
+                switch auth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback) {
+                case .allow: auditLabel("allow")
+                case .deny: auditLabel("deny")
+                }
+            }
+            return .text(404, "not found\n")
+        }
 
         switch auth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback) {
         case .deny(let why):
+            auditLabel?("deny")
             log("deny \(req.method) \(req.path) from \(req.headers["x-forwarded-for"] ?? "local"): \(why)")
             return .text(401, "unauthorized\n")
         case .allow(let who):
-            if isAttach { return await attachRoute(req, principal: who) }
+            if isAttach {
+                auditLabel?("allow")
+                return await attachRoute(req, principal: who)
+            }
+            if req.method == "POST" {
+                let (resp, label) = await post(req, principal: who)
+                auditLabel?(label)
+                return resp
+            }
+            auditLabel?("allow")
             switch req.method {
-            case "POST": return await post(req, principal: who)
             case "DELETE":
                 if let sid = req.header("mcp-session-id") { sessions.remove(sid) }
                 return .init(status: 204)
@@ -47,14 +74,16 @@ public actor MCPHTTPEndpoint {
         }
     }
 
-    private func post(_ req: HTTPRequest, principal: String) async -> HTTPResponse {
+    /// Handles a POST to `/mcp`. The label is `not-found` for an unknown session and `allow` for every other
+    /// response, because the request passed auth in each case.
+    private func post(_ req: HTTPRequest, principal: String) async -> (HTTPResponse, String) {
         guard req.header("content-type")?.lowercased().hasPrefix("application/json") == true else {
-            return .text(415, "Content-Type must be application/json\n")
+            return (.text(415, "Content-Type must be application/json\n"), "allow")
         }
         let parsed = MCPServer.parse(req.body)
         let rpc: JSONRPCRequest
         switch parsed {
-        case .failure(let e): return .json(400, JSONRPCResponse(id: .null, error: e))
+        case .failure(let e): return (.json(400, JSONRPCResponse(id: .null, error: e)), "allow")
         case .success(let r): rpc = r
         }
 
@@ -69,7 +98,7 @@ public actor MCPHTTPEndpoint {
         } else if let sid {
             guard sessions.contains(sid) else {
                 // Spec: unknown session ⇒ 404 so the client re-initializes.
-                return .text(404, "unknown session\n")
+                return (.text(404, "unknown session\n"), "not-found")
             }
         } else {
             // Be lenient: stateless clients (curl probes) still work; the daemon has no per-session state yet.
@@ -78,7 +107,7 @@ public actor MCPHTTPEndpoint {
         guard let response = await server.withBrowserConnection(
             key: sid ?? "http:\(principal)",
             override: req.header("oab-browser-backend").flatMap { BrowserPreference(rawValue: $0) }).handle(rpc) else {
-            return .init(status: 202, headers: extraHeaders)   // notification
+            return (.init(status: 202, headers: extraHeaders), "allow")   // notification
         }
         if rpc.method == "tools/call" {
             let name = rpc.params?["name"]?.stringValue ?? "?"
@@ -86,7 +115,7 @@ public actor MCPHTTPEndpoint {
         }
         var resp = HTTPResponse.json(200, response)
         resp.headers.append(contentsOf: extraHeaders)
-        return resp
+        return (resp, "allow")
     }
 }
 
@@ -156,52 +185,159 @@ extension MCPHTTPEndpoint {
 
 /// Loopback HTTP/1.1 server driving an `MCPHTTPEndpoint`. One `NWConnection` per
 /// client; keep-alive honoured; requests on a connection are processed serially.
+///
+/// With `identity` set, the listener speaks TLS, treats every peer as not loopback, and drops the Tailscale identity
+/// headers from each request (direct-bind mode, openabdev/openab-computer#257). With `whois` set, each request gets a
+/// line from the hook before it is handled. Nothing else changes.
 public final class LoopbackHTTPServer: @unchecked Sendable {
     private let listener: NWListener
     private let endpoint: MCPHTTPEndpoint
     private let queue = DispatchQueue(label: "oab-computer.http", qos: .userInitiated)
     private let log: @Sendable (String) -> Void
+    private let isTLS: Bool
+    private let whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ auditLabel: String) async -> String?)?
+    /// Bounds the audit lookups in flight (openabdev/openab-computer#257 step 2).
+    private let auditQueue = DirectBindAuditQueue(limit: 32)
+    private let onAuditDrop: (@Sendable (Int) -> Void)?
+    /// Direct connections open now, and the most that may be open at once. Touched only on `queue`. The loopback
+    /// listener is not counted.
+    private let connectionLimit: Int
+    /// Seconds a direct connection may wait without input (during the handshake, or between requests).
+    private let idleTimeout: TimeInterval
+    /// These counters belong to this listener. A rebind starts a new listener at zero, while connections that the
+    /// old listener accepted still count against the old one until they close.
+    private var openConnections = 0
+    private var refusedConnections = 0
 
-    public init(host: String, port: UInt16, endpoint: MCPHTTPEndpoint, log: @escaping @Sendable (String) -> Void) throws {
-        let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!)
-        self.listener = try NWListener(using: params)
-        self.endpoint = endpoint
-        self.log = log
+    private struct Peer {
+        let isLoopback: Bool
+        let ip: String
+        let port: UInt16
     }
 
-    public func start() {
-        listener.stateUpdateHandler = { [log] state in
+    public init(host: String, port: UInt16, endpoint: MCPHTTPEndpoint, log: @escaping @Sendable (String) -> Void,
+                identity: SecIdentity? = nil,
+                whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ auditLabel: String) async -> String?)? = nil,
+                onAuditDrop: (@Sendable (Int) -> Void)? = nil,
+                connectionLimit: Int = DirectBindListener.connectionLimit,
+                idleTimeout: TimeInterval = DirectBindListener.idleTimeout) throws {
+        self.endpoint = endpoint
+        self.log = log
+        self.isTLS = identity != nil
+        self.whois = whois
+        self.onAuditDrop = onAuditDrop
+        self.connectionLimit = connectionLimit
+        self.idleTimeout = idleTimeout
+        self.listener = try LoopbackHTTPServer.makeListener(host: host, port: port, identity: identity)
+    }
+
+    /// Stops accepting connections. Open connections finish.
+    public func stop() { listener.cancel() }
+
+    /// The bound port once the listener is ready. Differs from the requested one only when port 0 was asked for.
+    public var port: UInt16? { listener.port?.rawValue }
+
+    private static func makeListener(host: String, port: UInt16, identity: SecIdentity?) throws -> NWListener {
+        let params: NWParameters
+        if let identity {
+            params = NWParameters(tls: DirectBindTLS.options(identity: identity), tcp: NWProtocolTCP.Options())
+        } else {
+            params = NWParameters.tcp
+        }
+        params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!)
+        return try NWListener(using: params)
+    }
+
+    /// Starts accepting. `onState` sees every state change after it is logged, so the owner can act on `.ready` or
+    /// `.failed`. A failed direct listener is not fatal; only the loopback listener exits the process.
+    public func start(onState: (@Sendable (NWListener.State) -> Void)? = nil) {
+        listener.stateUpdateHandler = { [log, isTLS] state in
             switch state {
             case .ready: log("listening")
-            case .failed(let e): log("listener failed: \(e)"); exit(2)
+            case .failed(let e):
+                log("listener failed: \(e)")
+                if !isTLS { exit(2) }
             default: break
             }
+            onState?(state)
         }
         listener.newConnectionHandler = { [weak self] conn in self?.accept(conn) }
         listener.start(queue: queue)
     }
 
     private func accept(_ conn: NWConnection) {
-        let isLoopback: Bool
-        if case .hostPort(let host, _) = conn.endpoint {
-            switch host {
-            case .ipv4(let a): isLoopback = a == .loopback
-            case .ipv6(let a): isLoopback = a == .loopback
-            case .name(let n, _): isLoopback = n == "localhost"
-            @unknown default: isLoopback = false
+        // A direct connection past the cap is closed before any TLS work. Powers of two are logged.
+        if isTLS {
+            if openConnections >= connectionLimit {
+                refusedConnections += 1
+                let n = refusedConnections
+                if n & (n - 1) == 0 {
+                    log("direct-bind: connection limit reached, \(n) refused so far")
+                }
+                conn.cancel()
+                return
             }
-        } else { isLoopback = false }
+            openConnections += 1
+        }
+        let counted = isTLS
+        let peer = peerOf(conn)
+        var released = false
+        let idle = IdleTimer()
+        // A direct connection that does not finish its handshake, or sends nothing for `idleTimeout`, is closed.
+        // That keeps a silent peer from holding a slot. Loopback connections are not timed.
+        if isTLS { idle.arm(after: idleTimeout, queue: queue) { conn.cancel() } }
 
         conn.stateUpdateHandler = { [weak self] st in
-            if case .ready = st { self?.readLoop(conn, buffer: Data(), isLoopback: isLoopback) }
+            if case .ready = st { self?.readLoop(conn, buffer: Data(), peer: peer, idle: idle) }
             if case .failed = st { conn.cancel() }
+            // `.failed` is followed by `.cancelled`; the flag makes the slot come back exactly once.
+            if counted, !released {
+                switch st {
+                case .failed, .cancelled:
+                    released = true
+                    self?.openConnections -= 1
+                    idle.disarm()
+                default:
+                    break
+                }
+            }
         }
         conn.start(queue: queue)
     }
 
-    private func readLoop(_ conn: NWConnection, buffer: Data, isLoopback: Bool) {
+    private func peerOf(_ conn: NWConnection) -> Peer {
+        guard case .hostPort(let host, let port) = conn.endpoint else {
+            return Peer(isLoopback: false, ip: "", port: 0)
+        }
+        let isLoopback: Bool
+        switch host {
+        case .ipv4(let a): isLoopback = a == .loopback
+        case .ipv6(let a): isLoopback = a == .loopback
+        case .name(let n, _): isLoopback = n == "localhost"
+        @unknown default: isLoopback = false
+        }
+        // The direct listener never treats a peer as local, whatever its address.
+        return Peer(isLoopback: isTLS ? false : isLoopback, ip: "\(host)", port: port.rawValue)
+    }
+
+    /// Sends `data`, then runs `then` once it has gone out. A direct connection arms its idle timer for the write, so
+    /// a peer that stops reading is closed when the timer fires. A failed send is logged and closes the connection.
+    private func send(_ conn: NWConnection, _ data: Data, idle: IdleTimer, then: @escaping () -> Void) {
+        if isTLS { idle.arm(after: idleTimeout, queue: queue) { conn.cancel() } }
+        conn.send(content: data, completion: .contentProcessed { [log] error in
+            if let error {
+                idle.disarm()
+                log("send failed: \(error)")
+                conn.cancel()
+                return
+            }
+            then()
+        })
+    }
+
+    private func readLoop(_ conn: NWConnection, buffer: Data, peer: Peer, idle: IdleTimer) {
+        if isTLS { idle.arm(after: idleTimeout, queue: queue) { conn.cancel() } }
         conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             var buf = buffer
@@ -210,24 +346,66 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
 
             switch HTTPParser.parse(buf) {
             case .incomplete:
-                if isComplete { conn.cancel() } else { self.readLoop(conn, buffer: buf, isLoopback: isLoopback) }
+                if isComplete { conn.cancel() } else { self.readLoop(conn, buffer: buf, peer: peer, idle: idle) }
             case .invalid(let why):
                 let resp = HTTPResponse.text(400, why + "\n").serialize(keepAlive: false)
-                conn.send(content: resp, completion: .contentProcessed { _ in conn.cancel() })
-            case .request(let req, let consumed):
+                self.send(conn, resp, idle: idle) { conn.cancel() }
+            case .request(let parsed, let consumed):
                 let rest = Data(buf.dropFirst(consumed))
+                let req = self.isTLS ? DirectBindConfig.withoutIdentityHeaders(parsed) : parsed
                 let keepAlive = req.header("connection")?.lowercased() != "close"
-                Task {
-                    let resp = await self.endpoint.handle(req, remoteIsLoopback: isLoopback)
-                    conn.send(content: resp.serialize(keepAlive: keepAlive), completion: .contentProcessed { _ in
-                        if keepAlive && !isComplete {
-                            self.readLoop(conn, buffer: rest, isLoopback: isLoopback)
-                        } else {
-                            conn.cancel()
+                // A request is being answered, so the idle timer stops. The keep-alive path arms it again.
+                idle.disarm()
+                // The audit runs for each request that reaches the auth check, with the policy result `auth`.
+                // A health check never reaches this, so it takes no audit slot. A refused audit reports the
+                // running refusal total from the same locked update that counted it.
+                let auditLabel: (@Sendable (String) -> Void)? = self.whois.map { hook in
+                    let log = self.log
+                    let queue = self.auditQueue
+                    let onDrop = self.onAuditDrop
+                    return { auth in
+                        switch queue.acquire() {
+                        case .acquired:
+                            Task {
+                                defer { queue.release() }
+                                if let line = await hook(peer.ip, peer.port, req, auth) { log(line) }
+                            }
+                        case .refused(let total):
+                            onDrop?(total)
                         }
-                    })
+                    }
+                }
+                Task {
+                    let resp = await self.endpoint.handle(req, remoteIsLoopback: peer.isLoopback, auditLabel: auditLabel)
+                    self.queue.async {
+                        self.send(conn, resp.serialize(keepAlive: keepAlive), idle: idle) {
+                            if keepAlive && !isComplete {
+                                self.readLoop(conn, buffer: rest, peer: peer, idle: idle)
+                            } else {
+                                conn.cancel()
+                            }
+                        }
+                    }
                 }
             }
         }
+    }
+}
+
+/// Closes a direct connection that has been idle too long. It is armed while the connection waits for input and
+/// disarmed while a request is answered. Only the connection's queue calls it.
+final class IdleTimer: @unchecked Sendable {
+    private var work: DispatchWorkItem?
+
+    func arm(after seconds: TimeInterval, queue: DispatchQueue, _ onIdle: @escaping @Sendable () -> Void) {
+        work?.cancel()
+        let item = DispatchWorkItem(block: onIdle)
+        work = item
+        queue.asyncAfter(deadline: .now() + seconds, execute: item)
+    }
+
+    func disarm() {
+        work?.cancel()
+        work = nil
     }
 }
