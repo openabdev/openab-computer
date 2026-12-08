@@ -750,6 +750,7 @@ fn handle_conn(
             id.as_ref(),
             &ctx.cfg,
             served,
+            auth_allowed,
             now_epoch_secs(),
         );
         eprintln!("{line}");

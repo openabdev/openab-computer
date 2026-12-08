@@ -515,10 +515,12 @@ pub(crate) fn audit_record(
     id: Option<&Identity>,
     cfg: &Config,
     served: bool,
+    auth_allowed: bool,
     ts_epoch_secs: u64,
 ) -> (String, Value) {
     let (allowed, reason) = binding_decision(id, cfg);
-    let decision = if allowed { "allow" } else { "deny" };
+    let would = if allowed { "allow" } else { "deny" };
+    let auth = if auth_allowed { "allow" } else { "deny" };
     let enforced = cfg.mode == WhoIsMode::Enforce;
     let node = id.map(|i| i.node.as_str()).unwrap_or("-");
     let user = id.and_then(|i| i.user.as_deref()).unwrap_or("-");
@@ -527,7 +529,7 @@ pub(crate) fn audit_record(
         .map(|i| i.tags.join(","))
         .unwrap_or_else(|| "-".to_string());
     let line = format!(
-        "direct-bind whois: peer={peer} node={node} user={user} tags={tags} decision={decision} reason={reason} enforced={enforced} served={}",
+        "direct-bind whois: peer={peer} node={node} user={user} tags={tags} would={would} auth={auth} reason={reason} enforced={enforced} served={}",
         if served { "allow" } else { "deny" }
     );
     let record = json!({
@@ -537,7 +539,8 @@ pub(crate) fn audit_record(
         "node_id": id.and_then(|i| i.node_id.clone()),
         "user": id.and_then(|i| i.user.clone()),
         "tags": id.map(|i| i.tags.clone()).unwrap_or_default(),
-        "decision": decision,
+        "would": would,
+        "auth": auth,
         "reason": reason,
         "enforced": enforced,
         "served": if served { "allow" } else { "deny" },
@@ -675,13 +678,14 @@ mod tests {
     fn audit_record_carries_identity_decision_and_enforcement_shape() {
         let id = parse_whois(WHOIS_USER).unwrap();
         let cfg = cfg(&["user@example.com"], &[], WhoIsMode::Enforce);
-        let (line, record) = audit_record("100.64.0.2:1234", Some(&id), &cfg, true, 42);
+        let (line, record) = audit_record("100.64.0.2:1234", Some(&id), &cfg, true, true, 42);
         assert!(line.contains("node=node"));
         assert!(line.contains("user=user@example.com"));
-        assert!(line.contains("decision=allow"));
+        assert!(line.contains("would=allow auth=allow"));
         assert_eq!(record["event"], "direct_bind_whois");
         assert_eq!(record["node_id"], "n1");
-        assert_eq!(record["decision"], "allow");
+        assert_eq!(record["would"], "allow");
+        assert_eq!(record["auth"], "allow");
         assert_eq!(record["reason"], "user-matched");
         assert_eq!(record["enforced"], true);
         assert_eq!(record["served"], "allow");

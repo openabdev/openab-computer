@@ -345,6 +345,14 @@ mod serve_identity_tests {
     }
 
     #[test]
+    fn dual_mode_direct_bearer_request_is_allowed_and_bad_bearer_denied() {
+        // Direct listener: forwarded headers are stripped before auth, so only the bearer decides.
+        let p = AuthPolicy::new_with_serve_identity(Some("t".into()), vec![], false, true).unwrap();
+        assert!(matches!(p.decide(Some("Bearer t"), None, false, false), Decision::Allow(_)));
+        assert!(matches!(p.decide(Some("Bearer x"), None, false, false), Decision::Deny(_)));
+    }
+
+    #[test]
     fn serve_identity_defaults_on_as_on_main_even_with_direct_bind() {
         assert!(serve_identity_enabled(None));
         assert!(serve_identity_enabled(Some("on")));
