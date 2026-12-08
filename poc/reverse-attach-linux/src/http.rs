@@ -209,6 +209,16 @@ fn accept_direct(
                             continue;
                         }
                     };
+                    // Only tailnet peers may reach the direct listener. A LAN host that can route to
+                    // the tailnet address is refused before TLS and before any WhoIs lookup.
+                    let tailnet_peer = match peer.ip() {
+                        std::net::IpAddr::V4(v4) => direct_bind::is_tailnet_ipv4(v4),
+                        std::net::IpAddr::V6(_) => false,
+                    };
+                    if !tailnet_peer {
+                        eprintln!("direct-bind: refused non-tailnet peer {peer}");
+                        continue;
+                    }
                     let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
                     // Read the holder for every new connection so a renewed certificate is used
                     // without dropping the listening socket or any connection already open.
@@ -717,6 +727,16 @@ fn handle_conn(
     if req.method == "GET" && route == "/healthz" {
         write_raw(&mut stream, 200, "OK", "text/plain", b"ok", &[]);
         return Ok(());
+    }
+
+    // Direct listener: an unknown path is a 404 before the auth check (owner decision, path-first).
+    // The serve and loopback paths keep their auth-first order.
+    if direct.is_some() {
+        let known = route == "/mcp" || route == "/attach" || route.starts_with("/attach/");
+        if !known {
+            write_response(&mut stream, 404, "Not Found", "{\"error\":\"not found\"}");
+            return Ok(());
+        }
     }
 
     if let Some(ctx) = direct.as_deref() {

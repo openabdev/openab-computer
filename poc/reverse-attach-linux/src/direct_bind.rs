@@ -82,12 +82,19 @@ impl Config {
             None | Some("") => DEFAULT_PORT,
             Some(p) => parse_port(p)?,
         };
-        let mode = match mode.unwrap_or("enforce") {
+        // Step 3 (WhoIs 403 enforcement) is a follow-up. This PR accepts audit only, so no
+        // enforce behaviour ships through configuration.
+        let mode = match mode.unwrap_or("audit") {
             "audit" => WhoIsMode::Audit,
-            "enforce" => WhoIsMode::Enforce,
+            "enforce" => {
+                return Err(
+                    "MCP_WHOIS_MODE=enforce is not available in this build (step 3 follow-up)"
+                        .to_string(),
+                )
+            }
             other => {
                 return Err(format!(
-                    "MCP_WHOIS_MODE must be audit or enforce, got {other:?}"
+                    "MCP_WHOIS_MODE must be audit (enforce is not available yet), got {other:?}"
                 ))
             }
         };
@@ -590,7 +597,8 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(c.port, DEFAULT_PORT);
-        assert_eq!(c.mode, WhoIsMode::Enforce);
+        assert_eq!(c.mode, WhoIsMode::Audit);
+        assert!(Config::from_values(Some("1"), None, Some("enforce"), None, None).is_err());
         assert_eq!(c.require_users, ["user@example.com"]);
         assert_eq!(c.require_tags, ["tag:example"]);
         assert!(Config::from_values(Some("1"), Some("0"), None, None, None).is_err());

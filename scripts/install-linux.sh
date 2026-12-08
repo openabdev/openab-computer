@@ -17,7 +17,7 @@
 #                         means nothing is downloaded.
 # --no-browser            same as --browser none (kept for existing automation)
 # --yes                   agree to the browser download without asking. Runs no root action.
-# --access-mode direct|serve  direct (default): the daemon binds the tailnet address and terminates
+# --access-mode direct|serve  serve (default): the daemon binds the tailnet address and terminates
 #                         TLS itself. serve: legacy `tailscale serve` forwarding mode.
 # --apply-system-changes  run the root actions this script prints, each with sudo (linger,
 #                         `tailscale serve` in serve mode, the AppArmor profile, missing libraries, fonts).
@@ -32,7 +32,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 BASE="$HOME/.local/oab-computer"
 CFG="$HOME/.config/oab-computer"
 UNITS="$HOME/.config/systemd/user"
-ALLOW_LOGIN=""; BROWSER_MODE=""; NO_BROWSER=0; YES=0; APPLY=0; PORT=8795; SERVE_PORT=""; SERVE_PORT_SET=0; HEADLESS_SEAT=0; ACCESS_MODE=direct
+ALLOW_LOGIN=""; BROWSER_MODE=""; NO_BROWSER=0; YES=0; APPLY=0; PORT=8795; SERVE_PORT=""; SERVE_PORT_SET=0; HEADLESS_SEAT=0; ACCESS_MODE=serve
 USER="${USER:-$(id -un)}"
 
 usage_err() { echo "install-linux.sh: $*" >&2; exit 64; }
@@ -270,7 +270,7 @@ if [ "$ACCESS_MODE" = direct ]; then
   ACCESS_ENV="Environment=MCP_DIRECT_BIND=1
 Environment=MCP_DIRECT_BIND_PORT=$SERVE_PORT
 Environment=MCP_REQUIRE_USER=$ALLOW_LOGIN
-Environment=MCP_WHOIS_MODE=enforce
+Environment=MCP_WHOIS_MODE=audit
 Environment=MCP_SERVE_IDENTITY=off"
 else
   ACCESS_ENV="Environment=MCP_ALLOW_LOGIN=$ALLOW_LOGIN"

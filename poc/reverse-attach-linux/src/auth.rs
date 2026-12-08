@@ -55,6 +55,18 @@ impl AuthPolicy {
                 Ok("1") | Ok("true")
             ),
         );
+        // Dual mode: direct requests carry no forwarded login, so a login allow-list would refuse
+        // every direct caller. Refuse the combination at startup instead.
+        let direct_bind = matches!(
+            std::env::var("MCP_DIRECT_BIND").as_deref(),
+            Ok("1") | Ok("true")
+        );
+        if direct_bind && serve_identity && !allow_logins.is_empty() {
+            return Err(
+                "MCP_SERVE_IDENTITY=on with MCP_DIRECT_BIND and MCP_ALLOW_LOGIN is not supported"
+                    .to_string(),
+            );
+        }
         Self::new_with_serve_identity(token, allow_logins, insecure_local, serve_identity)
     }
 
