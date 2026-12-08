@@ -684,7 +684,7 @@ final class DirectBindTests: XCTestCase {
     /// 404 without auth or with an invalid token, while known paths without valid auth return 401.
     func testLoopbackUnknownPathReturns404AndKnownPathReturns401() async {
         let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []),
-                                       auth: AuthPolicy(bearerToken: "x", insecureLocal: false))
+                                       auth: AuthPolicy(bearerToken: "x", allowLocalUnauthenticated: false))
         let noAuthUnknown = HTTPRequest(method: "GET", path: "/nope", query: nil, headers: [:], body: Data())
         let badTokenUnknown = HTTPRequest(method: "GET", path: "/nope", query: nil,
                                           headers: ["authorization": "Bearer wrong"], body: Data())

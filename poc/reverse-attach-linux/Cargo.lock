@@ -255,7 +255,6 @@ dependencies = [
  "rustix",
  "rustls",
  "rustls-native-certs",
- "rustls-pemfile",
  "serde_json",
  "sha2",
  "tungstenite",

@@ -22,10 +22,6 @@ mod consent;
 mod containment;
 #[cfg(test)]
 mod docs_table;
-// Direct-bind mode (openab-computer#257 steps 1 and 2): TLS on the tailnet address, WhoIs audit.
-mod direct_bind;
-#[cfg(test)]
-mod direct_bind_tests;
 mod download;
 #[cfg(test)]
 mod e2e_tests;
