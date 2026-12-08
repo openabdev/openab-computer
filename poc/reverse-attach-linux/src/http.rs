@@ -841,7 +841,7 @@ fn bad_request(stream: &mut impl Write, message: &str) -> Result<(), String> {
 /// A lease rejection: the message, `max_ttl_secs` and `max_ttl_profile`. The limit names the profile
 /// whose ceiling it is, or `runtime` for the runtime's own cap, so a client can show it correctly.
 fn bad_request_with(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     message: &str,
     max_ttl_secs: u64,
     max_ttl_profile: &str,
@@ -1288,6 +1288,7 @@ mod lease_cap_handler_tests {
     //! admin-credential flow against a fake runtime on loopback.
     use super::*;
     use crate::lease_cap::Config;
+    use std::net::TcpStream;
 
     fn daemon(max_lease_secs: u64) -> std::net::SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1650,6 +1651,7 @@ mod lease_cap_handler_tests {
     }
 }
 
+#[cfg(test)]
 mod direct_tests {
     use super::*;
     use rustls::pki_types::{CertificateDer, ServerName};
