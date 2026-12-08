@@ -197,6 +197,30 @@ final class AuthPolicyTests: XCTestCase {
         if case .allow = p.decide(headers: ["x-forwarded-for": "100.1.2.3"], remoteIsLoopback: true) { XCTFail("must deny") }
     }
 
+    /// Installed shape (`--allow-login` and `--token`), token only, on the direct listener. The direct listener drops
+    /// the identity headers, so a valid bearer passes with no login and a wrong or missing bearer is refused. The
+    /// loopback path (`direct: false`) keeps requiring a login even with a valid bearer.
+    func testAllowLoginWithTokenPassesValidBearerOnlyOnTheDirectPath() {
+        let p = AuthPolicy(allowedLogins: ["a@b"], bearerToken: "t")
+        XCTAssertEqual(p.decide(headers: ["authorization": "Bearer t"], remoteIsLoopback: false, direct: true),
+                       .allow(principal: "token"))
+        if case .allow = p.decide(headers: ["authorization": "Bearer wrong"], remoteIsLoopback: false, direct: true) {
+            XCTFail("a wrong bearer must be refused on the direct path")
+        }
+        if case .allow = p.decide(headers: [:], remoteIsLoopback: false, direct: true) {
+            XCTFail("a missing bearer must be refused on the direct path")
+        }
+        if case .allow = p.decide(headers: ["authorization": "Bearer t"], remoteIsLoopback: true) {
+            XCTFail("loopback with a valid bearer and no login must still be refused")
+        }
+    }
+
+    /// Without a bearer configured, the direct path has no token to accept, so an allow list with no identity refuses.
+    func testAllowLoginWithoutTokenRefusesTheDirectPath() {
+        let p = AuthPolicy(allowedLogins: ["a@b"])
+        if case .allow = p.decide(headers: [:], remoteIsLoopback: false, direct: true) { XCTFail("must deny") }
+    }
+
     func testInsecureLocalOnlyForBareLoopback() {
         let p = AuthPolicy(allowedLogins: ["a@b"], allowLocalUnauthenticated: true)
         XCTAssertEqual(p.decide(headers: [:], remoteIsLoopback: true), .allow(principal: "local"))

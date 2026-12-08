@@ -535,6 +535,47 @@ final class DirectBindTests: XCTestCase {
         XCTAssertTrue(reply.hasPrefix("HTTP/1.1 401"), reply)
     }
 
+    /// Installed shape (`--allow-login` and `--token`, token-only on the direct listener). The direct listener drops
+    /// the Tailscale identity headers, so the bearer is the only check that can pass. A valid bearer must pass, and
+    /// a wrong or missing bearer must be refused.
+    private func installedShapeDirectListener(prefix: String) async throws -> (LoopbackHTTPServer, UInt16, (cert: URL, key: URL)) {
+        let fixture = try makeCertificate(names: "localhost", prefix: prefix)
+        let identity = try DirectBindCertificate.identity(bundleURL: try makeBundle(fixture, name: "\(prefix)-bundle"))
+        let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []),
+                                       auth: AuthPolicy(allowedLogins: ["user@example.com"], bearerToken: "x"))
+        let lines = LogLines()
+        let server = try LoopbackHTTPServer(host: "127.0.0.1", port: 0, endpoint: endpoint,
+                                            log: { lines.add($0) }, identity: identity)
+        server.start()
+        let ready = await waitUntil { lines.contains("listening") }
+        XCTAssertTrue(ready)
+        return (server, try XCTUnwrap(server.port), fixture)
+    }
+
+    /// Installed shape, token only: a request with the valid bearer and no login header passes on the direct listener.
+    func testInstalledShapeValidBearerPassesOnTheDirectListener() async throws {
+        let (server, port, fixture) = try await installedShapeDirectListener(prefix: "installed-ok")
+        defer { server.stop() }
+        let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.mcpRaw(bearer: "x"))
+        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 200"), reply)
+    }
+
+    /// Installed shape, token only: a wrong bearer is refused on the direct listener.
+    func testInstalledShapeInvalidBearerIsRefusedOnTheDirectListener() async throws {
+        let (server, port, fixture) = try await installedShapeDirectListener(prefix: "installed-bad")
+        defer { server.stop() }
+        let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.mcpRaw(bearer: "wrong"))
+        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 401"), reply)
+    }
+
+    /// Installed shape, token only: a request with no bearer is refused on the direct listener.
+    func testInstalledShapeMissingBearerIsRefusedOnTheDirectListener() async throws {
+        let (server, port, fixture) = try await installedShapeDirectListener(prefix: "installed-none")
+        defer { server.stop() }
+        let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.mcpRaw(bearer: nil))
+        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 401"), reply)
+    }
+
     /// Port conflict: a plain socket holds the port, so the first bind fails asynchronously. The listener must retry
     /// and serve once the port is free.
     func testBindFailureIsRetriedUntilThePortIsFree() async throws {
