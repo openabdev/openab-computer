@@ -414,10 +414,6 @@ pub(crate) fn address_tick(cli: &CliFn, addr_tx: &std::sync::mpsc::Sender<Ipv4Ad
     }
 }
 
-/// Starts two threads. The certificate thread runs at once, then every 12 hours, or every 10 minutes after a
-/// failed step. A failed step keeps the installed identity. The address thread reads the tailnet IPv4 every
-/// `ADDRESS_RETRY_EVERY` and sends it on `addr_tx`, and it stops when the bind loop does. Neither waits on the
-/// other, so a slow or failing certificate step does not delay an address change.
 /// Stops both renewal threads when dropped.
 #[must_use]
 pub(crate) struct RenewalGuard {
@@ -449,6 +445,10 @@ fn wait_or_stop(stop: &(Mutex<bool>, Condvar), dur: Duration) -> bool {
     *guard
 }
 
+/// Starts two threads. The certificate thread runs at once, then every 12 hours, or every 10 minutes after a
+/// failed step. A failed step keeps the installed identity. The address thread reads the tailnet IPv4 every
+/// `ADDRESS_RETRY_EVERY` and sends it on `addr_tx`, and it stops when the bind loop or `RenewalGuard` drops.
+/// Neither waits on the other, so a slow or failing certificate step does not delay an address change.
 pub(crate) fn spawn_renewal(
     holder: Holder,
     cli: Arc<CliFn>,

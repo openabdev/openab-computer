@@ -72,9 +72,7 @@ pub fn serve() {
     eprintln!("reverse-attach control server listening on {bind}");
     resume_grants(&registry);
     let sessions = Arc::new(McpSessions::default());
-    if let Some(cfg) = direct {
-        start_direct(cfg, &registry, &policy, &sessions);
-    }
+    let _direct_renewal = direct.map(|cfg| start_direct(cfg, &registry, &policy, &sessions));
 
     for stream in listener.incoming() {
         match stream {
@@ -96,13 +94,14 @@ pub fn serve() {
 }
 
 /// Starts the direct listener (openab-computer#257 steps 1 and 2): certificate renewal, and a bind
-/// loop that serves the tailnet address the address thread last reported. Returns at once.
+/// loop that serves the tailnet address the address thread last reported. Returns at once; dropping
+/// the returned guard stops both renewal threads and lets the bind loop exit.
 fn start_direct(
     cfg: direct_bind::Config,
     registry: &Registry,
     policy: &Arc<AuthPolicy>,
     sessions: &Arc<McpSessions>,
-) {
+) -> direct_bind::RenewalGuard {
     if !policy.allow_logins().is_empty() {
         eprintln!(
             "direct-bind: MCP_ALLOW_LOGIN is set, so requests on the direct listener that rely on a login are refused; \
@@ -135,7 +134,6 @@ fn start_direct(
         conns,
     };
     thread::spawn(move || {
-        let _renewal = renewal;
         // The address the listener serves, and the stop flag of its accept thread.
         let mut bound: Option<(Ipv4Addr, Arc<AtomicBool>)> = None;
         let mut latest: Option<Ipv4Addr> = None;
@@ -171,6 +169,7 @@ fn start_direct(
             }
         }
     });
+    renewal
 }
 
 /// The cap on concurrent direct connections. Each accepted connection gets a thread, which can wait

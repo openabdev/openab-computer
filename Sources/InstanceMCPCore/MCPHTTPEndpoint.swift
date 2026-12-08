@@ -317,6 +317,7 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
         if isTLS { idle.arm(after: idleTimeout, queue: queue) { conn.cancel() } }
         conn.send(content: data, completion: .contentProcessed { [log] error in
             if let error {
+                idle.disarm()
                 log("send failed: \(error)")
                 conn.cancel()
                 return

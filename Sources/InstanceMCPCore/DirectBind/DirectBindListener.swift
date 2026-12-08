@@ -84,7 +84,7 @@ public final class DirectBindListener: @unchecked Sendable {
                 self.addressReadInFlight = false
                 if let ip {
                     self.attempt(ip: ip)
-                } else if self.serving == nil && self.starting == nil {
+                } else if self.starting == nil {
                     self.scheduleRetry()
                 }
             }
