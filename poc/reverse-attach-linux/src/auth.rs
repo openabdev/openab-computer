@@ -17,11 +17,11 @@ pub(crate) struct AuthPolicy {
     serve_identity: bool,
 }
 
-fn serve_identity_enabled(value: Option<&str>, direct_bind: bool) -> bool {
+fn serve_identity_enabled(value: Option<&str>) -> bool {
+    // Default on, as on main. The installer's direct unit writes off explicitly.
     match value {
         Some("off") | Some("0") | Some("false") => false,
-        Some("on") | Some("1") | Some("true") => true,
-        _ => !direct_bind,
+        _ => true,
     }
 }
 
@@ -48,13 +48,7 @@ impl AuthPolicy {
             std::env::var("MCP_INSECURE_LOCAL").as_deref(),
             Ok("1") | Ok("true")
         );
-        let serve_identity = serve_identity_enabled(
-            std::env::var("MCP_SERVE_IDENTITY").ok().as_deref(),
-            matches!(
-                std::env::var("MCP_DIRECT_BIND").as_deref(),
-                Ok("1") | Ok("true")
-            ),
-        );
+        let serve_identity = serve_identity_enabled(std::env::var("MCP_SERVE_IDENTITY").ok().as_deref());
         // Dual mode: direct requests carry no forwarded login, so a login allow-list would refuse
         // every direct caller. Refuse the combination at startup instead.
         let direct_bind = matches!(
@@ -351,10 +345,9 @@ mod serve_identity_tests {
     }
 
     #[test]
-    fn direct_bind_downgrades_forwarded_identity_unless_it_is_explicitly_kept() {
-        assert!(!serve_identity_enabled(None, true));
-        assert!(serve_identity_enabled(None, false));
-        assert!(serve_identity_enabled(Some("on"), true));
-        assert!(!serve_identity_enabled(Some("off"), false));
+    fn serve_identity_defaults_on_as_on_main_even_with_direct_bind() {
+        assert!(serve_identity_enabled(None));
+        assert!(serve_identity_enabled(Some("on")));
+        assert!(!serve_identity_enabled(Some("off")));
     }
 }

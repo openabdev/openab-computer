@@ -234,6 +234,7 @@ run legacyserve --browser none --access-mode serve
 legacyunit="$T/legacyserve/home/.config/systemd/user/oab-computer.service"
 grep -qF 'Environment=MCP_ALLOW_LOGIN=ci-user' "$legacyunit" || fail "legacyserve: unit lacks MCP_ALLOW_LOGIN"
 if grep -qF 'MCP_DIRECT_BIND' "$legacyunit"; then fail "legacyserve: unit enables direct bind"; fi
+if grep -qF "MCP_SERVE_IDENTITY" "$legacyunit"; then fail "legacyserve: unit changes serve identity (must match main)"; fi
 has legacyserve "sudo tailscale serve --bg --https=8444 http://127.0.0.1:8795" out
 
 # A direct-mode apply run grants the unprivileged user Tailscale operator access for certificate
