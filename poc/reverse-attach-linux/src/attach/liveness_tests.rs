@@ -203,6 +203,7 @@ impl Client {
                 keepalive,
                 stable_after: Duration::from_secs(60),
                 idle_read_poll: IDLE_READ_POLL,
+                ..DialTuning::default()
             },
         )
     }
@@ -517,6 +518,7 @@ fn a_finished_call_is_answered_before_the_idle_read_timeout() {
             keepalive: None,
             stable_after: Duration::from_secs(60),
             idle_read_poll: Duration::from_secs(5),
+            ..DialTuning::default()
         },
     );
     let answered = wait_until(Duration::from_secs(8), || {
@@ -614,4 +616,28 @@ fn a_call_thread_that_cannot_start_is_answered_with_an_error() {
             "the busy count leaked"
         );
     }
+}
+
+#[test]
+fn terminal_cleanup_cancels_then_stops_managed_tools_before_waiting() {
+    let cancelled = AtomicBool::new(false);
+    let in_flight = AtomicUsize::new(1);
+    let (unblocked, ready) = mpsc::channel();
+    thread::scope(|scope| {
+        let in_flight = &in_flight;
+        scope.spawn(move || {
+            ready.recv_timeout(Duration::from_secs(1)).unwrap();
+            in_flight.store(0, Ordering::Release);
+        });
+        drain_terminal_calls(
+            Some(|| {
+                assert!(cancelled.load(Ordering::Acquire));
+                assert_eq!(in_flight.load(Ordering::Acquire), 1);
+                unblocked.send(()).unwrap();
+            }),
+            &cancelled,
+            in_flight,
+        );
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+    });
 }

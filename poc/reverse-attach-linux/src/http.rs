@@ -3,12 +3,14 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
+use rustls::{ServerConnection, StreamOwned};
 use serde_json::{json, Value};
 
 use crate::attach::client::{dial_loop, mint_detailed, DialGrant, DialTuning};
@@ -17,7 +19,11 @@ use crate::attach::{
     grant_json, new_grant_id, now_epoch_secs, valid_session, GrantInfo, Registry, GRANT_COUNTER,
 };
 use crate::auth::AuthPolicy;
+use crate::direct_bind::{self, CliFn, TlsHolder, WhoIs, WhoIsMode};
 use crate::mcp::{answer_request, error_response, parse_request_bytes, UPSTREAMS};
+
+/// How often direct bind retries while the tailnet address or certificate is not ready.
+const DIRECT_BIND_RETRY: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------------------
 // HTTP control server
@@ -50,6 +56,13 @@ pub fn serve() {
         }
     };
     eprintln!("auth: {}", policy.describe());
+    let direct = match direct_bind::Config::from_env() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
     // The router picks the browser backend (managed child or external listener) and may exit 64.
     let ups = crate::backend::build_for_daemon(&crate::backend::EnvIn::from_env());
     if let Ok(mut g) = UPSTREAMS.lock() {
@@ -66,6 +79,9 @@ pub fn serve() {
     eprintln!("reverse-attach control server listening on {bind}");
     resume_grants(&registry);
     let sessions = Arc::new(McpSessions::default());
+    if let Some(cfg) = direct {
+        start_direct(cfg, &registry, &policy, &sessions, lease);
+    }
 
     for stream in listener.incoming() {
         match stream {
@@ -73,13 +89,182 @@ pub fn serve() {
                 let reg = registry.clone();
                 let pol = policy.clone();
                 let ses = sessions.clone();
+                let peer_is_loopback = s.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
                 thread::spawn(move || {
-                    if let Err(e) = handle_conn(s, reg, pol, &ses, lease) {
+                    if let Err(e) = handle_conn(s, reg, pol, &ses, peer_is_loopback, None, lease) {
                         eprintln!("connection error: {e}");
                     }
                 });
             }
             Err(e) => eprintln!("accept error: {e}"),
+        }
+    }
+}
+
+/// Per-connection context for the standalone tailnet listener.
+struct DirectCtx {
+    peer: SocketAddr,
+    cfg: direct_bind::Config,
+    whois: Arc<WhoIs>,
+    audit_path: Option<PathBuf>,
+}
+
+fn start_direct(
+    cfg: direct_bind::Config,
+    registry: &Registry,
+    policy: &Arc<AuthPolicy>,
+    sessions: &Arc<McpSessions>,
+    lease: crate::lease_cap::Config,
+) {
+    let holder: TlsHolder = Arc::new(RwLock::new(None));
+    let cli: Arc<CliFn> = Arc::new(direct_bind::tailscale_cli);
+    let cert_dir = match direct_bind::cert_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("direct-bind: disabled: {e}");
+            return;
+        }
+    };
+    direct_bind::spawn_renewal(holder.clone(), cli.clone(), cert_dir);
+    let whois = Arc::new(WhoIs::new(cli));
+    let audit_path = direct_audit_path();
+    if let Some(path) = &audit_path {
+        eprintln!("direct-bind: whois audit records at {}", path.display());
+    }
+    eprintln!(
+        "direct-bind: enabled on tailnet port {} (whois {})",
+        cfg.port,
+        match cfg.mode {
+            WhoIsMode::Audit => "audit",
+            WhoIsMode::Enforce => "enforce",
+        }
+    );
+    let registry = registry.clone();
+    let policy = policy.clone();
+    let sessions = sessions.clone();
+    thread::spawn(move || {
+        accept_direct(
+            cfg, holder, whois, audit_path, registry, policy, sessions, lease,
+        )
+    });
+}
+
+fn direct_audit_path() -> Option<PathBuf> {
+    match std::env::var("MCP_DIRECT_AUDIT_FILE") {
+        Ok(v) if v == "off" => None,
+        Ok(v) if !v.trim().is_empty() => Some(PathBuf::from(v)),
+        _ => {
+            let base = std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+            Some(base.join("oab-computer/direct-whois.jsonl"))
+        }
+    }
+}
+
+fn append_audit(path: Option<&std::path::Path>, record: &Value) {
+    let Some(path) = path else { return };
+    if let Err(e) = crate::audit::append(path, record) {
+        eprintln!(
+            "direct-bind: could not append whois audit {}: {e}",
+            path.display()
+        );
+    }
+}
+
+/// Accept loop for the standalone listener. Binding and certificate startup are retried inside
+/// the process: Tailscale may not be up when the user service starts, but later readiness must not
+/// require a daemon restart.
+fn accept_direct(
+    cfg: direct_bind::Config,
+    holder: TlsHolder,
+    whois: Arc<WhoIs>,
+    audit_path: Option<PathBuf>,
+    registry: Registry,
+    policy: Arc<AuthPolicy>,
+    sessions: Arc<McpSessions>,
+    lease: crate::lease_cap::Config,
+) {
+    let cli: Arc<CliFn> = Arc::new(direct_bind::tailscale_cli);
+    loop {
+        let tls_ready = holder.read().unwrap_or_else(|p| p.into_inner()).is_some();
+        if !tls_ready {
+            thread::sleep(DIRECT_BIND_RETRY);
+            continue;
+        }
+        let ip = match direct_bind::tailnet_ipv4(&*cli) {
+            Ok(ip) => ip,
+            Err(e) => {
+                eprintln!("direct-bind: no tailnet IPv4 yet: {e}");
+                thread::sleep(DIRECT_BIND_RETRY);
+                continue;
+            }
+        };
+        let listener = match TcpListener::bind((ip, cfg.port)) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("direct-bind: cannot bind {ip}:{}: {e}", cfg.port);
+                thread::sleep(DIRECT_BIND_RETRY);
+                continue;
+            }
+        };
+        eprintln!("direct-bind: HTTPS listening on {ip}:{}", cfg.port);
+        for stream in listener.incoming() {
+            match stream {
+                Ok(tcp) => {
+                    let peer = match tcp.peer_addr() {
+                        Ok(p) => p,
+                        Err(e) => {
+                            eprintln!("direct-bind: no peer address: {e}");
+                            continue;
+                        }
+                    };
+                    // Only tailnet peers may reach the direct listener. A LAN host that can route to
+                    // the tailnet address is refused before TLS and before any WhoIs lookup.
+                    let tailnet_peer = match peer.ip() {
+                        std::net::IpAddr::V4(v4) => direct_bind::is_tailnet_ipv4(v4),
+                        std::net::IpAddr::V6(_) => false,
+                    };
+                    if !tailnet_peer {
+                        eprintln!("direct-bind: refused non-tailnet peer {peer}");
+                        continue;
+                    }
+                    let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+                    // Read the holder for every new connection so a renewed certificate is used
+                    // without dropping the listening socket or any connection already open.
+                    let tls_now = holder.read().unwrap_or_else(|p| p.into_inner()).clone();
+                    let Some(tls_now) = tls_now else {
+                        eprintln!("direct-bind: connection arrived before a certificate was ready");
+                        continue;
+                    };
+                    let conn = match ServerConnection::new(tls_now) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            eprintln!("direct-bind: TLS setup failed: {e}");
+                            continue;
+                        }
+                    };
+                    let stream = StreamOwned::new(conn, tcp);
+                    let ctx = Arc::new(DirectCtx {
+                        peer,
+                        cfg: cfg.clone(),
+                        whois: whois.clone(),
+                        audit_path: audit_path.clone(),
+                    });
+                    let reg = registry.clone();
+                    let pol = policy.clone();
+                    let ses = sessions.clone();
+                    thread::spawn(move || {
+                        if let Err(e) = handle_conn(stream, reg, pol, &ses, false, Some(ctx), lease)
+                        {
+                            eprintln!("direct connection error: {e}");
+                        }
+                    });
+                }
+                Err(e) => eprintln!("direct-bind accept error: {e}"),
+            }
         }
     }
 }
@@ -101,9 +286,10 @@ pub(crate) struct HttpRequest {
     pub(crate) mcp_session_id: Option<String>,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-
+fn read_http_request(
+    stream: &mut impl Read,
+    peer_is_loopback: bool,
+) -> Result<HttpRequest, String> {
     let mut buf: Vec<u8> = Vec::new();
     let mut tmp = [0u8; 4096];
 
@@ -158,11 +344,6 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
             }
         }
     }
-    let peer_is_loopback = stream
-        .peer_addr()
-        .map(|a| a.ip().is_loopback())
-        .unwrap_or(false);
-
     // Cap the body before auth runs: an unauthenticated peer must not be able to
     // make us buffer an arbitrary Content-Length. 4 MiB covers every real request
     // (the largest is a tools/call with a screenshot-sized argument, far smaller).
@@ -210,7 +391,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn write_raw(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     status: u16,
     reason: &str,
     content_type: &str,
@@ -389,7 +570,7 @@ pub(crate) fn mcp_route(
     }
 }
 
-fn handle_mcp(stream: &mut TcpStream, req: &HttpRequest, sessions: &McpSessions) {
+fn handle_mcp(stream: &mut impl Write, req: &HttpRequest, sessions: &McpSessions) {
     let reply = mcp_route(
         &req.method,
         req.content_type.as_deref(),
@@ -421,7 +602,7 @@ fn handle_mcp(stream: &mut TcpStream, req: &HttpRequest, sessions: &McpSessions)
     );
 }
 
-fn write_response(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
+fn write_response(stream: &mut impl Write, status: u16, reason: &str, body: &str) {
     let response = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: application/json\r\n\
@@ -538,13 +719,21 @@ fn resume_grants(registry: &Registry) {
 }
 
 fn handle_conn(
-    mut stream: TcpStream,
+    mut stream: impl Read + Write,
     registry: Registry,
     policy: Arc<AuthPolicy>,
     sessions: &McpSessions,
+    peer_is_loopback: bool,
+    direct: Option<Arc<DirectCtx>>,
     lease: crate::lease_cap::Config,
 ) -> Result<(), String> {
-    let req = read_http_request(&mut stream)?;
+    let mut req = read_http_request(&mut stream, peer_is_loopback)?;
+    if direct.is_some() {
+        // A direct caller is not behind `tailscale serve`: any forwarded identity header is
+        // merely its own claim and is never an authorization input on this path.
+        req.ts_login = None;
+        req.forwarded_for = None;
+    }
 
     // Strip query string from path for routing.
     let route = req.path.split('?').next().unwrap_or("").to_string();
@@ -552,6 +741,50 @@ fn handle_conn(
     if req.method == "GET" && route == "/healthz" {
         write_raw(&mut stream, 200, "OK", "text/plain", b"ok", &[]);
         return Ok(());
+    }
+
+    // Direct listener: an unknown path is a 404 before the auth check (owner decision, path-first).
+    // The serve and loopback paths keep their auth-first order.
+    if let Some(ctx) = direct.as_deref() {
+        let known = route == "/mcp" || route == "/attach" || route.starts_with("/attach/");
+        if !known {
+            // Aligned with Swift: an unknown path is audited as a deny before the 404.
+            let id = ctx.whois.lookup(ctx.peer.ip());
+            let (line, record) = direct_bind::audit_record(
+                &ctx.peer.to_string(),
+                id.as_ref(),
+                &ctx.cfg,
+                false,
+                "not-found",
+                now_epoch_secs(),
+            );
+            eprintln!("{line}");
+            append_audit(ctx.audit_path.as_deref(), &record);
+            write_response(&mut stream, 404, "Not Found", "{\"error\":\"not found\"}");
+            return Ok(());
+        }
+    }
+
+    if let Some(ctx) = direct.as_deref() {
+        let id = ctx.whois.lookup(ctx.peer.ip());
+        let (whois_allowed, _reason) = direct_bind::binding_decision(id.as_ref(), &ctx.cfg);
+        let auth_allowed = policy.check(&req).is_ok();
+        let enforce = ctx.cfg.mode == WhoIsMode::Enforce;
+        let served = auth_allowed && (!enforce || whois_allowed);
+        let (line, record) = direct_bind::audit_record(
+            &ctx.peer.to_string(),
+            id.as_ref(),
+            &ctx.cfg,
+            served,
+            if auth_allowed { "allow" } else { "deny" },
+            now_epoch_secs(),
+        );
+        eprintln!("{line}");
+        append_audit(ctx.audit_path.as_deref(), &record);
+        if enforce && !whois_allowed {
+            write_response(&mut stream, 403, "Forbidden", "{\"error\":\"forbidden\"}");
+            return Ok(());
+        }
     }
 
     let principal = match policy.check(&req) {
@@ -599,7 +832,7 @@ fn handle_conn(
     }
 }
 
-fn bad_request(stream: &mut TcpStream, message: &str) -> Result<(), String> {
+fn bad_request(stream: &mut impl Write, message: &str) -> Result<(), String> {
     let body = json!({ "error": message }).to_string();
     write_response(stream, 400, "Bad Request", &body);
     Ok(())
@@ -643,7 +876,7 @@ pub(crate) fn resolve_attach_profile(
 }
 
 fn handle_attach(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     body: &str,
     registry: Registry,
     principal: &str,
@@ -806,7 +1039,7 @@ fn handle_attach(
 }
 
 fn handle_attachments(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     registry: Registry,
     lease: crate::lease_cap::Config,
 ) -> Result<(), String> {
@@ -827,7 +1060,7 @@ fn handle_attachments(
 }
 
 fn handle_attachment(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     registry: Registry,
     grant_id: &str,
 ) -> Result<(), String> {
@@ -845,7 +1078,7 @@ fn handle_attachment(
 }
 
 fn handle_delete_attachment(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     registry: Registry,
     grant_id: &str,
 ) -> Result<(), String> {
@@ -870,6 +1103,7 @@ mod mcp_socket_tests {
     //! `read_http_request` parsed off the wire (the vectors call `mcp_route`
     //! directly).
     use super::*;
+    use std::net::TcpStream;
 
     fn exchange(addr: std::net::SocketAddr, head: &str, body: &str) -> (u16, String, String) {
         exchange_bytes(addr, head, body.as_bytes())
@@ -915,6 +1149,8 @@ mod mcp_socket_tests {
                     registry.clone(),
                     policy.clone(),
                     &sessions,
+                    true,
+                    None,
                     crate::lease_cap::Config::DEFAULT,
                 );
             }
@@ -1066,6 +1302,8 @@ mod lease_cap_handler_tests {
                     registry.clone(),
                     policy.clone(),
                     &sessions,
+                    true,
+                    None,
                     Config { max_lease_secs },
                 );
             }
@@ -1409,5 +1647,263 @@ mod lease_cap_handler_tests {
         let (status, v) = call(addr, "POST", &admin_body(port, 86_400));
         assert_eq!(status, 202, "{v}");
         assert!(v["expires_in_secs"].as_u64().unwrap() <= 3599);
+    }
+}
+
+mod direct_tests {
+    use super::*;
+    use rustls::pki_types::{CertificateDer, ServerName};
+    use rustls::{ClientConnection, RootCertStore};
+    use std::net::TcpStream;
+
+    const WHOIS: &str = r#"{"Node":{"Name":"node.example.ts.net.","StableID":"n1","Tags":[]},"UserProfile":{"LoginName":"user@example.com"}}"#;
+
+    fn whois_cli() -> Arc<CliFn> {
+        Arc::new(|args: &[&str], _: Duration| {
+            if args.first() == Some(&"whois") {
+                Ok(WHOIS.to_string())
+            } else {
+                Err("unexpected command".to_string())
+            }
+        })
+    }
+
+    fn direct_ctx(mode: WhoIsMode, peer: SocketAddr) -> Arc<DirectCtx> {
+        Arc::new(DirectCtx {
+            peer,
+            cfg: direct_bind::Config {
+                port: direct_bind::DEFAULT_PORT,
+                mode,
+                require_users: vec!["user@example.com".to_string()],
+                require_tags: vec![],
+            },
+            whois: Arc::new(WhoIs::new(whois_cli())),
+            audit_path: None,
+        })
+    }
+
+    fn serve_one(
+        stream: impl Read + Write + Send + 'static,
+        ctx: Arc<DirectCtx>,
+    ) -> thread::JoinHandle<()> {
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let policy = Arc::new(AuthPolicy::new(Some("token".to_string()), vec![], false).unwrap());
+        let sessions = Arc::new(McpSessions::default());
+        thread::spawn(move || {
+            let _ = handle_conn(
+                stream,
+                registry,
+                policy,
+                &sessions,
+                false,
+                Some(ctx),
+                crate::lease_cap::Config::DEFAULT,
+            );
+        })
+    }
+
+    fn request(stream: &mut impl Write, auth: bool) {
+        let auth = if auth {
+            "Authorization: Bearer token\r\n"
+        } else {
+            ""
+        };
+        write!(
+            stream,
+            "GET /attach HTTP/1.1\r\nHost: x\r\n{auth}Content-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn direct_unknown_path_audit_record_is_not_found_and_deny() {
+        let path = std::env::temp_dir().join(format!(
+            "oab-audit-{}-{}.jsonl",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut ctx = direct_ctx(WhoIsMode::Audit, addr);
+        Arc::get_mut(&mut ctx).unwrap().audit_path = Some(path.clone());
+        let server = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            serve_one(s, ctx).join().unwrap();
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        write!(
+            client,
+            "GET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).unwrap();
+        server.join().unwrap();
+        assert_eq!(raw.split_whitespace().nth(1).unwrap(), "404");
+        let log = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let rec: serde_json::Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+        assert_eq!(rec["decision"], "deny");
+        assert_eq!(rec["auth"], "not-found");
+        assert_eq!(rec["served"], "deny");
+    }
+
+    #[test]
+    fn direct_unknown_path_is_404_before_auth_and_audited_as_deny() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            serve_one(s, direct_ctx(WhoIsMode::Audit, addr))
+                .join()
+                .unwrap();
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        // No Authorization header: the 404 must come before any auth check.
+        write!(
+            client,
+            "GET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).unwrap();
+        server.join().unwrap();
+        assert_eq!(raw.split_whitespace().nth(1).unwrap(), "404");
+    }
+
+    fn plain_roundtrip(mode: WhoIsMode) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            serve_one(s, direct_ctx(mode, addr)).join().unwrap();
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        request(&mut client, true);
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).unwrap();
+        server.join().unwrap();
+        raw.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    fn mismatched_roundtrip(mode: WhoIsMode) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut ctx = direct_ctx(mode, addr);
+            Arc::get_mut(&mut ctx).unwrap().cfg.require_users = vec!["other@example.com".into()];
+            serve_one(s, ctx).join().unwrap();
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        request(&mut client, true);
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).unwrap();
+        server.join().unwrap();
+        raw
+    }
+
+    #[test]
+    fn first_hand_whois_enforces_403_but_audit_only_logs() {
+        assert_eq!(plain_roundtrip(WhoIsMode::Enforce), 200);
+        let raw = mismatched_roundtrip(WhoIsMode::Enforce);
+        assert!(raw.starts_with("HTTP/1.1 403 Forbidden"), "{raw}");
+        assert!(raw.ends_with("{\"error\":\"forbidden\"}"), "{raw}");
+
+        let raw = mismatched_roundtrip(WhoIsMode::Audit);
+        assert!(raw.starts_with("HTTP/1.1 200 OK"), "{raw}");
+    }
+
+    #[test]
+    fn direct_listener_ignores_forwarded_identity_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+            let policy = Arc::new(
+                AuthPolicy::new(None, vec!["user@example.com".to_string()], false).unwrap(),
+            );
+            let sessions = Arc::new(McpSessions::default());
+            let ctx = direct_ctx(WhoIsMode::Enforce, addr);
+            thread::spawn(move || {
+                let _ = handle_conn(
+                    s,
+                    registry,
+                    policy,
+                    &sessions,
+                    false,
+                    Some(ctx),
+                    crate::lease_cap::Config::DEFAULT,
+                );
+            })
+            .join()
+            .unwrap();
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        write!(
+            client,
+            "GET /attach HTTP/1.1\r\nHost: x\r\nTailscale-User-Login: user@example.com\r\nX-Forwarded-For: 100.64.0.2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).unwrap();
+        server.join().unwrap();
+        assert!(raw.starts_with("HTTP/1.1 401 Unauthorized"), "{raw}");
+    }
+
+    #[test]
+    fn tls_stream_reaches_the_shared_http_handler() {
+        let name = "node.example.ts.net";
+        let (crt, key) = direct_bind::self_signed_pem(name);
+        let certs = rustls_pemfile::certs(&mut &crt[..])
+            .collect::<Result<Vec<CertificateDer<'static>>, _>>()
+            .unwrap();
+        let key = rustls_pemfile::private_key(&mut &key[..]).unwrap().unwrap();
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(certs.clone(), key)
+                .unwrap(),
+        );
+
+        let mut roots = RootCertStore::empty();
+        roots.add(certs[0].clone()).unwrap();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let conn = ServerConnection::new(server_cfg).unwrap();
+            serve_one(
+                StreamOwned::new(conn, tcp),
+                direct_ctx(WhoIsMode::Enforce, addr),
+            )
+            .join()
+            .unwrap();
+        });
+        let server_name = ServerName::try_from(name).unwrap();
+        let client_conn = ClientConnection::new(client_cfg, server_name).unwrap();
+        let tcp = TcpStream::connect(addr).unwrap();
+        let mut tls = StreamOwned::new(client_conn, tcp);
+        request(&mut tls, true);
+        let mut raw = String::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match tls.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => raw.push_str(&String::from_utf8_lossy(&buf[..n])),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => panic!("TLS read: {e}"),
+            }
+        }
+        server.join().unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200 OK"), "{raw}");
     }
 }

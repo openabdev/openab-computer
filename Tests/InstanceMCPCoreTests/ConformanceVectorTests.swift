@@ -43,7 +43,10 @@ final class ConformanceVectorTests: XCTestCase {
             if let principal = expect["allow"] {
                 XCTAssertEqual(got, .allow(principal: principal), name)
             } else if let reason = expect["deny"] {
-                XCTAssertEqual(got, .deny(reason: reason), name)
+                // A login refused by the allow list is `forbidden` (403); the shared vectors keep one `deny` key for it.
+                let isLoginRefusal = reason.hasPrefix("login ") && reason.hasSuffix(" not allowed")
+                let want: AuthPolicy.Decision = isLoginRefusal ? .forbidden(reason: reason) : .deny(reason: reason)
+                XCTAssertEqual(got, want, name)
             } else {
                 XCTFail("\(name): vector has no expect")
             }

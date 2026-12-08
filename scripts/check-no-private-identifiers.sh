@@ -3,7 +3,7 @@
 # a real-looking tailnet or LAN address, a personal email or login, or a token-looking string.
 # Use placeholders instead: <host>.<tailnet>.ts.net, 100.64.0.x, 192.0.2.x, 198.51.100.x,
 # user@example.com. Intentional exceptions are explicit, one per line, in
-# scripts/private-identifiers.allow ("<pattern> <path>  # reason").
+# scripts/private-identifiers.allow ("<pattern> <path> [literal]  # reason"; literal applies only to ip).
 # Usage: scripts/check-no-private-identifiers.sh [root]   (root: a git checkout or a plain directory)
 set -uo pipefail
 ROOT="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
@@ -62,7 +62,17 @@ scan token "$TOKEN"
 
 sort -u "$T/hits" | while read -r name loc; do
   f="${loc%:*}"
-  if [ -f "$ALLOW" ] && grep -qE "^$name +$f( |\$)" "$ALLOW"; then continue; fi
+  if [ -f "$ALLOW" ] && awk -v n="$name" -v f="$f" '$1==n && $2==f { found=1 } END { exit !found }' "$ALLOW"; then
+    # An allow line with a literal in the third field exempts only that literal, and only for ip. Any other
+    # tailnet or LAN address in the same file is still reported.
+    lits=$(awk -v n="$name" -v f="$f" '$1==n && $2==f && $3!="" && $3!~/^#/ { print $3 }' "$ALLOW")
+    [ -z "$lits" ] && continue
+    [ "$name" = ip ] || continue
+    other=$(grep -oE "$CGNAT|$RFC1918" "$f" | sed -E 's/^[^0-9]+//' | grep -vxF "$lits" | grep -vE '^100\.64\.0\.[0-9]$|^100\.64\.0\.0$')
+    [ -z "$other" ] && continue
+    echo "private identifier ($name, not an allowed literal): $loc"
+    continue
+  fi
   echo "private identifier ($name): $loc"
 done >"$T/bad"
 if [ -s "$T/bad" ]; then

@@ -130,10 +130,11 @@ fn the_launch_vector_always_carries_the_password_store_and_never_the_forbidden_f
     };
     for (name, v) in [("headless", vector(None)), ("headed", vector(Some(&seat)))] {
         let cfg: Value = serde_json::from_str(&v.config).unwrap();
-        assert_eq!(
-            cfg["browser"]["launchOptions"]["args"],
-            json!([PASSWORD_STORE]),
-            "{name}"
+        let chromium_args = cfg["browser"]["launchOptions"]["args"].as_array().unwrap();
+        assert!(chromium_args.contains(&json!(PASSWORD_STORE)), "{name}");
+        assert!(
+            !v.args.iter().any(|a| a.starts_with("--ozone-platform")),
+            "{name}: ozone belongs in launchOptions, not the MCP server args"
         );
         assert_eq!(cfg["_oabInstallerOwned"], true, "{name}");
         for a in &v.args {
@@ -157,6 +158,23 @@ fn the_launch_vector_always_carries_the_password_store_and_never_the_forbidden_f
             ["headless"],
         false
     );
+}
+
+#[test]
+fn a_wayland_seat_selects_ozone_wayland_only_for_the_headed_chromium_launch() {
+    let seat = Seat {
+        runtime_dir: PathBuf::from("/run/user/1000"),
+        display: "wayland-1".into(),
+    };
+    let args = |v: &Vector| {
+        serde_json::from_str::<Value>(&v.config).unwrap()["browser"]["launchOptions"]["args"]
+            .clone()
+    };
+    assert_eq!(
+        args(&vector(Some(&seat))),
+        json!([PASSWORD_STORE, OZONE_PLATFORM_WAYLAND])
+    );
+    assert_eq!(args(&vector(None)), json!([PASSWORD_STORE]));
 }
 
 #[test]

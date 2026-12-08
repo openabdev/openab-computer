@@ -292,6 +292,29 @@ pub(crate) struct Registry {
 }
 
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
+static SHUTTING_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Stop accepting jobs before taking the registry lock. Starts already holding
+/// that lock must register their process before we snapshot and cancel it.
+pub(crate) fn stop_all() {
+    use std::sync::atomic::Ordering::SeqCst;
+    SHUTTING_DOWN.store(true, SeqCst);
+    let Some(registry) = REGISTRY.get() else {
+        return;
+    };
+    let jobs = registry.list();
+    for job in &jobs {
+        job.signal(SIGKILL);
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while jobs.iter().any(|job| job.state() == JobState::Running) {
+        if Instant::now() >= deadline {
+            eprintln!("switchboard: job cleanup deadline exceeded");
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
 
 /// The daemon's registry, opened on first use. A failure to open it is not
 /// remembered: the next call tries again.
@@ -362,6 +385,9 @@ impl Registry {
 
     pub(crate) fn start(&self, spec: StartSpec<'_>) -> Result<Arc<Job>, String> {
         let mut map = self.jobs();
+        if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("node is shutting down".into());
+        }
         self.gc_logs_in(SystemTime::now(), &mut map);
         let running = map
             .values()

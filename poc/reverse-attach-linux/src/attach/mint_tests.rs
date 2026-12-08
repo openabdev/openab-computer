@@ -796,4 +796,7 @@ fn runtime_cap_takes_whole_seconds_in_range_only() {
     );
     assert_eq!(runtime_cap(r#"{"max_ttl_secs":31536001}"#), None);
     assert_eq!(runtime_cap("[1]"), None);
+    // Integral floats count (the macOS daemon's intValue accepts them); fractions do not.
+    assert_eq!(runtime_cap(r#"{"max_ttl_secs":86400.0}"#), Some(86_400));
+    assert_eq!(runtime_cap(r#"{"max_ttl_secs":86400.5}"#), None);
 }

@@ -1,7 +1,7 @@
 //! The generated flags and environment table of `docs/linux-setup.md`, and its CI check (L3; Req 3.2).
 //!
 //! Test-only: it adds nothing to the binary. One table here describes every flag of
-//! `scripts/install-linux.sh` and `oab-computer browser` and every environment variable the daemon
+//! `scripts/install-linux.sh`, `oab-computer` and `oab-computer browser` and every environment variable the daemon
 //! reads. `render()` produces the block that sits between the two `GENERATED` markers in the doc.
 //!
 //! The tests (run by `cargo test --release` in the `Linux hands node` jobs):
@@ -21,6 +21,7 @@ const BEGIN: &str = "<!-- BEGIN GENERATED: linux-flags-env (source: poc/reverse-
 const END: &str = "<!-- END GENERATED: linux-flags-env -->";
 
 const INSTALLER: &str = "scripts/install-linux.sh";
+const DAEMON: &str = "`oab-computer`";
 
 /// `(command, flag, what it does)`. `flag` is `-` when the command takes none. `sample` is a
 /// command line that `browser_cli::parse` must accept (empty for installer rows).
@@ -46,14 +47,18 @@ const fn f(
 }
 
 const FLAGS: &[Flag] = &[
-    f(INSTALLER, "`--allow-login LOGIN`", "The Tailscale login that may use this node. Default: the login this node is signed in with.", &[]),
+    f(INSTALLER, "`--allow-login LOGIN`", "The Tailscale login that may use this node. In direct mode it becomes the first-hand WhoIs user binding; in legacy serve mode it is matched against the forwarded header. Default: the login this node is signed in with.", &[]),
+    f(INSTALLER, "`--access-mode MODE`", "`serve` (the default) keeps the legacy `tailscale serve` forwarding path on port 8444. `direct` makes the daemon bind the tailnet address and terminate TLS itself on port 8443 (opt-in; WhoIs is audit only in this Linux build).", &[]),
     f(INSTALLER, "`--browser MODE`", "`managed` shows what is downloaded and then downloads and installs the pinned browser without asking (the flag is the consent); `none` skips it. Without either, a terminal gets the question and no terminal means nothing is downloaded: the installer prints the command to run later.", &[]),
     f(INSTALLER, "`--no-browser`", "Same as `--browser none`. Cannot be combined with `--browser managed` or `--yes`.", &[]),
     f(INSTALLER, "`--yes`", "Agrees to the browser download without asking. It runs no root action.", &[]),
-    f(INSTALLER, "`--apply-system-changes`", "Runs the root actions the installer prints (linger, `tailscale serve`, the AppArmor profile, missing libraries, fonts), each with `sudo`. Without it they are only printed.", &[]),
+    f(INSTALLER, "`--apply-system-changes`", "Runs the root actions the installer prints (linger, `tailscale serve` in legacy serve mode, the AppArmor profile, missing libraries, fonts), each with `sudo`. Without it they are only printed.", &[]),
     f(INSTALLER, "`--headless-seat`", "No desktop on this node: run sway headless as the user unit `oab-seat.service`. sway must already be installed (`apt-get install sway`); the installer exits 78 if it is missing.", &[]),
     f(INSTALLER, "`--port N`", "The daemon's loopback port. Default 8795.", &[]),
-    f(INSTALLER, "`--serve-port N`", "The HTTPS port `tailscale serve` uses. Default 8444.", &[]),
+    f(INSTALLER, "`--serve-port N`", "The tailnet HTTPS port: direct-bind uses it directly, legacy `tailscale serve` publishes it. Default 8443 in direct mode and 8444 in legacy serve mode.", &[]),
+    f(DAEMON, "`--switchboard URL`", "Dial outward to a Switchboard `/vm/attach` endpoint instead of starting the HTTP listener. TLS is required except on loopback.", &[]),
+    f(DAEMON, "`--switchboard-secret-file FILE`", "Private attach-secret file, required in switchboard mode. Read again before each dial.", &[]),
+    f(DAEMON, "`--switchboard-profile PROFILE`", "Defaults to `observe`. Select `owner` explicitly for shell-equivalent access.", &[]),
     f("`oab-computer browser plan`", "-", "Prints what an install downloads, from where, how much, and where it goes. Downloads and writes nothing.", &["plan"]),
     f("`oab-computer browser preflight`", "-", "Checks this host (libc and its floor, user namespaces, disk, seat, missing libraries). Installs nothing and never uses root.", &["preflight"]),
     f("`oab-computer browser preflight`", "`--root-actions`", "Prints only the root actions, one `command`, a tab and the reason per line. The installer reads this.", &["preflight", "--root-actions"]),
@@ -71,10 +76,17 @@ const FLAGS: &[Flag] = &[
 
 /// `(name, read by, meaning)`.
 const ENV: &[(&str, &str, &str)] = &[
-    ("BIND", "daemon", "Listen address. The unit sets `127.0.0.1:8795`. The daemon does not refuse another address, so keep it on loopback and publish it with `tailscale serve`."),
+    ("BIND", "daemon", "Loopback control-server listen address. The unit sets `127.0.0.1:8795`; direct tailnet access is configured separately with `MCP_DIRECT_BIND`."),
     ("MCP_TOKEN", "daemon", "The bearer token, inline. Prefer `MCP_TOKEN_FILE`."),
     ("MCP_TOKEN_FILE", "daemon", "A file that holds the bearer token. The installer writes it with mode 600."),
-    ("MCP_ALLOW_LOGIN", "daemon", "Comma list of Tailscale logins, matched against the `Tailscale-User-Login` header that `tailscale serve` adds. Every check that is configured must pass: with a token and a login set, a call needs both."),
+    ("MCP_ALLOW_LOGIN", "daemon", "Comma list of Tailscale logins, matched against the `Tailscale-User-Login` header that legacy `tailscale serve` adds. Every check that is configured must pass: with a token and a login set, a call needs both."),
+    ("MCP_SERVE_IDENTITY", "daemon", "`off`, `0` or `false` stops the loopback serve path from trusting forwarded Tailscale identity headers, leaving bearer-token or explicitly local authentication. Forwarded identity is on by default, as on main. The installer's direct unit writes `off` explicitly."),
+    ("MCP_DIRECT_BIND", "daemon", "`1` or `true` enables the standalone tailnet listener: the daemon binds the node's tailnet IPv4, terminates TLS with a `tailscale cert` certificate, and identifies callers with first-hand WhoIs."),
+    ("MCP_DIRECT_BIND_PORT", "daemon", "Tailnet HTTPS port for direct bind. Default 8443."),
+    ("MCP_WHOIS_MODE", "daemon", "`audit` (default) records the first-hand WhoIs decision without enforcing it. `enforce` is not available in this Linux build (enforcement is a follow-up PR) and is refused at startup."),
+    ("MCP_REQUIRE_USER", "daemon", "Comma list of Tailscale user logins allowed on the direct-bind listener. Users and tags are alternatives: one match is enough."),
+    ("MCP_REQUIRE_TAG", "daemon", "Comma list of Tailscale tags allowed on the direct-bind listener."),
+    ("MCP_DIRECT_AUDIT_FILE", "daemon", "Append-only JSONL WhoIs audit file for direct-bind requests. `off` disables the file; stderr audit logging remains. Default: `$XDG_CONFIG_HOME` or `~/.config` under `oab-computer/direct-whois.jsonl`."),
     ("MCP_INSECURE_LOCAL", "daemon", "`1` or `true` lets the daemon start with no token and no login set. It is for loopback debugging only; never set it on a node reachable through `tailscale serve`."),
     ("MCP_AUDIT_FILE", "daemon", "Where the audit log is written. Default: `$XDG_STATE_HOME` or `~/.local/state`."),
     ("MCP_GRANTS_FILE", "daemon", "Where lend grants are stored. Same default directory."),
@@ -86,6 +98,7 @@ const ENV: &[(&str, &str, &str)] = &[
     ("XDG_RUNTIME_DIR", "daemon, `browser`", "The user's runtime directory (`/run/user/UID`). Needed for the seat, the child's short `TMPDIR` and the containment check."),
     ("XDG_DATA_HOME", "`browser`", "Where the browser is installed: `$XDG_DATA_HOME/oab-computer/playwright`. Default `~/.local/share`."),
     ("XDG_STATE_HOME", "daemon", "Base of the audit log, the grants file and the job store. Default `~/.local/state`."),
+    ("XDG_CONFIG_HOME", "daemon", "Base of the token, direct-bind certificate directory and direct WhoIs audit file. Default `~/.config`."),
     ("HOME", "daemon, `browser`", "The user's home. `~/.local/oab-computer` holds the installer's binary, `~/.config/oab-computer` the token."),
     ("DBUS_SESSION_BUS_ADDRESS", "daemon, `browser`", "Lets the containment check reach the user manager."),
     ("PATH", "daemon, `browser`", "Where `systemd-run` and `systemctl` are found."),
@@ -201,7 +214,7 @@ mod tests {
             .collect();
         let table: BTreeSet<String> = FLAGS
             .iter()
-            .filter(|r| r.cmd != INSTALLER)
+            .filter(|r| r.cmd != INSTALLER && r.cmd != DAEMON)
             .filter_map(|r| r.flag.strip_prefix('`'))
             .map(|f| f.split([' ', '`']).next().unwrap().to_string())
             .collect();

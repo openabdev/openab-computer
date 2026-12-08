@@ -38,6 +38,9 @@ struct Options {
     var switchboardRequestedProfile: String? = nil
     /// Let `ui_action` set secure fields through the switchboard (refused by default).
     var switchboardAllowSecureSetValue = false
+    /// Direct-bind mode (openabdev/openab-computer#257): TLS on the tailnet address, WhoIs login enforced against --allow-login. Off by default.
+    var directBind = false
+    var directBindPort: UInt16 = 8443
 }
 
 func usage() -> Never {
@@ -69,6 +72,13 @@ func usage() -> Never {
                       ~/Library/Application Support/oab-computer/playwright). The app runs it as
                       a child process over stdio, with no listener. Without an install the browser
                       tools stay unlisted and the menu says Playwright is not installed.
+      --direct-bind   Also listen on this node's tailnet IPv4 address with TLS, using a certificate from
+                      `tailscale cert`. A request is served only when its bearer matches --token. With
+                      --allow-login, its login from `tailscale whois` must also be on that list. Each caller's
+                      identity is also logged and audited. Default off. Requires --token (a login alone never
+                      authorizes).
+      --direct-bind-port <n>
+                      Port of that listener (default 8443).
       --no-attach     Disable the reverse-attach plane (POST/GET /attach, DELETE /attach/{id}):
                       the human-credentialed endpoint through which Connect / Remote lends this
                       Mac to one openab-pty session (this Mac dials the pod; see the ADR).
@@ -123,7 +133,10 @@ while !args.isEmpty {
         opts.port = p
     case "--path": opts.path = next(a)
     case "--allow-login": opts.allowLogins.insert(next(a))
-    case "--token": opts.token = next(a)
+    case "--token":
+        let t = next(a)
+        guard !t.isEmpty else { fputs("--token is empty\n", stderr); usage() }
+        opts.token = t
     case "--token-file": opts.tokenFile = next(a)
     case "--insecure-local": opts.insecureLocal = true
     case "--quiet": opts.quiet = true
@@ -132,6 +145,10 @@ while !args.isEmpty {
     case "--public-url": opts.publicURL = next(a)
     case "--no-attach": opts.attach = false
     case "--max-lease": opts.maxLease = next(a)
+    case "--direct-bind": opts.directBind = true
+    case "--direct-bind-port":
+        guard let p = UInt16(next(a)), p != 0 else { fputs("bad --direct-bind-port\n", stderr); usage() }
+        opts.directBindPort = p
     case "--switchboard": opts.switchboard = next(a)
     case "--switchboard-secret-file": opts.switchboardSecretFile = next(a)
     case "--switchboard-allow-secure-set-value": opts.switchboardAllowSecureSetValue = true
@@ -274,6 +291,9 @@ if let raw = opts.switchboard {
 
 let auth = AuthPolicy(allowedLogins: opts.allowLogins, bearerToken: opts.token, allowLocalUnauthenticated: opts.insecureLocal)
 do { try auth.validate() } catch { fputs("\(error)\n", stderr); exit(64) }
+if let refusal = auth.directBindRefusal(directBind: opts.directBind) {
+    fputs("\(refusal)\n", stderr); exit(64)
+}
 
 let fmt = ISO8601DateFormatter()
 nonisolated(unsafe) var statusItem: StatusItemController? = nil
@@ -420,6 +440,30 @@ do {
     http = try LoopbackHTTPServer(host: opts.host, port: opts.port, endpoint: endpoint, log: log)
 } catch {
     fputs("failed to start listener: \(error)\n", stderr); exit(2)
+}
+// Direct-bind mode (openabdev/openab-computer#257): renewal feeds the listener, which serves TLS on the tailnet
+// address. Only with --direct-bind; the loopback listener above is unchanged and no `tailscale serve` call is made.
+nonisolated(unsafe) var directBindRenewal: DirectBindRenewal? = nil
+if opts.directBind {
+    if !DirectBindCertificate.isSupported {
+        log("direct-bind: needs macOS 15 or later; the direct listener is not started")
+    } else if let cli = FirstRunSetup.tailscaleCandidates().first {
+        let whoisCache = DirectBindWhoIsCache(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner)
+        let audit = DirectBindAudit(allowLogins: opts.allowLogins, auditLog: auditLog, log: log)
+        let directListener = DirectBindListener(
+            address: { try DirectBindCertificate.tailnetIPv4(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner) },
+            port: opts.directBindPort, endpoint: endpoint, log: log,
+            identify: { ip in await whoisCache.lookup(ip: ip) },
+            whois: { ip, port, req, auth, id in audit.record(peerIP: ip, peerPort: port, request: req, auth: auth, identity: id) },
+            onAuditDrop: { audit.recordDrop(dropped: $0) })
+        directBindRenewal = DirectBindRenewal(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner,
+                                              directory: DirectBindCertificate.directory(), log: log,
+                                              onIdentity: { directListener.install(identity: $0) },
+                                              onTick: { directListener.tick() })
+        directBindRenewal?.start()
+    } else {
+        log("direct-bind: no tailscale CLI found; the direct listener is not started")
+    }
 }
 let startupPermissions = PermissionProbe.current()
 log("oab-computer \(version) starting on http://\(opts.host):\(opts.port)\(opts.path) " +

@@ -150,12 +150,48 @@ the unit holds no capabilities (`CapEff=0`), and units are started by an unprivi
 218 comes from `ProtectKernelModules=yes`. If another base property causes it, the reduced probe is
 refused in the same way and the answer stays `containment_unverified`.
 
-Known limitation (#222): on Ubuntu 24.04 with the AppArmor unprivileged-userns restriction on, the
-retry fires after exactly 218 and the containment check passes, but the managed browser still fails
-its headless health check on install. This ADR change does not fix that.
+Ubuntu 24.04 with `kernel.apparmor_restrict_unprivileged_userns=1` (#222). A user manager that makes
+a mount namespace for a unit creates an unprivileged user namespace, and on that host the kernel then
+puts the unit in AppArmor's `unprivileged_userns` profile. That profile stacks over the Chromium
+profile that `browser preflight --root-actions` prints (the packaged `unprivileged_userns` profile
+has `allow pix /** -> &unprivileged_userns`, which stacks it over a profile that attaches) and
+denies Chromium's sandbox setup: the health check died with `No usable sandbox!` although the
+containment check passed. Measured on Ubuntu 24.04.3 (systemd 255): each of `ProtectKernelTunables`,
+`ProtectControlGroups`, `PrivateTmp`, `ProtectHome` and `ProtectSystem` alone gives the label;
+`NoNewPrivileges`, `UMask`, `MemoryMax` and `TasksMax` do not. So the base probe unit also reads
+`/proc/self/attr/current`, on every list it probes. If the label is the `unprivileged_userns` profile
+(exactly that profile name as the whole label or one `//&` component of a stack, in `enforce` or `mixed` mode, optionally behind a `:ns:` namespace prefix; `complain` and `unconfined` deny nothing and do not match), the probe prints `userns=1` and exits 77; only that
+pair is read as the label refusal. The next step drops `ProtectKernelTunables=yes`,
+`ProtectControlGroups=yes` and `ProtectKernelModules=yes`, with the same capability check as the 218
+retry, and that list is probed for the label too: one that is still in `unprivileged_userns` stays
+`containment_unverified`. The decision follows the label, not a version number and not "the first
+attempt failed", so Debian 12 still drops only `ProtectKernelModules=yes`. A label that cannot be
+read fails closed where the kernel has AppArmor, unless `/sys/module/apparmor/parameters/enabled` is
+absent (no AppArmor) or reads `N` (`apparmor=0`); a host with AppArmor off has no such label. The mount tier needs the same mount namespace, so a host that reduced
+for the label does not probe or get it (`MountTier::Dropped`). The spawned unit
+carries exactly the probed list, and `status` and `sys_info` (`browser.hardening`) name `kernel_tunables,control_groups,kernel_modules`
+as unverified, whatever the host's own mounts look like. What each dropped property would have
+given: `ProtectKernelTunables=yes` makes `/proc/sys` and the kernel tunables read-only;
+`ProtectControlGroups=yes` makes the cgroup tree read-only, so without it code running as the
+browser's user can write the cgroup files it owns and move itself out of the unit's cgroup, out of
+`MemoryMax`, `TasksMax` and the kill on stop; `ProtectKernelModules=yes` hides the module paths and
+adds the `@module` seccomp filter. Why that is acceptable here: the probed list still gives
+`NoNewPrivs: 1` and `CapEff` and `CapPrm` without `CAP_SYS_MODULE` (checked, fail closed), the unit
+holds no capabilities (measured `CapEff=0` in the unit's own namespace; the check itself is for `CAP_SYS_MODULE` only, and Chromium's zygote holds `CAP_SYS_ADMIN` inside its own child user namespace), the user manager is unprivileged, the child has a private 0700
+`TMPDIR`, killing the main process takes the child with it, and it opens no TCP or UDP listener
+(measured on Ubuntu 24.04). `status` shows the three as unverified. The Chromium sandbox stays on (no
+`--no-sandbox`) and the printed profile is still required. An opt-in host-wide alternative for the
+future is a profile with `userns,` for the user manager's binary (measured on Ubuntu 24.04 with
+`/usr/lib/systemd/systemd`; on systemd 255 the units' namespace setup runs through
+`systemd-executor`, which was not tried), which keeps the full list but widens the restriction for
+every user manager on the host (rejected for now).
 
-Removal trigger: remove the retry (the reduced list and the capability check) when the mount-tier
-redesign in #214 lands.
+Dropping `ProtectControlGroups=yes` was decided by the maintainer (pahud, option 1 on #222): the
+loss above is accepted on these hosts, and `status` reports it as unverified. Removal condition:
+the reduction is permanent for as long as a user manager that needs a mount namespace puts the
+unit in `unprivileged_userns`. It goes away when a host-wide profile like the one above is
+installed (the probe then no longer sees the label and the full list is kept), or when Ubuntu
+stops labelling such units. The mount-tier redesign in #214 does not remove it.
 
 The 218-only retry was chosen because the containment of every host that
 can apply the property is unchanged, and a user unit holds no capabilities (`CapEff=0`,

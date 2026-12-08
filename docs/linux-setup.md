@@ -32,9 +32,9 @@ flowchart LR
     end
 
     subgraph node["Linux hands node, one box"]
-        ts["tailscale serve port 8444, TLS, adds the caller identity header"]
+        ts["tailscaled: tailnet address, certificate and first-hand WhoIs"]
         subgraph seat["Desktop seat, systemd user units, WAYLAND_DISPLAY wayland-0"]
-            mcp["oab-computer.service, 127.0.0.1 port 8795, allow-login AND bearer, serves /mcp /attach /healthz, tools sys_info screenshot bash mouse key exec_start exec_poll exec_list exec_cancel"]
+            mcp["oab-computer.service: legacy tailscale serve on 8444 plus loopback 8795 (default); direct tailnet HTTPS on 8443 is opt-in with --access-mode direct (bearer; WhoIs audit only in this Linux build); serves /mcp /attach /healthz"]
             pw["managed browser, a transient unit the daemon starts on the first browser_* call, stdio only, no port, headed when a seat exists, persistent profile"]
             chrom["Chromium and Node.js, the pinned downloads in your own data directory"]
         end
@@ -54,8 +54,7 @@ flowchart LR
     mcp --> hands
 ```
 
-One systemd **user** unit with linger enabled, binding loopback only; `tailscale serve`
-terminates TLS and stamps the caller's Tailscale identity. The browser is a managed child of the
+One systemd **user** unit with linger enabled. In the default serve mode the daemon listens on loopback and `tailscale serve` publishes it. With `--access-mode direct`, the same daemon binds the node's tailnet IPv4 address, terminates TLS itself with a certificate from `tailscale cert`, and records the caller's identity first-hand through `tailscale whois` in the audit file; the loopback listener remains for local control. The browser is a managed child of the
 daemon with no listening port of its own, the same shape as macOS
 ([#119](https://github.com/openabdev/openab-computer/issues/119),
 [ADR](adr/linux-browser-tier.md)). The installer writes no browser unit and no `MCP_UPSTREAM` line.
@@ -100,7 +99,7 @@ the glibc floor, user namespaces, disk and missing libraries on the host in fron
     wlroots backend as user unit `oab-seat.service`: one 1920×1080 virtual output, no input
     devices, no GPU or monitor needed (verified on a headless server, Ubuntu 24.04 Server).
 - The node on the tailnet with **MagicDNS + HTTPS certificates** enabled (needed for
-  `tailscale serve`). Do **not** do this on a k3s node that hosts openab-pty pods: host-level
+  `tailscale cert`). Do **not** do this on a k3s node that hosts openab-pty pods: host-level
   `tailscaled` gives every pod tailnet egress as the node (measured, see
   [`docs/adr/reverse-attach.md`](adr/reverse-attach.md)).
 - `sudo` for the root actions the installer prints (see [Root actions](#root-actions)). The
@@ -180,14 +179,15 @@ steps 3 to 5 describe what it did. After a successful browser install it restart
 The installer does not run `sudo` unless you pass `--apply-system-changes`. It collects each action that needs root, prints the
 exact command and why, and runs them only with `--apply-system-changes`, in this order: the
 AppArmor profile and missing libraries (before the browser install, so its health check sees them),
-then fonts, linger and `tailscale serve` at the end. `scripts/install-linux.sh` is the only entry
+then fonts, the direct-mode Tailscale operator grant and linger at the end. In the default `--access-mode serve` install, `tailscale serve` is the final root action. `scripts/install-linux.sh` is the only entry
 point for `--apply-system-changes`; `oab-computer browser ...` never runs a root action and refuses
 the flag.
 
 | Action | Command | Why |
 | --- | --- | --- |
 | Linger | `sudo loginctl enable-linger $USER` | The daemon and the browser keep running after you log out and start again at boot. Printed only when linger is off. |
-| Publish | `sudo tailscale serve --bg --https=8444 http://127.0.0.1:8795` | Exposes the daemon on your tailnet over HTTPS (tailnet only). |
+| Tailscale operator, direct mode only | `sudo tailscale set --operator=$USER` | Lets the unprivileged daemon call `tailscale cert` to fetch and renew its own HTTPS certificate. Printed only when the user is not already the Tailscale operator. |
+| Publish, legacy serve mode only | `sudo tailscale serve --bg --https=8444 http://127.0.0.1:8795` | Exposes the loopback daemon through `tailscale serve`. Direct mode (`--access-mode direct`) does not need or print this action because the daemon binds the tailnet address itself. |
 | AppArmor | `printf ... \| sudo tee /etc/apparmor.d/oab-computer-chromium-<id>` then `sudo apparmor_parser -r ...` | Only where `kernel.apparmor_restrict_unprivileged_userns` is 1 (Ubuntu 24.04): Chromium cannot make its sandbox without it. The profile names your own data path, not `/home/*`, and covers every version directory, so it serves later updates. The single glob is the decided design (ADR D7): its path lies in your own data directory, so code running as you could place a file named `chrome` there and run it with `userns` allowed; it needs code execution as you first and gives back only the unprivileged user namespace. `oab-computer browser preflight` prints the exact text. |
 | Libraries | `sudo apt-get install ...` | Libraries the preflight found missing, with the package names. |
 | Fonts | `sudo apt-get install -y fonts-dejavu-core fonts-liberation fonts-noto-cjk fonts-noto-color-emoji` | A server has none and pages render as boxes. Printed only when no font is found, and only in a run that does the browser step (not with `--browser none`). |
@@ -234,13 +234,17 @@ After=graphical-session.target
 ExecStart=%h/.local/oab-computer/oab-computer
 Environment=BIND=127.0.0.1:8795
 Environment=MCP_TOKEN_FILE=%h/.config/oab-computer/token
-Environment=MCP_ALLOW_LOGIN=$LOGIN
+Environment=MCP_DIRECT_BIND=1
+Environment=MCP_DIRECT_BIND_PORT=8443
+Environment=MCP_REQUIRE_USER=$LOGIN
+Environment=MCP_WHOIS_MODE=audit
+Environment=MCP_SERVE_IDENTITY=off
 Environment=WAYLAND_DISPLAY=wayland-0
 Environment=XDG_RUNTIME_DIR=/run/user/%U
 Restart=always
 RestartSec=2
-# Exit 64 is a configuration the daemon refuses; restarting cannot fix it.
-RestartPreventExitStatus=64
+# Exit 64 is a configuration error; 78 means a replaced or revoked Switchboard attach.
+RestartPreventExitStatus=64 78
 # Apps opened via `bash` belong to the desktop, not to this daemon: a restart must not kill them.
 KillMode=process
 
@@ -250,22 +254,84 @@ EOF
 systemctl --user daemon-reload
 systemctl --user enable --now oab-computer.service
 sudo loginctl enable-linger "$USER"      # keep user units alive without a login shell
+sudo tailscale set --operator="$USER"    # let the unprivileged daemon fetch and renew its certificate
 
 curl -s 127.0.0.1:8795/healthz           # ok
 curl -s -o /dev/null -w '%{http_code}\n' -X POST 127.0.0.1:8795/mcp -d '{}'   # 401
 ```
 
-Configured checks are AND-combined, exactly like the Swift daemon: a request must carry the
-bearer **and** arrive with an allow-listed `Tailscale-User-Login`. That header is only
-trustworthy because `BIND` is loopback and `tailscale serve` overwrites it; never bind to a
-LAN or tailnet address. A loopback request without the header is refused (`deny … no
-Tailscale-User-Login header` in `journalctl --user -u oab-computer`), which is why even
-local `POST /attach` goes through the `https://…:8444` URL below.
+On the direct tailnet listener a request must carry the bearer. The daemon asks `tailscaled` for the first-hand WhoIs identity of the caller's tailnet address and writes it to the audit file. This Linux build does not enforce that identity: `MCP_WHOIS_MODE=enforce` is refused at startup, and enforcement (403) is a follow-up PR for the Rust port. The macOS build already answers 403 on the direct listener for a login that is not on `--allow-login`. No proxy-supplied header is trusted. `MCP_REQUIRE_USER` and `MCP_REQUIRE_TAG` only label the audit decision. `MCP_SERVE_IDENTITY=off` keeps the loopback listener bearer-only even if a legacy
+`tailscale serve` mapping still exists. Never bind the plain HTTP `BIND` listener to a LAN
+or tailnet address.
 
 The unit has no `MCP_UPSTREAM` line. The managed browser needs none. If one is there (an older
 installer wrote it), a managed install wins over it and the daemon logs one
 `external_upstream_ignored` event; see
 [Upgrading a host that already has a browser unit](#upgrading-a-host-that-already-has-a-browser-unit).
+
+### Outbound-only switchboard
+
+Use this instead of the direct HTTP unit above when the Linux node should only
+dial out. The node does not bind HTTP or expose `/mcp`, `/healthz` or `/attach`
+in this mode. It does not read the HTTP bearer or Tailscale login settings.
+No local proxy and no `MCP_INSECURE_LOCAL` are needed.
+
+On [openab-sb](https://github.com/openabdev/openab-sb), configure a computer
+and a dedicated attach secret using `openab-sb gen-secret`. Store the verifier
+on the switchboard and the corresponding secret in the node's
+`~/.config/oab-computer/switchboard.secret` (mode `0600`). Give the MCP client
+its own switchboard caller token, scoped to this computer and the tools it
+needs. The attach secret and the caller token are not interchangeable.
+
+```sh
+oab-computer --switchboard wss://<switchboard>/vm/attach \
+  --switchboard-secret-file ~/.config/oab-computer/switchboard.secret \
+  --switchboard-profile observe
+```
+
+The default `observe` exposes at most `sys_info` and `screenshot`; the switchboard
+applies each caller's allowlist on top. `owner` is shell-equivalent and must be
+selected explicitly with `--switchboard-profile owner`. A standing attach has no
+expiry; any process running as the daemon user, including a tool invoked by an
+`owner` caller, can read the long-lived attach secret and act as this node.
+Use a trusted switchboard and TLS; plain `ws://` is only
+allowed on loopback for tests. Audit logging happens on the switchboard too;
+do not send secrets as tool arguments.
+
+With an installed systemd user unit, use `systemctl --user edit oab-computer.service`
+to add the following drop-in. Replace the Switchboard hostname and adjust the
+binary path if you built from source. The installer defaults to the legacy serve unit; `--access-mode direct` selects the direct tailnet HTTPS unit;
+the drop-in preserves your switchboard settings on subsequent installer runs.
+
+```ini
+[Service]
+ExecStart=
+ExecStart=%h/.local/oab-computer/oab-computer --switchboard wss://switchboard.example/vm/attach --switchboard-secret-file %h/.config/oab-computer/switchboard.secret
+UnsetEnvironment=BIND MCP_TOKEN MCP_TOKEN_FILE MCP_ALLOW_LOGIN MCP_SERVE_IDENTITY MCP_DIRECT_BIND MCP_DIRECT_BIND_PORT MCP_WHOIS_MODE MCP_REQUIRE_USER MCP_REQUIRE_TAG MCP_DIRECT_AUDIT_FILE MCP_INSECURE_LOCAL
+Restart=on-failure
+RestartPreventExitStatus=2 64 78
+```
+
+The Linux flag is `--switchboard-secret-file`, not the macOS `--token-file`.
+An unrecognized daemon flag exits 2 instead of falling back to HTTP.
+Exit 78 means the node was replaced or its secret was revoked or rotated.
+Keep 78 in this list even if you use `Restart=always`. Exit 2 means invalid
+startup configuration, including a missing or invalid secret file.
+Network drops, a stalled handshake, or 75 seconds without an inbound
+WebSocket frame trigger a retry; the secret file is read again on each dial.
+Inbound messages must be text and at most 2 MiB; the node admits at most
+16 simultaneous attached calls, including calls still unwinding after a reconnect. On replacement or revoke, the daemon
+stops managed browser processes, cancels attached calls and signals the
+process groups of its tracked jobs. Processes that deliberately leave their
+job's process group are not covered by that job cleanup.
+After revocation, update the secret and start the node explicitly.
+
+To verify a migration, stop the previous direct-mode daemon and disable only
+its Tailscale Serve mapping. Confirm the node has no HTTP listener, then check
+the switchboard's `/readyz/<computer>` and call `sys_info` through the
+switchboard's `/mcp/<computer>` with a restricted caller token. To roll back,
+restore the old unit and mapping. Without `--switchboard`, direct HTTP and
+reverse-attach grants use the same configuration and authentication as before.
 
 ## 4. Browser tools (`@playwright/mcp`)
 
@@ -354,7 +420,9 @@ the profile and output folders stay. `remove` refuses while a managed browser is
 ### Ports
 
 The managed browser has no TCP or UDP port and does not use `8794`. The daemon listens on
-`127.0.0.1:8795`; `tailscale serve` uses `--https=8444`. Chromium and Playwright hold two Unix listening sockets in the child's own `0700` temporary
+`127.0.0.1:8795`; in direct mode it also listens on the node's tailnet IPv4 at the chosen
+HTTPS port (8443, the direct-mode default, with `--access-mode direct`). Serve mode, the installer default, publishes loopback through
+`tailscale serve --https=8444`. Chromium and Playwright hold two Unix listening sockets in the child's own `0700` temporary
 directory. They are not TCP or UDP ports, but they are listeners: another process of the same user
 can connect to them and drive the managed browser, so the claim "no socket of any kind" is not made.
 The rule (V2, decided in the ADR and requirement R1.1): no TCP or UDP listener, and every Unix listener
@@ -387,10 +455,11 @@ an old browser unit (unauthenticated, loopback) or by whatever you start yoursel
   prompts are not blocked by a policy file any more (writing it needed root, and whether the
   pinned Chromium reads that directory is not established). A prompt that a page raises needs
   `mouse` to dismiss. This is a known limit.
-- **Display on a headless seat.** The first headed run on a node with only a headless sway seat is
-  the one that has not been verified for this build (Chromium's choice of Wayland or X11 on such a
-  seat). If the window does not open, `browser signin` reports `launch_refused` or `spawn_failed`;
-  please file an issue with the class.
+- **Display on a headless seat.** When the seat's Wayland socket exists, the managed launch is
+  headed and adds `--ozone-platform=wayland` to Chromium's `browser.launchOptions.args` in the
+  generated `pw-config.json`, so Chromium uses Wayland instead of looking for an X server. With no
+  Wayland socket the launch stays headless and does not add that flag. If the window does not open,
+  `browser signin` reports `launch_refused` or `spawn_failed`; please file an issue with the class.
 
 ### Preflight
 
@@ -460,10 +529,28 @@ the check stays `unverified`.
 
 On a systemd 250+ host that used to fail closed on 218, the unit now runs without
 `ProtectKernelModules=yes`: it loses the module-path hiding and the `@module` seccomp filter, and
-nothing else. Known limitation (#222): on Ubuntu 24.04 with
-`kernel.apparmor_restrict_unprivileged_userns=1` the retry fires and the containment check passes,
-but the managed browser still fails its headless health check on `browser install`, so it cannot be
-installed there yet.
+nothing else.
+
+On Ubuntu 24.04 with `kernel.apparmor_restrict_unprivileged_userns=1` (the default, #222) the managed
+browser works with three properties dropped: `ProtectKernelTunables`, `ProtectControlGroups` and
+`ProtectKernelModules`. The reason, measured: a mount-namespace property makes the user manager
+create a user namespace, the kernel then runs the unit in AppArmor's `unprivileged_userns` profile,
+and that profile stacks over the Chromium profile that `browser preflight` prints and denies
+Chromium's sandbox setup (`No usable sandbox!`). The probe unit reads its own AppArmor label; when it
+is the `unprivileged_userns` profile, those three properties are not requested (the capability check above
+still gates the list), and `hardening_unverified` (in `browser status`) and `sys_info` (`browser.hardening`) name
+`kernel_tunables,control_groups,kernel_modules`. The mount tier is not applied on that host either (it needs the same mount namespace).
+Load the printed profile as before; the Chromium sandbox stays on. What is lost, per property: `ProtectKernelTunables` made `/proc/sys` and kernel
+tunables read-only; `ProtectControlGroups` made the cgroup tree read-only (without it code running
+as the browser's user could move itself out of the unit's cgroup, so out of `MemoryMax`, `TasksMax`
+and the kill on stop); `ProtectKernelModules` hid the module paths and added the `@module` seccomp
+filter. This is acceptable here because the unit still has `NoNewPrivileges` (verified `NoNewPrivs: 1`),
+no capabilities in the unit's own namespace (measured `CapEff=0`; the check enforces only that `CAP_SYS_MODULE` is clear, and Chromium's zygote has `CAP_SYS_ADMIN` inside its own child user namespace), runs under an unprivileged user manager, has a private 0700 `TMPDIR`,
+is killed with its main process and opens no TCP or UDP listener; `browser status` shows the three as
+unverified. A host-wide profile that allows `userns,` for the user manager's binary (measured with
+`/usr/lib/systemd/systemd`; not tried for `systemd-executor`) would keep the
+full list, but it widens the restriction for every user manager on the host, so it is not done by
+default.
 
 Three more fields list what the old external setup left behind. They exist from the first release
 that contains L5, and they only read: `status` never stops, moves or deletes any of it (D10).
@@ -494,14 +581,18 @@ To change it, edit that file and run `OAB_UPDATE_DOCS=1 cargo test --release doc
 
 | Command | Flag | What it does |
 | --- | --- | --- |
-| `scripts/install-linux.sh` | `--allow-login LOGIN` | The Tailscale login that may use this node. Default: the login this node is signed in with. |
+| `scripts/install-linux.sh` | `--allow-login LOGIN` | The Tailscale login that may use this node. In direct mode it becomes the first-hand WhoIs user binding; in legacy serve mode it is matched against the forwarded header. Default: the login this node is signed in with. |
+| `scripts/install-linux.sh` | `--access-mode MODE` | `serve` (the default) keeps the legacy `tailscale serve` forwarding path on port 8444. `direct` makes the daemon bind the tailnet address and terminate TLS itself on port 8443 (opt-in; WhoIs is audit only in this Linux build). |
 | `scripts/install-linux.sh` | `--browser MODE` | `managed` shows what is downloaded and then downloads and installs the pinned browser without asking (the flag is the consent); `none` skips it. Without either, a terminal gets the question and no terminal means nothing is downloaded: the installer prints the command to run later. |
 | `scripts/install-linux.sh` | `--no-browser` | Same as `--browser none`. Cannot be combined with `--browser managed` or `--yes`. |
 | `scripts/install-linux.sh` | `--yes` | Agrees to the browser download without asking. It runs no root action. |
-| `scripts/install-linux.sh` | `--apply-system-changes` | Runs the root actions the installer prints (linger, `tailscale serve`, the AppArmor profile, missing libraries, fonts), each with `sudo`. Without it they are only printed. |
+| `scripts/install-linux.sh` | `--apply-system-changes` | Runs the root actions the installer prints (linger, `tailscale serve` in legacy serve mode, the AppArmor profile, missing libraries, fonts), each with `sudo`. Without it they are only printed. |
 | `scripts/install-linux.sh` | `--headless-seat` | No desktop on this node: run sway headless as the user unit `oab-seat.service`. sway must already be installed (`apt-get install sway`); the installer exits 78 if it is missing. |
 | `scripts/install-linux.sh` | `--port N` | The daemon's loopback port. Default 8795. |
-| `scripts/install-linux.sh` | `--serve-port N` | The HTTPS port `tailscale serve` uses. Default 8444. |
+| `scripts/install-linux.sh` | `--serve-port N` | The tailnet HTTPS port: direct-bind uses it directly, legacy `tailscale serve` publishes it. Default 8443 in direct mode and 8444 in legacy serve mode. |
+| `oab-computer` | `--switchboard URL` | Dial outward to a Switchboard `/vm/attach` endpoint instead of starting the HTTP listener. TLS is required except on loopback. |
+| `oab-computer` | `--switchboard-secret-file FILE` | Private attach-secret file, required in switchboard mode. Read again before each dial. |
+| `oab-computer` | `--switchboard-profile PROFILE` | Defaults to `observe`. Select `owner` explicitly for shell-equivalent access. |
 | `oab-computer browser plan` | - | Prints what an install downloads, from where, how much, and where it goes. Downloads and writes nothing. |
 | `oab-computer browser preflight` | - | Checks this host (libc and its floor, user namespaces, disk, seat, missing libraries). Installs nothing and never uses root. |
 | `oab-computer browser preflight` | `--root-actions` | Prints only the root actions, one `command`, a tab and the reason per line. The installer reads this. |
@@ -518,10 +609,17 @@ To change it, edit that file and run `OAB_UPDATE_DOCS=1 cargo test --release doc
 
 | Variable | Read by | Meaning |
 | --- | --- | --- |
-| `BIND` | daemon | Listen address. The unit sets `127.0.0.1:8795`. The daemon does not refuse another address, so keep it on loopback and publish it with `tailscale serve`. |
+| `BIND` | daemon | Loopback control-server listen address. The unit sets `127.0.0.1:8795`; direct tailnet access is configured separately with `MCP_DIRECT_BIND`. |
 | `MCP_TOKEN` | daemon | The bearer token, inline. Prefer `MCP_TOKEN_FILE`. |
 | `MCP_TOKEN_FILE` | daemon | A file that holds the bearer token. The installer writes it with mode 600. |
-| `MCP_ALLOW_LOGIN` | daemon | Comma list of Tailscale logins, matched against the `Tailscale-User-Login` header that `tailscale serve` adds. Every check that is configured must pass: with a token and a login set, a call needs both. |
+| `MCP_ALLOW_LOGIN` | daemon | Comma list of Tailscale logins, matched against the `Tailscale-User-Login` header that legacy `tailscale serve` adds. Every check that is configured must pass: with a token and a login set, a call needs both. |
+| `MCP_SERVE_IDENTITY` | daemon | `off`, `0` or `false` stops the loopback serve path from trusting forwarded Tailscale identity headers, leaving bearer-token or explicitly local authentication. Forwarded identity is on by default, as on main. The installer's direct unit writes `off` explicitly. |
+| `MCP_DIRECT_BIND` | daemon | `1` or `true` enables the standalone tailnet listener: the daemon binds the node's tailnet IPv4, terminates TLS with a `tailscale cert` certificate, and identifies callers with first-hand WhoIs. |
+| `MCP_DIRECT_BIND_PORT` | daemon | Tailnet HTTPS port for direct bind. Default 8443. |
+| `MCP_WHOIS_MODE` | daemon | `audit` (default) records the first-hand WhoIs decision without enforcing it. `enforce` is not available in this Linux build (enforcement is a follow-up PR) and is refused at startup. |
+| `MCP_REQUIRE_USER` | daemon | Comma list of Tailscale user logins allowed on the direct-bind listener. Users and tags are alternatives: one match is enough. |
+| `MCP_REQUIRE_TAG` | daemon | Comma list of Tailscale tags allowed on the direct-bind listener. |
+| `MCP_DIRECT_AUDIT_FILE` | daemon | Append-only JSONL WhoIs audit file for direct-bind requests. `off` disables the file; stderr audit logging remains. Default: `$XDG_CONFIG_HOME` or `~/.config` under `oab-computer/direct-whois.jsonl`. |
 | `MCP_INSECURE_LOCAL` | daemon | `1` or `true` lets the daemon start with no token and no login set. It is for loopback debugging only; never set it on a node reachable through `tailscale serve`. |
 | `MCP_AUDIT_FILE` | daemon | Where the audit log is written. Default: `$XDG_STATE_HOME` or `~/.local/state`. |
 | `MCP_GRANTS_FILE` | daemon | Where lend grants are stored. Same default directory. |
@@ -533,6 +631,7 @@ To change it, edit that file and run `OAB_UPDATE_DOCS=1 cargo test --release doc
 | `XDG_RUNTIME_DIR` | daemon, `browser` | The user's runtime directory (`/run/user/UID`). Needed for the seat, the child's short `TMPDIR` and the containment check. |
 | `XDG_DATA_HOME` | `browser` | Where the browser is installed: `$XDG_DATA_HOME/oab-computer/playwright`. Default `~/.local/share`. |
 | `XDG_STATE_HOME` | daemon | Base of the audit log, the grants file and the job store. Default `~/.local/state`. |
+| `XDG_CONFIG_HOME` | daemon | Base of the token, direct-bind certificate directory and direct WhoIs audit file. Default `~/.config`. |
 | `HOME` | daemon, `browser` | The user's home. `~/.local/oab-computer` holds the installer's binary, `~/.config/oab-computer` the token. |
 | `DBUS_SESSION_BUS_ADDRESS` | daemon, `browser` | Lets the containment check reach the user manager. |
 | `PATH` | daemon, `browser` | Where `systemd-run` and `systemctl` are found. |
@@ -607,20 +706,40 @@ ss -ltn 'sport = :5900'                  # must print no listener line
 
 ## 5. Expose it
 
+The installer default is serve. The daemon listens on loopback `127.0.0.1:8795`, and the printed root action `sudo tailscale serve --bg --https=8444 http://127.0.0.1:8795` publishes it at `https://<host>.<tailnet>.ts.net:8444`.
+
+Configured checks are AND-combined, exactly like the Swift daemon: a request must carry the bearer **and** arrive with an allow-listed `Tailscale-User-Login`. That header is only trustworthy because `BIND` is loopback and `tailscale serve` overwrites it; never bind to a LAN or tailnet address. A loopback request without the header is refused (`deny … no Tailscale-User-Login header` in `journalctl --user -u oab-computer`), which is why even local `POST /attach` goes through the `https://…:8444` URL.
+
+Direct mode is opt-in with `--access-mode direct`. Its installer unit sets `MCP_DIRECT_BIND=1`, which makes the daemon bind
+the node's tailnet IPv4 address on the chosen HTTPS port, obtain `https://<host>.<tailnet>.ts.net`
+certificate material with `tailscale cert`, and renew it in the background. No `tailscale serve`
+mapping or root publish action is needed. Because `tailscale cert` is a privileged LocalAPI operation,
+the installer prints `sudo tailscale set --operator=$USER` when this user is not already the operator;
+without that grant the certificate retry loop keeps logging `direct-bind: certificate not updated`.
+Direct mode uses port **8443**, not the legacy
+serve port 8444, so upgrading a host that still has an old `tailscale serve` mapping does not make
+both listeners fight for the same tailnet port. Certificate issuance is asynchronous; if the first
+direct TLS connection is not ready yet, inspect `journalctl --user -u oab-computer -f` for the
+`direct-bind:` lines.
+
 ```sh
-sudo tailscale serve --bg --https=8444 http://127.0.0.1:8795
-sudo tailscale serve status
-# https://<host>.<tailnet>.ts.net:8444 (tailnet only)
-# |-- / proxy http://127.0.0.1:8795
+tailscale ip -4                 # the address the daemon binds
+tailscale status --json | python3 -c 'import sys,json; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))'
+# direct mode (--access-mode direct): https://<host>.<tailnet>.ts.net:8443 (tailnet only), TLS terminated by oab-computer itself
 ```
 
-Only the daemon is served on the tailnet. The managed browser has no port. A host that still runs
+Only the daemon is exposed on the tailnet. The managed browser has no port. A host that still runs
 an old browser unit has a Playwright on loopback `8794` **without authentication**: any local user
 can reach it and call every browser tool, including `browser_run_code_unsafe` (arbitrary Node
 code). Turn that unit off after the cutover (see
 [Upgrading a host that already has a browser unit](#upgrading-a-host-that-already-has-a-browser-unit)).
 
+Direct mode records WhoIs identity first-hand rather than from a proxy-supplied header, but this
+Linux build does not enforce that identity: the bearer is the only gate. Enforcement is a follow-up PR for the Rust port; the macOS build enforces the allow list.
+
 ## 6. Verify from another tailnet machine
+
+Default serve install (port 8444). After `--access-mode direct`, use port 8443 instead.
 
 ```sh
 TOKEN=$(ssh <host> 'cat ~/.config/oab-computer/token')
@@ -635,7 +754,7 @@ curl -s -X POST $U/mcp -H "Authorization: Bearer $TOKEN" -H 'Content-Type: appli
 Expect the local tools plus 32 `browser_*` (with the managed browser installed; the daemon must have been restarted after the install, which the installer does) (owner surface; direct `/mcp` is always owner).
 
 **OpenAB Connect Screens pane:** Add a Mac screen with Name `<host>`, URL
-`https://<host>.<tailnet>.ts.net:8444/mcp`, Display `0`, the token above, Max FPS `1`. Frames are
+`https://<host>.<tailnet>.ts.net:8444/mcp` (direct mode: `:8443`), Display `0`, the token above, Max FPS `1`. Frames are
 JPEG, encoded in the daemon because Debian's `grim` has no libjpeg: about 50 KB for a 1080p
 desktop at Connect's quality 0.6, against about 2 MB as PNG.
 
@@ -644,7 +763,7 @@ desktop at Connect's quality 0.6, against about 2 MB as PNG.
 ```mermaid
 sequenceDiagram
     participant H as Human, CLI or Connect
-    participant N as hands node port 8444
+    participant N as hands node port 8443
     participant R as openab-pty runtime port 8090
     participant A as agent in the session
     H->>N: POST /attach with runtime, session, profile, ttl_secs, admin_credential
@@ -697,7 +816,7 @@ systemctl --user status oab-computer
 oab-computer browser status                       # the managed browser: state, containment, display
 journalctl --user -u oab-computer -f            # one line per deny / upstream error
 systemctl --user restart oab-computer           # grants are in memory: re-lend afterwards
-sudo tailscale serve --https=8444 off               # stop exposing
+systemctl --user stop oab-computer                    # stop exposing and using the node
 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/user/$(id -u) wlr-randr    # outputs the tools see
 ```
 
@@ -777,11 +896,10 @@ What a box with no desktop needed beyond the Pi, all handled by `install-linux.s
   AppArmor and Chromium's sandbox aborts with `No usable sandbox!`; `browser preflight` prints the
   profile that grants `userns` to the Chromium under your own data path (the distro-endorsed fix, the
   sandbox stays on; do not reach for `--no-sandbox`), and `install-linux.sh --apply-system-changes`
-  loads it with `sudo`. The launch vector runs headed on the headless seat when its socket exists.
-  Whether this build's Chromium picks Wayland on a seat with no Xwayland ("launched a headed
-  browser without having a XServer" was the old unit's symptom, fixed there with
-  `--ozone-platform=wayland`) is the open display check described under
-  [Browser tools](#4-browser-tools-playwrightmcp).
+  loads it with `sudo`. When the seat's Wayland socket exists, the launch vector runs headed and
+  writes `--ozone-platform=wayland` into the generated `pw-config.json` Chromium arguments, so the
+  pinned Chromium uses the headless seat's Wayland display even when no Xwayland or `DISPLAY` is
+  present. With no Wayland socket, the launch stays headless and the flag is not added.
 - **Fonts and locale**: a server has neither; the first page rendered as tofu boxes, the second
   in Arabic (no `Accept-Language`, so example.com picked one). The installer prints the
   `fonts-dejavu-core`, `fonts-liberation`, `fonts-noto-cjk`, `fonts-noto-color-emoji` install as a
@@ -840,17 +958,20 @@ What a box with no desktop needed beyond the Pi, all handled by `install-linux.s
   404s the initialize too and the browser tools never come back after a Playwright restart.
   Fixed in the daemon; symptom was `tools/list` shrinking to the local tools. External path
   only.
-- **The daemon's `/attach` refuses loopback callers** without `Tailscale-User-Login` by design;
-  use the `tailscale serve` URL even from the node itself.
+- **The loopback daemon is bearer-only in a direct-mode install** (`MCP_SERVE_IDENTITY=off`); use
+  the direct `https://<host>.<tailnet>.ts.net:8443` URL that other tailnet callers use. In the
+  default serve install, `POST /attach` on loopback needs the `https://…:8444` URL (see section 5).
 - **`pkill -f` inside `ssh host 'sh -c …'` kills the `sh -c`** whose command line matches.
   Use `pkill -x <name>` — but `-x` matches at most 15 characters of the process name, so
   `pkill -x oab-computer` silently matches nothing.
 - **Chromium `No usable sandbox!` / `Trace/breakpoint trap`** on Ubuntu 24.04+: AppArmor
   userns restriction; see [Headless server notes](#headless-server-notes-ubuntu-2404). The
   managed browser reports it as `sandbox_unavailable` and does not retry.
-- **Headed browser "without having a XServer"** on a headless seat: Chromium picked X11. The old
-  unit's `pw-config.json` added `--ozone-platform=wayland`; the managed launch vector does not, and
-  whether it needs to is the open display check in [Browser tools](#4-browser-tools-playwrightmcp).
+- **Headed browser "without having a XServer"** on a headless seat: the pre-fix managed launch
+  let Chromium choose X11 and failed when no X server existed. The managed launch vector now adds
+  `--ozone-platform=wayland` to `browser.launchOptions.args` whenever the Wayland seat socket
+  exists, so headed Chromium uses Wayland. With no seat, the launch remains headless and the flag
+  is not added.
 
 ## Upgrading from 0.11
 
@@ -898,7 +1019,7 @@ means no `browser_*` tools at all, and a stale line is ignored; it is not a way 
 path. With nothing installed, a lone `MCP_UPSTREAM browser=` line still serves as external even with
 `OAB_BROWSER=off`. Every `name=url`
 entry the daemon uses must be a literal loopback `http://127.0.0.1:PORT` or `http://[::1]:PORT`
-URL; any other host stops the daemon with exit 64 (the installer's unit sets `RestartPreventExitStatus=64`,
+URL; any other host stops the daemon with exit 64 (the installer's unit sets `RestartPreventExitStatus=64 78`,
 so it does not loop). A `browser=` entry that a managed install ignores is not checked.
 
 ## Removing the old browser setup after the soak

@@ -1,0 +1,223 @@
+import Foundation
+
+/// A caller identity from `tailscale whois --json` (openabdev/openab-computer#257 step 2).
+public struct WhoIsIdentity: Equatable, Sendable {
+    /// The first DNS label of the node name.
+    public let node: String
+    /// `UserProfile.LoginName`, lowercased. Nil for tagged nodes that have no user.
+    public let user: String?
+    public let tags: [String]
+
+    public init(node: String, user: String?, tags: [String]) {
+        self.node = node
+        self.user = user
+        self.tags = tags
+    }
+}
+
+/// WhoIs for direct requests. The listener takes the login from `tailscale whois` and checks it against the allow
+/// list. `decide` names that decision for the audit line.
+public enum DirectBindWhoIs {
+    /// `Node.Name` gives the node, `UserProfile.LoginName` the user and `Node.Tags` the tags. Nil when `Node.Name`
+    /// is missing.
+    public static func parse(_ json: Data) -> WhoIsIdentity? {
+        guard let root = (try? JSONSerialization.jsonObject(with: json)) as? [String: Any],
+              let node = root["Node"] as? [String: Any],
+              let name = node["Name"] as? String else { return nil }
+        let label = name.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            .split(separator: ".", omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        guard !label.isEmpty else { return nil }
+        let tags = (node["Tags"] as? [String]) ?? []
+        // A tagged node reports the shared `tagged-devices` profile, which is not a person, so only an untagged node has
+        // a user.
+        let login = ((root["UserProfile"] as? [String: Any])?["LoginName"] as? String)?
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        let user = (tags.isEmpty && login?.isEmpty == false) ? login : nil
+        return WhoIsIdentity(node: label, user: user, tags: tags)
+    }
+
+    /// The decision the allow list would give: `(decision, reason)`. The same table as the Rust daemon.
+    public static func decide(_ id: WhoIsIdentity?, allowLogins: Set<String>) -> (decision: String, reason: String) {
+        // An empty allow list means the policy does not check identity, so nothing would be denied.
+        if allowLogins.isEmpty { return ("allow", "identity-not-required") }
+        guard let id else { return ("deny", "no-whois") }
+        guard let user = id.user else { return ("deny", "tagged-node-no-user") }
+        return allowLogins.contains(user) ? ("allow", "matched") : ("deny", "login-not-in-allow-list")
+    }
+}
+
+/// Runs `tailscale whois` for a peer address, caching successes and failures for 5 seconds each. The blocking CLI
+/// call runs on a global dispatch queue, not on the actor, so one slow lookup does not hold up lookups for other
+/// addresses. Concurrent misses for one address share a single in-flight lookup.
+///
+/// Step 3 contract (openabdev/openab-computer#257): step 3 must fail closed on every non-success result (no identity,
+/// a failed or timed-out CLI call, or no CLI). It must not reuse this positive cache without node-key-based
+/// invalidation or a much shorter TTL. It must pass the verified identity into the shared `AuthPolicy` decision rather
+/// than enforcing `DirectBindWhoIs.decide` directly. The positive TTL is 5 s, so a removed or retagged node loses its
+/// login within 5 s on the direct listener. The one lookup per request also feeds the audit line, so audit uses the
+/// same 5 s answer. Trade-off: about one `tailscale whois` call per active peer every 5 s.
+public actor DirectBindWhoIsCache {
+    public static let ttl: TimeInterval = 5
+    public static let failureTTL: TimeInterval = 5
+    public static let timeout: TimeInterval = 2
+
+    private let cli: String?
+    private let runner: FirstRunSetup.TailscaleCommandRunner
+    /// The time source. Tests inject a clock; the daemon uses the system time.
+    private let clock: @Sendable () -> Date
+    private var cache: [String: (at: Date, identity: WhoIsIdentity)] = [:]
+    private var failures: [String: Date] = [:]
+    private var inFlight: [String: Task<WhoIsIdentity?, Never>] = [:]
+
+    /// `cli` nil means no Tailscale CLI was found, so every lookup returns nil.
+    public init(cli: String?, runner: @escaping FirstRunSetup.TailscaleCommandRunner,
+                clock: @escaping @Sendable () -> Date = { Date() }) {
+        self.cli = cli
+        self.runner = runner
+        self.clock = clock
+    }
+
+    /// Entries in both dictionaries, for tests.
+    var entryCount: Int { cache.count + failures.count }
+
+    /// The TTL is measured from the time the answer arrived, not from when the lookup started: a 2 s CLI call
+    /// stores an entry that is 2 s younger than one stamped before the call.
+    public func lookup(ip: String) async -> WhoIsIdentity? {
+        let start = clock()
+        if let hit = cache[ip], start.timeIntervalSince(hit.at) < Self.ttl { return hit.identity }
+        if let failed = failures[ip], start.timeIntervalSince(failed) < Self.failureTTL { return nil }
+        // A lookup already running for this address: wait for its result. Only the caller that started it stores
+        // the result below.
+        if let pending = inFlight[ip] { return await pending.value }
+        let cli = self.cli, runner = self.runner
+        let pending = Task { await Self.query(cli: cli, runner: runner, ip: ip) }
+        inFlight[ip] = pending
+        let identity = await pending.value
+        inFlight[ip] = nil
+        let stored = clock()
+        if let identity {
+            cache[ip] = (stored, identity)
+            failures[ip] = nil
+        } else {
+            failures[ip] = stored
+        }
+        prune(now: stored)
+        return identity
+    }
+
+    /// The blocking CLI call, run on a global dispatch queue so it never occupies a cooperative-pool thread.
+    private static func query(cli: String?, runner: @escaping FirstRunSetup.TailscaleCommandRunner,
+                              ip: String) async -> WhoIsIdentity? {
+        guard let cli else { return nil }
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                guard case .finished(let out, let status) = runner(cli, ["whois", "--json", ip], timeout),
+                      status == 0 else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: DirectBindWhoIs.parse(out))
+            }
+        }
+    }
+
+    /// Drops entries past their TTL. Without this, every peer address ever seen stays in both dictionaries.
+    private func prune(now: Date) {
+        cache = cache.filter { now.timeIntervalSince($0.value.at) < Self.ttl }
+        failures = failures.filter { now.timeIntervalSince($0.value) < Self.failureTTL }
+    }
+}
+
+/// The result of `DirectBindAuditQueue.acquire`.
+enum AcquireResult: Equatable {
+    case acquired
+    case refused(total: Int)
+}
+
+/// Bounds the audit lookups running at once. When the bound is reached the audit line and record for that request are
+/// dropped and counted, and the request is still served. Only audit lookups are bounded here; the auth lookup in
+/// `DirectBindWhoIsCache` is not.
+final class DirectBindAuditQueue: @unchecked Sendable {
+    private let lock = NSLock()
+    private let limit: Int
+    private var active = 0
+    private var droppedCount = 0
+
+    init(limit: Int) { self.limit = limit }
+
+    /// Lines dropped because the queue was full.
+    var dropped: Int { lock.lock(); defer { lock.unlock() }; return droppedCount }
+
+    /// Takes a slot, or refuses and counts the refusal. A refusal carries the running total, from the same locked
+    /// update that counted it, so concurrent refusals each get a distinct total. A taken slot must be released.
+    func acquire() -> AcquireResult {
+        lock.lock(); defer { lock.unlock() }
+        guard active < limit else {
+            droppedCount += 1
+            return .refused(total: droppedCount)
+        }
+        active += 1
+        return .acquired
+    }
+
+    func release() {
+        lock.lock(); defer { lock.unlock() }
+        active -= 1
+    }
+}
+
+/// The audit line and audit record for each direct request (openabdev/openab-computer#257 step 2). The line is what
+/// the daemon logs; the record goes to the audit log. `auth` is the auth policy result for the same request.
+public final class DirectBindAudit: @unchecked Sendable {
+    private let allowLogins: Set<String>
+    private let auditLog: AuditLog?
+    private let log: @Sendable (String) -> Void
+
+    public init(allowLogins: Set<String>, auditLog: AuditLog?,
+                log: @escaping @Sendable (String) -> Void = { _ in }) {
+        self.allowLogins = Set(allowLogins.map { $0.lowercased() })
+        self.auditLog = auditLog
+        self.log = log
+    }
+
+    /// The log line for one request on the direct listener, and one audit record. `identity` is the WhoIs result the
+    /// listener already looked up for this request (the same value that fed the auth check), so no second lookup runs.
+    /// `auth` is the auth policy result:
+    /// `allow` or `deny` (including on an unknown path), or `not-found` for an MCP session this daemon does not hold
+    /// (the request passed the policy). It is not the status the route returns. The listener passes the same value
+    /// that the endpoint gave. On an unauthenticated unknown path the Swift direct listener returns 404 while Rust
+    /// returns 401; both audit it as `deny`.
+    public func record(peerIP: String, peerPort: UInt16, request: HTTPRequest, auth: String,
+                       identity id: WhoIsIdentity?, now: Date = Date()) -> String? {
+        guard request.path != "/healthz" else { return nil }
+        let (would, reason) = DirectBindWhoIs.decide(id, allowLogins: allowLogins)
+        let tags = (id?.tags ?? []).isEmpty ? "-" : (id?.tags ?? []).joined(separator: ",")
+        let line = "direct-bind audit: peer=\(peerIP):\(peerPort) node=\(id?.node ?? "-") user=\(id?.user ?? "-") tags=\(tags) would=\(would) reason=\(reason) auth=\(auth) enforced=\(allowLogins.isEmpty ? "false" : "true")"
+        auditLog?.append(.object([
+            "event": .string("direct_bind_whois"),
+            "peer": .string("\(peerIP):\(peerPort)"),
+            "node": id.map { .string($0.node) } ?? .null,
+            "user": id?.user.map { .string($0) } ?? .null,
+            "tags": .array((id?.tags ?? []).map { .string($0) }),
+            "would": .string(would),
+            "reason": .string(reason),
+            "auth": .string(auth),
+            "enforced": .bool(!allowLogins.isEmpty),
+            "ts_epoch_secs": .number(now.timeIntervalSince1970.rounded(.down)),
+        ]))
+        return line
+    }
+
+    /// Called when the audit queue is full and a record is dropped. Logs and writes a drop record at 1, 2, 4, 8, ...
+    /// The record holds the running total, so after a restart a record with `dropped >= N` means the queue was full
+    /// at least N times. It is a lower bound, not an exact count.
+    public func recordDrop(dropped: Int, now: Date = Date()) {
+        guard dropped > 0, dropped & (dropped - 1) == 0 else { return }
+        log("direct-bind audit: line dropped, audit queue full (\(dropped) dropped so far)")
+        auditLog?.append(.object([
+            "event": .string("direct_bind_audit_dropped"),
+            "dropped": .number(Double(dropped)),
+            "ts_epoch_secs": .number(now.timeIntervalSince1970.rounded(.down)),
+        ]))
+    }
+}

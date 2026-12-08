@@ -16,6 +16,7 @@ fn req(kind: Kind) -> Req {
         memory_max: 2 << 30,
         tasks_max: 4096,
         kernel_modules: true,
+        tunables_cgroups: true,
     }
 }
 
@@ -248,7 +249,7 @@ fn props_is_the_single_source_of_the_property_list() {
     assert!(with.iter().any(|p| p == "PrivateTmp=yes"));
     assert!(with.iter().any(|p| p == "ReadWritePaths=/data/x"));
     // The helpers the probes use are the same lists.
-    let base = base_props_for(2 << 30, 4096, true);
+    let base = base_props_for(2 << 30, 4096, true, true);
     assert!(super::props(&managed()).starts_with(&base));
     assert_eq!(&with[with.len() - 4..], mount_props(&m.mount_rw).as_slice());
     for never in NEVER {
@@ -291,4 +292,34 @@ fn the_kernel_modules_property_is_carried_only_when_the_probe_kept_it() {
             .map(String::as_str)
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn the_tunables_and_cgroups_properties_are_carried_only_when_the_probe_kept_them() {
+    let mut r = managed();
+    r.tunables_cgroups = false;
+    let off = super::props(&r);
+    for p in TUNABLES_CGROUPS_PROPS {
+        assert!(!off.iter().any(|x| x == p), "{p}");
+    }
+    // Nothing else changes, and the argv that is spawned carries the same list.
+    r.tunables_cgroups = true;
+    let on = super::props(&r);
+    let expect: Vec<String> = on
+        .iter()
+        .filter(|p| !TUNABLES_CGROUPS_PROPS.contains(&p.as_str()))
+        .cloned()
+        .collect();
+    assert_eq!(off, expect);
+    r.tunables_cgroups = false;
+    r.kernel_modules = false;
+    let argv = run_args(&r).unwrap();
+    assert_eq!(
+        props(&argv),
+        super::props(&r)
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+    );
+    assert!(super::props(&r).starts_with(&base_props_for(r.memory_max, r.tasks_max, false, false)));
 }

@@ -66,6 +66,9 @@ pub struct Mode {
     /// `ProtectKernelModules=yes` is on the child's units. False only where the full base list
     /// would not start here and the list without that one property did.
     pub kernel_modules: bool,
+    /// `ProtectKernelTunables=yes` and `ProtectControlGroups=yes` are on the child's units. False
+    /// only where the probe unit ran in AppArmor's `unprivileged_userns` profile (#222).
+    pub tunables_cgroups: bool,
     /// What the hardening probes found. `Tiers::NONE` when they did not run.
     pub tiers: Tiers,
 }
@@ -77,6 +80,7 @@ pub const SYSTEMD: Mode = Mode {
     name: "systemd",
     mount_tier: false,
     kernel_modules: true,
+    tunables_cgroups: true,
     tiers: Tiers::NONE,
 };
 #[cfg(test)]
@@ -84,6 +88,7 @@ pub const SYSTEMD_MOUNT: Mode = Mode {
     name: "systemd+mount",
     mount_tier: true,
     kernel_modules: true,
+    tunables_cgroups: true,
     tiers: Tiers::NONE,
 };
 
@@ -515,7 +520,7 @@ impl Systemd {
     fn probe_tiers(&self) -> Result<Mode, &'static str> {
         let memory_max = crate::child::memory_max_for(crate::child::host_memory_kib());
         let tasks_max = crate::child::TASKS_MAX;
-        let (kernel_modules, base_props, base) =
+        let (kernel_modules, tunables_cgroups, base_props, base) =
             probe_base_list(memory_max, tasks_max, |props, reduced| {
                 hardening::probe_base(
                     &self.sys,
@@ -528,17 +533,29 @@ impl Systemd {
             })?;
         if !kernel_modules {
             eprintln!(
-                "note: this host's user manager cannot apply ProtectKernelModules=yes; \
-                 the child runs without it (kernel_modules unverified)"
+                "note: the child runs without ProtectKernelModules=yes{} (unverified, see the \
+                 hardening line)",
+                if tunables_cgroups {
+                    ""
+                } else {
+                    ", ProtectKernelTunables=yes and ProtectControlGroups=yes"
+                }
             );
         }
-        let mount = self.probe_mount_tier(&base_props);
+        // The mount tier needs the same mount namespace that put the probe unit in
+        // `unprivileged_userns`, so a host that reduced for the label does not get it.
+        let mount = if tunables_cgroups {
+            self.probe_mount_tier(&base_props)
+        } else {
+            MountTier::Dropped
+        };
         let mode = mode_for(
             Tiers {
                 base: Some(base),
                 mount,
             },
             kernel_modules,
+            tunables_cgroups,
         );
         eprintln!("{}", mode.tiers.log_line());
         Ok(mode)
@@ -570,50 +587,98 @@ impl Systemd {
     }
 }
 
-/// Probes the full base list. Only when its unit was refused with exactly exit 218 (`CAPABILITIES`)
-/// does it retry once without `ProtectKernelModules=yes` and nothing else, on any systemd version
-/// (#215). A timeout, a failed stop, malformed output or any other exit stays
-/// `containment_unverified` at once, and so does a refused retry. Returns whether that property is
-/// kept, the list that was probed, and what the probe found. The probe is called with the list and
-/// with whether that list is the reduced one.
+/// Probes the base list, from the full one down to the least that starts here.
 ///
-/// Accepted downgrade: on a systemd 250+ host that used to fail closed on 218, the unit now runs
-/// with the reduced list. It loses the module-path hiding and the `@module` seccomp filter that
-/// `ProtectKernelModules=yes` gives, and nothing else. That is acceptable because the reduced probe
-/// verifies the property it replaces (`NoNewPrivs=1`, `CapEff` and `CapPrm` without
-/// `CAP_SYS_MODULE`), the unit holds no capabilities, and units are started by an unprivileged user
-/// manager. `browser status --retry` reports `kernel_modules` as unverified. The retry assumes the
-/// 218 comes from `ProtectKernelModules=yes`: if another base property causes it, the reduced probe
-/// fails the same way and the result stays unverified. Removal trigger: delete the retry, the
-/// reduced list and the capability check when the mount-tier redesign (#214) lands.
+/// 1. The full list. If its unit was refused with exactly exit 218 (`CAPABILITIES`), retry once
+///    without `ProtectKernelModules=yes` and nothing else, on any systemd version (#215).
+/// 2. If a probe unit's label contains `unprivileged_userns` (`ProbeFail::Userns`), a
+///    mount-namespace property put it there (measured on Ubuntu 24.04 with
+///    `apparmor_restrict_unprivileged_userns=1`, #222), and that label denies Chromium's sandbox
+///    setup. The last step drops `ProtectKernelTunables=yes` and `ProtectControlGroups=yes` too.
+///
+/// A timeout, a failed stop, malformed output or any other exit stays `containment_unverified` at
+/// once, and so does a refused last step. A host that needs neither reduction keeps the full list
+/// (Debian 12 drops only `ProtectKernelModules=yes`). Returns whether `ProtectKernelModules=yes`
+/// and whether the tunables and cgroups properties are kept, the list that was probed, and what the
+/// probe found, where a property the list omits always reads not verified (a host whose own mounts
+/// happen to be read-only must not show it as verified). The probe is called with the list and with
+/// whether it lacks `ProtectKernelModules=yes` (then it also checks the capabilities); it reads the
+/// label on every list, so a last step that is still in `unprivileged_userns` stays unverified.
+///
+/// Accepted downgrade, per dropped property: `ProtectKernelTunables=yes` (read-only `/proc/sys` and
+/// kernel tunables), `ProtectControlGroups=yes` (read-only cgroup tree: without it the browser's
+/// user can move itself out of the unit's cgroup and its `MemoryMax`, `TasksMax` and kill on stop)
+/// and `ProtectKernelModules=yes` (module-path hiding and the `@module` seccomp filter). The reduced
+/// lists are probed with `NoNewPrivs: 1` and `CAP_SYS_MODULE` (bit 16) clear in `CapEff` and
+/// `CapPrm`; that bit is all the check enforces, and `status` reports the dropped properties as
+/// unverified. The rationale and the removal condition are in the ADR (`linux-browser-tier.md`).
 fn probe_base_list(
     memory_max: u64,
     tasks_max: u32,
     mut probe: impl FnMut(&[String], bool) -> Result<hardening::BaseVals, hardening::ProbeFail>,
-) -> Result<(bool, Vec<String>, hardening::BaseVals), &'static str> {
-    let full = unit::base_props_for(memory_max, tasks_max, true);
+) -> Result<(bool, bool, Vec<String>, hardening::BaseVals), &'static str> {
+    use hardening::ProbeFail::{Capabilities, Other, Userns};
+    let full = unit::base_props_for(memory_max, tasks_max, true, true);
     match probe(&full, false) {
-        Ok(base) => return Ok((true, full, base)),
-        Err(hardening::ProbeFail::Capabilities) => {}
-        Err(hardening::ProbeFail::Other) => return Err(UNVERIFIED),
+        Ok(base) => return Ok((true, true, full, base)),
+        Err(Capabilities) => {
+            eprintln!(
+                "note: the base probe unit exited 218 (CAPABILITIES) with the full list; retrying once without ProtectKernelModules=yes"
+            );
+            let no_modules = unit::base_props_for(memory_max, tasks_max, false, true);
+            match probe(&no_modules, true) {
+                Ok(base) => {
+                    return Ok((
+                        false,
+                        true,
+                        no_modules,
+                        omitted_unverified(base, false, true),
+                    ))
+                }
+                Err(Userns) => {}
+                Err(_) => return Err(UNVERIFIED),
+            }
+        }
+        Err(Userns) => {}
+        Err(Other) => return Err(UNVERIFIED),
     }
     eprintln!(
-        "note: the base probe unit exited 218 (CAPABILITIES) with the full list; retrying once without ProtectKernelModules=yes"
+        "note: the base probe unit runs in AppArmor's unprivileged_userns profile; retrying without ProtectKernelModules=yes, ProtectKernelTunables=yes and ProtectControlGroups=yes"
     );
-    let reduced = unit::base_props_for(memory_max, tasks_max, false);
-    match probe(&reduced, true) {
-        Ok(base) => Ok((false, reduced, base)),
+    let least = unit::base_props_for(memory_max, tasks_max, false, false);
+    match probe(&least, true) {
+        Ok(base) => Ok((false, false, least, omitted_unverified(base, false, false))),
         Err(_) => Err(UNVERIFIED),
     }
 }
 
+/// `base` with the token of every property the probed list left out set to `Zero`.
+fn omitted_unverified(
+    mut base: hardening::BaseVals,
+    kernel_modules: bool,
+    tunables_cgroups: bool,
+) -> hardening::BaseVals {
+    for (i, t) in hardening::BASE_TOKENS.iter().enumerate() {
+        let omitted = match *t {
+            "kernel_modules" => !kernel_modules,
+            "kernel_tunables" | "control_groups" => !tunables_cgroups,
+            _ => false,
+        };
+        if omitted {
+            base[i] = hardening::Val::Zero;
+        }
+    }
+    base
+}
+
 /// The mode the probes' findings make: the mount tier is in force exactly when it was applied.
-fn mode_for(tiers: Tiers, kernel_modules: bool) -> Mode {
+fn mode_for(tiers: Tiers, kernel_modules: bool, tunables_cgroups: bool) -> Mode {
     let applied = matches!(tiers.mount, MountTier::Applied(_));
     Mode {
         name: if applied { "systemd+mount" } else { "systemd" },
         mount_tier: applied,
         kernel_modules,
+        tunables_cgroups,
         tiers,
     }
 }
@@ -902,6 +967,7 @@ impl Mechanism for Systemd {
             memory_max: l.memory_max,
             tasks_max: l.tasks_max,
             kernel_modules: mode.kernel_modules,
+            tunables_cgroups: mode.tunables_cgroups,
         };
         let args = unit::run_args(&req).map_err(other)?;
         let spec = Spec {
