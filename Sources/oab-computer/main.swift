@@ -36,7 +36,7 @@ struct Options {
     var switchboardRequestedProfile: String? = nil
     /// Let `ui_action` set secure fields through the switchboard (refused by default).
     var switchboardAllowSecureSetValue = false
-    /// Direct-bind mode (openabdev/openab-computer#257): TLS on the tailnet address, audit-only WhoIs. Off by default.
+    /// Direct-bind mode (openabdev/openab-computer#257): TLS on the tailnet address, WhoIs login enforced against --allow-login. Off by default.
     var directBind = false
     var directBindPort: UInt16 = 8443
 }

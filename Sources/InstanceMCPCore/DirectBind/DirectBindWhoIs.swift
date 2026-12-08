@@ -46,7 +46,7 @@ public enum DirectBindWhoIs {
     }
 }
 
-/// Runs `tailscale whois` for a peer address, caching successes for 60 seconds and failures for 5. The blocking CLI
+/// Runs `tailscale whois` for a peer address, caching successes and failures for 5 seconds each. The blocking CLI
 /// call runs on a global dispatch queue, not on the actor, so one slow lookup does not hold up lookups for other
 /// addresses. Concurrent misses for one address share a single in-flight lookup.
 ///
