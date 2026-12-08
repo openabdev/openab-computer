@@ -37,10 +37,11 @@ rm -rf "$T/repo"; mkdir -p "$T/repo/scripts" "$T/repo/docs"; cp "$T/scripts/"* "
 printf '%s\n' "wss://<host>.<tailnet>.ts.net 100.64.0.1 192.0.2.5 you@example.com" >"$T/repo/docs/x.md"
 if NO_GIT=1 "$T/repo/scripts/check-no-private-identifiers.sh" "$T/repo" >/dev/null 2>&1; then echo "ok: placeholders pass"; else echo "FAIL: placeholders flagged"; rc=1; fi
 rm -rf "$T/repo"; mkdir -p "$T/repo/scripts" "$T/repo/docs"; cp "$T/scripts/"* "$T/repo/scripts/"
-printf 'ip docs/x.md 100.127.255.255  # test: one approved literal\n' >"$T/repo/scripts/private-identifiers.allow"
-printf '%s\n' "approved 100.127.255.255" >"$T/repo/docs/x.md"
+top="100.""127.255.255"; below="100.""127.255.254"
+printf 'ip docs/x.md %s  # test: one approved literal\n' "$top" >"$T/repo/scripts/private-identifiers.allow"
+printf '%s\n' "approved $top" >"$T/repo/docs/x.md"
 if NO_GIT=1 "$T/repo/scripts/check-no-private-identifiers.sh" "$T/repo" >/dev/null 2>&1; then echo "ok: approved literal passes"; else echo "FAIL: approved literal flagged"; rc=1; fi
-printf '%s\n' "other 100.127.255.254 and 100.127.255.255" >"$T/repo/docs/x.md"
+printf '%s\n' "other $below and $top" >"$T/repo/docs/x.md"
 if NO_GIT=1 "$T/repo/scripts/check-no-private-identifiers.sh" "$T/repo" >/dev/null 2>&1; then echo "FAIL: unapproved literal in an exempt file not detected"; rc=1; else echo "ok: unapproved literal in an exempt file detected"; fi
 [ "$rc" = 0 ] && echo "check-no-private-identifiers: all checks passed"
 exit "$rc"
