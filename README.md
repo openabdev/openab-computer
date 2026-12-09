@@ -66,9 +66,8 @@ flowchart LR
         os["Shell, display, input and apps of the logged-in user, gated by TCC grants"]
     end
 
-    cli -- "HTTPS, MCP over HTTP" --> ts
-    connect --> ts
-    ts --> ep
+    cli -- "HTTPS, MCP over HTTP" --> ep
+    connect --> ep
     cli -- "HTTPS, MCP through the switchboard" --> sb
     dial -- "WSS dialed out to vm attach" --> sb
     sb -- "tool calls down that socket" --> dial
@@ -104,7 +103,7 @@ the macOS app. The Linux node is described in [`docs/linux-setup.md`](docs/linux
 - [Features](#features) · [Goal](#goal) · [Status and known limits](#status-and-known-limits) · [Quick start](#quick-start) · [Platforms](#platforms)
 - [Tools](#tools) · [Auth](#auth) · [Network interfaces and ports](#network-interfaces-and-ports)
 - [Reverse attach](#lending-this-mac-to-a-sandboxed-agent-reverse-attach) · [Switchboard](#serving-a-switchboard---switchboard) · [Browser tools](#browser-tools)
-- Deploy & operate: [Download and install](#download-and-install) · [Upgrading from 0.11](#upgrading-from-011-or-earlier) · [Build & test](#build--test-on-the-build-mac-the-laptop-never-compiles-swift) · [Deploy](#deploy-run-on-the-target) · [Menu bar](#menu-bar) · [Operate](#operate)
+- Deploy & operate: [Download and install](#download-and-install) · [Upgrading from 0.13.x](#upgrading-from-013x-to-0140) · [Upgrading from 0.11](#upgrading-from-011-or-earlier) · [Build & test](#build--test-on-the-build-mac-the-laptop-never-compiles-swift) · [Deploy](#deploy-run-on-the-target) · [Menu bar](#menu-bar) · [Operate](#operate)
 - Operator notes: [TCC & signing](#tcc-grants-survive-re-deploys-only-if-the-signature-does) · [Gotchas](#gotchas)
 - Detail: [Docs index](docs/README.md) · [Upgrade guide](docs/upgrade-0.12.md) · [Browser tools guide](docs/browser-tools.md) · [UI tools](docs/ui-tools.md) · [Operator notes and gotchas](docs/operators.md)
 
@@ -152,11 +151,11 @@ screenshot, mouse and key tools are available, but the accessibility-tree tools 
   Ubuntu arm64 where it is not packaged. It no longer asks for it
   ([#130](https://github.com/openabdev/openab-computer/issues/130)).
 - <a id="known-limit-tailscale-194-login"></a>With Tailscale 1.94 the `.pkg` cannot read your
-  Tailscale login and the install fails ("could not determine the Tailscale login"), and the agent
-  does not turn on tailnet access ([#188](https://github.com/openabdev/openab-computer/issues/188)).
+  Tailscale login and the install fails ("could not determine the Tailscale login")
+  ([#188](https://github.com/openabdev/openab-computer/issues/188)).
   Workaround: run `install-prebuilt.sh <app> --allow-login <your-login>` (see
-  [Download and install](#download-and-install)). Token auth then works. Tailnet login access stays
-  off until the fix.
+  [Download and install](#download-and-install)) so `--allow-login` is passed explicitly and both
+  bearer and `tailscale whois` login checks apply.
 
 ## Quick start
 
@@ -325,8 +324,9 @@ The macOS app opens one listening socket (when a tailnet IPv4 address exists). I
 [Linux setup](docs/linux-setup.md#ports) and in the section "macOS app and Linux node" below. The macOS
 app and installer no longer create any `tailscale serve` `:8444` mapping. Older versions of
 `poc/pw-mcp/install.sh` did (`tailscale serve --bg --https=8443 http://127.0.0.1:8794`), which put
-the unauthenticated Playwright MCP on your whole tailnet. Re-running the new installer does not
-remove it. Check for it and remove it on any Mac that ran the old installer:
+the unauthenticated Playwright MCP on your whole tailnet. Re-running the new installer does **not**
+auto-remove `:8443` mappings (automatic cleanup only checks `:8444`). Check for it and remove it on
+any Mac that ran the old Playwright installer:
 
 ```sh
 tailscale serve status              # look for :8443 pointing at http://127.0.0.1:8794
@@ -338,11 +338,12 @@ Browser tools keep working afterwards, because the app reaches Playwright over l
 ### Upgrading from 0.13.x to 0.14.0
 
 - **Migrated automatically by the `.pkg` / `install-prebuilt.sh`:**
-  - Rewrites `~/Library/LaunchAgents/dev.openab.computer.plist` to the `0.14.0` flag set (drops retired `--port`, `--direct-bind`, `--host`, and `--insecure-local` flags; writes `--allow-login`, `--token-file`, `--direct-bind-port`, and `--public-url`, and re-derives `--upstream` from the Playwright agent and `--switchboard*` from the saved switchboard config files).
-  - Preserves `~/.config/oab-computer/token` and macOS TCC permissions (Screen Recording, Accessibility, Full Disk Access).
+  - Rewrites `~/Library/LaunchAgents/dev.openab.computer.plist` to the `0.14.0` flag set (drops retired `--port`, `--direct-bind`, `--host`, and `--insecure-local` flags; writes `--allow-login`, `--token-file`, `--direct-bind-port`, and `--public-url`, and re-derives `--upstream` from the Playwright agent and `--switchboard*` from the saved switchboard config files). **Note:** customized plist flags do not survive a `.pkg` rebuild — `postinstall` hard-codes `--allow-login auto` and recomputes `--direct-bind-port` and `--public-url`.
+  - Preserves `~/.config/oab-computer/token` and macOS TCC permissions (Screen Recording, Accessibility, Full Disk Access) for Developer-ID signed releases.
   - Inspects `tailscale serve status` and removes `:8444` automatically (`tailscale serve --https=8444 off`) when it matches the historical app-created shape — a single `(tailnet only)` stanza (never Funnel) with a single `|-- /` proxy handler targeting `http://127.0.0.1:8795`, `http://[::1]:8795`, or `http://localhost:8795` with no subpath. Funnel, subpath, multi-handler, or user-managed `:8444` mappings are left untouched with a warning.
 - **What to verify after upgrading:**
   - `launchctl print "gui/$(id -u)/dev.openab.computer"` shows the LaunchAgent running (not crash-looping with exit 64).
+  - Re-apply any custom LaunchAgent flags (e.g. via `install-prebuilt.sh`) if you previously customized the plist.
   - `curl -fsS https://<host>.<tailnet>.ts.net:8443/healthz` prints `ok`.
   - `tailscale serve status` shows no unwanted `:8444` or legacy `:8443` Playwright mappings.
 
@@ -355,7 +356,7 @@ Browser tools keep working afterwards, because the app reaches Playwright over l
 | Switchboard, WebSocket | `wss://<switchboard-host>.<tailnet>.ts.net/vm/attach`. `ws://` only to loopback | Only with `--switchboard` or a saved switchboard config. Redials for the life of the process | [Serving a switchboard](#serving-a-switchboard---switchboard) |
 | Reverse attach, WebSocket | `ws(s)://<runtime>/tools/attach/<session>`. The runtime and port come from the grant | Only after a `POST /attach`. Saved grants are redialled at launch | [Reverse attach](#lending-this-mac-to-a-sandboxed-agent-reverse-attach) |
 | Mint call, HTTP(S) | `http(s)://<runtime>/admin/sessions/<session>/tools-attach` | Only when the `/attach` body carries an `admin_credential` | Get a one-time attach secret |
-| `tailscale status --self --peers=false --json` | Local child process (read-only) | On the no-flag first-run launch, on every menu-bar launch with an allow list (to read the login), when the app reads the existing mapping at launch, when you turn tailnet access on, and in the recheck while no Tailscale login is detected | Find your Tailscale login and tailnet name, and tell whether `tailscaled` is running |
+| `tailscale status --self --peers=false --json` | Local child process (read-only) | On the no-flag first-run launch, on every menu-bar launch with an allow list (to read the login), and when resolving direct-bind status | Find your Tailscale login and tailnet name, and tell whether `tailscaled` is running |
 | `tailscale status --json` | Local child process (read-only) | Only when the login is looked up and the self-only status above has no user entry for this node, as with Tailscale 1.94.1 on macOS ([#188](https://github.com/openabdev/openab-computer/issues/188)). The installer does the same. This output lists every peer; the app reads only the login of this node from it | Find your Tailscale login |
 | `tailscale ip -4` | Local child process (read-only) | On direct-bind listener startup and every 30 s tick | Resolve the node's tailnet IPv4 address (`100.64.0.0/10`) to bind |
 | `tailscale cert --cert-file … --key-file … <fqdn>` | Local child process | At launch and every 12 hours (10 min retry on failure) | Issue or renew the node's TLS certificate for direct-bind `:8443` |
@@ -752,8 +753,7 @@ Tagged releases publish a universal, Developer-ID-signed and Apple-notarized ins
    wizard, which re-tests on its own. Use Check Again if the row does not update. Page 2 is optional
    Full Disk Access, which has a Skip link. Page 3 offers to install Playwright (pre-checked; uncheck it
    to skip; see [Browser tools](#browser-tools)), and the wizard completes
-   with or without it. A fourth page, tailnet access, appears only when a Tailscale login is detected.
-   Browser tools work without Full Disk Access. Future releases
+   with or without it. Browser tools work without Full Disk Access. Future Developer-ID signed releases
    keep the same Developer ID + bundle id, so grants survive (the 0.12 rename changed the bundle id once; see [Upgrading from 0.11 or earlier](#upgrading-from-011-or-earlier)).
 5. The same wizard remains available from the menu bar as **Set Up Permissions…** (and **Set up browser tools…**, which opens it on the Browser tools page); use the menu
    item to copy the MCP URL and bearer token into OpenAB Connect/Remote.
