@@ -325,10 +325,22 @@ if [ "${SKIP_LAUNCH:-0}" != "1" ]; then
     echo "installer: LaunchAgent did not become healthy; see $LOG_DIR/agent.log" >&2
     exit 70
   }
+  DIRECT_READY=0
+  for _ in $(/usr/bin/seq 1 20); do
+    if /usr/sbin/lsof -nP -iTCP:"$DIRECT_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+      DIRECT_READY=1
+      break
+    fi
+    sleep 0.25
+  done
+  if [ "$DIRECT_READY" != 1 ]; then
+    echo "installer: WARNING: direct-bind listener on port $DIRECT_PORT is not listening yet (first certificate issuance may still be in progress); see $LOG_DIR/agent.log" >&2
+  fi
 fi
 if [ "${SKIP_TAILSCALE:-0}" != "1" ]; then
   if "$TS" serve status 2>/dev/null | grep -Eq '(^|[[:space:]]|https://[^ ]*):8444([[:space:]]|$)'; then
-    echo "NOTE: pre-existing tailscale serve :8444 left untouched; remove with: tailscale serve --https=8444 off" >&2
+    echo "installer: WARNING: pre-existing tailscale serve :8444 mapping is still active and forwards over loopback (left untouched by this installer). Remove it with:" >&2
+    echo "  tailscale serve --https=8444 off" >&2
   fi
 fi
 
@@ -340,6 +352,10 @@ fi
 echo "installed oab-computer $VERSION"
 echo "  app: $APP"
 echo "  login: $LOGIN"
-echo "  MCP: $MCP_URL (direct-bind TLS starts asynchronously once tailscale cert succeeds; see $LOG_DIR/agent.log)"
+if [ "${SKIP_LAUNCH:-0}" != "1" ] && [ "${DIRECT_READY:-0}" != "1" ]; then
+  echo "  MCP: $MCP_URL (NOT yet listening on port $DIRECT_PORT; check $LOG_DIR/agent.log)"
+else
+  echo "  MCP: $MCP_URL (direct-bind TLS on port $DIRECT_PORT)"
+fi
 echo "  token: $TOKEN_FILE (copy it from the menu bar; not printed)"
 echo "  first launch: use the Set Up Mac Permissions window (also in the menu bar) for optional TCC grants"

@@ -51,3 +51,5 @@ written as placeholders or as "an M4 Mac mini".
   identity first-hand via `tailscale whois` on port `8443`. Keeping a `tailscale serve` fallback
   for macOS 14 was rejected because `serve` forwards to loopback where any local process can spoof
   identity headers; the macOS installer therefore requires macOS 15+ and fails closed on macOS 14.
+  Upgrades do not remove a pre-existing `:8444` `tailscale serve` mapping (that cleanup is tracked
+  separately in #283), so upgraded machines with an existing mapping keep it until removed.
