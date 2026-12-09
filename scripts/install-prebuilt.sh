@@ -6,8 +6,9 @@
 # Full Disk Access / Screen Recording / Accessibility grants. CI release artifacts
 # arrive Developer-ID signed; local deploy.sh signs first, then calls this script.
 #
-# Usage: install-prebuilt.sh <app> [--allow-login <email|auto>]
+# Usage: install-prebuilt.sh <app> [--allow-login <email|auto>] [--port <n>] [--direct-bind-port <n>]
 #
+# Env: PORT (default 8795), DIRECT_PORT (default 8443; deprecated HTTPS_PORT also accepted).
 # Test seams (not used by the package): INSTALL_HOME, ALLOW_UNSIGNED=1,
 # SKIP_LAUNCH=1, SKIP_TAILSCALE=1, LEGACY_LAUNCHCTL (a stub launchctl for the old-agent warning),
 # TEST_MACOS_MAJOR (override `sw_vers` major version for testing the macOS 15+ gate).
@@ -17,12 +18,19 @@ SOURCE="${1:?usage: install-prebuilt.sh <app> [--allow-login <email|auto>]}"
 shift
 LOGIN=auto
 PORT="${PORT:-8795}"
-DIRECT_PORT="${DIRECT_PORT:-8443}"
+if [ -z "${DIRECT_PORT:-}" ] && [ -n "${HTTPS_PORT:-}" ]; then
+  echo "installer: HTTPS_PORT is deprecated; use DIRECT_PORT" >&2
+fi
+DIRECT_PORT="${DIRECT_PORT:-${HTTPS_PORT:-8443}}"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --allow-login) [ "$#" -ge 2 ] || { echo "missing --allow-login value" >&2; exit 64; }; LOGIN=$2; shift 2 ;;
     --port) [ "$#" -ge 2 ] || exit 64; PORT=$2; shift 2 ;;
     --direct-bind-port) [ "$#" -ge 2 ] || exit 64; DIRECT_PORT=$2; shift 2 ;;
+    --https-port)
+      [ "$#" -ge 2 ] || exit 64
+      echo "installer: --https-port is deprecated; use --direct-bind-port" >&2
+      DIRECT_PORT=$2; shift 2 ;;
     -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 64 ;;
   esac
@@ -305,6 +313,12 @@ if [ "${SKIP_LAUNCH:-0}" != "1" ]; then
     exit 70
   }
 fi
+if [ "${SKIP_TAILSCALE:-0}" != "1" ]; then
+  if "$TS" serve status 2>/dev/null | grep -q ':8444'; then
+    echo "NOTE: pre-existing tailscale serve :8444 left untouched; remove with: tailscale serve --https=8444 off" >&2
+  fi
+fi
+
 if [ -n "$OLD_REQ" ] && [ -n "$NEW_REQ" ] && [ "$OLD_REQ" != "$NEW_REQ" ]; then
   echo "NOTE: the signing requirement changed; macOS may ask once to re-grant TCC permissions."
   echo "Future Developer-ID releases keep this requirement stable."
