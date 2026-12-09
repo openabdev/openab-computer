@@ -76,20 +76,18 @@ final class WizardSnapshotTests: XCTestCase {
         let suite = UserDefaults(suiteName: "oab-snapshot-\(UUID().uuidString)")!
         let store = SetupWizardStore(defaults: suite)
         let relaunch = RelaunchCoordinator(store: store, launch: { false }, terminate: {})
-        let exposure = TailnetExposure(defaults: suite, loginDetected: true, backendPort: 8787,
-                                       runner: { _, _, _ in .launchFailed }, candidates: { [] }, sleep: { _ in })
         let installer = PlaywrightInstaller.standard(root: URL(fileURLWithPath: "/tmp/oab-snapshot-root"),
                                                      stopManaged: {}, verifyServing: { false }, onRemoved: {}, log: { _ in })
         let tools = BrowserToolsController(installer: installer, store: BrowserToolsStore(defaults: suite),
                                            signIn: { _, _ in .null }, log: { _ in })
-        let controller = PermissionSetupWindowController(store: store, relaunch: relaunch, exposure: exposure, browserTools: tools)
+        let controller = PermissionSetupWindowController(store: store, relaunch: relaunch, browserTools: tools)
         try forEachSystem { system in
-            for (index, name) in ["wizard-1-core", "wizard-2-optional", "wizard-3-browser", "wizard-4-tailnet"].enumerated() {
+            for (index, name) in ["wizard-1-core", "wizard-2-optional", "wizard-3-browser"].enumerated() {
                 controller.show()
-                // A test host has no permissions granted, so the controller stays on page 1. The four page
+                // A test host has no permissions granted, so the controller stays on page 1. The three page
                 // stacks are the content view's subviews in build order; show exactly one of them.
                 let pages = controller.window!.contentView!.subviews.compactMap { $0 as? NSStackView }
-                XCTAssertEqual(pages.count, 4)
+                XCTAssertEqual(pages.count, 3)
                 for (i, page) in pages.enumerated() { page.isHidden = i != index }
                 try png(controller.window!.contentView!, name, system: system)
             }

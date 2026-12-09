@@ -51,7 +51,6 @@ final class RetireLoopbackTests: XCTestCase {
         XCTAssertEqual(waiting.rows.first?.kind, .tailnet)
         XCTAssertEqual(waiting.rows.first?.text, "Tailnet MCP: not listening (waiting for tailnet address)")
         XCTAssertNil(waiting.rows.first?.copyValue)
-        XCTAssertFalse(waiting.rows.contains { $0.kind == .localMCP })
 
         let url = "https://example.tail.ts.net:8443/mcp"
         let live = MenuModel.directBindNetworkSection(

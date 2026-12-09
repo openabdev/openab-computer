@@ -187,7 +187,13 @@ case "$1" in
     fi
     printf '%s\n' "$*" >>"$TEST_TS_LOG"
     ;;
-  serve) [ "${2:-}" = status ] || printf '%s\n' "$*" >>"$TEST_TS_LOG" ;;
+  serve)
+    if [ "${2:-}" = status ]; then
+      printf '%s\n' "${FAKE_TS_SERVE_STATUS:-}"
+    else
+      printf '%s\n' "$*" >>"$TEST_TS_LOG"
+    fi
+    ;;
   *) exit 64 ;;
 esac
 SH
@@ -280,6 +286,27 @@ if ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-full-null" SKIP_LAUNCH=1 \
   exit 1
 fi
 grep -q 'could not determine the Tailscale login' "$TMP/full-null.out"
+
+# #290: provably app-owned :8444 serve mapping (proxy to 127.0.0.1:8795) is removed;
+# user-managed :8444 mapping is left untouched with a warning.
+TS_LOG_APP8444="$TMP/ts-app-8444.log"
+APP8444_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-app-8444" SKIP_LAUNCH=1 \
+  TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_APP8444" \
+  FAKE_TS_SERVE_STATUS=$'https://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://127.0.0.1:8795' \
+  "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1 >/dev/null)
+echo "$APP8444_ERR" | grep -q 'removed stale app-owned tailscale serve :8444 mapping'
+grep -qx 'serve --https=8444 off' "$TS_LOG_APP8444"
+
+TS_LOG_USR8444="$TMP/ts-usr-8444.log"
+USR8444_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-usr-8444" SKIP_LAUNCH=1 \
+  TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_USR8444" \
+  FAKE_TS_SERVE_STATUS=$'https://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://127.0.0.1:9999' \
+  "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1 >/dev/null)
+echo "$USR8444_ERR" | grep -q 'WARNING: pre-existing tailscale serve :8444 mapping'
+if grep -q '^serve --https=8444 off' "$TS_LOG_USR8444"; then
+  echo "packaging test: user-managed :8444 serve mapping was removed" >&2
+  exit 1
+fi
 
 # Build and inspect the unsigned package shape. A real release passes both sign
 # identities and notarizes; CI cannot access those secrets on a PR.

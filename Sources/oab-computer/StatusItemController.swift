@@ -21,8 +21,6 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     /// The launchd job label when this process is a launchd job (`XPC_SERVICE_NAME`), nil for a Finder or terminal run.
     private let launchdJobLabel: String?
     private var underLaunchd: Bool { launchdJobLabel != nil }
-    /// The tailnet exposure state and controls. Nil without a Tailscale login to rely on (no allow list, no detected login).
-    private let exposure: TailnetExposure?
     private let logPath: String
     private let token: String?
     /// Shown in the menu when the no-flag launch found no Tailscale login (token-only auth).
@@ -72,9 +70,6 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private var tailnetRowItem: NSMenuItem?
     /// Last live-grant count seen; nil until the first async count lands.
     private var lastGrantCount: Int?
-    private let bindHost: String
-    private let bindPort: Int
-    private let path: String
     private let upstreams: [NetworkUpstream]
     private let attachEnabled: Bool
     private let browserReport: (@Sendable () async -> BrowserReport)?
@@ -101,17 +96,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     init(version: String, url: String, logPath: String, token: String? = nil,
          defaults: UserDefaults = .standard, attach: AttachManager? = nil,
          switchboard: SwitchboardSupervisor? = nil, notice: String? = nil,
-         exposure: TailnetExposure? = nil,
-         bindHost: String = "127.0.0.1", bindPort: Int = 8795, path: String = "/mcp",
          upstreams: [NetworkUpstream] = [], attachEnabled: Bool = true,
          browserReport: (@Sendable () async -> BrowserReport)? = nil,
          browserTools: BrowserToolsController? = nil,
          browserRetry: (@Sendable () async -> Void)? = nil,
          environment: [String: String] = ProcessInfo.processInfo.environment) {
-        self.exposure = exposure
-        self.bindHost = bindHost
-        self.bindPort = bindPort
-        self.path = path
         self.upstreams = upstreams
         self.attachEnabled = attachEnabled
         self.browserReport = browserReport
@@ -177,25 +166,6 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     /// "Allow tailnet access…": the wizard on its tailnet page (a missing core permission still shows page 1 first).
-    @objc private func showTailnetSetup() {
-        openPermissionSetup(page: .tailnet)
-    }
-
-    /// "Manage with this app": the user's explicit opt-in for a mapping that already existed. Reads only.
-    @objc private func manageTailnet() {
-        guard let exposure else { return }
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let outcome = exposure.manageExistingMapping()
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    self?.permissionSetupWindow?.refresh()
-                    guard case .failed = outcome else { return }
-                    self?.showAlert("Tailnet access", outcome.message)
-                }
-            }
-        }
-    }
-
     private func showAlert(_ title: String, _ text: String) {
         let alert = NSAlert()
         alert.messageText = title
@@ -205,29 +175,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         alert.runModal()
     }
 
-    /// "Turn Off Tailnet Access": runs the CLI off the main thread and reports a failure in a dialog.
-    @objc private func turnOffTailnet() {
-        guard let exposure else { return }
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let outcome = exposure.disable()
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    self?.permissionSetupWindow?.refresh()   // an open wizard's tailnet row must not keep showing "On"
-                    guard outcome != .off else { return }
-                    let alert = NSAlert()
-                    alert.messageText = "Tailnet access"
-                    alert.informativeText = outcome.message
-                    alert.addButton(withTitle: "OK")
-                    NSApp.activate(ignoringOtherApps: true)
-                    alert.runModal()
-                }
-            }
-        }
-    }
-
     private func openPermissionSetup(page: WizardPage?) {
         if permissionSetupWindow == nil {
-            permissionSetupWindow = PermissionSetupWindowController(store: store, relaunch: relaunchCoordinator, exposure: exposure,
+            permissionSetupWindow = PermissionSetupWindowController(store: store, relaunch: relaunchCoordinator,
                                                                     browserTools: browserTools)
         }
         permissionSetupWindow?.show(resume: page)
@@ -257,40 +207,6 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         }
         RunLoop.main.add(timer, forMode: .common)
         coreWatchTimer = timer
-        startUncertainRecheck()
-    }
-
-    /// While tailscaled cannot be seen (no CLI, or not Running), a mapping could come alive: recheck every second for
-    /// the first 60 seconds after launch, then every 5 seconds. The loop and the CLI calls run off the main thread;
-    /// only the failure alert goes back to it. The 30 s tick above also rechecks.
-    private let recheckQueue = DispatchQueue(label: "dev.openab.tailnet-recheck", qos: .utility)
-    private func startUncertainRecheck() {
-        guard let exposure, !exposure.loginDetected, exposure.tokenOnly else { return }
-        Self.runRecheckLoop(exposure: exposure, queue: recheckQueue, launched: Date(), delay: 1)
-    }
-
-    nonisolated private static func runRecheckLoop(exposure: TailnetExposure, queue: DispatchQueue, launched: Date, delay: TimeInterval) {
-        queue.asyncAfter(deadline: .now() + delay) {
-            if exposure.uncertain, case .failed(let why)? = exposure.withdrawWithoutLogin() {
-                DispatchQueue.main.async { MainActor.assumeIsolated { quitForUnwithdrawnMapping(why) } }
-                return
-            }
-            let next = TailnetExposure.recheckInterval(sinceLaunch: Date().timeIntervalSince(launched))
-            runRecheckLoop(exposure: exposure, queue: queue, launched: launched, delay: next)
-        }
-    }
-
-    private static var quitting = false
-    private static func quitForUnwithdrawnMapping(_ why: String) {
-        guard !quitting else { return }
-        quitting = true
-        let reason = "\(why) No Tailscale login was detected, so the token alone would guard it. Remove the mapping with: tailscale serve --https=8444 off"
-        fputs("tailnet access: quitting: \(reason)\n", stderr)
-        let alert = NSAlert()
-        alert.messageText = "OpenAB Computer is quitting"
-        alert.informativeText = reason
-        alert.runModal()
-        exit(3)
     }
 
     private func tickCoreWatch() {
@@ -304,26 +220,6 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             : "OpenAB Computer \(version)"
         if permissionSetupWindow?.isWindowVisible == true {
             permissionSetupWindow?.refreshCore(CoreWatch.poll(coreReader))
-        }
-        recheckWithoutLogin()
-    }
-
-    /// While this process has no Tailscale login, the token alone guards it. Every tick re-runs the no-login
-    /// withdrawal off the main thread, so a mapping that appears after launch (or a daemon that starts late) is
-    /// withdrawn. If it cannot be withdrawn or checked while the daemon runs, show the alert and quit.
-    private var recheckInFlight = false
-    private func recheckWithoutLogin() {
-        guard let exposure, !exposure.loginDetected, exposure.tokenOnly, !recheckInFlight else { return }
-        recheckInFlight = true
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let outcome = exposure.withdrawWithoutLogin()
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    self?.recheckInFlight = false
-                    guard case .failed(let why)? = outcome else { return }
-                    Self.quitForUnwithdrawnMapping(why)
-                }
-            }
         }
     }
 
@@ -403,9 +299,6 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         if let notice {
             menu.addItem(label(notice))
         }
-        let tailnet = MenuModel.tailnetMenu(offered: exposure?.offersExposure ?? false, publicURL: exposure?.publicURL,
-                                          optedIn: (exposure?.optedIn ?? false) || (exposure?.unconfirmed ?? false),
-                                          existingMapping: exposure?.existingMapping ?? false)
         let section = currentNetworkSection()
         menu.addItem(.separator())
         menu.addItem(label(section.header))
@@ -423,7 +316,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             case .switchboard: switchboardTitleItem = item
             case .reverseAttach: attachRowItem = item
             case .browser: browserRowItem = item
-            case .tailnet: tailnetRowItem = item; addTailnetActions(tailnet)
+            case .tailnet: tailnetRowItem = item
             default: break
             }
         }
@@ -613,31 +506,6 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         }
     }
 
-    /// The existing tailnet action rows, directly under the Tailnet row.
-    private func addTailnetActions(_ tailnet: TailnetMenu) {
-        if let manage = tailnet.manageTitle {
-            menu.addItem(label(manage, action: #selector(manageTailnet),
-                               tip: "Records that you want this app to manage the existing mapping on port \(TailnetExposure.httpsPort). Changes nothing in Tailscale."))
-        }
-        switch tailnet.action {
-        case .allow?:
-            menu.addItem(label(tailnet.actionTitle ?? "", action: #selector(showTailnetSetup),
-                               tip: "Lets other devices on your tailnet reach this Mac. Off until you allow it."))
-        case .turnOff?:
-            menu.addItem(label(tailnet.actionTitle ?? "", action: #selector(turnOffTailnet),
-                               tip: "Removes the tailscale serve mapping on port \(TailnetExposure.httpsPort)"))
-        case nil:
-            break
-        }
-    }
-
-    /// An installer-owned `--public-url` (no exposure object) is shown as configured, on its own row, when it is
-    /// not the local URL. It never produces a Tailnet state.
-    private var externalPublicURL: String? {
-        guard exposure == nil else { return nil }
-        return MenuModel.configuredPublicURL(publicURL: url, localURL: "http://\(MenuModel.hostForURL(bindHost)):\(bindPort)\(path)")
-    }
-
     private func permissionMenuItems(_ resolved: ResolvedPermissions) -> [NSMenuItem] {
         let permissions = resolved.shown
         var items = [label("Set Up Permissions…", action: #selector(showPermissionSetup))]
@@ -720,27 +588,14 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     /// The one place the Network rows are computed, for the first draw and every in-place refresh.
     private func currentNetworkSection() -> NetworkSection {
-        if exposure == nil {
-            return MenuModel.directBindNetworkSection(
-                directBindURL: directBindURL,
-                upstreams: upstreams,
-                switchboard: switchboardSupervisor == nil ? nil : switchboardRowInput(),
-                liveGrants: lastGrantCount,
-                attachEnabled: attachEnabled,
-                publicURL: url.isEmpty ? nil : url,
-                browser: browserState)
-        }
-        let tailnetState: NetworkTailnetState = MenuModel.networkTailnetState(
-            publicURL: exposure?.publicURL,
-            optedIn: (exposure?.optedIn ?? false) || (exposure?.unconfirmed ?? false),
-            existingMapping: exposure?.existingMapping ?? false,
-            uncertain: (exposure?.uncertain ?? false)
-                || (exposure.map { MenuModel.tailnetStatusUnreadable(offered: $0.offersExposure, tokenOnly: $0.tokenOnly) } ?? false),
-            checking: exposure?.checking ?? false)
-        return MenuModel.networkSection(
-            bindHost: bindHost, bindPort: bindPort, path: path, upstreams: upstreams, tailnet: tailnetState,
+        MenuModel.directBindNetworkSection(
+            directBindURL: directBindURL,
+            upstreams: upstreams,
             switchboard: switchboardSupervisor == nil ? nil : switchboardRowInput(),
-            liveGrants: lastGrantCount, attachEnabled: attachEnabled, browser: browserState)
+            liveGrants: lastGrantCount,
+            attachEnabled: attachEnabled,
+            publicURL: url.isEmpty ? nil : url,
+            browser: browserState)
     }
 
     /// Update the Tailnet, Switchboard and Reverse attach rows in place from the single model function.

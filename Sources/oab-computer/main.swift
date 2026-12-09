@@ -498,7 +498,6 @@ if opts.menuBar {
     statusItem = MainActor.assumeIsolated {
         let ctrl = StatusItemController(version: version, url: publicURL, logPath: logPath, token: opts.token,
                                         attach: attachManager, switchboard: switchboardSupervisor, notice: firstRunNotice,
-                                        exposure: nil, bindHost: "", bindPort: Int(opts.directBindPort), path: opts.path,
                                         upstreams: opts.upstreams.map { NetworkUpstream(name: $0.0, url: $0.1) },
                                         attachEnabled: opts.attach, browserReport: { await browserRouter.report() },
                                         browserTools: browserTools,

@@ -46,26 +46,6 @@ public struct SwitchboardMenuEnablement: Equatable, Sendable {
     public let forget: Bool
 }
 
-public enum TailnetMenuAction: Equatable, Sendable {
-    case allow
-    case turnOff
-}
-
-/// The extra action for a mapping that exists but was not set up through this app.
-public enum TailnetManageAction: Equatable, Sendable {
-    case manage
-}
-
-/// The tailnet lines of the menu bar item.
-public struct TailnetMenu: Equatable, Sendable {
-    /// "Tailnet access: On" or "Tailnet access: Off"; nil when the Mac has no detected login and it is not on.
-    public let stateLine: String?
-    public let actionTitle: String?
-    public let action: TailnetMenuAction?
-    /// Set only for an existing mapping that this app did not set up: records the opt-in when chosen.
-    public var manageTitle: String? = nil
-}
-
 public enum MenuModel {
     public static func quitTitle(underLaunchd: Bool) -> String {
         underLaunchd ? "Quit Agent (stops launchd job)" : "Quit OpenAB Computer"
@@ -101,43 +81,9 @@ public enum MenuModel {
     public static func quit(jobLabel: String?, bootout: (String) -> Void, exitProcess: () -> Void) {
         if let jobLabel { bootout(jobLabel) } else { exitProcess() }
     }
-
-    /// `optedIn`: the stored choice is on but no verified mapping exists (a failed launch re-apply); the line says so
-    /// instead of a plain "Off", and the action is "Turn Off" (it clears the choice and removes our own mapping if there is one).
-    public static func tailnetMenu(offered: Bool, publicURL: String?, optedIn: Bool = false, existingMapping: Bool = false) -> TailnetMenu {
-        if publicURL != nil, existingMapping, !optedIn {
-            return TailnetMenu(stateLine: "Tailnet access: On (existing mapping, not managed by this app)",
-                               actionTitle: "Turn Off Tailnet Access", action: .turnOff, manageTitle: "Manage with this app")
-        }
-        if publicURL != nil {
-            return TailnetMenu(stateLine: "Tailnet access: On", actionTitle: "Turn Off Tailnet Access", action: .turnOff)
-        }
-        if offered {
-            if optedIn {
-                return TailnetMenu(stateLine: "Tailnet access: not confirmed (see the log)", actionTitle: "Turn Off Tailnet Access", action: .turnOff)
-            }
-            return TailnetMenu(stateLine: "Tailnet access: Off", actionTitle: "Allow tailnet access…", action: .allow)
-        }
-        return TailnetMenu(stateLine: nil, actionTitle: nil, action: nil)
-    }
 }
 
 // MARK: Network section
-
-/// How the Tailnet row sees the exposure. Built from the same inputs as `tailnetMenu`.
-public enum NetworkTailnetState: Equatable, Sendable {
-    case off
-    case on(url: String)
-    /// A mapping exists that this app did not set up.
-    case onExisting(url: String)
-    case optedInNotApplied
-    /// The launch's first serve-status read has not finished: no definite value yet.
-    case checking
-    /// Tailscale status was read and could not be understood, so "Off" would be a guess.
-    case unknown
-    /// The app has no Tailscale state of its own (an installer owns another port); it checked nothing.
-    case notChecked
-}
 
 public struct NetworkUpstream: Equatable, Sendable {
     public let name: String
@@ -195,10 +141,10 @@ public struct NetworkSwitchboard {
 }
 
 public struct NetworkRow: Equatable, Sendable {
-    public enum Kind: Equatable, Sendable { case localMCP, tailnet, publicURL, browser, switchboard, reverseAttach }
+    public enum Kind: Equatable, Sendable { case tailnet, publicURL, browser, switchboard, reverseAttach }
     public let kind: Kind
     public let text: String
-    /// Set for rows a click copies: the local URL, and the tailnet URL when there is one.
+    /// Set for rows a click copies: the tailnet URL when there is one.
     public let copyValue: String?
 }
 
@@ -208,38 +154,6 @@ public struct NetworkSection: Equatable, Sendable {
 }
 
 extension MenuModel {
-    public static func networkTailnetState(publicURL: String?, optedIn: Bool,
-                                           existingMapping: Bool, uncertain: Bool,
-                                           checking: Bool = false) -> NetworkTailnetState {
-        // Until the launch's first serve-status read finishes, nothing definite may be shown.
-        if checking { return .checking }
-        if let publicURL {
-            return existingMapping && !optedIn ? .onExisting(url: publicURL) : .on(url: publicURL)
-        }
-        if optedIn { return .optedInNotApplied }
-        if uncertain { return .unknown }
-        return .off
-    }
-
-    /// The `--public-url` row input: the configured URL when it is not the local one. It is shown as configured
-    /// and never feeds the Tailnet row, which comes only from Tailscale state.
-    public static func configuredPublicURL(publicURL: String, localURL: String) -> String? {
-        publicURL == localURL ? nil : publicURL
-    }
-
-    /// Tailnet state when the app has no Tailscale state of its own (an installer owns another port). Nothing
-    /// confirms or rules out a mapping to this app, so it is unknown, never Off. A --public-url stays on its
-    /// own unchecked Public URL row.
-    public static func tailnetStateWithoutExposure(publicURL: String?) -> NetworkTailnetState {
-        .notChecked
-    }
-
-    /// An installer launch (allow list, so not token-only) whose Tailscale login could not be read: the tailnet
-    /// state is unknown, not off.
-    public static func tailnetStatusUnreadable(offered: Bool, tokenOnly: Bool) -> Bool {
-        !offered && !tokenOnly
-    }
-
     /// True only for 127.0.0.0/8, ::1 and localhost. Anything else, including a host that does not parse, is not
     /// loopback: the safer reading for a row that says who can reach the port.
     public static func isLoopbackHost(_ host: String) -> Bool {
@@ -254,61 +168,6 @@ extension MenuModel {
 
     public static func hostForURL(_ host: String) -> String {
         host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
-    }
-
-    public static func networkSection(bindHost: String, bindPort: Int, path: String,
-                                      upstreams: [NetworkUpstream], tailnet: NetworkTailnetState,
-                                      switchboard: NetworkSwitchboard?, liveGrants: Int?, attachEnabled: Bool,
-                                      publicURL: String? = nil, browser: NetworkBrowser? = nil) -> NetworkSection {
-        var rows: [NetworkRow] = []
-
-        let localURL = "http://\(hostForURL(bindHost)):\(bindPort)\(path)"
-        let reach = isLoopbackHost(bindHost) ? "(this Mac only)" : "⚠ (reachable from other devices)"
-        rows.append(NetworkRow(kind: .localMCP, text: "Local MCP: \(localURL) \(reach)", copyValue: localURL))
-
-        switch tailnet {
-        case .off:
-            rows.append(NetworkRow(kind: .tailnet, text: "Tailnet: Off", copyValue: nil))
-        case .on(let url):
-            rows.append(NetworkRow(kind: .tailnet, text: "Tailnet: On, \(url) (your tailnet only)", copyValue: url))
-        case .onExisting(let url):
-            rows.append(NetworkRow(kind: .tailnet, text: "Tailnet: On (existing mapping, not managed by this app), \(url)", copyValue: url))
-        case .optedInNotApplied:
-            rows.append(NetworkRow(kind: .tailnet, text: "Tailnet: opted in, not applied (see the log)", copyValue: nil))
-        case .unknown:
-            rows.append(NetworkRow(kind: .tailnet, text: "Tailnet: unknown (Tailscale status unreadable)", copyValue: nil))
-        case .notChecked:
-            rows.append(NetworkRow(kind: .tailnet, text: "Tailnet: unknown (not checked by this app)", copyValue: nil))
-        case .checking:
-            rows.append(NetworkRow(kind: .tailnet, text: "Tailnet: checking…", copyValue: nil))
-        }
-
-        if let publicURL {
-            rows.append(NetworkRow(kind: .publicURL, text: "Public URL: \(publicURL) (as configured with --public-url, not checked)",
-                                   copyValue: publicURL))
-        }
-
-        if let up = upstreams.first(where: { $0.name == "browser" }) {
-            let host = up.url.host ?? ""
-            let address = up.url.port.map { "\(hostForURL(host)):\($0)" } ?? hostForURL(host)
-            let who = isLoopbackHost(host) ? "(separate process, this Mac only)" : "(remote)"
-            rows.append(NetworkRow(kind: .browser, text: "Browser tools: \(address) \(who)" + (browser?.externalSuffix ?? ""), copyValue: nil))
-        } else if let text = browser?.playwrightText {
-            rows.append(NetworkRow(kind: .browser, text: "Browser tools: \(text)", copyValue: nil))
-        }
-
-        if let switchboard {
-            rows.append(NetworkRow(kind: .switchboard, text: switchboard.text, copyValue: nil))
-        }
-
-        if !attachEnabled {
-            rows.append(NetworkRow(kind: .reverseAttach, text: "Reverse attach: off", copyValue: nil))
-        } else if let n = liveGrants {
-            rows.append(NetworkRow(kind: .reverseAttach, text: "Reverse attach: \(n) live grant\(n == 1 ? "" : "s")", copyValue: nil))
-        } else {
-            rows.append(NetworkRow(kind: .reverseAttach, text: "Reverse attach: on", copyValue: nil))
-        }
-        return NetworkSection(header: "Network", rows: rows)
     }
 
     /// Network section for direct-bind-only mode (0.14.0+, #288): no loopback listener exists;
