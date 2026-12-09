@@ -9,7 +9,8 @@
 # Usage: install-prebuilt.sh <app> [--allow-login <email|auto>]
 #
 # Test seams (not used by the package): INSTALL_HOME, ALLOW_UNSIGNED=1,
-# SKIP_LAUNCH=1, SKIP_TAILSCALE=1, LEGACY_LAUNCHCTL (a stub launchctl for the old-agent warning).
+# SKIP_LAUNCH=1, SKIP_TAILSCALE=1, LEGACY_LAUNCHCTL (a stub launchctl for the old-agent warning),
+# TEST_MACOS_MAJOR (override `sw_vers` major version for testing the macOS 15+ gate).
 set -euo pipefail
 
 SOURCE="${1:?usage: install-prebuilt.sh <app> [--allow-login <email|auto>]}"
@@ -60,6 +61,15 @@ if [ "${ALLOW_UNSIGNED:-0}" != "1" ]; then
     echo "A different/ad-hoc signer is a different app to TCC and would drop existing grants." >&2
     exit 65
   }
+fi
+
+MACOS_MAJOR="${TEST_MACOS_MAJOR:-$(/usr/bin/sw_vers -productVersion | /usr/bin/cut -d. -f1)}"
+case "$MACOS_MAJOR" in
+  ''|*[!0-9]*) echo "installer: cannot determine macOS major version: '$MACOS_MAJOR'" >&2; exit 69 ;;
+esac
+if [ "$MACOS_MAJOR" -lt 15 ]; then
+  echo "installer: macOS 15 or later is required (found macOS $MACOS_MAJOR); direct-bind TLS cannot run on macOS 14" >&2
+  exit 69
 fi
 
 # Warn only (read-only: never stops, removes or changes the old agent). A 0.11 or earlier agent is
@@ -222,6 +232,8 @@ if [ -e "$APP" ]; then mv "$APP" "$BACKUP"; fi
 mv "$STAGED" "$APP"
 rm -rf "$BACKUP"
 
+MCP_URL="https://$DNSNAME:$DIRECT_PORT/mcp"
+
 # Build the plist with PlistBuddy rather than interpolated XML: paths/logins with
 # XML metacharacters remain data, not markup.
 rm -f "$PLIST"
@@ -237,7 +249,7 @@ ARGS=(
   --menu-bar
   --direct-bind
   --direct-bind-port "$DIRECT_PORT"
-  --public-url "https://$DNSNAME:$DIRECT_PORT/mcp"
+  --public-url "$MCP_URL"
 )
 if [ "${SKIP_LAUNCH:-0}" != "1" ] && /bin/launchctl print "gui/$UID_/dev.openab.computer.pw-mcp" >/dev/null 2>&1; then
   ARGS+=(--upstream browser=http://127.0.0.1:8794/mcp)
@@ -301,6 +313,6 @@ fi
 echo "installed oab-computer $VERSION"
 echo "  app: $APP"
 echo "  login: $LOGIN"
-echo "  MCP: https://$DNSNAME:$DIRECT_PORT/mcp"
+echo "  MCP: $MCP_URL"
 echo "  token: $TOKEN_FILE (copy it from the menu bar; not printed)"
 echo "  first launch: use the Set Up Mac Permissions window (also in the menu bar) for optional TCC grants"

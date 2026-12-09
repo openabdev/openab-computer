@@ -188,7 +188,7 @@ case "$1" in
 esac
 SH
 chmod 755 "$FAKE_TS"
-ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME2" SKIP_LAUNCH=1 \
+ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME2" SKIP_LAUNCH=1 TEST_MACOS_MAJOR=15 \
   TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG" \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" >/dev/null
 AUTO_PLIST="$HOME2/Library/LaunchAgents/dev.openab.computer.plist"
@@ -203,7 +203,21 @@ grep -qE '^[0-9a-f]{64}$' "$TOKEN2"
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -A1 -x ' *--direct-bind-port' | grep -qx ' *8443'
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -q 'https://fixture.tail.example:8443/mcp'
 if grep -q '^serve' "$TS_LOG"; then
-  echo "packaging test: fresh install must not invoke tailscale serve" >&2
+  echo "packaging test: fresh install on macOS 15+ must not invoke tailscale serve" >&2
+  exit 1
+fi
+# macOS 14 (< 15) must be rejected before installing, because direct-bind requires macOS 15+ and we do not fall back
+# to tailscale serve.
+HOME14="$TMP/home-macos14"
+if ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME14" SKIP_LAUNCH=1 TEST_MACOS_MAJOR=14 \
+     TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TMP/tailscale-macos14.log" \
+     "$ROOT/scripts/install-prebuilt.sh" "$APP" >"$TMP/macos14.out" 2>&1; then
+  echo "packaging test: macOS 14 was accepted, expected refusal" >&2
+  exit 1
+fi
+grep -q 'macOS 15 or later is required' "$TMP/macos14.out"
+if [ -e "$HOME14/Library/LaunchAgents/dev.openab.computer.plist" ]; then
+  echo "packaging test: refused macOS 14 install wrote a LaunchAgent plist" >&2
   exit 1
 fi
 if ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-bad-ts" SKIP_LAUNCH=1 \

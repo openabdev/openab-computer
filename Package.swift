@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "oab-computer",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v15)],
     products: [
         .executable(name: "oab-computer", targets: ["oab-computer"]),
         .library(name: "InstanceMCPCore", targets: ["InstanceMCPCore"]),
