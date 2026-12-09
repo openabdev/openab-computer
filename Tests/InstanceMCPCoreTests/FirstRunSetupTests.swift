@@ -382,40 +382,44 @@ final class FirstRunSetupTests: XCTestCase {
         return code
     }
 
-    func testFlagLaunchStillServesMCPWithTheTokenFromItsFile() throws {
+    func testFlagLaunchReadsTokenFileAndStartsWithoutLoopbackListener() throws {
         let binary = try builtBinary()
         let tokenFile = home + "/flag-token"
         let token = "flag-test-" + UUID().uuidString.lowercased()
         try (token + "\n").write(toFile: tokenFile, atomically: false, encoding: .utf8)
-        let port = 40_000 + Int.random(in: 0..<20_000)
 
         let child = Process()
+        let errPipe = Pipe()
         child.executableURL = binary
-        child.arguments = ["--host", "127.0.0.1", "--port", String(port), "--token-file", tokenFile,
-                           "--no-attach", "--no-grant-persistence", "--quiet"]
+        child.arguments = ["--token-file", tokenFile,
+                           "--no-attach", "--no-grant-persistence"]
         var environment = ProcessInfo.processInfo.environment
         environment["HOME"] = home
         environment["OAB_COMPUTER_NO_TAILNET_EXPOSURE"] = "1"
         child.environment = environment
         child.standardOutput = FileHandle.nullDevice
-        child.standardError = FileHandle.nullDevice
+        child.standardError = errPipe
         try child.run()
         defer {
             child.terminate()
             child.waitUntilExit()
         }
 
-        let url = URL(string: "http://127.0.0.1:\(port)/mcp")!
-        var anonymous = 0
-        for _ in 0..<100 {
-            anonymous = status(of: url, bearer: nil)
-            if anonymous != 0 { break }
-            usleep(100_000)
+        let deadline = Date().addingTimeInterval(5)
+        var errText = ""
+        while Date() < deadline {
+            let chunk = errPipe.fileHandleForReading.availableData
+            if !chunk.isEmpty {
+                errText += String(decoding: chunk, as: UTF8.self)
+                if errText.contains("starting in tailnet direct-bind mode") { break }
+            }
+            usleep(50_000)
         }
-        XCTAssertEqual(anonymous, 401, "the flag launch answers /mcp and refuses a request without a bearer token")
-        let accepted = status(of: url, bearer: token)
-        XCTAssertNotEqual(accepted, 0, "the flag launch answers a request that carries the token")
-        XCTAssertEqual(accepted, 405, "the token from --token-file is accepted: GET /mcp answers 405, not 401")
+        XCTAssertTrue(errText.contains("starting in tailnet direct-bind mode"),
+                      "flag launch must start in tailnet direct-bind mode")
+        XCTAssertFalse(errText.contains(token), "bearer token must never reach stderr")
+        XCTAssertEqual(listeningTCP(pid: child.processIdentifier), "",
+                       "flag launch must not open a 127.0.0.1 loopback listener")
     }
 
     // MARK: no-flag launch (process level, no arguments)
