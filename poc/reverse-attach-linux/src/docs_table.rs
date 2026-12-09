@@ -83,7 +83,7 @@ const ENV: &[(&str, &str, &str)] = &[
     ("MCP_SERVE_IDENTITY", "daemon", "`off`, `0` or `false` stops the loopback serve path from trusting forwarded Tailscale identity headers, leaving bearer-token or explicitly local authentication. Forwarded identity is on by default, as on main. The installer's direct unit writes `off` explicitly."),
     ("MCP_DIRECT_BIND", "daemon", "`1` or `true` enables the standalone tailnet listener: the daemon binds the node's tailnet IPv4, terminates TLS with a `tailscale cert` certificate, and identifies callers with first-hand WhoIs."),
     ("MCP_DIRECT_BIND_PORT", "daemon", "Tailnet HTTPS port for direct bind. Default 8443."),
-    ("MCP_WHOIS_MODE", "daemon", "`audit` (default) records the first-hand WhoIs decision without enforcing it. `enforce` is not available in this Linux build (enforcement is a follow-up PR) and is refused at startup."),
+    ("MCP_WHOIS_MODE", "daemon", "`audit` (default) records the first-hand WhoIs decision without enforcing it; `enforce` rejects callers that do not satisfy `MCP_REQUIRE_USER` / `MCP_REQUIRE_TAG` with HTTP 403 after bearer authentication."),
     ("MCP_REQUIRE_USER", "daemon", "Comma list of Tailscale user logins allowed on the direct-bind listener. Users and tags are alternatives: one match is enough."),
     ("MCP_REQUIRE_TAG", "daemon", "Comma list of Tailscale tags allowed on the direct-bind listener."),
     ("MCP_DIRECT_AUDIT_FILE", "daemon", "Append-only JSONL WhoIs audit file for direct-bind requests. `off` disables the file; stderr audit logging remains. Default: `$XDG_CONFIG_HOME` or `~/.config` under `oab-computer/direct-whois.jsonl`."),
