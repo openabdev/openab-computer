@@ -34,7 +34,7 @@ flowchart LR
     subgraph node["Linux hands node, one box"]
         ts["tailscaled: tailnet address, certificate and first-hand WhoIs"]
         subgraph seat["Desktop seat, systemd user units, WAYLAND_DISPLAY wayland-0"]
-            mcp["oab-computer.service: legacy tailscale serve on 8444 plus loopback 8795 (default); direct tailnet HTTPS on 8443 is opt-in with --access-mode direct (bearer; WhoIs audit only in this Linux build); serves /mcp /attach /healthz"]
+            mcp["oab-computer.service: legacy tailscale serve on 8444 plus loopback 8795 (default); direct tailnet HTTPS on 8443 is opt-in with --access-mode direct (bearer + first-hand WhoIs audit/enforce); serves /mcp /attach /healthz"]
             pw["managed browser, a transient unit the daemon starts on the first browser_* call, stdio only, no port, headed when a seat exists, persistent profile"]
             chrom["Chromium and Node.js, the pinned downloads in your own data directory"]
         end
@@ -582,7 +582,7 @@ To change it, edit that file and run `OAB_UPDATE_DOCS=1 cargo test --release doc
 | Command | Flag | What it does |
 | --- | --- | --- |
 | `scripts/install-linux.sh` | `--allow-login LOGIN` | The Tailscale login that may use this node. In direct mode it becomes the first-hand WhoIs user binding; in legacy serve mode it is matched against the forwarded header. Default: the login this node is signed in with. |
-| `scripts/install-linux.sh` | `--access-mode MODE` | `serve` (the default) keeps the legacy `tailscale serve` forwarding path on port 8444. `direct` makes the daemon bind the tailnet address and terminate TLS itself on port 8443 (opt-in; WhoIs is audit only in this Linux build). |
+| `scripts/install-linux.sh` | `--access-mode MODE` | `serve` (the default) keeps the legacy `tailscale serve` forwarding path on port 8444. `direct` makes the daemon bind the tailnet address and terminate TLS itself on port 8443 (opt-in; WhoIs supports `audit` and `enforce`). |
 | `scripts/install-linux.sh` | `--browser MODE` | `managed` shows what is downloaded and then downloads and installs the pinned browser without asking (the flag is the consent); `none` skips it. Without either, a terminal gets the question and no terminal means nothing is downloaded: the installer prints the command to run later. |
 | `scripts/install-linux.sh` | `--no-browser` | Same as `--browser none`. Cannot be combined with `--browser managed` or `--yes`. |
 | `scripts/install-linux.sh` | `--yes` | Agrees to the browser download without asking. It runs no root action. |
@@ -733,8 +733,10 @@ can reach it and call every browser tool, including `browser_run_code_unsafe` (a
 code). Turn that unit off after the cutover (see
 [Upgrading a host that already has a browser unit](#upgrading-a-host-that-already-has-a-browser-unit)).
 
-Direct mode records WhoIs identity first-hand rather than from a proxy-supplied header, but this
-Linux build does not enforce that identity: the bearer is the only gate. Enforcement is a follow-up PR for the Rust port; the macOS build enforces the allow list.
+Direct mode resolves WhoIs identity first-hand rather than from a proxy-supplied header: with
+`MCP_WHOIS_MODE=audit` (default) it logs the decision, and with `MCP_WHOIS_MODE=enforce` (plus
+`MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG`) it rejects mismatched callers with HTTP 403 after bearer
+authentication.
 
 ## 6. Verify from another tailnet machine
 

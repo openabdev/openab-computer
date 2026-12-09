@@ -615,15 +615,10 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(enforced_user.mode, WhoIsMode::Enforce);
-        let enforced_tag = Config::from_values(
-            Some("1"),
-            None,
-            Some("enforce"),
-            None,
-            Some("tag:example"),
-        )
-        .unwrap()
-        .unwrap();
+        let enforced_tag =
+            Config::from_values(Some("1"), None, Some("enforce"), None, Some("tag:example"))
+                .unwrap()
+                .unwrap();
         assert_eq!(enforced_tag.mode, WhoIsMode::Enforce);
         assert_eq!(WHOIS_TTL, Duration::from_secs(5));
         assert_eq!(c.require_users, ["user@example.com"]);

@@ -1367,20 +1367,27 @@ mod direct_tests {
 
     #[test]
     fn invalid_bearer_returns_401_even_when_whois_enforced_mismatches() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            let (s, _) = listener.accept().unwrap();
-            let mut ctx = direct_ctx(WhoIsMode::Enforce, addr);
-            Arc::get_mut(&mut ctx).unwrap().cfg.require_users = vec!["other@example.com".into()];
-            serve_one(s, ctx).join().unwrap();
-        });
-        let mut client = TcpStream::connect(addr).unwrap();
-        request(&mut client, false);
-        let mut raw = String::new();
-        client.read_to_string(&mut raw).unwrap();
-        server.join().unwrap();
-        assert!(raw.starts_with("HTTP/1.1 401 Unauthorized"), "{raw}");
+        for header in ["", "Authorization: Bearer wrong-token\r\n"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                let mut ctx = direct_ctx(WhoIsMode::Enforce, addr);
+                Arc::get_mut(&mut ctx).unwrap().cfg.require_users =
+                    vec!["other@example.com".into()];
+                serve_one(s, ctx).join().unwrap();
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            write!(
+                client,
+                "POST /mcp HTTP/1.1\r\nHost: x\r\n{header}Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            )
+            .unwrap();
+            let mut raw = String::new();
+            client.read_to_string(&mut raw).unwrap();
+            server.join().unwrap();
+            assert!(raw.starts_with("HTTP/1.1 401 Unauthorized"), "{raw}");
+        }
     }
 
     #[test]
