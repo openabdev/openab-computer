@@ -35,10 +35,12 @@ the intelligence stays in the caller.
 > ([#45](https://github.com/openabdev/openab-computer/issues/45)). Run this only on a Mac you own,
 > for callers you would trust with your keyboard.
 >
-> Installing the `.pkg` (or `install-prebuilt.sh`) runs `tailscale serve --bg --https=8444`, so the
-> Mac is reachable on your tailnet at `:8444` right after the install. A caller still needs the
+> Installing the `.pkg` (or `install-prebuilt.sh`, macOS 15+) enables direct-bind TLS on port `8443`
+> (`--direct-bind`, `tailscale cert`, and first-hand `tailscale whois` without `tailscale serve`), so
+> the Mac is reachable on your tailnet at `:8443` right after the install. A caller still needs the
 > bearer token and an allowed Tailscale login. A plain app launch without the installer creates no
-> mapping until you turn tailnet access on, but it leaves an existing `:8444` mapping in place. See [Download and install](#download-and-install).
+> tailnet listener until you turn tailnet access on, and leaves any pre-existing `:8444` `tailscale serve`
+> mapping in place. See [Download and install](#download-and-install).
 
 ```mermaid
 flowchart LR
@@ -167,14 +169,14 @@ header option, so register the URL and then add the bearer token to that server'
 `~/.kiro/settings/mcp.json`:
 
 ```sh
-kiro-cli mcp add --name mac-mcp --url https://<host>.<tailnet>.ts.net:8444/mcp --scope global --timeout 30000
+kiro-cli mcp add --name mac-mcp --url https://<host>.<tailnet>.ts.net:8443/mcp --scope global --timeout 30000
 ```
 
 ```json
 {
   "mcpServers": {
     "mac-mcp": {
-      "url": "https://<host>.<tailnet>.ts.net:8444/mcp",
+      "url": "https://<host>.<tailnet>.ts.net:8443/mcp",
       "timeout": 30000,
       "headers": {
         "Authorization": "Bearer <token from ~/.config/oab-computer/token on the Mac>"

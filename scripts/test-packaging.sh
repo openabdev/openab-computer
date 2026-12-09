@@ -189,7 +189,7 @@ case "$1" in
 esac
 SH
 chmod 755 "$FAKE_TS"
-ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME2" SKIP_LAUNCH=1 TEST_MACOS_MAJOR=15 \
+ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME2" SKIP_LAUNCH=1 \
   TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG" \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" >/dev/null
 AUTO_PLIST="$HOME2/Library/LaunchAgents/dev.openab.computer.plist"
@@ -208,9 +208,16 @@ if grep -q '^serve' "$TS_LOG"; then
   exit 1
 fi
 # macOS 14 (< 15) must be rejected before installing, because direct-bind requires macOS 15+ and we do not fall back
-# to tailscale serve.
+# to tailscale serve. Stub `sw_vers` via PATH so no test seam is needed in the shipped installer.
+STUB_BIN="$TMP/stub-bin"
+mkdir -p "$STUB_BIN"
+cat >"$STUB_BIN/sw_vers" <<'SH'
+#!/bin/bash
+echo "14.7.1"
+SH
+chmod 755 "$STUB_BIN/sw_vers"
 HOME14="$TMP/home-macos14"
-if ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME14" SKIP_LAUNCH=1 TEST_MACOS_MAJOR=14 \
+if PATH="$STUB_BIN:$PATH" ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME14" SKIP_LAUNCH=1 \
      TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TMP/tailscale-macos14.log" \
      "$ROOT/scripts/install-prebuilt.sh" "$APP" >"$TMP/macos14.out" 2>&1; then
   echo "packaging test: macOS 14 was accepted, expected refusal" >&2
@@ -223,10 +230,23 @@ if [ -e "$HOME14/Library/LaunchAgents/dev.openab.computer.plist" ]; then
 fi
 # Deprecated --https-port alias still maps to --direct-bind-port with a warning.
 HOME_DEP="$TMP/home-deprecated-port"
-DEP_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_DEP" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 TEST_MACOS_MAJOR=15 \
+DEP_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_DEP" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid --https-port 9443 2>&1 >/dev/null)
 echo "$DEP_ERR" | grep -q -- '--https-port is deprecated'
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$HOME_DEP/Library/LaunchAgents/dev.openab.computer.plist" | grep -A1 -x ' *--direct-bind-port' | grep -qx ' *9443'
+# Invalid ports are rejected with exit 64, and DIRECT_PORT takes precedence over HTTPS_PORT with a warning.
+for bad_port in abc 0 65536; do
+  if ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-bad-port" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
+       "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid --direct-bind-port "$bad_port" >/dev/null 2>&1; then
+    echo "packaging test: invalid port '$bad_port' was accepted" >&2
+    exit 1
+  fi
+done
+PREC_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-prec" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
+  DIRECT_PORT=9555 HTTPS_PORT=9444 \
+  "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid 2>&1 >/dev/null)
+echo "$PREC_ERR" | grep -q 'HTTPS_PORT is ignored because DIRECT_PORT is set'
+/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$TMP/home-prec/Library/LaunchAgents/dev.openab.computer.plist" | grep -A1 -x ' *--direct-bind-port' | grep -qx ' *9555'
 if ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-bad-ts" SKIP_LAUNCH=1 \
      TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG" FAKE_TS_BAD=1 \
      "$ROOT/scripts/install-prebuilt.sh" "$APP" >"$TMP/bad-ts.out" 2>&1; then

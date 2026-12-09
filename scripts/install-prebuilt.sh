@@ -9,16 +9,18 @@
 # Usage: install-prebuilt.sh <app> [--allow-login <email|auto>] [--port <n>] [--direct-bind-port <n>]
 #
 # Env: PORT (default 8795), DIRECT_PORT (default 8443; deprecated HTTPS_PORT also accepted).
+# Deprecated flag: --https-port <n> (alias for --direct-bind-port).
 # Test seams (not used by the package): INSTALL_HOME, ALLOW_UNSIGNED=1,
-# SKIP_LAUNCH=1, SKIP_TAILSCALE=1, LEGACY_LAUNCHCTL (a stub launchctl for the old-agent warning),
-# TEST_MACOS_MAJOR (override `sw_vers` major version for testing the macOS 15+ gate).
+# SKIP_LAUNCH=1, SKIP_TAILSCALE=1, LEGACY_LAUNCHCTL (a stub launchctl for the old-agent warning).
 set -euo pipefail
 
 SOURCE="${1:?usage: install-prebuilt.sh <app> [--allow-login <email|auto>]}"
 shift
 LOGIN=auto
 PORT="${PORT:-8795}"
-if [ -z "${DIRECT_PORT:-}" ] && [ -n "${HTTPS_PORT:-}" ]; then
+if [ -n "${DIRECT_PORT:-}" ] && [ -n "${HTTPS_PORT:-}" ]; then
+  echo "installer: HTTPS_PORT is ignored because DIRECT_PORT is set" >&2
+elif [ -z "${DIRECT_PORT:-}" ] && [ -n "${HTTPS_PORT:-}" ]; then
   echo "installer: HTTPS_PORT is deprecated; use DIRECT_PORT" >&2
 fi
 DIRECT_PORT="${DIRECT_PORT:-${HTTPS_PORT:-8443}}"
@@ -31,10 +33,21 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || exit 64
       echo "installer: --https-port is deprecated; use --direct-bind-port" >&2
       DIRECT_PORT=$2; shift 2 ;;
-    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^set -euo pipefail/{/^set /d;p;}' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 64 ;;
   esac
 done
+
+validate_port() {
+  case "$2" in
+    ''|*[!0-9]*) echo "installer: invalid $1 '$2' (expected 1-65535)" >&2; exit 64 ;;
+  esac
+  if [ "$2" -lt 1 ] || [ "$2" -gt 65535 ]; then
+    echo "installer: invalid $1 '$2' (expected 1-65535)" >&2; exit 64
+  fi
+}
+validate_port "port" "$PORT"
+validate_port "direct-bind port" "$DIRECT_PORT"
 
 LABEL=dev.openab.computer
 OLD_LABEL=dev.openab.mac-agent
@@ -71,7 +84,7 @@ if [ "${ALLOW_UNSIGNED:-0}" != "1" ]; then
   }
 fi
 
-MACOS_MAJOR="${TEST_MACOS_MAJOR:-$(/usr/bin/sw_vers -productVersion | /usr/bin/cut -d. -f1)}"
+MACOS_MAJOR="$(sw_vers -productVersion | /usr/bin/cut -d. -f1)"
 case "$MACOS_MAJOR" in
   ''|*[!0-9]*) echo "installer: cannot determine macOS major version: '$MACOS_MAJOR'" >&2; exit 69 ;;
 esac
@@ -314,7 +327,7 @@ if [ "${SKIP_LAUNCH:-0}" != "1" ]; then
   }
 fi
 if [ "${SKIP_TAILSCALE:-0}" != "1" ]; then
-  if "$TS" serve status 2>/dev/null | grep -q ':8444'; then
+  if "$TS" serve status 2>/dev/null | grep -Eq '(^|[[:space:]]|https://[^ ]*):8444([[:space:]]|$)'; then
     echo "NOTE: pre-existing tailscale serve :8444 left untouched; remove with: tailscale serve --https=8444 off" >&2
   fi
 fi
@@ -327,6 +340,6 @@ fi
 echo "installed oab-computer $VERSION"
 echo "  app: $APP"
 echo "  login: $LOGIN"
-echo "  MCP: $MCP_URL"
+echo "  MCP: $MCP_URL (direct-bind TLS starts asynchronously once tailscale cert succeeds; see $LOG_DIR/agent.log)"
 echo "  token: $TOKEN_FILE (copy it from the menu bar; not printed)"
 echo "  first launch: use the Set Up Mac Permissions window (also in the menu bar) for optional TCC grants"
