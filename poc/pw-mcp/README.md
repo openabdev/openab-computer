@@ -125,6 +125,6 @@ Latency is not the bottleneck; the LLM round trip is. Good enough for the thin-e
 
 ## Next
 
-The Swift `oab-computer` daemon (see top-level README) runs beside this on `127.0.0.1:8795`,
-same LaunchAgent pattern, with Tailscale-identity auth, and re-serves these tools through
-`--upstream`. Lent callers get the browser only under `owner` (#59).
+The Swift `oab-computer` daemon (see top-level README) runs beside this on the tailnet direct-bind
+listener (`:8443` with TLS and first-hand `tailscale whois`), same LaunchAgent pattern, and
+re-serves these tools over `--upstream`. Lent callers get the browser only under `owner` (#59).

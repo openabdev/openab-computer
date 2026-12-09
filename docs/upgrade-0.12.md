@@ -33,9 +33,10 @@ nodes also have [Upgrading from 0.11](linux-setup.md#upgrading-from-011) in thei
 | Environment variables | `OAB_INSTANCE_MCP_*` | `OAB_COMPUTER_*` |
 | Release assets | `oab-instance-mcp-VERSION-*` | `oab-computer-VERSION-*` |
 
-> **Post-0.12.0 note:** Subsequent releases require macOS 15+ and enable `--direct-bind` on port `8443`
-> on fresh macOS installs without configuring `tailscale serve`. Pre-existing `:8444` `tailscale serve`
-> mappings on upgraded machines are left untouched.
+> **Post-0.12.0 note:** Subsequent releases require macOS 15+ and run tailnet direct-bind on port
+> `8443` without configuring `tailscale serve`. As of `0.14.0`, the loopback listener (`127.0.0.1:8795`)
+> and `tailscale serve` `:8444` management are retired, and upgrading automatically removes provably
+> app-owned `:8444` mappings (see [Upgrading from 0.13.x to 0.14.0](../README.md#upgrading-from-013x-to-0140)).
 
 In 0.12.0, things that did **not** change: the MCP URL shape, port 8795 on `127.0.0.1`, the tailnet port 8444,
 the bearer token (it is copied, see below), and the tools.
