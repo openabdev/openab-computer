@@ -34,17 +34,17 @@ public struct AuthPolicy: Sendable, Equatable {
         public let description: String
     }
 
-    /// The startup refusal for `--direct-bind` without `--token`. The direct listener needs a bearer, and a WhoIs login
+    /// The startup refusal for direct-bind without `--token`. The direct listener needs a bearer, and a WhoIs login
     /// alone never authorizes a request there. nil when the combination is fine.
     public func directBindRefusal(directBind: Bool) -> String? {
         guard directBind, bearerToken == nil else { return nil }
-        return "--direct-bind needs --token: the direct listener requires a bearer, and a tailnet login alone is not enough"
+        return "--token (or --token-file) is required: the direct listener needs a bearer, and a tailnet login alone is not enough"
     }
 
     public func validate() throws {
         if allowedLogins.isEmpty && bearerToken == nil && !allowLocalUnauthenticated {
             throw ValidationError(description:
-                "refusing to start with no auth: set --allow-login and/or --token (or --insecure-local for loopback-only debugging)")
+                "refusing to start with no auth: set --allow-login and --token (or --token-file)")
         }
         if bearerToken == "" {
             throw ValidationError(description: "--token is empty")

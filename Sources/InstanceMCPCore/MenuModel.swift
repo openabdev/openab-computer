@@ -310,6 +310,62 @@ extension MenuModel {
         }
         return NetworkSection(header: "Network", rows: rows)
     }
+
+    /// Network section for direct-bind-only mode (0.14.0+, #288): no loopback listener exists;
+    /// the daemon binds only the tailnet IPv4 interface on `directBindPort` with TLS.
+    public static func directBindNetworkSection(
+        directBindURL: String?,
+        upstreams: [NetworkUpstream],
+        switchboard: NetworkSwitchboard?,
+        liveGrants: Int?,
+        attachEnabled: Bool,
+        publicURL: String? = nil,
+        browser: NetworkBrowser? = nil
+    ) -> NetworkSection {
+        var rows: [NetworkRow] = []
+
+        if let directBindURL {
+            rows.append(NetworkRow(kind: .tailnet,
+                                   text: "Tailnet MCP: \(directBindURL) (tailnet only)",
+                                   copyValue: directBindURL))
+        } else {
+            rows.append(NetworkRow(kind: .tailnet,
+                                   text: "Tailnet MCP: not listening (waiting for tailnet address)",
+                                   copyValue: nil))
+        }
+
+        if let publicURL, publicURL != directBindURL {
+            rows.append(NetworkRow(kind: .publicURL,
+                                   text: "Public URL: \(publicURL) (as configured with --public-url, not checked)",
+                                   copyValue: publicURL))
+        }
+
+        if let up = upstreams.first(where: { $0.name == "browser" }) {
+            let host = up.url.host ?? ""
+            let address = up.url.port.map { "\(hostForURL(host)):\($0)" } ?? hostForURL(host)
+            let who = isLoopbackHost(host) ? "(separate process, this Mac only)" : "(remote)"
+            rows.append(NetworkRow(kind: .browser,
+                                   text: "Browser tools: \(address) \(who)" + (browser?.externalSuffix ?? ""),
+                                   copyValue: nil))
+        } else if let text = browser?.playwrightText {
+            rows.append(NetworkRow(kind: .browser, text: "Browser tools: \(text)", copyValue: nil))
+        }
+
+        if let switchboard {
+            rows.append(NetworkRow(kind: .switchboard, text: switchboard.text, copyValue: nil))
+        }
+
+        if !attachEnabled {
+            rows.append(NetworkRow(kind: .reverseAttach, text: "Reverse attach: off", copyValue: nil))
+        } else if let n = liveGrants {
+            rows.append(NetworkRow(kind: .reverseAttach,
+                                   text: "Reverse attach: \(n) live grant\(n == 1 ? "" : "s")",
+                                   copyValue: nil))
+        } else {
+            rows.append(NetworkRow(kind: .reverseAttach, text: "Reverse attach: on", copyValue: nil))
+        }
+        return NetworkSection(header: "Network", rows: rows)
+    }
 }
 
 // MARK: Playwright items
