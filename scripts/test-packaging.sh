@@ -76,6 +76,8 @@ cmp "$APP/Contents/MacOS/oab-computer" "$INSTALLED/Contents/MacOS/oab-computer"
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -A1 -x ' *--token-file' | grep -qx " *$TOKEN"
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -q -- '--allow-login'
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -q 'test@example.invalid'
+/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -qx ' *--direct-bind'
+/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -A1 -x ' *--direct-bind-port' | grep -qx ' *8443'
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -q 'browser=http://127.0.0.1:8794/mcp'
 
 # The migration is one-shot: delete the new token and the next install generates a fresh one, never the old one.
@@ -197,8 +199,13 @@ TOKEN2="$HOME2/.config/oab-computer/token"
 [ "$(wc -c <"$TOKEN2" | tr -d ' ')" = 65 ]
 grep -qE '^[0-9a-f]{64}$' "$TOKEN2"
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -A1 -x ' *--token-file' | grep -qx " *$TOKEN2"
-/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -q 'https://fixture.tail.example:8444/mcp'
-grep -q 'serve --bg --https=8444 http://127.0.0.1:8795' "$TS_LOG"
+/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -qx ' *--direct-bind'
+/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -A1 -x ' *--direct-bind-port' | grep -qx ' *8443'
+/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -q 'https://fixture.tail.example:8443/mcp'
+if grep -q '^serve' "$TS_LOG"; then
+  echo "packaging test: fresh install must not invoke tailscale serve" >&2
+  exit 1
+fi
 if ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-bad-ts" SKIP_LAUNCH=1 \
      TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG" FAKE_TS_BAD=1 \
      "$ROOT/scripts/install-prebuilt.sh" "$APP" >"$TMP/bad-ts.out" 2>&1; then

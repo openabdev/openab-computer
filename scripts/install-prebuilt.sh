@@ -16,12 +16,12 @@ SOURCE="${1:?usage: install-prebuilt.sh <app> [--allow-login <email|auto>]}"
 shift
 LOGIN=auto
 PORT="${PORT:-8795}"
-HTTPS_PORT="${HTTPS_PORT:-8444}"
+DIRECT_PORT="${DIRECT_PORT:-8443}"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --allow-login) [ "$#" -ge 2 ] || { echo "missing --allow-login value" >&2; exit 64; }; LOGIN=$2; shift 2 ;;
     --port) [ "$#" -ge 2 ] || exit 64; PORT=$2; shift 2 ;;
-    --https-port) [ "$#" -ge 2 ] || exit 64; HTTPS_PORT=$2; shift 2 ;;
+    --direct-bind-port) [ "$#" -ge 2 ] || exit 64; DIRECT_PORT=$2; shift 2 ;;
     -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 64 ;;
   esac
@@ -235,7 +235,9 @@ ARGS=(
   --allow-login "$LOGIN"
   --token-file "$TOKEN_FILE"
   --menu-bar
-  --public-url "https://$DNSNAME:$HTTPS_PORT/mcp"
+  --direct-bind
+  --direct-bind-port "$DIRECT_PORT"
+  --public-url "https://$DNSNAME:$DIRECT_PORT/mcp"
 )
 if [ "${SKIP_LAUNCH:-0}" != "1" ] && /bin/launchctl print "gui/$UID_/dev.openab.computer.pw-mcp" >/dev/null 2>&1; then
   ARGS+=(--upstream browser=http://127.0.0.1:8794/mcp)
@@ -291,10 +293,6 @@ if [ "${SKIP_LAUNCH:-0}" != "1" ]; then
     exit 70
   }
 fi
-if [ "${SKIP_TAILSCALE:-0}" != "1" ]; then
-  "$TS" serve --bg --https="$HTTPS_PORT" "http://127.0.0.1:$PORT" >/dev/null
-fi
-
 if [ -n "$OLD_REQ" ] && [ -n "$NEW_REQ" ] && [ "$OLD_REQ" != "$NEW_REQ" ]; then
   echo "NOTE: the signing requirement changed; macOS may ask once to re-grant TCC permissions."
   echo "Future Developer-ID releases keep this requirement stable."
@@ -303,6 +301,6 @@ fi
 echo "installed oab-computer $VERSION"
 echo "  app: $APP"
 echo "  login: $LOGIN"
-echo "  MCP: https://$DNSNAME:$HTTPS_PORT/mcp"
+echo "  MCP: https://$DNSNAME:$DIRECT_PORT/mcp"
 echo "  token: $TOKEN_FILE (copy it from the menu bar; not printed)"
 echo "  first launch: use the Set Up Mac Permissions window (also in the menu bar) for optional TCC grants"
