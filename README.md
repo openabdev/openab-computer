@@ -338,7 +338,7 @@ Browser tools keep working afterwards, because the app reaches Playwright over l
 ### Upgrading from 0.13.x to 0.14.0
 
 - **Migrated automatically by the `.pkg` / `install-prebuilt.sh`:**
-  - Rewrites `~/Library/LaunchAgents/dev.openab.computer.plist` to the `0.14.0` flag set (drops retired `--port`, `--direct-bind`, `--host`, and `--insecure-local` flags; keeps `--allow-login`, `--token-file`, `--direct-bind-port`, `--public-url`, and any `--upstream` / `--switchboard*` config).
+  - Rewrites `~/Library/LaunchAgents/dev.openab.computer.plist` to the `0.14.0` flag set (drops retired `--port`, `--direct-bind`, `--host`, and `--insecure-local` flags; writes `--allow-login`, `--token-file`, `--direct-bind-port`, and `--public-url`, and re-derives `--upstream` from the Playwright agent and `--switchboard*` from the saved switchboard config files).
   - Preserves `~/.config/oab-computer/token` and macOS TCC permissions (Screen Recording, Accessibility, Full Disk Access).
   - Inspects `tailscale serve status` and removes `:8444` automatically (`tailscale serve --https=8444 off`) when it matches the historical app-created shape — a single `(tailnet only)` stanza (never Funnel) with a single `|-- /` proxy handler targeting `http://127.0.0.1:8795`, `http://[::1]:8795`, or `http://localhost:8795` with no subpath. Funnel, subpath, multi-handler, or user-managed `:8444` mappings are left untouched with a warning.
 - **What to verify after upgrading:**
