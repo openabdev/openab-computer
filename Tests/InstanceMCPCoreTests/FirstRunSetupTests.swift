@@ -399,8 +399,20 @@ final class FirstRunSetupTests: XCTestCase {
         child.environment = environment
         child.standardOutput = FileHandle.nullDevice
         child.standardError = errPipe
+        let lock = NSLock()
+        var errData = Data()
+        let readHandle = errPipe.fileHandleForReading
+        readHandle.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            lock.withLock { errData.append(chunk) }
+        }
         try child.run()
         defer {
+            readHandle.readabilityHandler = nil
             child.terminate()
             child.waitUntilExit()
         }
@@ -408,13 +420,13 @@ final class FirstRunSetupTests: XCTestCase {
         let deadline = Date().addingTimeInterval(5)
         var errText = ""
         while Date() < deadline {
-            let chunk = errPipe.fileHandleForReading.availableData
-            if !chunk.isEmpty {
-                errText += String(decoding: chunk, as: UTF8.self)
-                if errText.contains("starting in tailnet direct-bind mode") { break }
+            errText = lock.withLock { String(decoding: errData, as: UTF8.self) }
+            if errText.contains("starting in tailnet direct-bind mode") || !child.isRunning {
+                break
             }
             usleep(50_000)
         }
+        errText = lock.withLock { String(decoding: errData, as: UTF8.self) }
         XCTAssertTrue(errText.contains("starting in tailnet direct-bind mode"),
                       "flag launch must start in tailnet direct-bind mode")
         XCTAssertFalse(errText.contains(token), "bearer token must never reach stderr")
