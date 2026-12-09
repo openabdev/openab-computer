@@ -333,12 +333,18 @@ tailscale serve status              # look for :8443 pointing at http://127.0.0.
 tailscale serve --https=8443 off    # remove only that mapping
 ```
 
-Browser tools keep working afterwards, because the app reaches Playwright over loopback. On upgrade,
-`install-prebuilt.sh` inspects `tailscale serve status`: if a `:8444` mapping matches the historical
-app-created shape (a single `(tailnet only)` stanza with one `|-- /` proxy handler targeting
-`http://127.0.0.1:8795`, `http://[::1]:8795`, or `http://localhost:8795` with no subpath), it removes
-it automatically (`tailscale serve --https=8444 off`); any Funnel, subpath, multi-handler, or
-user-managed `:8444` mapping is left untouched with a warning.
+Browser tools keep working afterwards, because the app reaches Playwright over loopback.
+
+### Upgrading from 0.13.x to 0.14.0
+
+- **Migrated automatically by the `.pkg` / `install-prebuilt.sh`:**
+  - Rewrites `~/Library/LaunchAgents/dev.openab.computer.plist` to the `0.14.0` flag set (drops retired `--port`, `--direct-bind`, `--host`, and `--insecure-local` flags; keeps `--allow-login`, `--token-file`, `--direct-bind-port`, `--public-url`, and any `--upstream` / `--switchboard*` config).
+  - Preserves `~/.config/oab-computer/token` and macOS TCC permissions (Screen Recording, Accessibility, Full Disk Access).
+  - Inspects `tailscale serve status` and removes `:8444` automatically (`tailscale serve --https=8444 off`) when it matches the historical app-created shape — a single `(tailnet only)` stanza (never Funnel) with a single `|-- /` proxy handler targeting `http://127.0.0.1:8795`, `http://[::1]:8795`, or `http://localhost:8795` with no subpath. Funnel, subpath, multi-handler, or user-managed `:8444` mappings are left untouched with a warning.
+- **What to verify after upgrading:**
+  - `launchctl print "gui/$(id -u)/dev.openab.computer"` shows the LaunchAgent running (not crash-looping with exit 64).
+  - `curl -fsS https://<host>.<tailnet>.ts.net:8443/healthz` prints `ok`.
+  - `tailscale serve status` shows no unwanted `:8444` or legacy `:8443` Playwright mappings.
 
 ### Outbound connections
 
