@@ -34,7 +34,7 @@ flowchart LR
     subgraph node["Linux hands node, one box"]
         ts["tailscaled: tailnet address, certificate and first-hand WhoIs"]
         subgraph seat["Desktop seat, systemd user units, WAYLAND_DISPLAY wayland-0"]
-            mcp["oab-computer.service: legacy tailscale serve on 8444 plus loopback 8795 (default); direct tailnet HTTPS on 8443 is opt-in with --access-mode direct (bearer; WhoIs audit only in this Linux build); serves /mcp /attach /healthz"]
+            mcp["oab-computer.service: legacy tailscale serve on 8444 plus loopback 8795 (default); direct tailnet HTTPS on 8443 is opt-in with --access-mode direct (bearer + first-hand WhoIs audit/enforce); serves /mcp /attach /healthz"]
             pw["managed browser, a transient unit the daemon starts on the first browser_* call, stdio only, no port, headed when a seat exists, persistent profile"]
             chrom["Chromium and Node.js, the pinned downloads in your own data directory"]
         end
@@ -260,7 +260,7 @@ curl -s 127.0.0.1:8795/healthz           # ok
 curl -s -o /dev/null -w '%{http_code}\n' -X POST 127.0.0.1:8795/mcp -d '{}'   # 401
 ```
 
-On the direct tailnet listener a request must carry the bearer. The daemon asks `tailscaled` for the first-hand WhoIs identity of the caller's tailnet address and writes it to the audit file. This Linux build does not enforce that identity: `MCP_WHOIS_MODE=enforce` is refused at startup, and enforcement (403) is a follow-up PR for the Rust port. The macOS build already answers 403 on the direct listener for a login that is not on `--allow-login`. No proxy-supplied header is trusted. `MCP_REQUIRE_USER` and `MCP_REQUIRE_TAG` only label the audit decision. `MCP_SERVE_IDENTITY=off` keeps the loopback listener bearer-only even if a legacy
+On the direct tailnet listener a request must carry the bearer. The daemon asks `tailscaled` for the first-hand WhoIs identity of the caller's tailnet address and writes it to the audit file. With `MCP_WHOIS_MODE=enforce` (which requires `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG` to be set, otherwise startup is refused), the daemon answers 403 on the direct listener when the first-hand WhoIs identity does not match `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG` (after bearer authentication; invalid bearer still returns 401). With the default `MCP_WHOIS_MODE=audit`, `MCP_REQUIRE_USER` and `MCP_REQUIRE_TAG` only label the audit decision. No proxy-supplied header is trusted. `MCP_SERVE_IDENTITY=off` keeps the loopback listener bearer-only even if a legacy
 `tailscale serve` mapping still exists. Never bind the plain HTTP `BIND` listener to a LAN
 or tailnet address.
 
@@ -582,7 +582,7 @@ To change it, edit that file and run `OAB_UPDATE_DOCS=1 cargo test --release doc
 | Command | Flag | What it does |
 | --- | --- | --- |
 | `scripts/install-linux.sh` | `--allow-login LOGIN` | The Tailscale login that may use this node. In direct mode it becomes the first-hand WhoIs user binding; in legacy serve mode it is matched against the forwarded header. Default: the login this node is signed in with. |
-| `scripts/install-linux.sh` | `--access-mode MODE` | `serve` (the default) keeps the legacy `tailscale serve` forwarding path on port 8444. `direct` makes the daemon bind the tailnet address and terminate TLS itself on port 8443 (opt-in; WhoIs is audit only in this Linux build). |
+| `scripts/install-linux.sh` | `--access-mode MODE` | `serve` (the default) keeps the legacy `tailscale serve` forwarding path on port 8444. `direct` makes the daemon bind the tailnet address and terminate TLS itself on port 8443 (opt-in; WhoIs supports `audit` and `enforce`). |
 | `scripts/install-linux.sh` | `--browser MODE` | `managed` shows what is downloaded and then downloads and installs the pinned browser without asking (the flag is the consent); `none` skips it. Without either, a terminal gets the question and no terminal means nothing is downloaded: the installer prints the command to run later. |
 | `scripts/install-linux.sh` | `--no-browser` | Same as `--browser none`. Cannot be combined with `--browser managed` or `--yes`. |
 | `scripts/install-linux.sh` | `--yes` | Agrees to the browser download without asking. It runs no root action. |
@@ -616,7 +616,7 @@ To change it, edit that file and run `OAB_UPDATE_DOCS=1 cargo test --release doc
 | `MCP_SERVE_IDENTITY` | daemon | `off`, `0` or `false` stops the loopback serve path from trusting forwarded Tailscale identity headers, leaving bearer-token or explicitly local authentication. Forwarded identity is on by default, as on main. The installer's direct unit writes `off` explicitly. |
 | `MCP_DIRECT_BIND` | daemon | `1` or `true` enables the standalone tailnet listener: the daemon binds the node's tailnet IPv4, terminates TLS with a `tailscale cert` certificate, and identifies callers with first-hand WhoIs. |
 | `MCP_DIRECT_BIND_PORT` | daemon | Tailnet HTTPS port for direct bind. Default 8443. |
-| `MCP_WHOIS_MODE` | daemon | `audit` (default) records the first-hand WhoIs decision without enforcing it. `enforce` is not available in this Linux build (enforcement is a follow-up PR) and is refused at startup. |
+| `MCP_WHOIS_MODE` | daemon | `audit` (default) records the first-hand WhoIs decision without enforcing it; `enforce` requires `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG` and rejects callers that do not match with HTTP 403 after bearer authentication. |
 | `MCP_REQUIRE_USER` | daemon | Comma list of Tailscale user logins allowed on the direct-bind listener. Users and tags are alternatives: one match is enough. |
 | `MCP_REQUIRE_TAG` | daemon | Comma list of Tailscale tags allowed on the direct-bind listener. |
 | `MCP_DIRECT_AUDIT_FILE` | daemon | Append-only JSONL WhoIs audit file for direct-bind requests. `off` disables the file; stderr audit logging remains. Default: `$XDG_CONFIG_HOME` or `~/.config` under `oab-computer/direct-whois.jsonl`. |
@@ -733,8 +733,10 @@ can reach it and call every browser tool, including `browser_run_code_unsafe` (a
 code). Turn that unit off after the cutover (see
 [Upgrading a host that already has a browser unit](#upgrading-a-host-that-already-has-a-browser-unit)).
 
-Direct mode records WhoIs identity first-hand rather than from a proxy-supplied header, but this
-Linux build does not enforce that identity: the bearer is the only gate. Enforcement is a follow-up PR for the Rust port; the macOS build enforces the allow list.
+Direct mode resolves WhoIs identity first-hand rather than from a proxy-supplied header: with
+`MCP_WHOIS_MODE=audit` (default) it logs the decision, and with `MCP_WHOIS_MODE=enforce` (plus
+`MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG`) it rejects mismatched callers with HTTP 403 after bearer
+authentication.
 
 ## 6. Verify from another tailnet machine
 

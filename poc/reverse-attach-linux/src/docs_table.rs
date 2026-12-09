@@ -48,7 +48,7 @@ const fn f(
 
 const FLAGS: &[Flag] = &[
     f(INSTALLER, "`--allow-login LOGIN`", "The Tailscale login that may use this node. In direct mode it becomes the first-hand WhoIs user binding; in legacy serve mode it is matched against the forwarded header. Default: the login this node is signed in with.", &[]),
-    f(INSTALLER, "`--access-mode MODE`", "`serve` (the default) keeps the legacy `tailscale serve` forwarding path on port 8444. `direct` makes the daemon bind the tailnet address and terminate TLS itself on port 8443 (opt-in; WhoIs is audit only in this Linux build).", &[]),
+    f(INSTALLER, "`--access-mode MODE`", "`serve` (the default) keeps the legacy `tailscale serve` forwarding path on port 8444. `direct` makes the daemon bind the tailnet address and terminate TLS itself on port 8443 (opt-in; WhoIs supports `audit` and `enforce`).", &[]),
     f(INSTALLER, "`--browser MODE`", "`managed` shows what is downloaded and then downloads and installs the pinned browser without asking (the flag is the consent); `none` skips it. Without either, a terminal gets the question and no terminal means nothing is downloaded: the installer prints the command to run later.", &[]),
     f(INSTALLER, "`--no-browser`", "Same as `--browser none`. Cannot be combined with `--browser managed` or `--yes`.", &[]),
     f(INSTALLER, "`--yes`", "Agrees to the browser download without asking. It runs no root action.", &[]),
@@ -83,7 +83,7 @@ const ENV: &[(&str, &str, &str)] = &[
     ("MCP_SERVE_IDENTITY", "daemon", "`off`, `0` or `false` stops the loopback serve path from trusting forwarded Tailscale identity headers, leaving bearer-token or explicitly local authentication. Forwarded identity is on by default, as on main. The installer's direct unit writes `off` explicitly."),
     ("MCP_DIRECT_BIND", "daemon", "`1` or `true` enables the standalone tailnet listener: the daemon binds the node's tailnet IPv4, terminates TLS with a `tailscale cert` certificate, and identifies callers with first-hand WhoIs."),
     ("MCP_DIRECT_BIND_PORT", "daemon", "Tailnet HTTPS port for direct bind. Default 8443."),
-    ("MCP_WHOIS_MODE", "daemon", "`audit` (default) records the first-hand WhoIs decision without enforcing it. `enforce` is not available in this Linux build (enforcement is a follow-up PR) and is refused at startup."),
+    ("MCP_WHOIS_MODE", "daemon", "`audit` (default) records the first-hand WhoIs decision without enforcing it; `enforce` requires `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG` and rejects callers that do not match with HTTP 403 after bearer authentication."),
     ("MCP_REQUIRE_USER", "daemon", "Comma list of Tailscale user logins allowed on the direct-bind listener. Users and tags are alternatives: one match is enough."),
     ("MCP_REQUIRE_TAG", "daemon", "Comma list of Tailscale tags allowed on the direct-bind listener."),
     ("MCP_DIRECT_AUDIT_FILE", "daemon", "Append-only JSONL WhoIs audit file for direct-bind requests. `off` disables the file; stderr audit logging remains. Default: `$XDG_CONFIG_HOME` or `~/.config` under `oab-computer/direct-whois.jsonl`."),
