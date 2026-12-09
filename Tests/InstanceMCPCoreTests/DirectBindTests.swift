@@ -508,8 +508,9 @@ final class DirectBindTests: XCTestCase {
         let request = HTTPRequest(method: "POST", path: "/mcp", query: "", headers: [:], body: Data())
         let id = DirectBindWhoIs.parse(Self.whoisJSON)
         let line = audit.record(peerIP: "100.64.0.9", peerPort: 5555, request: request, auth: "deny", identity: id)
-        XCTAssertEqual(line, "direct-bind audit: peer=100.64.0.9:5555 node=box user=user@example.com tags=- would=allow reason=matched auth=deny enforced=true")
+        XCTAssertEqual(line, "direct-bind audit: peer=100.64.0.9:5555 node=box user=user@example.com tags=- path=/mcp would=allow reason=matched auth=deny enforced=true")
         XCTAssertEqual(log.entries.first?["event"], .string("direct_bind_whois"))
+        XCTAssertEqual(log.entries.first?["path"], .string("/mcp"))
         XCTAssertEqual(log.entries.first?["enforced"], .bool(true))
         let health = HTTPRequest(method: "GET", path: "/healthz", query: "", headers: [:], body: Data())
         let none = audit.record(peerIP: "100.64.0.9", peerPort: 5555, request: health, auth: "allow", identity: id)
@@ -729,12 +730,104 @@ final class DirectBindTests: XCTestCase {
         XCTAssertTrue(reply.hasPrefix("HTTP/1.1 401"), reply)
     }
 
-    /// A valid bearer with no WhoIs login (lookup failed, or a tagged node) is refused.
+    /// A valid bearer with no WhoIs login (lookup failed, or a tagged node) is refused with 403 (`peer-has-no-login`).
     func testMissingLoginIsRefusedOnTheDirectListener() async throws {
         let (server, port, fixture) = try await verifiedDirectListener(prefix: "login-none", login: nil)
         defer { server.stop() }
         let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.mcpRaw(bearer: "x"))
-        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 401"), reply)
+        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 403"), reply)
+    }
+
+    /// Tagged-node peers (WhoIs resolves a node with no user login) never silently drop after TLS:
+    /// with --allow-login, /healthz is 200 (unaudited), unknown path is 404 (audited), /mcp valid bearer is 403
+    /// (`peer-has-no-login`) with daemon log + audit (`node`, `peer`, `path`, `reason`), and wrong bearer is 401.
+    func testTaggedNodeWithNoLoginGetsHTTPResponsesAndAuditWithAllowLogin() async throws {
+        let fixture = try makeCertificate(names: "localhost", prefix: "tagged-allow")
+        let identity = try DirectBindCertificate.identity(bundleURL: try makeBundle(fixture, name: "tagged-allow-bundle"))
+        let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []),
+                                       auth: AuthPolicy(allowedLogins: ["user@example.com"], bearerToken: "x"))
+        let lines = LogLines()
+        let auditLog = InMemoryAuditLog()
+        let audit = DirectBindAudit(allowLogins: ["user@example.com"], auditLog: auditLog, log: { lines.add($0) })
+        let tagged = WhoIsIdentity(node: "tagged-box", user: nil, tags: ["tag:bot"])
+        let server = try LoopbackHTTPServer(host: "127.0.0.1", port: 0, endpoint: endpoint,
+                                            log: { lines.add($0) }, identity: identity,
+                                            identify: { _ in tagged },
+                                            whois: { ip, port, req, auth, id in
+                                                audit.record(peerIP: ip, peerPort: port, request: req, auth: auth, identity: id)
+                                            })
+        server.start()
+        defer { server.stop() }
+        let ready = await waitUntil { lines.contains("listening") }
+        XCTAssertTrue(ready)
+        let port = try XCTUnwrap(server.port)
+        let anc = try anchor(for: fixture)
+
+        let health = try await tlsExchange(port: port, anchor: anc, raw: Self.health)
+        XCTAssertTrue(health.hasPrefix("HTTP/1.1 200"), health)
+
+        let nope = try await tlsExchange(port: port, anchor: anc,
+                                         raw: "GET /nope HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer x\r\nConnection: close\r\n\r\n")
+        XCTAssertTrue(nope.hasPrefix("HTTP/1.1 404"), nope)
+
+        let mcp403 = try await tlsExchange(port: port, anchor: anc, raw: Self.mcpRaw(bearer: "x"))
+        XCTAssertTrue(mcp403.hasPrefix("HTTP/1.1 403"), mcp403)
+
+        let mcp401 = try await tlsExchange(port: port, anchor: anc, raw: Self.mcpRaw(bearer: "wrong"))
+        XCTAssertTrue(mcp401.hasPrefix("HTTP/1.1 401"), mcp401)
+
+        let audited = await waitUntil { auditLog.entries.count >= 3 }
+        XCTAssertTrue(audited)
+        XCTAssertEqual(auditLog.entries.count, 3, "healthz must not be audited")
+        XCTAssertEqual(auditLog.entries[0]["path"], .string("/nope"))
+        XCTAssertEqual(auditLog.entries[1]["node"], .string("tagged-box"))
+        XCTAssertEqual(auditLog.entries[1]["path"], .string("/mcp"))
+        XCTAssertEqual(auditLog.entries[1]["reason"], .string("tagged-node-no-user"))
+        XCTAssertEqual(auditLog.entries[1]["auth"], .string("deny"))
+        XCTAssertTrue(lines.contains("peer-has-no-login"))
+        XCTAssertTrue(lines.contains("bad token"))
+        XCTAssertTrue(lines.contains("path=/mcp"))
+    }
+
+    /// In token-only mode (no --allow-login), a tagged-node peer with a valid bearer is allowed and uses the node
+    /// name as the auth principal; a wrong bearer is refused with 401.
+    func testTaggedNodeWithNoLoginIsAllowedInTokenOnlyModeWithNodePrincipal() async throws {
+        let auth = AuthPolicy(bearerToken: "x")
+        XCTAssertEqual(auth.decide(headers: ["authorization": "Bearer x"], remoteIsLoopback: false,
+                                   direct: true, peerNode: "tagged-box"),
+                       .allow(principal: "tagged-box"))
+
+        let fixture = try makeCertificate(names: "localhost", prefix: "tagged-token")
+        let identity = try DirectBindCertificate.identity(bundleURL: try makeBundle(fixture, name: "tagged-token-bundle"))
+        let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []), auth: auth)
+        let lines = LogLines()
+        let auditLog = InMemoryAuditLog()
+        let audit = DirectBindAudit(allowLogins: [], auditLog: auditLog, log: { lines.add($0) })
+        let tagged = WhoIsIdentity(node: "tagged-box", user: nil, tags: ["tag:bot"])
+        let server = try LoopbackHTTPServer(host: "127.0.0.1", port: 0, endpoint: endpoint,
+                                            log: { lines.add($0) }, identity: identity,
+                                            identify: { _ in tagged },
+                                            whois: { ip, port, req, auth, id in
+                                                audit.record(peerIP: ip, peerPort: port, request: req, auth: auth, identity: id)
+                                            })
+        server.start()
+        defer { server.stop() }
+        let ready = await waitUntil { lines.contains("listening") }
+        XCTAssertTrue(ready)
+        let port = try XCTUnwrap(server.port)
+        let anc = try anchor(for: fixture)
+
+        let mcp200 = try await tlsExchange(port: port, anchor: anc, raw: Self.mcpRaw(bearer: "x"))
+        XCTAssertTrue(mcp200.hasPrefix("HTTP/1.1 200"), mcp200)
+
+        let mcp401 = try await tlsExchange(port: port, anchor: anc, raw: Self.mcpRaw(bearer: "wrong"))
+        XCTAssertTrue(mcp401.hasPrefix("HTTP/1.1 401"), mcp401)
+
+        let audited = await waitUntil { auditLog.entries.count >= 2 }
+        XCTAssertTrue(audited)
+        XCTAssertEqual(auditLog.entries[0]["node"], .string("tagged-box"))
+        XCTAssertEqual(auditLog.entries[0]["path"], .string("/mcp"))
+        XCTAssertEqual(auditLog.entries[0]["auth"], .string("allow"))
     }
 
     /// Port conflict: a plain socket holds the port, so the first bind fails asynchronously. The listener must retry

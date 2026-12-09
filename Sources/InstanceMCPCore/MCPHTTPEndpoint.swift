@@ -34,12 +34,14 @@ public actor MCPHTTPEndpoint {
     /// step 3 in #257.
     /// `direct` is true on the direct TLS listener. There a login outside the allow list gets 403; loopback keeps 401.
     public func handle(_ req: HTTPRequest, remoteIsLoopback: Bool, direct: Bool = false,
+                       peerNode: String? = nil,
                        auditLabel: (@Sendable (String) -> Void)? = nil) async -> HTTPResponse {
         if req.path == "/healthz" { return .text(200, "ok\n") }
         let isAttach = attach != nil && (req.path == "/attach" || req.path.hasPrefix("/attach/"))
         guard req.path == path || isAttach else {
             if let auditLabel {
-                switch auth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback) {
+                switch auth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback,
+                                   direct: direct, peerNode: peerNode) {
                 case .allow: auditLabel("allow")
                 case .deny, .forbidden: auditLabel("deny")
                 }
@@ -47,7 +49,8 @@ public actor MCPHTTPEndpoint {
             return .text(404, "not found\n")
         }
 
-        switch auth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback) {
+        switch auth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback,
+                           direct: direct, peerNode: peerNode) {
         case .deny(let why):
             auditLabel?("deny")
             log("deny \(req.method) \(req.path) from \(req.headers["x-forwarded-for"] ?? "local"): \(why)")
@@ -296,11 +299,14 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
         let idle = IdleTimer()
         // A direct connection that does not finish its handshake, or sends nothing for `idleTimeout`, is closed.
         // That keeps a silent peer from holding a slot. Loopback connections are not timed.
-        if isTLS { idle.arm(after: idleTimeout, queue: queue) { conn.cancel() } }
+        if isTLS { idle.arm(after: idleTimeout, queue: queue) { [log] in log("direct-bind: idle timeout from \(peer.ip):\(peer.port)"); conn.cancel() } }
 
         conn.stateUpdateHandler = { [weak self] st in
             if case .ready = st { self?.readLoop(conn, buffer: Data(), peer: peer, idle: idle) }
-            if case .failed = st { conn.cancel() }
+            if case .failed(let error) = st {
+                if self?.isTLS == true { self?.log("direct-bind: connection failed from \(peer.ip):\(peer.port): \(error)") }
+                conn.cancel()
+            }
             // `.failed` is followed by `.cancelled`; the flag makes the slot come back exactly once.
             if counted, !released {
                 switch st {
@@ -359,16 +365,27 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
     }
 
     private func readLoop(_ conn: NWConnection, buffer: Data, peer: Peer, idle: IdleTimer) {
-        if isTLS { idle.arm(after: idleTimeout, queue: queue) { conn.cancel() } }
+        if isTLS { idle.arm(after: idleTimeout, queue: queue) { [log] in log("direct-bind: idle timeout from \(peer.ip):\(peer.port)"); conn.cancel() } }
         conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             var buf = buffer
             if let data { buf.append(data) }
-            if error != nil { conn.cancel(); return }
+            if let error {
+                if self.isTLS { self.log("direct-bind: receive error from \(peer.ip):\(peer.port): \(error)") }
+                conn.cancel()
+                return
+            }
 
             switch HTTPParser.parse(buf) {
             case .incomplete:
-                if isComplete { conn.cancel() } else { self.readLoop(conn, buffer: buf, peer: peer, idle: idle) }
+                if isComplete {
+                    if self.isTLS && buf.isEmpty {
+                        self.log("direct-bind: peer closed before HTTP request from \(peer.ip):\(peer.port)")
+                    }
+                    conn.cancel()
+                } else {
+                    self.readLoop(conn, buffer: buf, peer: peer, idle: idle)
+                }
             case .invalid(let why):
                 let resp = HTTPResponse.text(400, why + "\n").serialize(keepAlive: false)
                 self.send(conn, resp, idle: idle) { conn.cancel() }
@@ -401,7 +418,7 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
                         }
                     }
                     let resp = await self.endpoint.handle(req, remoteIsLoopback: peer.isLoopback, direct: self.isTLS,
-                                                          auditLabel: auditLabel)
+                                                          peerNode: identity?.node, auditLabel: auditLabel)
                     self.queue.async {
                         self.send(conn, resp.serialize(keepAlive: keepAlive), idle: idle) {
                             if keepAlive && !isComplete {

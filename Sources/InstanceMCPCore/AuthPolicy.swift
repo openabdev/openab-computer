@@ -57,7 +57,8 @@ public struct AuthPolicy: Sendable, Equatable {
     /// On the direct (TLS) listener the caller replaces `tailscale-user-login` with the login from `tailscale whois`
     /// for the peer, and drops any login the client sent (openabdev/openab-computer#257). The same two checks then
     /// apply there: a valid bearer and an allowed login.
-    public func decide(headers: [String: String], remoteIsLoopback: Bool) -> Decision {
+    public func decide(headers: [String: String], remoteIsLoopback: Bool,
+                       direct: Bool = false, peerNode: String? = nil) -> Decision {
         let login = headers["tailscale-user-login"]?.lowercased()
         let viaTailscale = login != nil || headers["x-forwarded-for"] != nil
 
@@ -78,8 +79,12 @@ public struct AuthPolicy: Sendable, Equatable {
 
         // Loopback has no trusted identity source of its own. A bearer alone never passes an allow list: with
         // --allow-login, a loopback request needs a login header (stamped by `tailscale serve`) or it is refused.
+        // On the direct listener, a peer with no resolvable login (e.g. a tagged node) returns 403 (`peer-has-no-login`).
         if !allowedLogins.isEmpty {
             guard let login else {
+                if direct {
+                    return .forbidden(reason: "peer-has-no-login")
+                }
                 if remoteIsLoopback && !viaTailscale && allowLocalUnauthenticated {
                     return .allow(principal: "local")
                 }
@@ -92,7 +97,10 @@ public struct AuthPolicy: Sendable, Equatable {
         }
 
         if let login { return .allow(principal: login) }
-        if bearerToken != nil { return .allow(principal: "token") }
+        if bearerToken != nil {
+            if direct, let peerNode, !peerNode.isEmpty { return .allow(principal: peerNode) }
+            return .allow(principal: "token")
+        }
         if remoteIsLoopback && !viaTailscale && allowLocalUnauthenticated {
             return .allow(principal: "local")
         }
