@@ -149,7 +149,7 @@ while !args.isEmpty {
         opts.directBindPort = p
     case "--state-dir":
         guard let dir = StatePaths.parseStateDirectory(next(a)) else {
-            fputs("--state-dir wants an absolute path\n", stderr); exit(64)
+            fputs("--state-dir wants an absolute path without . or .. components\n", stderr); usage()
         }
         opts.stateDirectory = dir
     case "--switchboard": opts.switchboard = next(a)

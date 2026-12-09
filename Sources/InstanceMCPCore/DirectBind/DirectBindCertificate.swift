@@ -109,13 +109,19 @@ public enum DirectBindCertificate {
         let staging = directory.appendingPathComponent(".staging")
         try ensurePrivateDirectory(staging)
         try ensurePrivateDirectory(cliStaging)
-        let cliCrt = cliStaging.appendingPathComponent("\(fqdn).crt")
-        let cliKey = cliStaging.appendingPathComponent("\(fqdn).key")
+        // Each run gets its own directory, so two daemons on one host never share or mix a certificate and a key. The
+        // directory is removed when the run ends; a run killed midway leaves it for `sweepCLIStaging` at the next start.
+        let runDir = cliStaging.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try ensurePrivateDirectory(runDir)
+        defer { try? FileManager.default.removeItem(at: runDir) }
+        let cliCrt = runDir.appendingPathComponent("\(fqdn).crt")
+        let cliKey = runDir.appendingPathComponent("\(fqdn).key")
+        // Created empty at mode 0600 before the CLI runs, so the key is never readable under the default umask.
+        try writePrivate(Data(), to: cliCrt)
+        try writePrivate(Data(), to: cliKey)
         let stagePem = staging.appendingPathComponent("\(fqdn).pem")
         let live = bundleURL(directory: directory, fqdn: fqdn)
-        let scratch = [cliCrt, cliKey, stagePem]
-        defer { for url in scratch { try? FileManager.default.removeItem(at: url) } }
-        for url in scratch { try? FileManager.default.removeItem(at: url) }
+        defer { try? FileManager.default.removeItem(at: stagePem) }
 
         let run = runner(cli, ["cert", "--cert-file", cliCrt.path, "--key-file", cliKey.path, fqdn], cliTimeout)
         guard case .finished(_, let status) = run, status == 0 else {
@@ -186,12 +192,21 @@ public enum DirectBindCertificate {
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty }
                 .joined(separator: " | ")
-            return "exit status \(status): \(text.isEmpty ? "no output" : String(text.prefix(400)))"
+            guard !text.isEmpty else { return "exit status \(status): no output" }
+            let shown = text.count > 400 ? "\(text.prefix(200)) ... \(text.suffix(200))" : text
+            return "exit status \(status): \(shown)"
         case .timeout:
             return "timed out after \(Int(cliTimeout)) seconds"
         case .launchFailed:
             return "the CLI could not be started"
         }
+    }
+
+    /// Removes everything under the CLI staging directory: the per-run directories a killed run left behind. Called once
+    /// at startup. A missing directory is not an error.
+    public static func sweepCLIStaging(cliStaging: URL) {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: cliStaging.path) else { return }
+        for name in names { try? FileManager.default.removeItem(at: cliStaging.appendingPathComponent(name)) }
     }
 
     /// Removes `identity-*.p12` files that a run killed between export and import left in `.staging/`. Each one holds
@@ -240,6 +255,11 @@ public enum DirectBindCertificate {
 
     static func ensurePrivateDirectory(_ url: URL) throws {
         let fm = FileManager.default
+        // A symbolic link at the leaf would send the files, and the 0700 change, to wherever it points.
+        var info = stat()
+        if lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFLNK {
+            throw Failure.io("\(url.lastPathComponent) is a symbolic link")
+        }
         do {
             try fm.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)

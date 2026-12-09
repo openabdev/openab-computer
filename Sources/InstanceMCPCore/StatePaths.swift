@@ -5,9 +5,10 @@ import Foundation
 /// grant record, the Playwright install and the Tailscale CLI staging do not move.
 public enum StatePaths {
     /// The value of `--state-dir`: an absolute path without trailing slashes. Nil for a relative path, an empty path,
-    /// or the root.
+    /// the root, or a path with a `.` or `..` component.
     public static func parseStateDirectory(_ raw: String) -> String? {
         guard raw.hasPrefix("/") else { return nil }
+        guard !raw.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else { return nil }
         var path = raw
         while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
         return path.count > 1 ? path : nil

@@ -228,6 +228,61 @@ final class DirectBindTests: XCTestCase {
                       "\(lines.all)")
     }
 
+    /// The per-run CLI directory is removed when the run ends, on success and on failure.
+    func testCLIOutputIsRemovedAfterEachRun() throws {
+        let fixture = try makeCertificate(names: "box.example.ts.net", prefix: "cleanup")
+        _ = try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale", runner: fakeCert(from: fixture),
+                                                   directory: dir.appendingPathComponent("direct-bind"),
+                                                   fqdn: "box.example.ts.net", cliStaging: cliStage)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cliStage.path), [])
+        XCTAssertThrowsError(try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale",
+                                                                    runner: { _, _, _ in .finished(output: Data(), status: 1) },
+                                                                    directory: dir.appendingPathComponent("direct-bind"),
+                                                                    fqdn: "box.example.ts.net", cliStaging: cliStage))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cliStage.path), [])
+    }
+
+    /// A killed run leaves its directory behind; the startup sweep removes it.
+    func testStartupSweepRemovesLeftoverCLIOutput() throws {
+        let leftover = cliStage.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: leftover, withIntermediateDirectories: true)
+        try Data("key".utf8).write(to: leftover.appendingPathComponent("box.example.ts.net.key"))
+        DirectBindCertificate.sweepCLIStaging(cliStaging: cliStage)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cliStage.path), [])
+        DirectBindCertificate.sweepCLIStaging(cliStaging: dir.appendingPathComponent("never-created"))
+    }
+
+    /// A symbolic link at the CLI staging path is refused, so nothing is written through it.
+    func testSymlinkedCLIStagingIsRefused() throws {
+        let fixture = try makeCertificate(names: "box.example.ts.net", prefix: "symlink")
+        let elsewhere = dir.appendingPathComponent("elsewhere")
+        try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: cliStage, withDestinationURL: elsewhere)
+        XCTAssertThrowsError(try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale", runner: fakeCert(from: fixture),
+                                                                    directory: dir.appendingPathComponent("direct-bind"),
+                                                                    fqdn: "box.example.ts.net", cliStaging: cliStage))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: elsewhere.path), [])
+    }
+
+    /// Long output keeps its last part, where the cause usually is. The timeout and launch failure have their own text.
+    func testFailureDescriptionKeepsTailAndCoversTimeoutAndLaunch() throws {
+        let long = String(repeating: "a", count: 500) + " END-CAUSE"
+        let failing: [(FirstRunSetup.TailscaleRun, String)] = [
+            (.finished(output: Data(long.utf8), status: 3), "exit status 3:"),
+            (.timeout, "timed out after 60 seconds"),
+            (.launchFailed, "could not be started"),
+        ]
+        for (run, expected) in failing {
+            XCTAssertThrowsError(try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale", runner: { _, _, _ in run },
+                                                                        directory: dir.appendingPathComponent("direct-bind"),
+                                                                        fqdn: "box.example.ts.net", cliStaging: cliStage)) { error in
+                let text = String(describing: error)
+                XCTAssertTrue(text.contains(expected), text)
+                if case .finished = run { XCTAssertTrue(text.hasSuffix("END-CAUSE"), text) }
+            }
+        }
+    }
+
     // MARK: - step 2: WhoIs audit
 
     func testWhoIsParseAndDecideTable() {

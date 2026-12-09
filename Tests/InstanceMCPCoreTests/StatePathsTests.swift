@@ -11,6 +11,8 @@ final class StatePathsTests: XCTestCase {
         XCTAssertNil(StatePaths.parseStateDirectory("~/state"), "a tilde is not expanded by the shell here")
         XCTAssertNil(StatePaths.parseStateDirectory(""))
         XCTAssertNil(StatePaths.parseStateDirectory("/"))
+        XCTAssertNil(StatePaths.parseStateDirectory("/var/../etc"))
+        XCTAssertNil(StatePaths.parseStateDirectory("/var/./state"))
     }
 
     func testDefaultPathsAreUnchangedWhenTheFlagIsAbsent() {
