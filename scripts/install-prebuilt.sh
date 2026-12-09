@@ -8,8 +8,8 @@
 #
 # Usage: install-prebuilt.sh <app> [--allow-login <email|auto>] [--port <n>] [--direct-bind-port <n>]
 #
-# Env: PORT (default 8795), DIRECT_PORT (default 8443; deprecated HTTPS_PORT also accepted).
-# Deprecated flag: --https-port <n> (alias for --direct-bind-port).
+# Env: PORT (default 8795), DIRECT_PORT (default 8443; deprecated HTTPS_PORT also accepted, planned removal in 0.14.0).
+# Deprecated flag: --https-port <n> (alias for --direct-bind-port; planned removal in 0.14.0).
 # Test seams (not used by the package): INSTALL_HOME, ALLOW_UNSIGNED=1,
 # SKIP_LAUNCH=1, SKIP_TAILSCALE=1, LEGACY_LAUNCHCTL (a stub launchctl for the old-agent warning).
 set -euo pipefail
@@ -19,9 +19,9 @@ shift
 LOGIN=auto
 PORT="${PORT:-8795}"
 if [ -n "${DIRECT_PORT:-}" ] && [ -n "${HTTPS_PORT:-}" ]; then
-  echo "installer: HTTPS_PORT is ignored because DIRECT_PORT is set" >&2
+  echo "installer: HTTPS_PORT is ignored because DIRECT_PORT is set (HTTPS_PORT planned removal in 0.14.0)" >&2
 elif [ -z "${DIRECT_PORT:-}" ] && [ -n "${HTTPS_PORT:-}" ]; then
-  echo "installer: HTTPS_PORT is deprecated; use DIRECT_PORT" >&2
+  echo "installer: HTTPS_PORT is deprecated (planned removal in 0.14.0); use DIRECT_PORT" >&2
 fi
 DIRECT_PORT="${DIRECT_PORT:-${HTTPS_PORT:-8443}}"
 while [ "$#" -gt 0 ]; do
@@ -31,7 +31,7 @@ while [ "$#" -gt 0 ]; do
     --direct-bind-port) [ "$#" -ge 2 ] || exit 64; DIRECT_PORT=$2; shift 2 ;;
     --https-port)
       [ "$#" -ge 2 ] || exit 64
-      echo "installer: --https-port is deprecated; use --direct-bind-port" >&2
+      echo "installer: --https-port is deprecated (planned removal in 0.14.0); use --direct-bind-port" >&2
       DIRECT_PORT=$2; shift 2 ;;
     -h|--help) sed -n '2,/^set -euo pipefail/{/^set /d;p;}' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 64 ;;
@@ -325,14 +325,17 @@ if [ "${SKIP_LAUNCH:-0}" != "1" ]; then
     echo "installer: LaunchAgent did not become healthy; see $LOG_DIR/agent.log" >&2
     exit 70
   }
+  AGENT_PID=$(/bin/launchctl print "gui/$UID_/$LABEL" 2>/dev/null | /usr/bin/awk '/pid = / { print $3; exit }' || true)
   DIRECT_READY=0
-  for _ in $(/usr/bin/seq 1 20); do
-    if /usr/sbin/lsof -nP -iTCP:"$DIRECT_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
-      DIRECT_READY=1
-      break
-    fi
-    sleep 0.25
-  done
+  if [ -n "$AGENT_PID" ]; then
+    for _ in $(/usr/bin/seq 1 20); do
+      if /usr/sbin/lsof -nP -a -p "$AGENT_PID" -iTCP:"$DIRECT_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+        DIRECT_READY=1
+        break
+      fi
+      sleep 0.25
+    done
+  fi
   if [ "$DIRECT_READY" != 1 ]; then
     echo "installer: WARNING: direct-bind listener on port $DIRECT_PORT is not listening yet (first certificate issuance may still be in progress); see $LOG_DIR/agent.log" >&2
   fi

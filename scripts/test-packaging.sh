@@ -242,6 +242,15 @@ for bad_port in abc 0 65536 999999999999999999999; do
     exit 1
   fi
 done
+if ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-bad-loopback-port" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
+     PORT=0 "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid >/dev/null 2>&1; then
+  echo "packaging test: invalid PORT=0 was accepted" >&2
+  exit 1
+fi
+HTTPS_ENV_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-https-env" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
+  HTTPS_PORT=9666 "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid 2>&1 >/dev/null)
+echo "$HTTPS_ENV_ERR" | grep -q 'HTTPS_PORT is deprecated'
+/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$TMP/home-https-env/Library/LaunchAgents/dev.openab.computer.plist" | grep -A1 -x ' *--direct-bind-port' | grep -qx ' *9666'
 PREC_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-prec" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
   DIRECT_PORT=9555 HTTPS_PORT=9444 \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid 2>&1 >/dev/null)
