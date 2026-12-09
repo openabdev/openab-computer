@@ -91,11 +91,18 @@ impl Config {
                 ))
             }
         };
+        let require_users = comma_list(users, true);
+        let require_tags = comma_list(tags, true);
+        if mode == WhoIsMode::Enforce && require_users.is_empty() && require_tags.is_empty() {
+            return Err(
+                "MCP_WHOIS_MODE=enforce requires MCP_REQUIRE_USER or MCP_REQUIRE_TAG".to_string(),
+            );
+        }
         Ok(Some(Config {
             port,
             mode,
-            require_users: comma_list(users, true),
-            require_tags: comma_list(tags, true),
+            require_users,
+            require_tags,
         }))
     }
 }
@@ -597,10 +604,28 @@ mod tests {
         .unwrap();
         assert_eq!(c.port, DEFAULT_PORT);
         assert_eq!(c.mode, WhoIsMode::Audit);
-        let enforced = Config::from_values(Some("1"), None, Some("enforce"), None, None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(enforced.mode, WhoIsMode::Enforce);
+        assert!(Config::from_values(Some("1"), None, Some("enforce"), None, None).is_err());
+        let enforced_user = Config::from_values(
+            Some("1"),
+            None,
+            Some("enforce"),
+            Some("User@Example.com"),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(enforced_user.mode, WhoIsMode::Enforce);
+        let enforced_tag = Config::from_values(
+            Some("1"),
+            None,
+            Some("enforce"),
+            None,
+            Some("tag:example"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(enforced_tag.mode, WhoIsMode::Enforce);
+        assert_eq!(WHOIS_TTL, Duration::from_secs(5));
         assert_eq!(c.require_users, ["user@example.com"]);
         assert_eq!(c.require_tags, ["tag:example"]);
         assert!(Config::from_values(Some("1"), Some("0"), None, None, None).is_err());
