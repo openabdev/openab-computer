@@ -406,7 +406,7 @@ let tailnetExposureDisabledForTests = false
 #endif
 // Flag launches without an allow list also get the object (no login: it only withdraws a leftover mapping).
 let tailnetExposure: TailnetExposure? = (firstRunLaunch || ((opts.menuBar || opts.allowLogins.isEmpty) && !installerOwnsOtherPort))
-    && !tailnetExposureDisabledForTests
+    && !tailnetExposureDisabledForTests && !opts.directBind
     ? TailnetExposure(defaults: .standard, loginDetected: exposureLoginDetected, tokenOnly: opts.allowLogins.isEmpty, backendPort: opts.port,
                       runner: FirstRunSetup.systemTailscaleCommandRunner, log: log)
     : nil

@@ -31,9 +31,9 @@ The installer:
    - Either platform: a user who never had an old token gets a new one and must update clients.
 5. writes/starts the Aqua-user LaunchAgent `dev.openab.computer`;
 6. adds the Playwright upstream when `dev.openab.computer.pw-mcp` is installed; and
-7. configures `tailscale serve --https=8444` to loopback port 8795.
+7. enables `--direct-bind` on port `8443` (`--direct-bind-port 8443`, `--public-url https://<dnsname>:8443/mcp`) without configuring `tailscale serve`.
 
-A logged-in GUI user and a logged-in Tailscale app are prerequisites. Package scripts run as root,
+A logged-in GUI user, macOS 15 or later, and a logged-in Tailscale app are prerequisites. Package scripts run as root,
 but immediately enter the console user's GUI bootstrap namespace and drop to that user; no token,
 LaunchAgent or config is written to root's home.
 

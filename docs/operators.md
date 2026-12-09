@@ -46,3 +46,10 @@ written as placeholders or as "an M4 Mac mini".
   Security → Full Disk Access makes the volume readable (verified 2026-09-23: same `ls
   /Volumes/…` went from a 15 s timeout to 39 ms). The grant sticks across re-signing like the
   Screen Recording / Accessibility ones. `exec_start` builds on the RAID work once FDA is granted.
+- **macOS 15+ required; `tailscale serve` is not used on fresh installs (#257).** Direct-bind TLS
+  imports the certificate in memory (`kSecImportToMemoryOnly`, macOS 15+) and resolves caller
+  identity first-hand via `tailscale whois` on port `8443`. Keeping a `tailscale serve` fallback
+  for macOS 14 was rejected because `serve` forwards to loopback where any local process can spoof
+  identity headers; the macOS installer therefore requires macOS 15+ and fails closed on macOS 14.
+  Upgrades do not remove a pre-existing `:8444` `tailscale serve` mapping (that cleanup is tracked
+  separately in #283), so upgraded machines with an existing mapping keep it until removed.
