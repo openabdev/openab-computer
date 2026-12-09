@@ -308,6 +308,28 @@ if grep -q '^serve --https=8444 off' "$TS_LOG_USR8444"; then
   exit 1
 fi
 
+# Non-app-owned or ambiguous :8444 shapes must be left untouched with a warning:
+# 1) Funnel stanza, 2) subpath mount, 3) backend subpath, 4) non-`|--` handler line, 5) mixed backends.
+for case_idx in 1 2 3 4 5; do
+  case "$case_idx" in
+    1) SERVE_CASE=$'https://fixture.tail.example:8444 (Funnel on)\n|-- / proxy http://127.0.0.1:8795' ;;
+    2) SERVE_CASE=$'https://fixture.tail.example:8444 (tailnet only)\n|-- /api proxy http://127.0.0.1:8795' ;;
+    3) SERVE_CASE=$'https://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://127.0.0.1:8795/sub' ;;
+    4) SERVE_CASE=$'https://fixture.tail.example:8444 (tailnet only)\n  / proxy http://127.0.0.1:8795' ;;
+    5) SERVE_CASE=$'https://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://127.0.0.1:8795\n|-- /other proxy http://127.0.0.1:9000' ;;
+  esac
+  TS_LOG_CASE="$TMP/ts-8444-case-$case_idx.log"
+  CASE_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-8444-case-$case_idx" SKIP_LAUNCH=1 \
+    TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_CASE" \
+    FAKE_TS_SERVE_STATUS="$SERVE_CASE" \
+    "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1 >/dev/null)
+  echo "$CASE_ERR" | grep -q 'WARNING: pre-existing tailscale serve :8444 mapping'
+  if grep -q '^serve --https=8444 off' "$TS_LOG_CASE"; then
+    echo "packaging test: ambiguous :8444 case $case_idx was removed" >&2
+    exit 1
+  fi
+done
+
 # Build and inspect the unsigned package shape. A real release passes both sign
 # identities and notarizes; CI cannot access those secrets on a PR.
 ALLOW_UNSIGNED=1 "$ROOT/scripts/package-pkg.sh" "$APP" "$PKG" "$VERSION" >/dev/null

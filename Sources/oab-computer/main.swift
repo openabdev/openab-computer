@@ -193,8 +193,6 @@ func showFirstRunAlert(_ message: String) {
 }
 
 var firstRunNotice: String? = nil
-/// True when the no-flag launch found a Tailscale login. The tailnet access step is offered only then.
-var firstRunLoginDetected = false
 var firstRunLines: [String] = []
 /// The home directory a no-flag launch writes under; nil for flag launches, which keep their defaults.
 var firstRunHome: String? = nil
@@ -205,7 +203,7 @@ if firstRunLaunch {
     // Before anything else writes: a Finder launch's stderr would otherwise go to /dev/null.
     FirstRunSetup.redirectStderr(toLogAt: FirstRunSetup.logPath(home: home))
     #if DEBUG
-    let skipPortProbe = ProcessInfo.processInfo.environment["OAB_COMPUTER_NO_TAILNET_EXPOSURE"] != nil
+    let skipPortProbe = ProcessInfo.processInfo.environment["OAB_COMPUTER_NO_DIRECT_BIND"] != nil
     #else
     let skipPortProbe = false
     #endif
@@ -223,7 +221,7 @@ if firstRunLaunch {
     do {
         let plan = try FirstRunSetup.prepare(home: home)
         opts.tokenFile = plan.tokenPath
-        if let login = plan.allowLogin { opts.allowLogins.insert(login); firstRunLoginDetected = true }
+        if let login = plan.allowLogin { opts.allowLogins.insert(login) }
         firstRunNotice = plan.notice
         firstRunLines = plan.logLines
     } catch {
@@ -357,7 +355,7 @@ let attachManager: AttachManager? = opts.attach
     : nil
 // Debug builds only: the process tests set an environment variable so a test-launched binary never touches Tailscale.
 #if DEBUG
-let tailnetDisabledForTests = ProcessInfo.processInfo.environment["OAB_COMPUTER_NO_TAILNET_EXPOSURE"] != nil
+let tailnetDisabledForTests = ProcessInfo.processInfo.environment["OAB_COMPUTER_NO_DIRECT_BIND"] != nil
 #else
 let tailnetDisabledForTests = false
 #endif

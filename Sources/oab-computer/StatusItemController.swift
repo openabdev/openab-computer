@@ -165,7 +165,6 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         openPermissionSetup(page: nil)
     }
 
-    /// "Allow tailnet access…": the wizard on its tailnet page (a missing core permission still shows page 1 first).
     private func showAlert(_ title: String, _ text: String) {
         let alert = NSAlert()
         alert.messageText = title

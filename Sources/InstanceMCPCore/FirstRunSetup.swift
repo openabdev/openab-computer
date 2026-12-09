@@ -279,7 +279,7 @@ public enum FirstRunSetup {
     }
 
     public typealias TailscaleRunner = (_ cli: String, _ timeout: TimeInterval) -> TailscaleRun
-    /// Like `TailscaleRunner` for any argument list. `TailnetExposure` uses it for `serve` and the status reads.
+    /// Like `TailscaleRunner` for any argument list. Direct-bind certificate and WhoIs helpers use it.
     public typealias TailscaleCommandRunner = (_ cli: String, _ arguments: [String], _ timeout: TimeInterval) -> TailscaleRun
 
     static let tailscaleStatusArguments = ["status", "--self", "--peers=false", "--json"]
