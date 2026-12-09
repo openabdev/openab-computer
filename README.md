@@ -339,8 +339,9 @@ Browser tools keep working afterwards, because the app reaches Playwright over l
 
 - **Migrated automatically by the `.pkg` / `install-prebuilt.sh`:**
   - Rewrites `~/Library/LaunchAgents/dev.openab.computer.plist` to the `0.14.0` flag set (drops retired `--port`, `--direct-bind`, `--host`, and `--insecure-local` flags; writes `--allow-login`, `--token-file`, `--direct-bind-port`, and `--public-url`, and re-derives `--upstream` from the Playwright agent and `--switchboard*` from the saved switchboard config files). **Note:** customized plist flags do not survive a `.pkg` rebuild — `postinstall` hard-codes `--allow-login auto` and recomputes `--direct-bind-port` and `--public-url`.
-  - Preserves `~/.config/oab-computer/token` and macOS TCC permissions (Screen Recording, Accessibility, Full Disk Access) for Developer-ID signed releases.
+  - Preserves `~/.config/oab-computer/token`.
   - Inspects `tailscale serve status` and removes `:8444` automatically (`tailscale serve --https=8444 off`) when it matches the historical app-created shape — a single `(tailnet only)` stanza (never Funnel) with a single `|-- /` proxy handler targeting `http://127.0.0.1:8795`, `http://[::1]:8795`, or `http://localhost:8795` with no subpath. Funnel, subpath, multi-handler, or user-managed `:8444` mappings are left untouched with a warning.
+- **Preserved by the signing identity:** macOS TCC permissions (Screen Recording, Accessibility, Full Disk Access) survive upgrades between Developer-ID signed releases without re-granting.
 - **What to verify after upgrading:**
   - `launchctl print "gui/$(id -u)/dev.openab.computer"` shows the LaunchAgent running (not crash-looping with exit 64).
   - Re-apply any custom LaunchAgent flags (e.g. via `install-prebuilt.sh`) if you previously customized the plist.
@@ -703,7 +704,7 @@ Playwright's tools under its own `tools/list`, filtered by the connection's prof
   tools are not listed, a call says Playwright is not installed, and `sys_info` and the menu show
   the same.
 - **Installing, updating and removing the managed Playwright.** The setup wizard has a **Browser
-  tools** page after Full Disk Access and before the optional tailnet page. Its Playwright box is
+  tools** page after Full Disk Access. Its Playwright box is
   **pre-checked**; the text shows the download size, the three hosts, the install folder and the free
   disk needed, all taken from the manifest built into the app, and says to **uncheck it to skip**.
   Nothing is downloaded until you press **Continue** with the box checked; with the box unchecked,
