@@ -12,12 +12,19 @@ LOG="$(mktemp)"
 # macOS has no coreutils `timeout`; bound with perl alarm.
 t() { local secs="$1"; shift; perl -e 'alarm shift; exec @ARGV' "$secs" "$@"; }
 
+expect_exit64() {
+  t 5 "$@"
+  local rc=$?
+  echo "exit=$rc"
+  [ "$rc" -eq 64 ] || { echo "FAIL: expected exit 64, got $rc for: $*" >&2; exit 1; }
+}
+
 echo "--- no auth flags (expect refusal, exit 64) ---"
-t 5 "$B" --direct-bind-port 18443; echo "exit=$?"
+expect_exit64 "$B" --direct-bind-port 18443
 
 echo "--- retired loopback flags (expect refusal, exit 64) ---"
-t 5 "$B" --port 8795 --token smoke-tok; echo "exit=$?"
-t 5 "$B" --insecure-local; echo "exit=$?"
+expect_exit64 "$B" --port 8795 --token smoke-tok
+expect_exit64 "$B" --insecure-local
 
 if [ -z "$URL" ]; then
   echo "--- no-tailnet start (expect zero TCP listeners) ---"

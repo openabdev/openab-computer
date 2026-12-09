@@ -347,8 +347,9 @@ installer runs the read-only `serve status` at the end and prints a warning if i
 | Mint call, HTTP(S) | `http(s)://<runtime>/admin/sessions/<session>/tools-attach` | Only when the `/attach` body carries an `admin_credential` | Get a one-time attach secret |
 | `tailscale status --self --peers=false --json` | Local child process (read-only) | On the no-flag first-run launch, on every menu-bar launch with an allow list (to read the login), when the app reads the existing mapping at launch, when you turn tailnet access on, and in the recheck while no Tailscale login is detected | Find your Tailscale login and tailnet name, and tell whether `tailscaled` is running |
 | `tailscale status --json` | Local child process (read-only) | Only when the login is looked up and the self-only status above has no user entry for this node, as with Tailscale 1.94.1 on macOS ([#188](https://github.com/openabdev/openab-computer/issues/188)). The installer does the same. This output lists every peer; the app reads only the login of this node from it | Find your Tailscale login |
-| `tailscale serve status --json` | Local child process (read-only) | When the app checks the `:8444` mapping: at launch, when you turn tailnet access on or off, and on the recheck while no Tailscale login is detected | See whether `:8444` is mapped, and to what |
-| `tailscale serve --bg --https=8444 http://127.0.0.1:8795` and `tailscale serve --https=8444 off` | Local child process (changes the mapping) | When you turn tailnet access on or off in the wizard or the menu. If you had turned it on, a launch re-applies it once when the mapping is missing. With no Tailscale login detected and no `--allow-login` configured, launch and the recheck run `serve --https=8444 off` if `:8444` still maps to this app | Create or remove the tailnet HTTPS mapping on `:8444` |
+| `tailscale ip -4` | Local child process (read-only) | On direct-bind listener startup and every 30 s tick | Resolve the node's tailnet IPv4 address (`100.64.0.0/10`) to bind |
+| `tailscale cert --cert-file … --key-file … <fqdn>` | Local child process | At launch and every 12 hours (10 min retry on failure) | Issue or renew the node's TLS certificate for direct-bind `:8443` |
+| `tailscale whois --json <peer-ip>` | Local child process (read-only) | On each direct-bind connection when `--allow-login` or audit logging runs | Verify the caller's tailnet login identity |
 
 The menu bar and the permission wizard also start local processes (`open`, `launchctl`, a
 `--permission-check` re-run of the app). These make no network connections.
@@ -408,14 +409,9 @@ This is about the macOS app process. Tools such as `exec` start child processes 
 your user can.
 
 - It opens no UDP socket and no Unix domain socket.
-- It does not bind a non-loopback address unless you pass `--host`.
-- It serves no TLS. Tailscale terminates TLS in front of it.
-- It never runs `tailscale funnel`, `up`, `set` or `cert`. It runs `tailscale serve` (and
-  `serve … off`) only for port 8444. It does so after you turn tailnet access on or off, for the
-  one launch re-apply of a choice you already made, and for one safety removal: when no Tailscale
-  login is detected and no `--allow-login` is configured, at launch and on its recheck, it runs `tailscale serve --https=8444 off` if
-  `:8444` still maps to this app, because the bearer token alone would then guard that path.
-- Nothing in the menu's Network section probes a port or changes a setting, except the explicit tailnet actions the menu offers. The rows are read from
+- It never binds `127.0.0.1`, `0.0.0.0`, or a LAN interface — it binds only the node's tailnet IPv4 address (`100.64.0.0/10`) with daemon-issued TLS (`tailscale cert`), and starts no network listener if no tailnet address exists.
+- It never runs `tailscale serve`, `tailscale funnel`, `tailscale up`, or `tailscale set`.
+- Nothing in the menu's Network section probes a port or changes a setting. The rows are read from
   the app's own state.
 - On the switchboard path it dials out and opens no extra listener.
 - It downloads nothing at launch and nothing in the background. The only download is the on-demand Playwright install, which runs when you ask for it and is listed under [What the app downloads](#what-the-app-downloads).
@@ -423,26 +419,21 @@ your user can.
 
 ### Exposing it
 
-The tailnet mapping belongs to `tailscaled`. The installer creates it, or the app does when you turn
-tailnet access on (and re-applies it at launch if you had turned it on and it is missing). Removing it (`tailscale serve --https=8444 off`, or "Turn Off Tailnet Access" in
-the menu) closes the tailnet path and leaves the loopback listener.
+Direct-bind on `<tailnet-ipv4>:8443` is always on when a tailnet IPv4 address and certificate are
+available (no opt-out flag, no loopback fallback). If Tailscale is not logged in or no tailnet
+address exists, no network listener is started and the daemon retries every 30 s.
 
-A caller must pass every configured check. The installer always sets both, so a tailnet caller needs
-an allow-listed Tailscale login **and** the bearer token. A no-flag launch falls back to the token
-alone if it cannot find your login, and so does a manual launch without `--allow-login`. Playwright MCP
-has no auth of its own, so it stays on loopback and is reached only through the app. The app does not
-guard `--host`: a non-loopback value binds in plain HTTP. The menu's Local MCP row then says
-"reachable from other devices", but the app does not block it. The app
-trusts a `Tailscale-User-Login` header from any peer, so on a non-loopback bind only the bearer
-token stops a forged header. Keep the default, and always set a token.
+A caller must pass every configured check. The bearer token (`--token` / `--token-file`) is always
+required, and when `--allow-login` is configured the caller's identity from `tailscale whois` must
+also be on the allow list (client-supplied identity headers are stripped). Playwright MCP has no auth
+of its own, so it stays on loopback (or stdio when managed) and is reached only through the app.
 
 ### What the menu shows
 
 The menu bar item has a **Network** section with one row for each of the app's own listener and connections described above. The rows come
-from the app's own state (its `--host`, `--port` and `--upstream` options, its tailnet record and its
-attach manager), not from a port scan. The menu connects to nothing to fill them in. When it cannot
-tell, it says so. The Tailnet row reads "checking…" from launch until the first `serve status` read
-finishes, then "Off", "On" or "unknown (Tailscale status unreadable)"; it never shows "Off" before that read.
+from the app's own state (`--direct-bind-port`, `--upstream`, the resolved tailnet FQDN from `DirectBindRenewal`, and its
+attach manager), not from a port scan. The menu connects to nothing to fill them in. When no tailnet
+address is available yet, the `Tailnet MCP` row reads `not listening (waiting for tailnet address)`.
 Example:
 
 ```
@@ -453,20 +444,15 @@ Switchboard: not configured
 Reverse attach: 0 live grants
 ```
 
-The Tailnet row comes only from Tailscale state (the read-only `serve status` result and your stored
-choice), never from `--public-url`. A `--public-url` that is not the local URL is shown only on the top URL line. When the app has no
-Tailscale state of its own (an installer owns another port), the Tailnet row reads "unknown (not
-checked by this app)", whatever the public URL is. The Browser tools row says "this Mac only" about
-the app's own `--upstream` address. Playwright has no tailnet mapping; the note under the table above covers older installs.
+The `Tailnet MCP` row comes from `DirectBindRenewal` (or `--public-url` if configured).
+The Browser tools row says "this Mac only" about the app's own `--upstream` address. Playwright has
+no tailnet mapping; the note under the table above covers older installs.
 
-Clicking the Local MCP row or the Tailnet URL copies it. Tailnet can also read "Off", "On (existing
-mapping, not managed by this app), <url>" or "opted in, not applied (see the log)". Browser tools
+Clicking the top URL or the `Tailnet MCP` row copies it. Browser tools
 shows the external `--upstream browser` address (and says "(remote)" for a
 non-loopback host), or, with no such upstream, the managed Playwright state ("Playwright ready", "Playwright not installed", "Playwright install not usable" or "Playwright unavailable"),
-for example `Browser tools: Playwright ready`. Reverse attach reads "off" with `--no-attach`. The tailnet actions (Allow, Turn
-Off, Manage with this app) and the Switchboard actions (Configure, Reconnect, Disconnect & forget)
-stay in the menu: the tailnet actions right after the Tailnet row, the Switchboard actions after the
-permissions block.
+for example `Browser tools: Playwright ready`. Reverse attach reads "off" with `--no-attach`. The Switchboard actions (Configure, Reconnect, Disconnect & forget)
+stay in the menu after the permissions block.
 
 ### macOS app and Linux node
 
@@ -876,8 +862,7 @@ ssh <mac> 'cd ~/src/oab-computer && \
 
 `deploy.sh` wraps the binary in `~/.local/oab-computer/oab-computer.app` (bundle id
 `dev.openab.computer`) so TCC grants bind to a stable identity, signs it with the
-given Apple Development identity (any cert of yours; TCC grants are keyed on identity + bundle id, so keep using the same one), installs LaunchAgent `dev.openab.computer` in `gui/$(id -u)`,
-and runs `tailscale serve --bg --https=8444 http://127.0.0.1:8795`.
+given Apple Development identity (any cert of yours; TCC grants are keyed on identity + bundle id, so keep using the same one), and installs LaunchAgent `dev.openab.computer` in `gui/$(id -u)` configured for tailnet direct-bind on `:8443`.
 
 Then, once, on the Mac's own screen, System Settings → Privacy & Security:
 

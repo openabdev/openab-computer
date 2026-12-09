@@ -91,7 +91,7 @@ if [ "$MACOS_MAJOR" -lt 15 ]; then
 fi
 
 # Warn only (read-only: never stops, removes or changes the old agent). A 0.11 or earlier agent is
-# named dev.openab.instance-mcp; it listens on the same port 8795 and would fight this one.
+# named dev.openab.instance-mcp; its Playwright agent on 8794 would fight the new Playwright agent.
 # Test seam: LEGACY_LAUNCHCTL replaces /bin/launchctl for this check (and enables it under SKIP_LAUNCH=1).
 LEGACY_LABEL=dev.openab.instance-mcp
 LEGACY_FOUND=()
@@ -312,14 +312,6 @@ for i in "${!ARGS[@]}"; do "$PB" -c "Add :ProgramArguments:$i string ${ARGS[$i]}
 
 if [ "${SKIP_LAUNCH:-0}" != "1" ]; then
   /bin/launchctl bootstrap "gui/$UID_" "$PLIST"
-  for _ in $(/usr/bin/seq 1 20); do
-    /usr/bin/curl -s -m 1 "http://127.0.0.1:$PORT/healthz" >/dev/null && break
-    sleep 0.25
-  done
-  /usr/bin/curl -fsS -m 2 "http://127.0.0.1:$PORT/healthz" >/dev/null || {
-    echo "installer: LaunchAgent did not become healthy; see $LOG_DIR/agent.log" >&2
-    exit 70
-  }
   AGENT_PID=$(/bin/launchctl print "gui/$UID_/$LABEL" 2>/dev/null | /usr/bin/awk '/pid = / { print $3; exit }' || true)
   DIRECT_READY=0
   if [ -n "$AGENT_PID" ]; then
