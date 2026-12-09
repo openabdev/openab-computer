@@ -42,7 +42,7 @@ validate_port() {
   case "$2" in
     ''|*[!0-9]*) echo "installer: invalid $1 '$2' (expected 1-65535)" >&2; exit 64 ;;
   esac
-  if [ "$2" -lt 1 ] || [ "$2" -gt 65535 ]; then
+  if [ "${#2}" -gt 5 ] || [ "$((10#$2))" -lt 1 ] || [ "$((10#$2))" -gt 65535 ]; then
     echo "installer: invalid $1 '$2' (expected 1-65535)" >&2; exit 64
   fi
 }

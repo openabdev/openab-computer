@@ -235,7 +235,7 @@ DEP_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_DEP" SKIP_LAUNCH=1 SKIP_TAILSCALE
 echo "$DEP_ERR" | grep -q -- '--https-port is deprecated'
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$HOME_DEP/Library/LaunchAgents/dev.openab.computer.plist" | grep -A1 -x ' *--direct-bind-port' | grep -qx ' *9443'
 # Invalid ports are rejected with exit 64, and DIRECT_PORT takes precedence over HTTPS_PORT with a warning.
-for bad_port in abc 0 65536; do
+for bad_port in abc 0 65536 999999999999999999999; do
   if ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-bad-port" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
        "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid --direct-bind-port "$bad_port" >/dev/null 2>&1; then
     echo "packaging test: invalid port '$bad_port' was accepted" >&2
