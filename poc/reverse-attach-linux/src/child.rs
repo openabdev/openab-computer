@@ -85,6 +85,28 @@ pub struct Vector {
 /// with `--sandbox` (Playwright adds `--no-sandbox` otherwise) and never with a port, host or
 /// allowed-hosts flag.
 pub fn launch_vector(rec: &InstallRecord, root: &Path, tmp: &Path, seat: Option<&Seat>) -> Vector {
+    build_launch_vector(rec, root, tmp, seat, true)
+}
+
+/// Launch vector for `browser signin`. Omits `--shared-browser-context` because sign-in holds the
+/// profile exclusively (`run_record::live` + `SharedLock`) and calls `browser_close` to flush
+/// cookies, which Playwright MCP rejects while `--shared-browser-context` is active.
+pub fn launch_vector_for_signin(
+    rec: &InstallRecord,
+    root: &Path,
+    tmp: &Path,
+    seat: &Seat,
+) -> Vector {
+    build_launch_vector(rec, root, tmp, Some(seat), false)
+}
+
+fn build_launch_vector(
+    rec: &InstallRecord,
+    root: &Path,
+    tmp: &Path,
+    seat: Option<&Seat>,
+    shared_context: bool,
+) -> Vector {
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let ver = root.join(&rec.version);
     let node = ver.join("node/bin/node");
@@ -105,11 +127,11 @@ pub fn launch_vector(rec: &InstallRecord, root: &Path, tmp: &Path, seat: Option<
         "chromium".into(),
         "--executable-path".into(),
         s(&chromium),
-        "--shared-browser-context".into(),
-        "--caps".into(),
-        "vision,pdf".into(),
-        "--sandbox".into(),
     ];
+    if shared_context {
+        args.push("--shared-browser-context".into());
+    }
+    args.extend(["--caps".into(), "vision,pdf".into(), "--sandbox".into()]);
     if headless {
         args.push("--headless".into());
     }
