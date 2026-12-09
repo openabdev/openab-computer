@@ -6,9 +6,9 @@
 # Full Disk Access / Screen Recording / Accessibility grants. CI release artifacts
 # arrive Developer-ID signed; local deploy.sh signs first, then calls this script.
 #
-# Usage: install-prebuilt.sh <app> [--allow-login <email|auto>] [--port <n>] [--direct-bind-port <n>]
+# Usage: install-prebuilt.sh <app> [--allow-login <email|auto>] [--direct-bind-port <n>]
 #
-# Env: PORT (default 8795), DIRECT_PORT (default 8443; deprecated HTTPS_PORT also accepted, planned removal in 0.14.0).
+# Env: DIRECT_PORT (default 8443; deprecated HTTPS_PORT also accepted, planned removal in 0.14.0).
 # Deprecated flag: --https-port <n> (alias for --direct-bind-port; planned removal in 0.14.0).
 # Test seams (not used by the package): INSTALL_HOME, ALLOW_UNSIGNED=1,
 # SKIP_LAUNCH=1, SKIP_TAILSCALE=1, LEGACY_LAUNCHCTL (a stub launchctl for the old-agent warning).
@@ -17,7 +17,6 @@ set -euo pipefail
 SOURCE="${1:?usage: install-prebuilt.sh <app> [--allow-login <email|auto>]}"
 shift
 LOGIN=auto
-PORT="${PORT:-8795}"
 if [ -n "${DIRECT_PORT:-}" ] && [ -n "${HTTPS_PORT:-}" ]; then
   echo "installer: HTTPS_PORT is ignored because DIRECT_PORT is set (HTTPS_PORT planned removal in 0.14.0)" >&2
 elif [ -z "${DIRECT_PORT:-}" ] && [ -n "${HTTPS_PORT:-}" ]; then
@@ -27,7 +26,6 @@ DIRECT_PORT="${DIRECT_PORT:-${HTTPS_PORT:-8443}}"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --allow-login) [ "$#" -ge 2 ] || { echo "missing --allow-login value" >&2; exit 64; }; LOGIN=$2; shift 2 ;;
-    --port) [ "$#" -ge 2 ] || exit 64; PORT=$2; shift 2 ;;
     --direct-bind-port) [ "$#" -ge 2 ] || exit 64; DIRECT_PORT=$2; shift 2 ;;
     --https-port)
       [ "$#" -ge 2 ] || exit 64
@@ -46,7 +44,6 @@ validate_port() {
     echo "installer: invalid $1 '$2' (expected 1-65535)" >&2; exit 64
   fi
 }
-validate_port "port" "$PORT"
 validate_port "direct-bind port" "$DIRECT_PORT"
 
 LABEL=dev.openab.computer
@@ -109,7 +106,7 @@ done
 if [ "${#LEGACY_FOUND[@]}" -gt 0 ]; then
   {
     echo "installer: WARNING: the old LaunchAgent ${LEGACY_FOUND[*]} (0.11 or earlier) is still installed."
-    echo "The old main agent listens on port 8795 (the default; the new agent uses $PORT) and the old Playwright agent on 8794; they will fight the new agents for those ports;"
+    echo "The old main agent listens on port 8795 and the old Playwright agent on 8794 (which conflicts with the new Playwright agent);"
     echo "until it is removed, /healthz may be answered by the old agent, so a healthy check does not prove the new agent is bound."
     echo "This installer does not touch it. To stop and remove it, run:"
     for L in "${LEGACY_FOUND[@]}"; do
@@ -264,11 +261,9 @@ PB=/usr/libexec/PlistBuddy
 "$PB" -c 'Add :ProgramArguments array' "$PLIST"
 ARGS=(
   "$APP/Contents/MacOS/oab-computer"
-  --port "$PORT"
   --allow-login "$LOGIN"
   --token-file "$TOKEN_FILE"
   --menu-bar
-  --direct-bind
   --direct-bind-port "$DIRECT_PORT"
   --public-url "$MCP_URL"
 )

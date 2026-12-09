@@ -76,8 +76,11 @@ cmp "$APP/Contents/MacOS/oab-computer" "$INSTALLED/Contents/MacOS/oab-computer"
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -A1 -x ' *--token-file' | grep -qx " *$TOKEN"
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -q -- '--allow-login'
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -q 'test@example.invalid'
-/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -qx ' *--direct-bind'
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -A1 -x ' *--direct-bind-port' | grep -qx ' *8443'
+if /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -qxE ' *(--port|--direct-bind)'; then
+  echo "packaging test: retired --port or --direct-bind flag present in plist" >&2
+  exit 1
+fi
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -q 'https://localhost:8443/mcp'
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -q 'browser=http://127.0.0.1:8794/mcp'
 
@@ -200,7 +203,6 @@ TOKEN2="$HOME2/.config/oab-computer/token"
 [ "$(wc -c <"$TOKEN2" | tr -d ' ')" = 65 ]
 grep -qE '^[0-9a-f]{64}$' "$TOKEN2"
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -A1 -x ' *--token-file' | grep -qx " *$TOKEN2"
-/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -qx ' *--direct-bind'
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -A1 -x ' *--direct-bind-port' | grep -qx ' *8443'
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -q 'https://fixture.tail.example:8443/mcp'
 if grep -q '^serve' "$TS_LOG"; then
@@ -242,11 +244,6 @@ for bad_port in abc 0 65536 999999999999999999999; do
     exit 1
   fi
 done
-if ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-bad-loopback-port" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
-     PORT=0 "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid >/dev/null 2>&1; then
-  echo "packaging test: invalid PORT=0 was accepted" >&2
-  exit 1
-fi
 HTTPS_ENV_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-https-env" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
   HTTPS_PORT=9666 "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid 2>&1 >/dev/null)
 echo "$HTTPS_ENV_ERR" | grep -q 'HTTPS_PORT is deprecated'

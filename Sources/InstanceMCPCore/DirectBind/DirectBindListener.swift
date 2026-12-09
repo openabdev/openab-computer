@@ -2,15 +2,15 @@ import Foundation
 import Network
 import Security
 
-/// The direct listener on the tailnet address (openabdev/openab-computer#257 step 1).
+/// The direct listener on the tailnet address (openabdev/openab-computer#257, #288).
 ///
-/// The listener is stop, bind, retry. A renewed identity or a changed tailnet address stops the serving listener
-/// first, then binds the new one. Two listeners cannot bind the same address and port here (measured on macOS), so
-/// the old one has to be gone before the new one starts. The cost is a gap of a few milliseconds while the new bind
-/// runs. If the bind fails, the port stays closed until the retry, which runs every `bindRetry` seconds. The
-/// requirement this meets: the direct listener is opt-in, and a renewal must not leave the port bound to an old
-/// identity. It does not promise zero-downtime rotation. The loopback listener that `tailscale serve` uses is never
-/// touched.
+/// Direct-bind is the daemon's sole network listener (no loopback listener exists).
+/// The listener is stop, bind, retry: a renewed identity or a changed tailnet address
+/// stops the serving listener first, then binds the new one. Two listeners cannot bind
+/// the same address and port here (measured on macOS), so the old one has to be gone
+/// before the new one starts. The cost is a gap of a few milliseconds while the new bind
+/// runs. If the bind fails, the port stays closed until the retry, which runs every
+/// `bindRetry` seconds. A renewal must not leave the port bound to an old identity.
 ///
 /// All state changes run on one serial queue, so the listener state needs no lock.
 public final class DirectBindListener: @unchecked Sendable {

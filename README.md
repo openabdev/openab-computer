@@ -35,12 +35,12 @@ the intelligence stays in the caller.
 > ([#45](https://github.com/openabdev/openab-computer/issues/45)). Run this only on a Mac you own,
 > for callers you would trust with your keyboard.
 >
-> Installing the `.pkg` (or `install-prebuilt.sh`, macOS 15+) enables direct-bind TLS on port `8443`
-> (`--direct-bind`, `tailscale cert`, and first-hand `tailscale whois` without `tailscale serve`), so
-> the Mac is reachable on your tailnet at `:8443` right after the install. A caller still needs the
-> bearer token and an allowed Tailscale login. A plain app launch without the installer creates no
-> tailnet listener until you turn tailnet access on, and leaves any pre-existing `:8444` `tailscale serve`
-> mapping in place. See [Download and install](#download-and-install).
+> Installing the `.pkg` (or `install-prebuilt.sh`, macOS 15+) or launching the app binds only the
+> node's tailnet IPv4 address on port `8443` with daemon-issued TLS (`tailscale cert`, first-hand
+> `tailscale whois`, no `tailscale serve`, no `127.0.0.1` loopback listener). If no tailnet address
+> is available, no network listener is started until Tailscale is connected. A caller always needs
+> the bearer token (and an allowed Tailscale login when `--allow-login` is set). See
+> [Download and install](#download-and-install).
 
 ```mermaid
 flowchart LR
@@ -53,9 +53,8 @@ flowchart LR
     rt["Agent runtime that was lent this Mac, reverse attach"]
 
     subgraph mac["The Mac, with a desktop user logged in"]
-        ts["tailscale serve, https port 8444, TLS and the Tailscale login header"]
         subgraph app["oab-computer, LaunchAgent dev.openab.computer"]
-            ep["HTTP endpoint 127.0.0.1 port 8795, paths mcp and attach and healthz. Callers are checked as described under Auth"]
+            ep["Direct-bind TLS endpoint on tailnet IPv4 port 8443 (paths mcp, attach, healthz). Verified by bearer token and tailscale whois"]
             mcp["MCP server, shared by the HTTP endpoint and both dial-out clients"]
             tools["Local tools, sys_info exec screenshot ui_snapshot ui_action mouse key osascript"]
             router["BrowserRouter, one Playwright slot, 32 browser tools, owner profile only"]
@@ -300,8 +299,8 @@ Configured checks are **AND**-combined: a request must pass every check that is 
   2026-09-23: no token → 401, correct token → 200, wrong token → 401). The token is stable across
   re-deploys; rotate by deleting `~/.config/oab-computer/token` (macOS) and re-deploying. The first 0.12 run copies a 0.11 token from `~/.config/oab-instance-mcp/token` once, when `~/.config/oab-computer` is created; after that the old file is never read again, so a deleted token is not restored from it. The menu bar shows a masked form and
   copies the full token (see below); it is never written to `agent.log`.
-- `--insecure-local` — allow bare loopback requests with no Tailscale headers. Debugging only.
 - `/healthz` is unauthenticated and says only `ok`.
+- Loopback flags (`--host`, `--port`, `--insecure-local`, `--direct-bind`) were retired in `0.14.0`; local scripts should target `https://<host>.<tailnet>.ts.net:8443/mcp` with `Authorization: Bearer <token>`.
 
 Trust model: `exec` is a full shell as the logged-in user. `/mcp` is "my CLI on my Mac". A
 sandboxed agent never gets `/mcp`; it gets a **reverse attach** under the `observe` or `owner`
@@ -309,23 +308,16 @@ profile (below).
 
 ## Network interfaces and ports
 
-This section describes v0.12.0 (and `main` at the time of writing). Where the Linux bullets say "after 0.12.0", they describe `main`, not the 0.12.0 release. Checked by reading the code and by a read-only look at a running agent
-(an older 0.10.1 install) and a bare 0.12.0 launch. The menu bar item's Network section shows the
-same facts (see [What the menu shows](#what-the-menu-shows)).
-
-The app runs `tailscale serve` in three cases, all for port 8444 only: (a) `serve --bg --https=8444 ...`
-after you turn tailnet access on, from the wizard's tailnet page or the menu; (b) the same command at
-launch, to re-apply the mapping when you had already turned access on and the mapping is missing; (c)
-`serve --https=8444 off` after you turn access off, and as an automatic safety removal when no
-Tailscale login is detected and no `--allow-login` is configured. Every other Tailscale call is
-read-only.
+On macOS (`0.14.0+`, #288), tailnet direct-bind (`:8443`, daemon-issued TLS via `tailscale cert`,
+first-hand `tailscale whois`) is the sole network listener. The `127.0.0.1:8795` loopback listener
+and `tailscale serve` `:8444` management are retired; if no tailnet IPv4 address is available,
+no network listener is started.
 
 ### Listening sockets
 
 | Address:port | Protocol | Who can reach it | What it is for | How it is enabled | Auth |
 |---|---|---|---|---|---|
-| `127.0.0.1:8795` (`--host`, `--port`; `--path` for the `/mcp` route) | TCP, plain HTTP/1.1 | Processes on this Mac only | `/mcp` (POST, DELETE), `/attach` (reverse attach; off with `--no-attach`), `/healthz`. Anything else is 404 | Always, on IPv4 loopback by default. No-flag launch from Finder, the installer's LaunchAgent, or a manual launch. A no-flag launch also briefly binds the port to test it is free, without listening | `/mcp` and `/attach`: [Auth](#auth). `/healthz`: none |
-| `https://<host>.<tailnet>.ts.net:8444` → `127.0.0.1:8795` | HTTPS, terminated by Tailscale | Your tailnet only | The way other machines reach the agent | `scripts/install-prebuilt.sh` (and the `.pkg`) run `tailscale serve --bg --https=8444`. The app runs the same command only after you turn tailnet access on, from the wizard's tailnet page or the menu's "Allow tailnet access…", and removes it with "Turn Off Tailnet Access". A launch with no stored opt-in does not create it. A launch with a stored opt-in re-applies it when it is missing. A mapping that already exists is shown as "On (existing mapping, not managed by this app)" and left alone until you choose "Manage with this app" | Every configured check must pass. The installer configures both: a Tailscale login on the allow list **and** the bearer token |
+| `<tailnet-ipv4>:8443` (`--direct-bind-port`; `--path` for `/mcp`) | HTTPS (TLS via `tailscale cert`), HTTP/1.1 | Your tailnet only | `/mcp` (POST, DELETE), `/attach` (reverse attach; off with `--no-attach`), `/healthz`. Anything else is 404 | Always on when a tailnet IPv4 address exists (no opt-out, no loopback fallback) | `/mcp` and `/attach`: bearer token (`--token` / `--token-file`) + `tailscale whois` when `--allow-login` is set. `/healthz`: none |
 | `127.0.0.1:8794` | TCP, HTTP | Processes on this Mac only. Other machines reach the browser tools only through the app's `--upstream` | Playwright MCP, a **separate process** the app only connects to (`--upstream`). It has no `:8443` or other tailnet access path | Its own LaunchAgent (`poc/pw-mcp/install.sh`), which binds `--host 127.0.0.1` and creates no `tailscale serve` mapping. The app never starts this one. The *managed* Playwright (see [Browser tools](#browser-tools)) is a different thing: a child over stdio that listens on nothing | None in Playwright. The app's [Auth](#auth) applies to callers before it relays browser tools |
 
 The macOS app opens one listening socket. It uses no UDP and no Unix domain sockets. The tables here describe the macOS app; the Linux node's listeners are in
@@ -455,8 +447,7 @@ Example:
 
 ```
 Network
-Local MCP: http://127.0.0.1:8795/mcp (this Mac only)
-Tailnet: On, https://<host>.<tailnet>.ts.net:8444/mcp (your tailnet only)
+Tailnet MCP: https://<host>.<tailnet>.ts.net:8443/mcp (tailnet only)
 Browser tools: Playwright ready
 Switchboard: not configured
 Reverse attach: 0 live grants
