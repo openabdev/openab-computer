@@ -18,6 +18,7 @@ public final class DirectBindRenewal: @unchecked Sendable {
     private let cli: String
     private let runner: FirstRunSetup.TailscaleCommandRunner
     private let directory: URL
+    private let cliStaging: URL
     private let log: @Sendable (String) -> Void
     private let onIdentity: @Sendable (SecIdentity) -> Void
     private let onTick: @Sendable () -> Void
@@ -25,7 +26,7 @@ public final class DirectBindRenewal: @unchecked Sendable {
     private let loadIdentity: @Sendable (URL) throws -> SecIdentity
     private var task: Task<Void, Never>?
 
-    public init(cli: String, runner: @escaping FirstRunSetup.TailscaleCommandRunner, directory: URL,
+    public init(cli: String, runner: @escaping FirstRunSetup.TailscaleCommandRunner, directory: URL, cliStaging: URL,
                 log: @escaping @Sendable (String) -> Void, onIdentity: @escaping @Sendable (SecIdentity) -> Void,
                 onTick: @escaping @Sendable () -> Void = {},
                 addressEvery: TimeInterval = DirectBindRenewal.addressEvery,
@@ -33,6 +34,7 @@ public final class DirectBindRenewal: @unchecked Sendable {
         self.cli = cli
         self.runner = runner
         self.directory = directory
+        self.cliStaging = cliStaging
         self.log = log
         self.onIdentity = onIdentity
         self.onTick = onTick
@@ -43,6 +45,7 @@ public final class DirectBindRenewal: @unchecked Sendable {
     /// Removes leftovers of a run that was killed between export and import, then starts the loop.
     public func start() {
         DirectBindCertificate.sweepStaging(directory: directory)
+        DirectBindCertificate.sweepCLIStaging(cliStaging: cliStaging, log: log)
         task = Task.detached { [self] in await run() }
     }
 
@@ -57,7 +60,8 @@ public final class DirectBindRenewal: @unchecked Sendable {
             if let old = fqdn, old != name {
                 log("direct-bind: certificate name changed \(old) -> \(name)")
             }
-            let changed = try DirectBindCertificate.issueOrRenew(cli: cli, runner: runner, directory: directory, fqdn: name)
+            let changed = try DirectBindCertificate.issueOrRenew(cli: cli, runner: runner, directory: directory, fqdn: name,
+                                                                 cliStaging: cliStaging)
             let bundleURL = DirectBindCertificate.bundleURL(directory: directory, fqdn: name)
             let bytes = try Data(contentsOf: bundleURL)
             if bytes != loaded {

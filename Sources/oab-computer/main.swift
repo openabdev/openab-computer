@@ -39,6 +39,8 @@ struct Options {
     /// Direct-bind mode (openabdev/openab-computer#257): TLS on the tailnet address, WhoIs login enforced against --allow-login. Off by default.
     var directBind = false
     var directBindPort: UInt16 = 8443
+    /// Absolute directory for the audit file and the direct-bind directory (nil: the default paths).
+    var stateDirectory: String? = nil
 }
 
 func usage() -> Never {
@@ -77,6 +79,10 @@ func usage() -> Never {
                       authorizes).
       --direct-bind-port <n>
                       Port of that listener (default 8443).
+      --state-dir <absolute path>
+                      Keep the audit file (audit.jsonl) and the direct-bind certificate directory under this
+                      directory instead of ~/Library/Application Support/oab-computer and
+                      ~/.config/oab-computer. Default: the standard paths.
       --no-attach     Disable the reverse-attach plane (POST/GET /attach, DELETE /attach/{id}):
                       the human-credentialed endpoint through which Connect / Remote lends this
                       Mac to one openab-pty session (this Mac dials the pod; see the ADR).
@@ -141,6 +147,11 @@ while !args.isEmpty {
     case "--direct-bind-port":
         guard let p = UInt16(next(a)), p != 0 else { fputs("bad --direct-bind-port\n", stderr); usage() }
         opts.directBindPort = p
+    case "--state-dir":
+        guard let dir = StatePaths.parseStateDirectory(next(a)) else {
+            fputs("--state-dir wants an absolute path without . or .. components\n", stderr); usage()
+        }
+        opts.stateDirectory = dir
     case "--switchboard": opts.switchboard = next(a)
     case "--switchboard-secret-file": opts.switchboardSecretFile = next(a)
     case "--switchboard-allow-secure-set-value": opts.switchboardAllowSecureSetValue = true
@@ -356,11 +367,11 @@ let server = MCPServer(
     browser: browserRouter
 )
 /// Every `desktop` → `observe` mapping is recorded here as well as in the log (#59).
-let auditLog = FileAuditLog(log: log)
+let auditLog = FileAuditLog(url: StatePaths.auditURL(stateDirectory: opts.stateDirectory), log: log)
 let attachManager: AttachManager? = opts.attach
     ? AttachManager(server: server,
-                    store: opts.persistGrants ? FileGrantStore(url: firstRunHome.map { FirstRunSetup.grantsURL(home: $0) }
-                                                                 ?? FileGrantStore.defaultURL, log: log) : nil,
+                    store: opts.persistGrants ? FileGrantStore(url: StatePaths.grantsURL(stateDirectory: opts.stateDirectory, home: firstRunHome),
+                                                                 log: log) : nil,
                     audit: auditLog,
                     log: log)
     : nil
@@ -444,7 +455,8 @@ if opts.directBind {
             whois: { ip, port, req, auth, id in audit.record(peerIP: ip, peerPort: port, request: req, auth: auth, identity: id) },
             onAuditDrop: { audit.recordDrop(dropped: $0) })
         directBindRenewal = DirectBindRenewal(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner,
-                                              directory: DirectBindCertificate.directory(), log: log,
+                                              directory: StatePaths.directBindDirectory(stateDirectory: opts.stateDirectory),
+                                              cliStaging: DirectBindCertificate.cliStagingDirectory(), log: log,
                                               onIdentity: { directListener.install(identity: $0) },
                                               onTick: { directListener.tick() })
         directBindRenewal?.start()
