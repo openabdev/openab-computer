@@ -26,10 +26,16 @@ final class StatePathsTests: XCTestCase {
                        "/Users/example/.config/oab-computer/direct-bind")
     }
 
-    func testStateDirectoryMovesAuditAndDirectBindPaths() {
+    func testStateDirectoryMovesAuditDirectBindAndGrantsPaths() {
         XCTAssertEqual(StatePaths.auditURL(stateDirectory: "/var/state").path, "/var/state/audit.jsonl")
         XCTAssertEqual(StatePaths.directBindDirectory(stateDirectory: "/var/state", home: "/Users/example").path,
                        "/var/state/direct-bind")
+        XCTAssertEqual(StatePaths.grantsURL(stateDirectory: "/var/state").path, "/var/state/grants.json")
+        XCTAssertNotEqual(StatePaths.grantsURL(stateDirectory: "/var/state-a"),
+                          StatePaths.grantsURL(stateDirectory: "/var/state-b"))
+        XCTAssertEqual(StatePaths.grantsURL(stateDirectory: nil, home: "/Users/example"),
+                       FirstRunSetup.grantsURL(home: "/Users/example"))
+        XCTAssertEqual(StatePaths.grantsURL(stateDirectory: nil), FileGrantStore.defaultURL)
     }
 
     func testCLIStagingIsTheSandboxAllowedHomeLocation() {

@@ -370,8 +370,8 @@ let server = MCPServer(
 let auditLog = FileAuditLog(url: StatePaths.auditURL(stateDirectory: opts.stateDirectory), log: log)
 let attachManager: AttachManager? = opts.attach
     ? AttachManager(server: server,
-                    store: opts.persistGrants ? FileGrantStore(url: firstRunHome.map { FirstRunSetup.grantsURL(home: $0) }
-                                                                 ?? FileGrantStore.defaultURL, log: log) : nil,
+                    store: opts.persistGrants ? FileGrantStore(url: StatePaths.grantsURL(stateDirectory: opts.stateDirectory, home: firstRunHome),
+                                                                 log: log) : nil,
                     audit: auditLog,
                     log: log)
     : nil

@@ -116,9 +116,6 @@ public enum DirectBindCertificate {
         defer { try? FileManager.default.removeItem(at: runDir) }
         let cliCrt = runDir.appendingPathComponent("\(fqdn).crt")
         let cliKey = runDir.appendingPathComponent("\(fqdn).key")
-        // Created empty at mode 0600 before the CLI runs, so the key is never readable under the default umask.
-        try writePrivate(Data(), to: cliCrt)
-        try writePrivate(Data(), to: cliKey)
         let stagePem = staging.appendingPathComponent("\(fqdn).pem")
         let live = bundleURL(directory: directory, fqdn: fqdn)
         defer { try? FileManager.default.removeItem(at: stagePem) }
@@ -182,8 +179,9 @@ public enum DirectBindCertificate {
 
     // MARK: - files
 
-    /// One line for a failed CLI run: the exit status and the first 400 characters of its output (stderr, appended by
-    /// the runner for a failing exit). A run that timed out or did not start says so. No key bytes are in the output.
+    /// One line for a failed CLI run: the exit status and up to 400 characters of its output (the first 200 and last
+    /// 200 characters when longer, from stderr appended by the runner for a failing exit). A run that timed out or
+    /// did not start says so. No key bytes are in the output.
     static func describe(_ run: FirstRunSetup.TailscaleRun) -> String {
         switch run {
         case .finished(let output, let status):
@@ -202,11 +200,44 @@ public enum DirectBindCertificate {
         }
     }
 
-    /// Removes everything under the CLI staging directory: the per-run directories a killed run left behind. Called once
-    /// at startup. A missing directory is not an error.
-    public static func sweepCLIStaging(cliStaging: URL) {
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: cliStaging.path) else { return }
-        for name in names { try? FileManager.default.removeItem(at: cliStaging.appendingPathComponent(name)) }
+    /// Removes entries under the CLI staging directory older than `maxAge` (default: twice `cliTimeout`), so a
+    /// startup sweep never deletes another daemon's in-flight `tailscale cert` run. Called once at startup. A missing
+    /// directory is not an error.
+    public static func sweepCLIStaging(cliStaging: URL, maxAge: TimeInterval = cliTimeout * 2,
+                                       now: Date = Date(), log: @Sendable (String) -> Void = { _ in }) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: cliStaging.path) else { return }
+        let names: [String]
+        do {
+            names = try fm.contentsOfDirectory(atPath: cliStaging.path)
+        } catch {
+            log("direct-bind: cli staging sweep failed: \(error.localizedDescription)")
+            return
+        }
+        var removed = 0
+        var failed = 0
+        for name in names {
+            let entry = cliStaging.appendingPathComponent(name)
+            // Use lstat so a symlink's own mtime is checked and removeItem never follows it.
+            var info = stat()
+            guard lstat(entry.path, &info) == 0 else {
+                failed += 1
+                continue
+            }
+            let modified = Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec)
+                + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000)
+            guard now.timeIntervalSince(modified) >= maxAge else { continue }
+            do {
+                try fm.removeItem(at: entry)
+                removed += 1
+            } catch {
+                failed += 1
+                log("direct-bind: cli staging sweep could not remove \(name): \(error.localizedDescription)")
+            }
+        }
+        if removed > 0 || failed > 0 {
+            log("direct-bind: cli staging sweep removed \(removed) stale entry(ies), \(failed) failed")
+        }
     }
 
     /// Removes `identity-*.p12` files that a run killed between export and import left in `.staging/`. Each one holds

@@ -242,13 +242,22 @@ final class DirectBindTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cliStage.path), [])
     }
 
-    /// A killed run leaves its directory behind; the startup sweep removes it.
-    func testStartupSweepRemovesLeftoverCLIOutput() throws {
-        let leftover = cliStage.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: leftover, withIntermediateDirectories: true)
-        try Data("key".utf8).write(to: leftover.appendingPathComponent("box.example.ts.net.key"))
-        DirectBindCertificate.sweepCLIStaging(cliStaging: cliStage)
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cliStage.path), [])
+    /// A killed run leaves its directory behind; the startup sweep removes stale entries older than `maxAge` while
+    /// keeping fresh in-flight directories from another daemon intact.
+    func testStartupSweepRemovesOnlyStaleCLIOutput() throws {
+        let stale = cliStage.appendingPathComponent("stale-run", isDirectory: true)
+        let active = cliStage.appendingPathComponent("active-run", isDirectory: true)
+        try FileManager.default.createDirectory(at: stale, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: active, withIntermediateDirectories: true)
+        try Data("key".utf8).write(to: stale.appendingPathComponent("box.example.ts.net.key"))
+        try Data("key".utf8).write(to: active.appendingPathComponent("box.example.ts.net.key"))
+        let past = Date().addingTimeInterval(-(DirectBindCertificate.cliTimeout * 2 + 10))
+        try FileManager.default.setAttributes([.modificationDate: past], ofItemAtPath: stale.path)
+
+        let logs = LogLines()
+        DirectBindCertificate.sweepCLIStaging(cliStaging: cliStage, log: { logs.add($0) })
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cliStage.path), ["active-run"])
+        XCTAssertTrue(logs.contains("removed 1 stale entry(ies), 0 failed"))
         DirectBindCertificate.sweepCLIStaging(cliStaging: dir.appendingPathComponent("never-created"))
     }
 

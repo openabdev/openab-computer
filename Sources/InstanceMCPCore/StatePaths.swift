@@ -1,8 +1,8 @@
 import Foundation
 
 /// The `--state-dir` option (openabdev/openab-computer, direct-bind). Without it every path is the one the installed
-/// agent has always used. With it, the audit file and the direct-bind directory move under the given directory. The
-/// grant record, the Playwright install and the Tailscale CLI staging do not move.
+/// agent has always used. With it, the audit file, the direct-bind directory, and the reverse-attach grants file move
+/// under the given directory. The Playwright install and the Tailscale CLI staging do not move.
 public enum StatePaths {
     /// The value of `--state-dir`: an absolute path without trailing slashes. Nil for a relative path, an empty path,
     /// the root, or a path with a `.` or `..` component.
@@ -24,5 +24,14 @@ public enum StatePaths {
     public static func directBindDirectory(stateDirectory: String?, home: String = NSHomeDirectory()) -> URL {
         guard let stateDirectory else { return DirectBindCertificate.directory(home: home) }
         return URL(fileURLWithPath: stateDirectory).appendingPathComponent("direct-bind")
+    }
+
+    /// The reverse-attach grants file: `<state>/grants.json`, or the default (`FirstRunSetup.grantsURL` for a
+    /// no-flag launch, otherwise `FileGrantStore.defaultURL`).
+    public static func grantsURL(stateDirectory: String?, home: String? = nil) -> URL {
+        if let stateDirectory {
+            return URL(fileURLWithPath: stateDirectory).appendingPathComponent("grants.json")
+        }
+        return home.map { FirstRunSetup.grantsURL(home: $0) } ?? FileGrantStore.defaultURL
     }
 }

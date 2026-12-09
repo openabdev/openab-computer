@@ -45,7 +45,7 @@ public final class DirectBindRenewal: @unchecked Sendable {
     /// Removes leftovers of a run that was killed between export and import, then starts the loop.
     public func start() {
         DirectBindCertificate.sweepStaging(directory: directory)
-        DirectBindCertificate.sweepCLIStaging(cliStaging: cliStaging)
+        DirectBindCertificate.sweepCLIStaging(cliStaging: cliStaging, log: log)
         task = Task.detached { [self] in await run() }
     }
 
