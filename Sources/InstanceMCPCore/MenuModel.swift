@@ -334,7 +334,7 @@ extension MenuModel {
                                    copyValue: nil))
         }
 
-        if let publicURL {
+        if let publicURL, publicURL != directBindURL {
             rows.append(NetworkRow(kind: .publicURL,
                                    text: "Public URL: \(publicURL) (as configured with --public-url, not checked)",
                                    copyValue: publicURL))

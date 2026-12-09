@@ -545,9 +545,11 @@ final class DirectBindTests: XCTestCase {
         }
         let loads = DirectBindCallCounter()
         let installs = DirectBindCallCounter()
+        let fqdnCallbacks = DirectBindCallCounter()
         let renewal = DirectBindRenewal(
             cli: "/fake/tailscale", runner: runner, directory: dir, cliStaging: cliStage, log: { _ in },
             onIdentity: { _ in installs.bump() },
+            onFQDN: { _ in fqdnCallbacks.bump() },
             loadIdentity: { url in
                 loads.bump()
                 if loads.value == 1 { throw SimulatedLoadFailure() }
@@ -558,12 +560,15 @@ final class DirectBindTests: XCTestCase {
         XCTAssertEqual(renewal.step(fqdn: &fqdn, loaded: &loaded), DirectBindRenewal.retryEvery)
         XCTAssertNil(loaded)
         XCTAssertEqual(installs.value, 0)
+        XCTAssertEqual(fqdnCallbacks.value, 0, "onFQDN must not fire before identity load succeeds")
         XCTAssertEqual(renewal.step(fqdn: &fqdn, loaded: &loaded), DirectBindRenewal.renewEvery)
         XCTAssertNotNil(loaded)
         XCTAssertEqual(installs.value, 1, "the bundle whose first load failed is loaded on the retry")
+        XCTAssertEqual(fqdnCallbacks.value, 1, "onFQDN fires once identity load succeeds")
         XCTAssertEqual(renewal.step(fqdn: &fqdn, loaded: &loaded), DirectBindRenewal.renewEvery)
         XCTAssertEqual(loads.value, 2, "unchanged bytes after a good load are not loaded again")
         XCTAssertEqual(installs.value, 1)
+        XCTAssertEqual(fqdnCallbacks.value, 1)
     }
 
     /// The node name is read on every step. A change is logged, and the new name gets its own certificate.

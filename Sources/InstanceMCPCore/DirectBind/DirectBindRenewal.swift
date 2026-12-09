@@ -60,12 +60,6 @@ public final class DirectBindRenewal: @unchecked Sendable {
     public func step(fqdn: inout String?, loaded: inout Data?) -> TimeInterval {
         do {
             let name = try DirectBindCertificate.fqdn(cli: cli, runner: runner)
-            if fqdn != name {
-                if let old = fqdn {
-                    log("direct-bind: certificate name changed \(old) -> \(name)")
-                }
-                onFQDN(name)
-            }
             let changed = try DirectBindCertificate.issueOrRenew(cli: cli, runner: runner, directory: directory, fqdn: name,
                                                                  cliStaging: cliStaging)
             let bundleURL = DirectBindCertificate.bundleURL(directory: directory, fqdn: name)
@@ -81,7 +75,13 @@ public final class DirectBindRenewal: @unchecked Sendable {
             // leave a retired name's bundle behind, which the sweep also covers.
             DirectBindCertificate.sweepRetiredBundles(directory: directory,
                                                       keeping: DirectBindCertificate.bundleURL(directory: directory, fqdn: name))
-            fqdn = name
+            if fqdn != name {
+                if let old = fqdn {
+                    log("direct-bind: certificate name changed \(old) -> \(name)")
+                }
+                fqdn = name
+                onFQDN(name)
+            }
             return DirectBindRenewal.renewEvery
         } catch {
             log("direct-bind: certificate not updated: \(error)")

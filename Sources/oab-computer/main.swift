@@ -387,9 +387,11 @@ if !tailnetDisabledForTests {
                                               onIdentity: { directListener.install(identity: $0) },
                                               onFQDN: { fqdn in
                                                   let url = "https://\(fqdn):\(directPort)\(mcpPath)"
-                                                  resolvedDirectBindURL = url
-                                                  if statusItem != nil {
-                                                      DispatchQueue.main.async { MainActor.assumeIsolated { statusItem?.directBindURL = url } }
+                                                  DispatchQueue.main.async {
+                                                      MainActor.assumeIsolated {
+                                                          resolvedDirectBindURL = url
+                                                          statusItem?.directBindURL = url
+                                                      }
                                                   }
                                               },
                                               onTick: { directListener.tick() })

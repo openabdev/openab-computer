@@ -59,9 +59,36 @@ final class RetireLoopbackTests: XCTestCase {
             upstreams: [],
             switchboard: nil,
             liveGrants: 1,
-            attachEnabled: true
+            attachEnabled: true,
+            publicURL: url
         )
         XCTAssertEqual(live.rows.first?.text, "Tailnet MCP: \(url) (tailnet only)")
         XCTAssertEqual(live.rows.first?.copyValue, url)
+        XCTAssertFalse(live.rows.contains { $0.kind == .publicURL }, "duplicate publicURL equal to directBindURL is omitted")
+
+        let customPublic = MenuModel.directBindNetworkSection(
+            directBindURL: url,
+            upstreams: [],
+            switchboard: nil,
+            liveGrants: 1,
+            attachEnabled: true,
+            publicURL: "https://custom.example.com/mcp"
+        )
+        XCTAssertTrue(customPublic.rows.contains { $0.kind == .publicURL })
+    }
+
+    func testAuthRefusalsDoNotCiteRetiredFlags() {
+        let refusal = AuthPolicy(allowedLogins: ["a@b"]).directBindRefusal(directBind: true) ?? ""
+        XCTAssertFalse(refusal.contains("--direct-bind"))
+        XCTAssertTrue(refusal.contains("--token"))
+
+        do {
+            try AuthPolicy().validate()
+            XCTFail("expected validate() to throw")
+        } catch {
+            let msg = "\(error)"
+            XCTAssertFalse(msg.contains("--insecure-local"))
+            XCTAssertFalse(msg.contains("--direct-bind"))
+        }
     }
 }
