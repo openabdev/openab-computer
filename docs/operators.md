@@ -52,7 +52,8 @@ written as placeholders or as "an M4 Mac mini".
   for macOS 14 was rejected because `serve` forwards to loopback where any local process can spoof
   identity headers; the macOS installer therefore requires macOS 15+ and fails closed on macOS 14.
   Upgrading via the `.pkg` / `install-prebuilt.sh` rewrites the LaunchAgent plist to the `0.14.0`
-  flag set and automatically removes provably app-owned `:8444` `tailscale serve` mappings — i.e.,
-  every proxy backend under `:8444` targets `http://127.0.0.1:8795`, `http://[::1]:8795`, or
-  `http://localhost:8795` with no non-proxy mounts; user-managed or ambiguous `:8444` mappings are
-  left untouched with a warning.
+  flag set and automatically removes `:8444` `tailscale serve` mappings that match the historical
+  app-created shape — a single `(tailnet only)` stanza (never Funnel) with a single `|-- /` proxy
+  handler targeting `http://127.0.0.1:8795`, `http://[::1]:8795`, or `http://localhost:8795` with
+  no subpath; Funnel, subpath, multi-handler, or user-managed `:8444` mappings are left untouched
+  with a warning.
