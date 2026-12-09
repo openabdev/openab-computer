@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Builds the Linux hands node release binary inside a Debian 12 container, so it links against
-# glibc 2.36 and runs on Debian 12, Raspberry Pi OS bookworm and everything newer. A binary built on
-# an Ubuntu 24.04 runner can need a newer glibc (the arm64 one needed 2.39 in 0.13.0).
+# Builds the Linux hands node release binary inside a Debian 12 build-baseline container, so it links
+# against glibc 2.36 and runs on Ubuntu 22.04/24.04, Debian 13, Raspberry Pi OS (trixie) and newer.
+# A binary built on an Ubuntu 24.04 runner can need a newer glibc (the arm64 one needed 2.39 in 0.13.0).
 #
 #   scripts/build-linux-debian12.sh
 #

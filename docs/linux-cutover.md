@@ -669,7 +669,8 @@ Both are decided by the owner; neither is reopened here.
 ## What is supported
 
 Support follows ADR D16: Ubuntu 22.04 and 24.04 on amd64 and arm64 have automated release smoke cells;
-Debian 12 has a container job on both architectures; Debian 12 hosts and Raspberry Pi OS hardware get
-a manual run per release, recorded in `docs/release-records/linux-VERSION.md`. The table with the
+Debian 12 provides the glibc 2.36 build-baseline container job on both architectures; Debian 13 /
+Raspberry Pi OS hardware and supported Ubuntu hosts get manual runs per release, recorded in
+`docs/release-records/linux-VERSION.md`. The table with the
 current state is [Supported systems](linux-setup.md#supported-systems). A row is "tested" only when its
 record says so; the glibc rule makes a distribution supported without being run.
