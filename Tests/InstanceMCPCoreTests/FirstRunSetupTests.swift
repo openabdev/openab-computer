@@ -524,36 +524,59 @@ final class FirstRunSetupTests: XCTestCase {
         }
     }
 
-    func testNoArgumentLaunchCreatesTokenAndServesMCP() throws {
+    /// Waits for `needle` to appear in `FirstRunSetup.logPath(home: home)`, up to 10 seconds.
+    private func waitForLog(_ needle: String) -> Bool {
+        let logPath = FirstRunSetup.logPath(home: home)
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline {
+            if let text = try? String(contentsOfFile: logPath, encoding: .utf8),
+               text.contains(needle) {
+                return true
+            }
+            usleep(100_000)
+        }
+        return false
+    }
+
+    /// Returns any TCP listening sockets owned by `pid` via `lsof`.
+    private func listeningTCP(pid: Int32) -> String {
+        let p = Process()
+        let out = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+        p.arguments = ["-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", String(pid)]
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return "" }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func testNoArgumentLaunchCreatesTokenAndStartsWithoutLoopbackListener() throws {
         let binary = try builtBinary()
-        // Runs on a free port through the test seam, so a busy 8795 on a developer Mac does not affect it.
-        // The default port is checked only by testNoArgumentLaunchUsesDefaultPortWhenItIsFree.
-        let port = freePort()
-
         let tokenPath = FirstRunSetup.tokenPath(home: home)
-        let url = URL(string: "http://127.0.0.1:\(port)/mcp")!
 
-        let first = try launchWithoutArguments(binary, port: port)
+        let first = try launchWithoutArguments(binary)
         defer { stop(first) }
-        XCTAssertEqual(waitForStatus(of: url, bearer: nil), 401,
-                       "the no-flag launch serves /mcp on 127.0.0.1 and refuses a request without a bearer")
+        XCTAssertTrue(waitForLog("starting in tailnet direct-bind mode"),
+                      "no-arg launch must start in tailnet direct-bind mode")
+        XCTAssertEqual(listeningTCP(pid: first.processIdentifier), "",
+                       "no loopback or other TCP listener may start without a tailnet address")
         XCTAssertEqual(try mode(of: tokenPath), 0o600, "the first launch creates the token file at mode 600")
         let token = try String(contentsOfFile: tokenPath, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         XCTAssertEqual(token.count, 64)
-        assertTokenAuthentication(url: url, token: token, "the token created on first run")
         stop(first)
 
-        // Wait for the port to free before the second launch.
-        for _ in 0..<50 where FirstRunSetup.isPortInUse(host: "127.0.0.1", port: port) { usleep(100_000) }
-
-        let second = try launchWithoutArguments(binary, port: port)
+        let second = try launchWithoutArguments(binary)
         defer { stop(second) }
-        XCTAssertEqual(waitForStatus(of: url, bearer: nil), 401, "the second no-flag launch starts too")
+        XCTAssertTrue(waitForLog("no-flag launch: token file \(tokenPath) reused"),
+                      "the second no-flag launch reuses the stored token")
+        XCTAssertEqual(listeningTCP(pid: second.processIdentifier), "",
+                       "no loopback listener on second launch either")
         XCTAssertEqual(try String(contentsOfFile: tokenPath, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines), token, "a later launch reuses the stored token")
         XCTAssertEqual(try mode(of: tokenPath), 0o600)
-        assertTokenAuthentication(url: url, token: token, "the reused token")
 
         // A Finder launch has no LaunchAgent, so its first-run lines reach agent.log only through the stderr redirect.
         // Both launches must log what they did, and neither may log the token.
@@ -565,19 +588,5 @@ final class FirstRunSetupTests: XCTestCase {
                       "the second launch logs that it reused the token file")
         XCTAssertTrue(log.contains(FirstRunSetup.tokenOnlyNotice) || log.contains("no-flag launch: Tailscale login detected"),
                       "the Tailscale result (token-only notice or detected login) reaches the log")
-    }
-
-    /// The default-port check. It runs only where 127.0.0.1:8795 is free (a clean CI runner). Where the installed
-    /// agent holds the port it is skipped, and the skip names the holder. The test never stops that process.
-    func testNoArgumentLaunchUsesDefaultPortWhenItIsFree() throws {
-        let binary = try builtBinary()
-        if FirstRunSetup.isPortInUse(host: "127.0.0.1", port: 8795) {
-            throw XCTSkip("127.0.0.1:8795 is held by \(holderOfDefaultPort()); the default-port check runs only on a clean runner")
-        }
-        let child = try launchWithoutArguments(binary)
-        defer { stop(child) }
-        let url = URL(string: "http://127.0.0.1:8795/mcp")!
-        XCTAssertEqual(waitForStatus(of: url, bearer: nil), 401,
-                       "a launch with no arguments serves /mcp on the default port 8795")
     }
 }

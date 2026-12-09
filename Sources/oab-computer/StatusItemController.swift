@@ -12,8 +12,12 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private let menu = NSMenu()
     private let version: String
     private let url: String
-    /// What the menu shows and copies as the URL: the verified tailnet URL while access is on, else the local one.
-    private var currentURL: String { exposure?.publicURL ?? url }
+    /// Live direct-bind tailnet URL (`https://<fqdn>:<port><path>`), set once Tailscale resolves a node name.
+    var directBindURL: String? {
+        didSet { refreshSwitchboardTitle() }
+    }
+    /// What the menu shows and copies as the URL: the live direct-bind tailnet URL, else `--public-url` if configured.
+    private var currentURL: String? { directBindURL ?? (url.isEmpty ? nil : url) }
     /// The launchd job label when this process is a launchd job (`XPC_SERVICE_NAME`), nil for a Finder or terminal run.
     private let launchdJobLabel: String?
     private var underLaunchd: Bool { launchdJobLabel != nil }
@@ -31,7 +35,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         store: store,
         launch: { [launchdJobLabel] in
             // Under this app's LaunchAgent, KeepAlive brings the app back after the exit. Otherwise a detached shell
-            // waits for this pid to exit (which frees 127.0.0.1:8795) and then starts the same invocation again: the
+            // waits for this pid to exit (which frees the direct-bind port) and then starts the same invocation again: the
             // bundle for a Finder launch, the same executable and arguments for a flag launch from a terminal.
             guard launchdJobLabel == nil else { return true }
             let p = Process()
@@ -388,7 +392,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         refreshPermissionStatus()
 
         menu.addItem(label("OpenAB Computer \(version)"))
-        menu.addItem(label(currentURL, action: #selector(copyURL), tip: "Click to copy"))
+        if let u = currentURL {
+            menu.addItem(label(u, action: #selector(copyURL), tip: "Click to copy"))
+        } else {
+            menu.addItem(label("Not listening (waiting for tailnet address)"))
+        }
         if let token, !token.isEmpty {
             menu.addItem(label("Token: \(Self.mask(token))", action: #selector(copyToken), tip: "Click to copy the bearer token"))
         }
@@ -712,15 +720,23 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     /// The one place the Network rows are computed, for the first draw and every in-place refresh.
     private func currentNetworkSection() -> NetworkSection {
-        let tailnetState: NetworkTailnetState = exposure == nil
-            ? MenuModel.tailnetStateWithoutExposure(publicURL: externalPublicURL)
-            : MenuModel.networkTailnetState(
-                publicURL: exposure?.publicURL,
-                optedIn: (exposure?.optedIn ?? false) || (exposure?.unconfirmed ?? false),
-                existingMapping: exposure?.existingMapping ?? false,
-                uncertain: (exposure?.uncertain ?? false)
-                    || (exposure.map { MenuModel.tailnetStatusUnreadable(offered: $0.offersExposure, tokenOnly: $0.tokenOnly) } ?? false),
-                checking: exposure?.checking ?? false)
+        if exposure == nil {
+            return MenuModel.directBindNetworkSection(
+                directBindURL: directBindURL,
+                upstreams: upstreams,
+                switchboard: switchboardSupervisor == nil ? nil : switchboardRowInput(),
+                liveGrants: lastGrantCount,
+                attachEnabled: attachEnabled,
+                publicURL: url.isEmpty ? nil : url,
+                browser: browserState)
+        }
+        let tailnetState: NetworkTailnetState = MenuModel.networkTailnetState(
+            publicURL: exposure?.publicURL,
+            optedIn: (exposure?.optedIn ?? false) || (exposure?.unconfirmed ?? false),
+            existingMapping: exposure?.existingMapping ?? false,
+            uncertain: (exposure?.uncertain ?? false)
+                || (exposure.map { MenuModel.tailnetStatusUnreadable(offered: $0.offersExposure, tokenOnly: $0.tokenOnly) } ?? false),
+            checking: exposure?.checking ?? false)
         return MenuModel.networkSection(
             bindHost: bindHost, bindPort: bindPort, path: path, upstreams: upstreams, tailnet: tailnetState,
             switchboard: switchboardSupervisor == nil ? nil : switchboardRowInput(),
@@ -852,8 +868,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     @objc private func copyURL() {
+        guard let u = currentURL else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(currentURL, forType: .string)
+        NSPasteboard.general.setString(u, forType: .string)
     }
     @objc private func copyRow(_ sender: NSMenuItem) {
         guard let value = sender.representedObject as? String else { return }
