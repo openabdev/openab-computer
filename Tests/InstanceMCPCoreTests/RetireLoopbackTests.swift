@@ -53,7 +53,7 @@ final class RetireLoopbackTests: XCTestCase {
         XCTAssertNil(waiting.rows.first?.copyValue)
         XCTAssertFalse(waiting.rows.contains { $0.kind == .localMCP })
 
-        let url = "https://macmini.tail.ts.net:8443/mcp"
+        let url = "https://example.tail.ts.net:8443/mcp"
         let live = MenuModel.directBindNetworkSection(
             directBindURL: url,
             upstreams: [],
