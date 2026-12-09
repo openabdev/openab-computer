@@ -675,7 +675,7 @@ final class DirectBindTests: XCTestCase {
             + "Tailscale-User-Login: user@example.com\r\nX-Forwarded-For: 127.0.0.1\r\n"
             + "Content-Length: \(Self.initializeBody.utf8.count)\r\nConnection: close\r\n\r\n\(Self.initializeBody)"
         let reply = try await tlsExchange(port: bound, anchor: try anchor(for: fixture), raw: raw)
-        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 401"), reply)
+        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 403"), reply)
     }
 
     /// The direct listener as the app wires it with `--allow-login` and `--token`: the login for each peer comes from
@@ -683,9 +683,10 @@ final class DirectBindTests: XCTestCase {
     private func verifiedDirectListener(prefix: String, login: String?) async throws -> (LoopbackHTTPServer, UInt16, (cert: URL, key: URL)) {
         let fixture = try makeCertificate(names: "localhost", prefix: prefix)
         let identity = try DirectBindCertificate.identity(bundleURL: try makeBundle(fixture, name: "\(prefix)-bundle"))
-        let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []),
-                                       auth: AuthPolicy(allowedLogins: ["user@example.com"], bearerToken: "x"))
         let lines = LogLines()
+        let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []),
+                                       auth: AuthPolicy(allowedLogins: ["user@example.com"], bearerToken: "x"),
+                                       log: { lines.add($0) })
         let server = try LoopbackHTTPServer(host: "127.0.0.1", port: 0, endpoint: endpoint,
                                             log: { lines.add($0) }, identity: identity,
                                             identify: { _ in login.map { WhoIsIdentity(node: "box", user: $0, tags: []) } })
@@ -719,7 +720,7 @@ final class DirectBindTests: XCTestCase {
         let raw = Self.mcpRaw(bearer: "x").replacingOccurrences(
             of: "Content-Length:", with: "Tailscale-User-Login: user@example.com\r\nContent-Length:")
         let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: raw)
-        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 401"), reply)
+        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 403"), reply)
     }
 
     /// An invalid bearer is refused even when the WhoIs login is allowed.
@@ -744,9 +745,10 @@ final class DirectBindTests: XCTestCase {
     func testTaggedNodeWithNoLoginGetsHTTPResponsesAndAuditWithAllowLogin() async throws {
         let fixture = try makeCertificate(names: "localhost", prefix: "tagged-allow")
         let identity = try DirectBindCertificate.identity(bundleURL: try makeBundle(fixture, name: "tagged-allow-bundle"))
-        let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []),
-                                       auth: AuthPolicy(allowedLogins: ["user@example.com"], bearerToken: "x"))
         let lines = LogLines()
+        let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []),
+                                       auth: AuthPolicy(allowedLogins: ["user@example.com"], bearerToken: "x"),
+                                       log: { lines.add($0) })
         let auditLog = InMemoryAuditLog()
         let audit = DirectBindAudit(allowLogins: ["user@example.com"], auditLog: auditLog, log: { lines.add($0) })
         let tagged = WhoIsIdentity(node: "tagged-box", user: nil, tags: ["tag:bot"])
