@@ -15,7 +15,7 @@
 - **Accessibility tree (macOS):** `ui_snapshot` reads a native window's controls, and `ui_action` acts on them by ref without moving the pointer. Linux is deferred ([#102](https://github.com/openabdev/openab-computer/issues/102)). See [Tools](#tools).
 - **Shell and background jobs:** `exec` on macOS, `bash` on Linux, and `exec_start` / `exec_poll` / `exec_list` / `exec_cancel` for long builds that keep running if the connection drops. See [Tools](#tools).
 - **Browser tools:** 32 `browser_*` tools from a managed Playwright that the app installs and runs (on Linux, in releases after 0.12.0), or from an external one via `--upstream`. See [Browser tools](#browser-tools).
-- **Auth:** as installed, a direct caller needs both an allow-listed Tailscale login, stamped by `tailscale serve`, and a bearer token. Every check that is configured must pass. See [Auth](#auth).
+- **Auth:** as installed on macOS, a caller needs a bearer token and (when `--allow-login` is set) an allow-listed Tailscale login verified via `tailscale whois`. Every check that is configured must pass. See [Auth](#auth).
 - **Profiles:** `observe` is read-only (`sys_info` and `screenshot`), and `owner` is full control (every local and browser tool). Only `observe` is a security boundary. See [`docs/tool-profiles.md`](docs/tool-profiles.md).
 - **Reverse attach:** lend the machine to a sandboxed agent session with a time-limited grant that can be revoked; the machine dials the session. See [Reverse attach](#lending-this-mac-to-a-sandboxed-agent-reverse-attach).
 - **Switchboard mode:** the computer dials out to an openab-sb switchboard, so callers reach it without publishing an inbound port on the computer, each with its own bearer token and an optional tool allowlist. On Linux this mode does not start the HTTP listener. See [Switchboard](#serving-a-switchboard---switchboard).
@@ -86,9 +86,9 @@ flowchart LR
 
 Read it left to right: the model and its reasoning live in the caller; the machine only receives
 tool calls, and the daemon can do nothing a logged-in user sitting at it could not do. Without a
-switchboard, everything on the right is one machine and no cloud hop: `tailscale serve` terminates
-TLS and stamps each request with the caller's Tailscale identity, which the daemon checks together
-with a bearer token. The switchboard path (`--switchboard`) lets the computer dial out instead.
+switchboard, everything on the right is one machine and no cloud hop: on macOS the daemon binds the
+tailnet IPv4 address directly with `tailscale cert` TLS and verifies each caller's bearer token
+plus `tailscale whois` identity. The switchboard path (`--switchboard`) lets the computer dial out instead.
 The daemon dials the switchboard, and the switchboard routes caller requests down that socket. On
 macOS the tools that touch screen or input are gated by TCC, granted once to the stable bundle id.
 The loop the tools are built for: `screenshot` → decide →
@@ -210,7 +210,7 @@ tar xzf oab-computer-$V-linux-$A.tar.gz && cd oab-computer-$V-linux-$A
                                             # a box with no desktop: add --headless-seat
 ```
 
-Once `tailscale serve` has run, the URL is `https://<host>.<tailnet>.ts.net:8444/mcp` and the bearer token is in
+On macOS (`0.14.0+`), the direct-bind URL is `https://<host>.<tailnet>.ts.net:8443/mcp` (on Linux, `https://<host>.<tailnet>.ts.net:8444/mcp` once `tailscale serve` has run) and the bearer token is in
 `~/.config/oab-computer/token` on the node.
 
 ## Platforms
@@ -286,11 +286,12 @@ Planned: a streaming capture sink for OpenAB Connect (see requirement doc).
 Evaluated per request in `AuthPolicy`; the server refuses to start with nothing configured.
 Configured checks are **AND**-combined: a request must pass every check that is set.
 
-- `--allow-login <email>` — matches `Tailscale-User-Login` case-insensitively (both sides are
-  lowercased; the principal logged is the lowercased login), which `tailscale serve` **injects and
-  overwrites** (verified: a client-supplied header is replaced). This is the primary control.
-- `--token <s>` / `--token-file <p>` — additionally require `Authorization: Bearer`, constant-time
-  compared. The token after the `Bearer` scheme (case-insensitive) must match byte for byte;
+- `--allow-login <email>` — matches the caller's Tailscale login case-insensitively (both sides are
+  lowercased; the principal logged is the lowercased login). On macOS direct-bind, the daemon strips
+  any client-supplied identity headers and resolves the peer's login first-hand via `tailscale whois`
+  (on Linux via `tailscale serve` headers).
+- `--token <s>` / `--token-file <p>` — require `Authorization: Bearer`, constant-time
+  compared (mandatory on macOS direct-bind). The token after the `Bearer` scheme (case-insensitive) must match byte for byte;
   whitespace around the whole header value is stripped by the HTTP parser, nothing inside it is.
   **The installer (`install-prebuilt.sh`, which the `.pkg` and `deploy.sh` both run) generates one at
   `~/.config/oab-computer/token` (mode 600) and passes `--token-file`**, so the deployed agent requires *both* an allow-listed Tailscale login *and* the
@@ -320,10 +321,9 @@ no network listener is started.
 | `<tailnet-ipv4>:8443` (`--direct-bind-port`; `--path` for `/mcp`) | HTTPS (TLS via `tailscale cert`), HTTP/1.1 | Your tailnet only | `/mcp` (POST, DELETE), `/attach` (reverse attach; off with `--no-attach`), `/healthz`. Anything else is 404 | Always on when a tailnet IPv4 address exists (no opt-out, no loopback fallback) | `/mcp` and `/attach`: bearer token (`--token` / `--token-file`) + `tailscale whois` when `--allow-login` is set. `/healthz`: none |
 | `127.0.0.1:8794` | TCP, HTTP | Processes on this Mac only. Other machines reach the browser tools only through the app's `--upstream` | Playwright MCP, a **separate process** the app only connects to (`--upstream`). It has no `:8443` or other tailnet access path | Its own LaunchAgent (`poc/pw-mcp/install.sh`), which binds `--host 127.0.0.1` and creates no `tailscale serve` mapping. The app never starts this one. The *managed* Playwright (see [Browser tools](#browser-tools)) is a different thing: a child over stdio that listens on nothing | None in Playwright. The app's [Auth](#auth) applies to callers before it relays browser tools |
 
-The macOS app opens one listening socket. It uses no UDP and no Unix domain sockets. The tables here describe the macOS app; the Linux node's listeners are in
-[Linux setup](docs/linux-setup.md#ports) and in the section "macOS app and Linux node" below. The `:8444`
-mapping is made by the installer, by the app after you turn tailnet access on, or by the app's launch
-re-apply of that choice. Nothing in this repo maps `:8443` any more. Older versions of
+The macOS app opens one listening socket (when a tailnet IPv4 address exists). It uses no UDP and no Unix domain sockets. The tables here describe the macOS app; the Linux node's listeners are in
+[Linux setup](docs/linux-setup.md#ports) and in the section "macOS app and Linux node" below. The macOS
+app and installer no longer create any `tailscale serve` `:8444` mapping. Older versions of
 `poc/pw-mcp/install.sh` did (`tailscale serve --bg --https=8443 http://127.0.0.1:8794`), which put
 the unauthenticated Playwright MCP on your whole tailnet. Re-running the new installer does not
 remove it. Check for it and remove it on any Mac that ran the old installer:
@@ -334,7 +334,8 @@ tailscale serve --https=8443 off    # remove only that mapping
 ```
 
 Browser tools keep working afterwards, because the app reaches Playwright over loopback. The new
-installer runs the read-only `serve status` at the end and prints a warning if it finds the mapping.
+installer runs the read-only `serve status` at the end and warns if a pre-existing `:8444` mapping
+is still active.
 
 ### Outbound connections
 
@@ -523,7 +524,7 @@ An agent in an `openab-pty` session cannot reach this Mac — the pod has no tai
 curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"runtime":"ws://<pod>.<tailnet>.ts.net:8090","session":"laptop","profile":"observe",
        "ttl_secs":3600,"admin_credential":"<openab-pty admin credential>"}' \
-  https://<host>.<tailnet>.ts.net:8444/attach
+  https://<host>.<tailnet>.ts.net:8443/attach
 # → 202 {"id":"…","profile":"observe","requested_profile":"observe","state":"idle"|"attached",…}
 #   GET /attach lists · DELETE /attach/{id} revokes
 ```
@@ -731,14 +732,11 @@ Tagged releases publish a universal, Developer-ID-signed and Apple-notarized ins
 2. Sign into Tailscale and keep a desktop user logged in.
 3. Double-click the package. It auto-detects your Tailscale login/name (this fails with Tailscale 1.94; see the
    [known limit](#known-limit-tailscale-194-login) for the workaround), preserves or creates the
-   bearer token, installs the LaunchAgent, detects the Playwright upstream, and runs
-   `tailscale serve --bg --https=8444`. **So the Mac is reachable on your tailnet at `:8444` as soon as
-   the package finishes, before the wizard asks.** A caller still needs the bearer token and an allowed
-   Tailscale login. The "opt-in" for tailnet access applies to launching the app without the installer
-   (for example a plain app launch): then the app creates no mapping until you turn tailnet access on,
-   but it leaves an existing `:8444` mapping in place (for example one from an earlier install; the menu
-   shows it as an existing mapping) and never overwrites a mapping it does not own. After an install, the wizard's tailnet page and the menu item
-   **Turn Off Tailnet Access** control the mapping.
+   bearer token, detects the Playwright upstream, and installs the LaunchAgent configured for tailnet
+   direct-bind TLS on `:8443`. **So the Mac is reachable on your tailnet at `:8443` as soon as the
+   package finishes and the certificate is issued.** A caller still needs the bearer token and an
+   allowed Tailscale login. If no tailnet address exists yet, the daemon starts no network listener
+   until Tailscale is connected.
 4. On first launch, the **Set Up Mac Permissions** window opens if a required permission is missing. It
    has three pages. Page 1 asks for Screen Recording and Accessibility, and you cannot finish it until
    both are on. Click Allow on each row, turn the switch on in System Settings, and return to the
@@ -801,7 +799,7 @@ To upgrade:
    logs and audit files (on Linux, grants and audit under `~/.local/state/oab-instance-mcp` stay there too). You may copy the switchboard files, logs and audit files from the old directory
    if you want them. Do not copy `grants.json`: the grant secrets stay under the old Keychain service, so
    lend each grant again.
-5. Remove the old agent. It still holds port 8795 and fights the new one.
+5. Remove the old 0.11 agent (if upgrading from 0.11 or earlier; its Playwright agent on `8794` conflicts with the new Playwright agent).
 
    macOS:
 
@@ -811,7 +809,7 @@ To upgrade:
    # only if you used the Playwright agent:
    launchctl bootout gui/$(id -u)/dev.openab.instance-mcp.pw-mcp
    rm ~/Library/LaunchAgents/dev.openab.instance-mcp.pw-mcp.plist
-   # then restart the new agent, which could not bind port 8795 while the old one held it:
+   # then restart the new agent:
    launchctl kickstart -k gui/$(id -u)/dev.openab.computer
    ```
 
@@ -924,8 +922,8 @@ and the profiles in [docs/tool-profiles.md](docs/tool-profiles.md). The menu off
 ssh <mac> 'launchctl print gui/$(id -u)/dev.openab.computer | grep -E "state|pid"'
 ssh <mac> 'tail -20 ~/Library/Logs/oab-computer/agent.log'      # one line per session open / tools/call / deny
 ssh <mac> 'launchctl kickstart -k gui/$(id -u)/dev.openab.computer'  # restart
-ssh <mac> '/Applications/Tailscale.app/Contents/MacOS/Tailscale serve status'
-curl -s https://<host>.<tailnet>.ts.net:8444/healthz
+ssh <mac> '/Applications/Tailscale.app/Contents/MacOS/Tailscale ip -4'
+curl -s https://<host>.<tailnet>.ts.net:8443/healthz
 ssh <mac> 'ls -lt ~/Library/Logs/oab-computer/jobs/'             # exec_start job logs (<id>.out/.err), GC'd after 7 days
 ssh <mac> 'tail -f ~/Library/Logs/oab-computer/jobs/<job_id>.out'  # follow a background build live
 ```
