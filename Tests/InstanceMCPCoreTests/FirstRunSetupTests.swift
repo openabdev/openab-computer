@@ -395,7 +395,7 @@ final class FirstRunSetupTests: XCTestCase {
                            "--no-attach", "--no-grant-persistence"]
         var environment = ProcessInfo.processInfo.environment
         environment["HOME"] = home
-        environment["OAB_COMPUTER_NO_TAILNET_EXPOSURE"] = "1"
+        environment["OAB_COMPUTER_NO_DIRECT_BIND"] = "1"
         child.environment = environment
         child.standardOutput = FileHandle.nullDevice
         child.standardError = errPipe
@@ -455,8 +455,8 @@ final class FirstRunSetupTests: XCTestCase {
         environment["HOME"] = home
         // Moves only the no-flag launch's port, for the free-port test. Unset means the default 8795.
         environment["OAB_COMPUTER_FIRST_RUN_PORT"] = port.map(String.init)
-        // Structural guard: the test-launched binary builds no TailnetExposure, so it can never run `tailscale serve`.
-        environment["OAB_COMPUTER_NO_TAILNET_EXPOSURE"] = "1"
+        // Structural guard: in test launches this disables direct-bind Tailscale probing/listening.
+        environment["OAB_COMPUTER_NO_DIRECT_BIND"] = "1"
         let child = Process()
         child.executableURL = binary
         child.arguments = []

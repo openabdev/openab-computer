@@ -115,36 +115,14 @@ final class MenuModelTests: XCTestCase {
         XCTAssertEqual(exits, 1)
     }
 
-    func testTheTailnetMenuShowsStateAndTheMatchingAction() {
-        XCTAssertEqual(MenuModel.tailnetMenu(offered: true, publicURL: nil),
-                       TailnetMenu(stateLine: "Tailnet access: Off", actionTitle: "Allow tailnet access…", action: .allow))
-        XCTAssertEqual(MenuModel.tailnetMenu(offered: true, publicURL: "https://m.ts.net:8444/mcp"),
-                       TailnetMenu(stateLine: "Tailnet access: On", actionTitle: "Turn Off Tailnet Access", action: .turnOff))
-    }
-
-    func testAStoredOptInThatWasNotAppliedIsNotShownAsPlainOff() {
-        XCTAssertEqual(MenuModel.tailnetMenu(offered: true, publicURL: nil, optedIn: true),
-                       TailnetMenu(stateLine: "Tailnet access: not confirmed (see the log)", actionTitle: "Turn Off Tailnet Access", action: .turnOff))
-        XCTAssertEqual(MenuModel.tailnetMenu(offered: false, publicURL: nil, optedIn: true),
-                       TailnetMenu(stateLine: nil, actionTitle: nil, action: nil))
-    }
-
-    func testWizardFootersWithAndWithoutTheTailnetPage() {
+    func testWizardFooters() {
         let granted = PermissionSnapshot(screenRecording: .granted, accessibility: .granted, fullDiskAccess: .granted)
         let noFDA = PermissionSnapshot(screenRecording: .granted, accessibility: .granted, fullDiskAccess: .denied)
-        // The Browser tools page follows Full Disk Access, with or without a tailnet page.
         XCTAssertEqual(WizardModel.footerAction(page: .optional, snapshot: granted), .continueToBrowser)
         XCTAssertEqual(WizardModel.footerAction(page: .optional, snapshot: noFDA), .skipToBrowser)
-        XCTAssertEqual(WizardModel.footerAction(page: .optional, snapshot: granted, tailnetPage: true), .continueToBrowser)
-        XCTAssertEqual(WizardModel.footerAction(page: .optional, snapshot: noFDA, tailnetPage: true), .skipToBrowser)
         XCTAssertEqual(WizardModel.footerAction(page: .browser, snapshot: granted), .done)
-        XCTAssertEqual(WizardModel.footerAction(page: .browser, snapshot: granted, tailnetPage: true), .continueToTailnet)
         // An external Playwright has no installer page: the old two-page flow stays.
         XCTAssertEqual(WizardModel.footerAction(page: .optional, snapshot: granted, browserPage: false), .done)
         XCTAssertEqual(WizardModel.footerAction(page: .optional, snapshot: noFDA, browserPage: false), .skip)
-        XCTAssertEqual(WizardModel.footerAction(page: .optional, snapshot: granted, tailnetPage: true, browserPage: false), .continueToTailnet)
-        XCTAssertEqual(WizardModel.footerAction(page: .optional, snapshot: noFDA, tailnetPage: true, browserPage: false), .skipToTailnet)
-        XCTAssertEqual(WizardModel.footerAction(page: .tailnet, snapshot: granted, tailnetPage: true, tailnetOn: false), .skip)
-        XCTAssertEqual(WizardModel.footerAction(page: .tailnet, snapshot: granted, tailnetPage: true, tailnetOn: true), .done)
     }
 }

@@ -333,9 +333,12 @@ tailscale serve status              # look for :8443 pointing at http://127.0.0.
 tailscale serve --https=8443 off    # remove only that mapping
 ```
 
-Browser tools keep working afterwards, because the app reaches Playwright over loopback. The new
-installer runs the read-only `serve status` at the end and warns if a pre-existing `:8444` mapping
-is still active.
+Browser tools keep working afterwards, because the app reaches Playwright over loopback. On upgrade,
+`install-prebuilt.sh` inspects `tailscale serve status`: if a `:8444` mapping matches the historical
+app-created shape (a single `(tailnet only)` stanza with one `|-- /` proxy handler targeting
+`http://127.0.0.1:8795`, `http://[::1]:8795`, or `http://localhost:8795` with no subpath), it removes
+it automatically (`tailscale serve --https=8444 off`); any Funnel, subpath, multi-handler, or
+user-managed `:8444` mapping is left untouched with a warning.
 
 ### Outbound connections
 

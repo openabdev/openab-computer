@@ -273,9 +273,8 @@ final class BrowserCopyAndMenuTests: XCTestCase {
     }
 
     func testTheWizardPagesAreOrderedAndTheBrowserPageResumes() {
-        XCTAssertEqual(WizardModel.available(.browser, tailnetOffered: false), .browser)
-        XCTAssertEqual(WizardModel.available(.browser, tailnetOffered: true), .browser)
-        XCTAssertEqual(WizardModel.available(.browser, tailnetOffered: false, browserPage: false), .optional)
+        XCTAssertEqual(WizardModel.available(.browser), .browser)
+        XCTAssertEqual(WizardModel.available(.browser, browserPage: false), .optional)
         XCTAssertEqual(WizardPage(rawValue: "browser"), .browser)
         let suite = "oab.resume.test.\(UUID().uuidString)"
         let d = UserDefaults(suiteName: suite)!

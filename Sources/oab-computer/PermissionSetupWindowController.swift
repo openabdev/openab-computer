@@ -3,11 +3,10 @@ import ApplicationServices
 import CoreGraphics
 import InstanceMCPCore
 
-/// Permission setup wizard, three pages, or four when a Tailscale login was detected. Page 1 needs Screen Recording
+/// Permission setup wizard, up to three pages. Page 1 needs Screen Recording
 /// and Accessibility, and Continue stays disabled until both are granted. Page 2 is optional Full Disk Access with a
 /// Skip link. Page 3 is the optional, pre-checked Playwright browser install (the user can uncheck it, and the
-/// wizard completes offline or after a failure). Page 4 is the opt-in "allow other devices on my tailnet" step (off
-/// unless the user turns it on).
+/// wizard completes offline or after a failure).
 ///
 /// Allow calls the system request API for that permission, re-tests, and opens the matching System Settings
 /// pane when the permission is still not granted. The window never captures a screenshot. It re-tests on app
@@ -27,16 +26,7 @@ final class PermissionSetupWindowController: NSWindowController {
     private let store: SetupWizardStore
     private let relaunch: RelaunchCoordinator
     private let adHoc: Bool
-    /// Nil when there is no Tailscale login to rely on (no detected login, no allow list); the tailnet page is then never shown.
-    private let exposure: TailnetExposure?
-    private let tailnetPage = NSStackView()
-    private let tailnetFooterButton = NSButton(title: "Skip", target: nil, action: nil)
-    private var tailnetRow: PermissionRowView?
-    private let tailnetNoticeLabel = NSTextField(wrappingLabelWithString: "")
     private var pagerLabels: [WizardPage: NSTextField] = [:]
-    private var tailnetBusy = false
-    /// The last failure or conflict message from turning access on or off. Cleared by the next attempt.
-    private var tailnetMessage: String?
     private let corePage = NSStackView()
     private let optionalPage = NSStackView()
     /// Nil when this process serves an operator-supplied external Playwright: the page is then not part of the wizard.
@@ -76,12 +66,11 @@ final class PermissionSetupWindowController: NSWindowController {
     private(set) var snapshot = PermissionSnapshot(screenRecording: .denied, accessibility: .denied,
                                                   fullDiskAccess: .unknown)
 
-    init(store: SetupWizardStore, relaunch: RelaunchCoordinator, exposure: TailnetExposure? = nil,
+    init(store: SetupWizardStore, relaunch: RelaunchCoordinator,
          browserTools: BrowserToolsController? = nil) {
         self.store = store
         self.browserTools = browserTools
         self.relaunch = relaunch
-        self.exposure = exposure
         let signing = SigningIdentity.lookup()
         if case let .failed(status) = signing {
             log("permission setup: could not read the code signature (OSStatus \(status)); ad-hoc banner hidden")
@@ -117,7 +106,6 @@ final class PermissionSetupWindowController: NSWindowController {
 
     var isWindowVisible: Bool { window?.isVisible ?? false }
 
-    private var tailnetOffered: Bool { exposure?.offersExposure ?? false }
     private var browserOffered: Bool { browserTools != nil }
 
     /// Opens on the core page while a core permission is missing, and on the optional page otherwise. After a
@@ -125,7 +113,7 @@ final class PermissionSetupWindowController: NSWindowController {
     func show(resume: WizardPage? = nil) {
         let shown = SharedPermissionStatus.resolve(process: PermissionProbe.current(), child: childForStatus).shown
         page = WizardModel.available(resume ?? (SetupGate.evaluate(snapshot: shown).blocksCore ? .core : .optional),
-                                     tailnetOffered: tailnetOffered, browserPage: browserOffered)
+                                     browserPage: browserOffered)
         refresh()
         NSApp.activate(ignoringOtherApps: true)
         window?.center()
@@ -162,18 +150,16 @@ final class PermissionSetupWindowController: NSWindowController {
 
         // A missing core permission always returns the window to page 1.
         if SetupGate.evaluate(snapshot: current).blocksCore { page = .core }
-        page = WizardModel.available(page, tailnetOffered: tailnetOffered, browserPage: browserOffered)
+        page = WizardModel.available(page, browserPage: browserOffered)
 
         for kind in PermissionKind.allCases { applyRow(kind, state: current[kind]) }
         applyFooters(current)
-        applyTailnetRow()
         setLabel(coreNoticeLabel, paneNotice)
         setLabel(optionalNoticeLabel, paneNotice)
 
         corePage.isHidden = page != .core
         optionalPage.isHidden = page != .optional
         browserPage.isHidden = page != .browser
-        tailnetPage.isHidden = page != .tailnet
         if page == .browser, !browserPageShown {
             browserPageShown = true
             browserTools?.pageShown()
@@ -291,74 +277,18 @@ final class PermissionSetupWindowController: NSWindowController {
         if case let .continueToOptional(enabled) = WizardModel.footerAction(page: .core, snapshot: current) {
             continueButton.isEnabled = enabled
         }
-        switch WizardModel.footerAction(page: .optional, snapshot: current, tailnetPage: tailnetOffered, browserPage: browserOffered) {
+        switch WizardModel.footerAction(page: .optional, snapshot: current, browserPage: browserOffered) {
         case .done: optionalFooterButton.title = "Done"
-        case .continueToTailnet, .continueToBrowser: optionalFooterButton.title = "Continue"
-        case .skip, .skipToTailnet, .skipToBrowser, .continueToOptional: optionalFooterButton.title = "Skip"
+        case .continueToBrowser: optionalFooterButton.title = "Continue"
+        case .skip, .skipToBrowser, .continueToOptional: optionalFooterButton.title = "Skip"
         }
-        tailnetFooterButton.title = tailnetOn ? "Done" : "Skip"
-        // While enable() runs, Skip would close the wizard as skipped and the mapping could still appear afterwards.
-        tailnetFooterButton.isEnabled = !tailnetBusy
     }
 
-    private var tailnetOn: Bool { exposure?.publicURL != nil }
-
     private func updatePagers() {
-        let pages = WizardModel.pages(tailnetOffered: tailnetOffered, browserPage: browserOffered)
+        let pages = WizardModel.pages(browserPage: browserOffered)
         for (kind, label) in pagerLabels {
             label.stringValue = pages.map { $0 == kind ? "●" : "○" }.joined(separator: "  ")
         }
-    }
-
-    private func applyTailnetRow() {
-        guard let row = tailnetRow else { return }
-        let url = exposure?.publicURL
-        let name = url.flatMap { URL(string: $0)?.host }
-        let status: String
-        let color: NSColor
-        if tailnetBusy {
-            status = "Working…"; color = .secondaryLabelColor
-        } else if let message = tailnetMessage {
-            status = message; color = .systemRed
-        } else if url != nil {
-            status = "✓ On"; color = .systemGreen
-        } else {
-            status = "Off"; color = .secondaryLabelColor
-        }
-        row.update(detail: WizardCopy.tailnetDetail(name: name), status: status, statusColor: color,
-                   showCheckAgain: false, buttonTitle: url != nil ? "Turn Off" : "Allow",
-                   buttonVisible: true, buttonEnabled: !tailnetBusy, wideButton: false)
-        setLabel(tailnetNoticeLabel, nil)
-    }
-
-    /// Allow or Turn Off. The CLI runs off the main thread; the row shows "Working…" meanwhile.
-    @objc private func tailnetTapped() {
-        guard let exposure, !tailnetBusy else { return }
-        let turningOff = exposure.publicURL != nil
-        tailnetBusy = true
-        tailnetMessage = nil
-        applyTailnetRow()
-        applyFooters(snapshot)
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let outcome = turningOff ? exposure.disable() : exposure.enable()
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.tailnetBusy = false
-                    self.applyFooters(self.snapshot)
-                    switch outcome {
-                    case .on, .off: self.tailnetMessage = nil
-                    default: self.tailnetMessage = outcome.message
-                    }
-                    self.refresh()
-                }
-            }
-        }
-    }
-
-    @objc private func tailnetFooterTapped() {
-        guard !tailnetBusy else { return }
-        finish(tailnetOn ? .done : .skip)
     }
 
     private func markReturned() {
@@ -445,12 +375,9 @@ final class PermissionSetupWindowController: NSWindowController {
     }
 
     @objc private func optionalFooterTapped() {
-        switch WizardModel.footerAction(page: .optional, snapshot: snapshot, tailnetPage: tailnetOffered, browserPage: browserOffered) {
+        switch WizardModel.footerAction(page: .optional, snapshot: snapshot, browserPage: browserOffered) {
         case .continueToBrowser, .skipToBrowser:
             page = .browser
-            refresh()
-        case .continueToTailnet, .skipToTailnet:
-            page = .tailnet
             refresh()
         case .done: finish(.done)
         default: finish(.skip)
@@ -465,7 +392,7 @@ final class PermissionSetupWindowController: NSWindowController {
 
     private func buildUI(in window: NSWindow) {
         guard let content = window.contentView else { return }
-        for pageStack in [corePage, optionalPage, browserPage, tailnetPage] {
+        for pageStack in [corePage, optionalPage, browserPage] {
             pageStack.orientation = .vertical
             pageStack.alignment = .leading
             pageStack.spacing = 14
@@ -533,24 +460,8 @@ final class PermissionSetupWindowController: NSWindowController {
         browserPage.signInButton.action = #selector(browserSignInTapped)
         pagerLabels[.browser] = browserPage.pagerLabel
 
-        // Page 4: opt-in tailnet access. Built always, shown only when a login was detected.
-        tailnetPage.addArrangedSubview(headline(WizardCopy.tailnetPageTitle, subtitle: WizardCopy.tailnetPageSubtitle))
-        let tailnet = PermissionRowView(title: WizardCopy.tailnetRowTitle, detail: WizardCopy.tailnetDetail(name: nil),
-                                        symbolName: "network", tag: PermissionKind.allCases.count,
-                                        target: self, actionSelector: #selector(tailnetTapped),
-                                        checkAgainSelector: nil, checkAgainTitle: WizardCopy.checkAgain)
-        tailnetRow = tailnet
-        tailnetPage.addArrangedSubview(tailnet)
-        configureNotice(tailnetNoticeLabel)
-        tailnetPage.addArrangedSubview(tailnetNoticeLabel)
-        tailnetPage.addArrangedSubview(note(WizardCopy.tailnetPageNote))
-        tailnetFooterButton.target = self
-        tailnetFooterButton.action = #selector(tailnetFooterTapped)
-        tailnetPage.addArrangedSubview(footer(buttons: [tailnetFooterButton], pager: "○  ○  ●", page: .tailnet))
-
         optionalPage.isHidden = true
         browserPage.isHidden = true
-        tailnetPage.isHidden = true
     }
 
     // MARK: Browser tools page
@@ -628,12 +539,7 @@ final class PermissionSetupWindowController: NSWindowController {
 
     private func completeBrowserPage(_ completion: BrowserPageCompletion) {
         browserTools?.pageCompleted(completion)
-        if tailnetOffered {
-            page = .tailnet
-            refresh()
-        } else {
-            finish(.done)
-        }
+        finish(.done)
     }
 
     @objc private func browserSignInTapped() {
