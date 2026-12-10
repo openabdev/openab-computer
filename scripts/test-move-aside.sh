@@ -308,10 +308,10 @@ ls "$H/.config"/.oab-computer.moved-aside.* >/dev/null 2>&1 && fail "case 6: con
 [ "$(cat "$CFG_LINK/token")" = "keep-me-token" ] && ok "case 6: original token preserved" || fail "case 6: token changed"
 PLIST6="$H/Library/LaunchAgents/$PL"
 ARGS6=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST6" 2>/dev/null || true)
-echo "$ARGS6" | grep -A1 -x ' *--token-file' | grep -qx " *$CFG_LINK/token" && ok "case 6: plist points --token-file at config path" || fail "case 6: plist missing --token-file"
-echo "$ARGS6" | grep -A1 -x ' *--switchboard' | grep -qx ' *https://sb.example.invalid' && ok "case 6: plist keeps --switchboard" || fail "case 6: plist lost --switchboard"
-echo "$ARGS6" | grep -A1 -x ' *--switchboard-secret-file' | grep -qx " *$CFG_LINK/switchboard.secret" && ok "case 6: plist keeps --switchboard-secret-file" || fail "case 6: plist lost --switchboard-secret-file"
-echo "$ARGS6" | grep -A1 -x ' *--max-lease' | grep -qx ' *7d' && ok "case 6: plist keeps --max-lease 7d" || fail "case 6: plist lost --max-lease"
+grep -qx " *$CFG_LINK/token" < <(grep -A1 -x ' *--token-file' <<<"$ARGS6") && ok "case 6: plist points --token-file at config path" || fail "case 6: plist missing --token-file"
+grep -qx ' *https://sb.example.invalid' < <(grep -A1 -x ' *--switchboard' <<<"$ARGS6") && ok "case 6: plist keeps --switchboard" || fail "case 6: plist lost --switchboard"
+grep -qx " *$CFG_LINK/switchboard.secret" < <(grep -A1 -x ' *--switchboard-secret-file' <<<"$ARGS6") && ok "case 6: plist keeps --switchboard-secret-file" || fail "case 6: plist lost --switchboard-secret-file"
+grep -qx ' *7d' < <(grep -A1 -x ' *--max-lease' <<<"$ARGS6") && ok "case 6: plist keeps --max-lease 7d" || fail "case 6: plist lost --max-lease"
 
 # ---------------------------------------------------------------- case 7: symlinked token inside user-owned symlinked config dir -> exit 73
 echo "case 7: token file is a symlink inside a user-owned symlinked config dir (must still exit 73)"

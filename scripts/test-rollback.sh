@@ -92,7 +92,7 @@ grep -q 'restored the previous\|restoring the previous' "$T/out-snapshot.log" &&
 awk '/PLIST_PREV=/ && !p {p=NR} /rm -f "\$PLIST_PREV"/ && !r {r=NR} /bootout "gui/ && !b {b=NR} END{exit !(p && r && b && p<b && r<b)}' "$INSTALLER" \
   && ok "snapshot setup and rm -f of the snapshot precede the first bootout" || fail "snapshot setup does not precede the first bootout"
 grep -q 'the agent was not stopped and the plist is left in place, but earlier steps of this run' "$INSTALLER" \
-  && ! grep -A1 'could not snapshot' "$INSTALLER" | grep -q 'nothing was changed' \
+  && ! grep -q 'nothing was changed' < <(grep -A1 'could not snapshot' "$INSTALLER") \
   && ok "snapshot failure message is accurate" || fail "snapshot failure message is stale"
 
 # Old-label plist cannot be removed (a directory stands in its place, so rm -f fails): the rollback runs, the
