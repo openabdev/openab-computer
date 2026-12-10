@@ -691,3 +691,19 @@ fn a_non_2xx_body_never_reaches_the_error() {
     );
     assert_no_credential(&err);
 }
+
+#[test]
+fn an_empty_minted_secret_is_refused() {
+    let p = pki();
+    let server = fake(Some(&p), |_| {
+        http(
+            "201 Created",
+            "Content-Type: application/json\r\n",
+            br#"{"secret":"","expires_in_secs":60}"#,
+        )
+    });
+    let runtime = format!("wss://127.0.0.1:{}", server.port);
+    let err = mint_with(&trust_for(&p), &runtime, "s", CRED, 60).unwrap_err();
+    assert!(err.contains("empty"), "{err}");
+    assert_no_credential(&err);
+}
