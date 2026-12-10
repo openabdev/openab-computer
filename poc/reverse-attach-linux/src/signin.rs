@@ -2,12 +2,13 @@
 //! Chromium on the persistent profile, so a person can log in once and the managed browser then
 //! reuses the cookies.
 //!
-//! The browser is the pinned Playwright MCP server, started the way the daemon starts it (same
-//! launch vector, same `pw-config.json`, `--password-store=basic`), headed, as a child of this CLI
-//! in a transient unit with a 30 minute bound (`sigstop::Supervised`). It is *not* a child of the
-//! daemon, so a daemon restart does not close the window. The run record has kind `cli`: the start
-//! sweep of another child leaves it alone, and its own stop leaves a daemon child's processes alone
-//! (`proc::Child::set_others`).
+//! The browser is the pinned Playwright MCP server, started the way the daemon starts it
+//! (headed, same `pw-config.json`, `--password-store=basic`, `--ozone-platform=wayland`), omitting
+//! `--shared-browser-context` so `browser_close` flushes cookies when the person finishes, as a
+//! child of this CLI in a transient unit with a 30 minute bound (`sigstop::Supervised`). It is *not*
+//! a child of the daemon, so a daemon restart does not close the window. The run record has kind
+//! `cli`: the start sweep of another child leaves it alone, and its own stop leaves a daemon
+//! child's processes alone (`proc::Child::set_others`).
 //!
 //! Flow: check, start, `initialize`, `browser_navigate` to the URL, print one line, wait for Enter
 //! (or a signal, the child ending, or the bound), `browser_close` (it lets Chromium write its
@@ -182,7 +183,7 @@ pub fn run(
         return Err("profile_locked");
     }
     let tmp = RuntimeTmp::create_named(s.root.abs_path(), "oab-ps")?;
-    let v = child::launch_vector(&rec, s.root.abs_path(), &tmp.path, Some(seat));
+    let v = child::launch_vector_for_signin(&rec, s.root.abs_path(), &tmp.path, seat);
     child::write_config(s.root, &v.config)?;
     let spec = crate::proc::Spec {
         exe: v.exe.clone(),
