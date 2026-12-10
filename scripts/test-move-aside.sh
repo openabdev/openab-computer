@@ -31,6 +31,20 @@ if ! sudo -n true 2>/dev/null; then
   exit 1
 fi
 
+# Probe whether this macOS kernel allows an unprivileged user to rename a root-owned 0755 directory
+# inside a user-owned writable parent directory (macOS 15 returns EACCES; newer macOS allows it).
+CAN_RENAME_ROOT_DIR=0
+mkdir -p "$T/probe-parent"
+if sudo -n /bin/mkdir -m 755 "$T/probe-parent/rootdir"; then
+  if mv "$T/probe-parent/rootdir" "$T/probe-parent/rootdir.moved" 2>/dev/null; then
+    CAN_RENAME_ROOT_DIR=1
+  fi
+else
+  echo "FAIL: cannot create root-owned probe directory" >&2
+  exit 1
+fi
+echo "info: unprivileged rename of root-owned 0755 dir: CAN_RENAME_ROOT_DIR=$CAN_RENAME_ROOT_DIR"
+
 owner() { /usr/bin/stat -f %u "$1"; }
 
 # root_fixture DEST [MODE]: a root:wheel file with fixed bytes (the content of $T/root-fixture.src). MODE defaults to 600.
@@ -149,16 +163,30 @@ APPDIR="$H/.local/oab-computer/oab-computer.app"
 if sudo -n /bin/mkdir -m 755 "$APPDIR" && root_fixture "$APPDIR/marker"; then
   INO=$(/usr/bin/stat -f %i "$APPDIR")
   run_installer "$H" "$T/h5.log"; RC=$?
-  [ "$RC" = 0 ] && ok "case 5: installer exit 0" || { cat "$T/h5.log" >&2; fail "case 5: installer exit $RC"; }
-  [ -x "$APPDIR/Contents/MacOS/oab-computer" ] && ok "case 5: the new app was installed" || fail "case 5: the new app was not installed"
-  [ ! -e "$APPDIR/marker" ] && ok "case 5: the new app has no leftover file" || fail "case 5: the leftover is still visible"
-  if A=$(aside_with_ino "$H/.local/oab-computer" "oab-computer.app" "$INO"); then
-    ok "case 5: the root-owned bundle was moved aside to $(basename "$A")"
-    [ "$(owner "$A")" = 0 ] && ok "case 5: the moved-aside bundle is still root-owned" || fail "case 5: moved-aside owner is $(owner "$A")"
+  if [ "$CAN_RENAME_ROOT_DIR" = 1 ]; then
+    [ "$RC" = 0 ] && ok "case 5: installer exit 0" || { cat "$T/h5.log" >&2; fail "case 5: installer exit $RC"; }
+    [ -x "$APPDIR/Contents/MacOS/oab-computer" ] && ok "case 5: the new app was installed" || fail "case 5: the new app was not installed"
+    [ ! -e "$APPDIR/marker" ] && ok "case 5: the new app has no leftover file" || fail "case 5: the leftover is still visible"
+    if A=$(aside_with_ino "$H/.local/oab-computer" "oab-computer.app" "$INO"); then
+      ok "case 5: the root-owned bundle was moved aside to $(basename "$A")"
+      [ "$(owner "$A")" = 0 ] && ok "case 5: the moved-aside bundle is still root-owned" || fail "case 5: moved-aside owner is $(owner "$A")"
+    else
+      fail "case 5: the root-owned bundle was not moved aside"
+    fi
+    grep -qF "moved aside $APPDIR" "$T/h5.log" && ok "case 5: one line names the moved bundle" || fail "case 5: no 'moved aside' line for the bundle"
   else
-    fail "case 5: the root-owned bundle was not moved aside"
+    [ "$RC" = 73 ] && ok "case 5: installer failed closed with exit 73 on EACCES" || { cat "$T/h5.log" >&2; fail "case 5: installer exit $RC, want 73"; }
+    grep -qF "cannot move $APPDIR aside" "$T/h5.log" && ok "case 5: error names the unmovable bundle" || fail "case 5: error does not name $APPDIR"
+    [ -d "$APPDIR" ] && [ "$(/usr/bin/stat -f %i "$APPDIR")" = "$INO" ] && [ "$(owner "$APPDIR")" = 0 ] && ok "case 5: root-owned bundle left untouched in place" || fail "case 5: root-owned bundle was altered"
+    [ -e "$APPDIR/marker" ] && [ "$(owner "$APPDIR/marker")" = 0 ] && ok "case 5: nested marker left untouched" || fail "case 5: nested marker altered"
+    if ls "$H/.local/oab-computer"/.oab-computer.app.moved-aside.* >/dev/null 2>&1; then
+      fail "case 5: unexpected moved-aside entry"
+    else
+      ok "case 5: nothing moved aside"
+    fi
+    [ ! -e "$H/Library/LaunchAgents/$PL" ] && ok "case 5: no plist was written" || fail "case 5: a plist was written"
+    [ ! -e "$APPDIR/Contents/MacOS/oab-computer" ] && ok "case 5: no new app was written" || fail "case 5: a new app was written"
   fi
-  grep -qF "moved aside $APPDIR" "$T/h5.log" && ok "case 5: one line names the moved bundle" || fail "case 5: no 'moved aside' line for the bundle"
 else
   fail "case 5: cannot create the root-owned bundle fixture"
 fi
@@ -211,18 +239,32 @@ if sudo -n /bin/mkdir -m 755 "$LEFT" && sudo -n /bin/mkdir -m 755 "$LEFT/oab-com
    && root_fixture "$LEFT/oab-computer.app/marker"; then
   INO=$(/usr/bin/stat -f %i "$LEFT")
   run_installer "$H" "$T/h3.log"; RC=$?
-  [ "$RC" = 0 ] && ok "case 3: installer exit 0" || { cat "$T/h3.log" >&2; fail "case 3: installer exit $RC"; }
-  if D=$(aside_with_ino "$H/.local" "oab-computer" "$INO"); then
-    ok "case 3: the leftover directory was moved aside to $(basename "$D")"
-    [ "$(owner "$D")" = 0 ] && ok "case 3: the moved-aside directory is still root-owned" || fail "case 3: moved-aside owner is $(owner "$D")"
-    [ "$(owner "$D/oab-computer.app/marker")" = 0 ] && ok "case 3: its contents are still root-owned" || fail "case 3: moved-aside contents changed owner"
+  if [ "$CAN_RENAME_ROOT_DIR" = 1 ]; then
+    [ "$RC" = 0 ] && ok "case 3: installer exit 0" || { cat "$T/h3.log" >&2; fail "case 3: installer exit $RC"; }
+    if D=$(aside_with_ino "$H/.local" "oab-computer" "$INO"); then
+      ok "case 3: the leftover directory was moved aside to $(basename "$D")"
+      [ "$(owner "$D")" = 0 ] && ok "case 3: the moved-aside directory is still root-owned" || fail "case 3: moved-aside owner is $(owner "$D")"
+      [ "$(owner "$D/oab-computer.app/marker")" = 0 ] && ok "case 3: its contents are still root-owned" || fail "case 3: moved-aside contents changed owner"
+    else
+      fail "case 3: the leftover directory was not moved aside"
+    fi
+    [ "$(owner "$LEFT")" = "$ME" ] && [ -d "$LEFT" ] && ok "case 3: a new user-owned app directory exists" || fail "case 3: app directory is not a new user-owned directory"
+    [ -x "$LEFT/oab-computer.app/Contents/MacOS/oab-computer" ] && ok "case 3: the app was installed" || fail "case 3: the app was not installed"
+    [ ! -e "$LEFT/oab-computer.app/marker" ] && ok "case 3: the new app directory has no leftover file" || fail "case 3: the leftover file is still visible"
+    grep -qF "moved aside $LEFT" "$T/h3.log" && ok "case 3: one line names the moved directory" || fail "case 3: no 'moved aside' line for the directory"
   else
-    fail "case 3: the leftover directory was not moved aside"
+    [ "$RC" = 73 ] && ok "case 3: installer failed closed with exit 73 on EACCES" || { cat "$T/h3.log" >&2; fail "case 3: installer exit $RC, want 73"; }
+    grep -qF "cannot move $LEFT aside" "$T/h3.log" && ok "case 3: error names the unmovable directory" || fail "case 3: error does not name $LEFT"
+    [ -d "$LEFT" ] && [ "$(/usr/bin/stat -f %i "$LEFT")" = "$INO" ] && [ "$(owner "$LEFT")" = 0 ] && ok "case 3: root-owned app dir left untouched in place" || fail "case 3: root-owned app dir was altered"
+    [ -e "$LEFT/oab-computer.app/marker" ] && [ "$(owner "$LEFT/oab-computer.app/marker")" = 0 ] && ok "case 3: nested marker left untouched" || fail "case 3: nested marker altered"
+    if ls "$H/.local"/.oab-computer.moved-aside.* >/dev/null 2>&1; then
+      fail "case 3: unexpected moved-aside entry"
+    else
+      ok "case 3: nothing moved aside"
+    fi
+    [ ! -e "$H/Library/LaunchAgents/$PL" ] && ok "case 3: no plist was written" || fail "case 3: a plist was written"
+    [ ! -e "$LEFT/oab-computer.app/Contents/MacOS/oab-computer" ] && ok "case 3: no new app was written" || fail "case 3: a new app was written"
   fi
-  [ "$(owner "$LEFT")" = "$ME" ] && [ -d "$LEFT" ] && ok "case 3: a new user-owned app directory exists" || fail "case 3: app directory is not a new user-owned directory"
-  [ -x "$LEFT/oab-computer.app/Contents/MacOS/oab-computer" ] && ok "case 3: the app was installed" || fail "case 3: the app was not installed"
-  [ ! -e "$LEFT/oab-computer.app/marker" ] && ok "case 3: the new app directory has no leftover file" || fail "case 3: the leftover file is still visible"
-  grep -qF "moved aside $LEFT" "$T/h3.log" && ok "case 3: one line names the moved directory" || fail "case 3: no 'moved aside' line for the directory"
 else
   fail "case 3: cannot create the root-owned leftover fixture"
 fi
@@ -357,12 +399,26 @@ SUP10="$H/Library/Application Support/oab-computer"
 if sudo -n /bin/mkdir -m 755 "$SUP10" && root_fixture "$SUP10/audit.jsonl" 644; then
   INO=$(/usr/bin/stat -f %i "$SUP10")
   run_installer "$H" "$T/h10.log"; RC=$?
-  [ "$RC" = 0 ] && ok "case 10: installer exit 0" || { cat "$T/h10.log" >&2; fail "case 10: installer exit $RC"; }
-  if D=$(aside_with_ino "$H/Library/Application Support" "oab-computer" "$INO"); then
-    ok "case 10: root-owned Application Support dir moved aside to $(basename "$D")"
-    [ "$(owner "$D")" = 0 ] && ok "case 10: moved-aside Application Support dir still root-owned" || fail "case 10: moved-aside owner changed"
+  if [ "$CAN_RENAME_ROOT_DIR" = 1 ]; then
+    [ "$RC" = 0 ] && ok "case 10: installer exit 0" || { cat "$T/h10.log" >&2; fail "case 10: installer exit $RC"; }
+    if D=$(aside_with_ino "$H/Library/Application Support" "oab-computer" "$INO"); then
+      ok "case 10: root-owned Application Support dir moved aside to $(basename "$D")"
+      [ "$(owner "$D")" = 0 ] && ok "case 10: moved-aside Application Support dir still root-owned" || fail "case 10: moved-aside owner changed"
+    else
+      fail "case 10: root-owned Application Support dir not moved aside"
+    fi
   else
-    fail "case 10: root-owned Application Support dir not moved aside"
+    [ "$RC" = 73 ] && ok "case 10: installer failed closed with exit 73 on EACCES" || { cat "$T/h10.log" >&2; fail "case 10: installer exit $RC, want 73"; }
+    grep -qF "cannot move $SUP10 aside" "$T/h10.log" && ok "case 10: error names the unmovable Application Support dir" || fail "case 10: error does not name $SUP10"
+    [ -d "$SUP10" ] && [ "$(/usr/bin/stat -f %i "$SUP10")" = "$INO" ] && [ "$(owner "$SUP10")" = 0 ] && ok "case 10: root-owned Application Support dir left untouched" || fail "case 10: root-owned Application Support dir was altered"
+    [ -e "$SUP10/audit.jsonl" ] && [ "$(owner "$SUP10/audit.jsonl")" = 0 ] && ok "case 10: audit.jsonl left untouched" || fail "case 10: audit.jsonl altered"
+    if ls "$H/Library/Application Support"/.oab-computer.moved-aside.* >/dev/null 2>&1; then
+      fail "case 10: unexpected moved-aside entry"
+    else
+      ok "case 10: nothing moved aside"
+    fi
+    [ ! -e "$H/Library/LaunchAgents/$PL" ] && ok "case 10: no plist was written" || fail "case 10: a plist was written"
+    [ ! -e "$H/.local/oab-computer/oab-computer.app" ] && ok "case 10: no new app was written" || fail "case 10: a new app was written"
   fi
 else
   fail "case 10: cannot create root-owned Application Support dir"

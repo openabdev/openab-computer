@@ -20,6 +20,20 @@ ok() { echo "ok: $*"; }
 fail() { echo "FAIL: $*" >&2; FAIL=1; }
 sudo -n true 2>/dev/null || { echo "FAIL: sudo -n is unavailable" >&2; exit 1; }
 
+# Probe whether this macOS kernel allows an unprivileged user to rename a root-owned 0755 directory
+# inside a user-owned writable parent directory (macOS 15 returns EACCES; newer macOS allows it).
+CAN_RENAME_ROOT_DIR=0
+mkdir -p "$T/probe-parent"
+if sudo -n /bin/mkdir -m 755 "$T/probe-parent/rootdir"; then
+  if mv "$T/probe-parent/rootdir" "$T/probe-parent/rootdir.moved" 2>/dev/null; then
+    CAN_RENAME_ROOT_DIR=1
+  fi
+else
+  echo "FAIL: cannot create root-owned probe directory" >&2
+  exit 1
+fi
+echo "info: unprivileged rename of root-owned 0755 dir: CAN_RENAME_ROOT_DIR=$CAN_RENAME_ROOT_DIR"
+
 APP="$T/src/oab-computer.app"
 mkdir -p "$APP/Contents/MacOS"
 printf '#!/bin/sh\necho 0.0.0\n' >"$APP/Contents/MacOS/oab-computer"
@@ -48,6 +62,48 @@ runit() {
 mode_of() { /usr/bin/stat -f '%Lp %u' "$1" 2>/dev/null; }
 check_user_0600() { [ "$(mode_of "$1")" = "600 $(id -u)" ]; }
 
+if [ "$CAN_RENAME_ROOT_DIR" = 0 ]; then
+  # macOS 15 EACCES path: unprivileged rename of a top-level root-owned config dir fails closed (exit 73),
+  # leaving the root-owned config dir and any fixtures untouched and writing no plist or app.
+  newcase readable
+  BEFORE=$(sudo -n /usr/bin/stat -f '%u %Lp %i' "$CFG/token" "$CFG/switchboard.url" "$CFG/switchboard.secret"; sudo -n /usr/bin/stat -f '%u %Lp %i' "$CFG")
+  runit readable
+  [ "$RC" = 73 ] && ok "readable (EACCES): installer failed closed with exit 73" || { cat "$T/readable.log" >&2; fail "readable (EACCES): installer exit $RC, want 73"; }
+  [ -z "$ASIDE" ] && ok "readable (EACCES): config directory not moved aside" || fail "readable (EACCES): unexpected moved-aside dir $ASIDE"
+  grep -qF "cannot move $CFG aside" "$T/readable.log" && ok "readable (EACCES): error names $CFG" || fail "readable (EACCES): error does not name $CFG"
+  AFTER=$(sudo -n /usr/bin/stat -f '%u %Lp %i' "$CFG/token" "$CFG/switchboard.url" "$CFG/switchboard.secret"; sudo -n /usr/bin/stat -f '%u %Lp %i' "$CFG")
+  [ "$BEFORE" = "$AFTER" ] && ok "readable (EACCES): root-owned original untouched (owner, mode, inode)" || fail "readable (EACCES): original changed"
+  [ "$(sudo -n /bin/cat "$CFG/switchboard.secret")" = "secret-value-readable" ] && ok "readable (EACCES): original content untouched" || fail "readable (EACCES): original content changed"
+  [ ! -e "$H/Library/LaunchAgents/dev.openab.computer.plist" ] && ok "readable (EACCES): no plist written" || fail "readable (EACCES): plist was written"
+  [ ! -e "$H/.local/oab-computer/oab-computer.app" ] && ok "readable (EACCES): no app written" || fail "readable (EACCES): app was written"
+
+  newcase symlink
+  printf 'VICTIM-CONTENT\n' >"$T/victim"
+  sudo -n /bin/rm -f "$CFG/switchboard.url"
+  sudo -n /bin/ln -s "$T/victim" "$CFG/switchboard.url"
+  runit symlink
+  [ "$RC" = 73 ] && ok "symlink (EACCES): installer failed closed with exit 73" || { cat "$T/symlink.log" >&2; fail "symlink (EACCES): installer exit $RC, want 73"; }
+  [ -z "$ASIDE" ] && ok "symlink (EACCES): config directory not moved aside" || fail "symlink (EACCES): unexpected moved-aside dir $ASIDE"
+  [ "$(cat "$T/victim")" = "VICTIM-CONTENT" ] && ok "symlink (EACCES): victim untouched" || fail "symlink (EACCES): victim changed"
+  [ -L "$CFG/switchboard.url" ] && ok "symlink (EACCES): symlink entry untouched" || fail "symlink (EACCES): symlink entry changed"
+  [ ! -e "$H/Library/LaunchAgents/dev.openab.computer.plist" ] && ok "symlink (EACCES): no plist written" || fail "symlink (EACCES): plist was written"
+  [ ! -e "$H/.local/oab-computer/oab-computer.app" ] && ok "symlink (EACCES): no app written" || fail "symlink (EACCES): app was written"
+
+  newcase hardlink
+  printf 'HARDLINK-VICTIM\n' >"$T/hvictim"
+  sudo -n /usr/sbin/chown root:wheel "$T/hvictim"
+  sudo -n /bin/chmod 644 "$T/hvictim"
+  sudo -n /bin/rm -f "$CFG/switchboard.secret"
+  sudo -n /bin/ln "$T/hvictim" "$CFG/switchboard.secret"
+  runit hardlink
+  [ "$RC" = 73 ] && ok "hardlink (EACCES): installer failed closed with exit 73" || { cat "$T/hardlink.log" >&2; fail "hardlink (EACCES): installer exit $RC, want 73"; }
+  [ -z "$ASIDE" ] && ok "hardlink (EACCES): config directory not moved aside" || fail "hardlink (EACCES): unexpected moved-aside dir $ASIDE"
+  [ "$(sudo -n /usr/bin/stat -f '%u %Lp %l' "$T/hvictim")" = "0 644 2" ] && ok "hardlink (EACCES): victim untouched (root, 644, still 2 links)" || fail "hardlink (EACCES): victim changed"
+  [ ! -e "$H/Library/LaunchAgents/dev.openab.computer.plist" ] && ok "hardlink (EACCES): no plist written" || fail "hardlink (EACCES): plist was written"
+  [ ! -e "$H/.local/oab-computer/oab-computer.app" ] && ok "hardlink (EACCES): no app written" || fail "hardlink (EACCES): app was written"
+
+  ok "eacces-kernel: carry-over cases not reached (installer fails closed with exit 73 before touching config dir)"
+else
 # --- case 1: everything readable is carried over as user-owned 0600 copies; the original is untouched
 newcase readable
 BEFORE=$(sudo -n /usr/bin/stat -f '%u %Lp %i' "$CFG/token" "$CFG/switchboard.url" "$CFG/switchboard.secret"; sudo -n /usr/bin/stat -f '%u %Lp %i' "$CFG")
@@ -123,6 +179,7 @@ grep -A1 -- '--switchboard-profile' "$PL" | grep -q observe && ok "privflags: pr
 [ "$(cat "$H/.config/oab-computer/switchboard.profile")" = observe ] && ok "privflags: carried profile file says observe" || fail "privflags: profile file wrong"
 [ -n "$ASIDE" ] && grep -F WARNING "$T/privflags.log" | grep -qF "$ASIDE" && ok "privflags: warning names the old path" || fail "privflags: warning lacks the old path"
 check_user_0600 "$H/.config/oab-computer/token" && ok "privflags: token carried as user-owned 0600" || fail "privflags: token not carried"
+fi
 
 [ "$FAIL" = 0 ] && echo "config-aside-warning: passed" || echo "config-aside-warning: FAILED" >&2
 exit "$FAIL"
