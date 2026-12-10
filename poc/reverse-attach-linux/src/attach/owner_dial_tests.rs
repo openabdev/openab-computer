@@ -1,0 +1,736 @@
+//! Owner dial wiring ( step 5, Rust side). Real sockets to a fake runtime with millisecond
+//! timers. Races are forced with gates: a hook between the bind and the connect (`after_bind`), or a fake
+//! runtime that holds its handshake until the test releases it. No race is timed with a sleep. The production
+//! `dial_loop` is the client.
+
+use std::collections::HashMap;
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tungstenite::handshake::server::{
+    ErrorResponse, Request as ServerRequest, Response as ServerResponse,
+};
+use tungstenite::http::Response;
+use tungstenite::{Message, WebSocket};
+
+use super::*;
+use crate::attach::owner_table::{revoke_owner, OwnerRow, OwnerTable};
+
+const ROW: &str = "owner-row-wiring";
+const SECRET: &str = "fake-owner-secret-wiring-01";
+const GRANT: &str = "grant-owner-wiring";
+const WAIT: Duration = Duration::from_secs(10);
+const REFUSED: &str = "owner bind refused";
+const NOT_CURRENT: &str = "owner no longer current";
+
+/// Holds the fake runtime's handshake after it accepts TCP: reports `accepted`, then waits for `release`.
+struct HandshakeGate {
+    accepted: Sender<()>,
+    release: Receiver<()>,
+}
+
+/// A runtime that completes each handshake and then holds the socket open. It records each TCP accept and
+/// counts the text or binary frames the client sends after the handshake. It never sends anything itself.
+struct FakeRuntime {
+    port: u16,
+    accepts: Arc<Mutex<Vec<SystemTime>>>,
+    frames: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+}
+
+impl FakeRuntime {
+    fn start(gate: Option<HandshakeGate>) -> FakeRuntime {
+        FakeRuntime::start_requiring(gate, None)
+    }
+
+    /// Like `start`, but when `bearer` is set the upgrade is answered 401 unless the request carries exactly
+    /// `Authorization: Bearer <bearer>`. This is the runtime's own verifier: only a secret it minted attaches.
+    fn start_requiring(gate: Option<HandshakeGate>, bearer: Option<&str>) -> FakeRuntime {
+        let want = bearer.map(|b| format!("Bearer {b}"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let accepts = Arc::new(Mutex::new(Vec::new()));
+        let frames = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (seen, count, halt) = (accepts.clone(), frames.clone(), stop.clone());
+        thread::spawn(move || {
+            let mut gate = gate;
+            while !halt.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        seen.lock().unwrap().push(SystemTime::now());
+                        if let Some(g) = gate.take() {
+                            let _ = g.accepted.send(());
+                            let _ = g.release.recv();
+                        }
+                        #[allow(clippy::result_large_err)]
+                        // ErrorResponse is fixed by tungstenite's callback type
+                        let check =
+                            |req: &ServerRequest,
+                             resp: ServerResponse|
+                             -> Result<ServerResponse, ErrorResponse> {
+                                let Some(want) = &want else {
+                                    return Ok(resp);
+                                };
+                                let got = req
+                                    .headers()
+                                    .get("authorization")
+                                    .and_then(|v| v.to_str().ok());
+                                if got == Some(want.as_str()) {
+                                    Ok(resp)
+                                } else {
+                                    Err(Response::builder().status(401).body(None).unwrap())
+                                }
+                            };
+                        let accepted = tungstenite::accept_hdr(stream, check);
+                        let Ok(ws) = accepted else {
+                            continue;
+                        };
+                        let frames = count.clone();
+                        thread::spawn(move || hold(ws, &frames));
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+        FakeRuntime {
+            port,
+            accepts,
+            frames,
+            stop,
+        }
+    }
+
+    fn accept_times(&self) -> Vec<SystemTime> {
+        self.accepts.lock().unwrap().clone()
+    }
+
+    fn accepts(&self) -> usize {
+        self.accepts.lock().unwrap().len()
+    }
+
+    fn frames(&self) -> usize {
+        self.frames.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for FakeRuntime {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+/// Holds one attached socket and counts the frames the client sends. Returns when the client closes.
+fn hold(mut ws: WebSocket<TcpStream>, frames: &AtomicUsize) {
+    loop {
+        match ws.read() {
+            Ok(Message::Text(_) | Message::Binary(_)) => {
+                frames.fetch_add(1, Ordering::AcqRel);
+            }
+            Ok(Message::Close(_)) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
+}
+
+/// A registry with one owner grant entry per id. The dial loop writes its state and end reason here.
+fn registry_with(grant_ids: &[&str]) -> Registry {
+    let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+    {
+        let mut map = registry.lock().unwrap();
+        for id in grant_ids {
+            map.insert(
+                (*id).to_string(),
+                GrantInfo {
+                    id: (*id).to_string(),
+                    runtime: String::new(),
+                    session: "s1".to_string(),
+                    profile: "owner".to_string(),
+                    requested_profile: "owner".to_string(),
+                    warning: None,
+                    principal: "owner-test".to_string(),
+                    state: "idle".to_string(),
+                    ended: None,
+                    expires_at_epoch_secs: 0,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    secret: String::new(),
+                },
+            );
+        }
+    }
+    registry
+}
+
+/// The state and end reason of one grant.
+fn state_of(registry: &Registry, grant_id: &str) -> (String, Option<String>) {
+    let map = registry.lock().unwrap();
+    let g = &map[grant_id];
+    (g.state.clone(), g.ended.clone())
+}
+
+/// A table holding the one test row, live until `expires_at`.
+fn table_with_row(expires_at: u64) -> Arc<OwnerTable> {
+    let table = Arc::new(OwnerTable::default());
+    assert!(table.insert(OwnerRow {
+        id: ROW.to_string(),
+        session: "s1".to_string(),
+        secret: SECRET.to_string(),
+        expires_at_epoch_secs: expires_at,
+    }));
+    table
+}
+
+/// Starts `dial_loop` as an owner dial of `ROW`, presenting `presented`.
+#[allow(clippy::too_many_arguments)]
+fn spawn_dial(
+    rt: &FakeRuntime,
+    table: &Arc<OwnerTable>,
+    registry: &Registry,
+    grant_id: &str,
+    presented: &str,
+    deadline_epoch_secs: u64,
+    tuning: DialTuning,
+    after_bind: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let grant = DialGrant {
+        runtime: format!("ws://127.0.0.1:{}", rt.port),
+        session: "s1".to_string(),
+        secret: presented.to_string(),
+        profile: "owner".to_string(),
+        deadline_epoch_secs,
+        registry: registry.clone(),
+        grant_id: grant_id.to_string(),
+        cancelled: cancelled.clone(),
+        tuning,
+        owner: Some(OwnerDial {
+            table: table.clone(),
+            id: ROW.to_string(),
+            after_bind,
+        }),
+    };
+    (cancelled, thread::spawn(move || dial_loop(grant)))
+}
+
+fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let until = Instant::now() + limit;
+    while Instant::now() < until {
+        if done() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    done()
+}
+
+/// Waits for the dial thread to return. Fails the test instead of hanging when it does not.
+fn join_within(handle: thread::JoinHandle<()>) {
+    assert!(
+        wait_until(WAIT, || handle.is_finished()),
+        "the dial thread did not return"
+    );
+    handle.join().expect("the dial thread panicked");
+}
+
+fn wait_attached(registry: &Registry, grant_id: &str) {
+    assert!(
+        wait_until(WAIT, || state_of(registry, grant_id).0 == "attached"),
+        "{grant_id} never attached"
+    );
+}
+
+/// Reconnect with the right secret while the row is live: the dial binds, connects and attaches.
+#[test]
+fn owner_dial_reconnect_with_right_secret_while_unexpired_attaches() {
+    let rt = FakeRuntime::start(None);
+    let expires = now_epoch_secs() + 3600;
+    let table = table_with_row(expires);
+    let registry = registry_with(&[GRANT]);
+    let (cancelled, handle) = spawn_dial(
+        &rt,
+        &table,
+        &registry,
+        GRANT,
+        SECRET,
+        expires,
+        DialTuning::default(),
+        None,
+    );
+    wait_attached(&registry, GRANT);
+    assert_eq!(rt.accepts(), 1, "one dial should open one connection");
+    cancelled.store(true, Ordering::Release);
+    join_within(handle);
+}
+
+/// A wrong secret and an empty secret are both refused at the bind: no TCP connection, and the refusal
+/// leaves the row in place.
+#[test]
+fn owner_dial_wrong_or_empty_secret_is_refused_without_a_dial() {
+    for presented in ["fake-owner-secret-wiring-02", ""] {
+        let rt = FakeRuntime::start(None);
+        let expires = now_epoch_secs() + 3600;
+        let table = table_with_row(expires);
+        let registry = registry_with(&[GRANT]);
+        let (_cancelled, handle) = spawn_dial(
+            &rt,
+            &table,
+            &registry,
+            GRANT,
+            presented,
+            expires,
+            DialTuning::default(),
+            None,
+        );
+        join_within(handle);
+        assert_eq!(rt.accepts(), 0, "a refused secret reached the runtime");
+        assert_eq!(state_of(&registry, GRANT).1.as_deref(), Some(REFUSED));
+        assert!(
+            table.lookup(ROW, now_epoch_secs()).is_some(),
+            "a refused bind removed the row"
+        );
+    }
+}
+
+/// The row expired one second ago, but the grant deadline is still ahead. The bind refuses the expired row,
+/// so nothing dials.
+#[test]
+fn owner_dial_reconnect_after_expiry_is_refused_without_a_dial() {
+    let rt = FakeRuntime::start(None);
+    let now = now_epoch_secs();
+    let table = table_with_row(now - 1);
+    let registry = registry_with(&[GRANT]);
+    let (_cancelled, handle) = spawn_dial(
+        &rt,
+        &table,
+        &registry,
+        GRANT,
+        SECRET,
+        now + 60,
+        DialTuning::default(),
+        None,
+    );
+    join_within(handle);
+    assert_eq!(rt.accepts(), 0, "an expired row reached the runtime");
+    assert_eq!(state_of(&registry, GRANT).1.as_deref(), Some(REFUSED));
+}
+
+/// A revoke that lands while the dial is inside its handshake. The handshake then completes, but the dial sees
+/// its row gone, closes without attaching, and sends no MCP traffic.
+#[test]
+fn owner_dial_revoke_during_the_handshake_means_the_dial_does_not_attach() {
+    let (accepted_tx, accepted_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let rt = FakeRuntime::start(Some(HandshakeGate {
+        accepted: accepted_tx,
+        release: release_rx,
+    }));
+    let expires = now_epoch_secs() + 3600;
+    let table = table_with_row(expires);
+    let registry = registry_with(&[GRANT]);
+    let (cancelled, handle) = spawn_dial(
+        &rt,
+        &table,
+        &registry,
+        GRANT,
+        SECRET,
+        expires,
+        DialTuning::default(),
+        None,
+    );
+    accepted_rx
+        .recv_timeout(WAIT)
+        .expect("the dial never reached the runtime");
+    assert!(revoke_owner(&table, ROW, &cancelled), "revoke found no row");
+    release_tx.send(()).unwrap();
+    join_within(handle);
+    assert_eq!(
+        rt.accepts(),
+        1,
+        "the dial should have reached the handshake"
+    );
+    assert_eq!(rt.frames(), 0, "a revoked dial sent MCP traffic");
+    let (state, ended) = state_of(&registry, GRANT);
+    assert_ne!(state, "attached", "a revoked dial attached");
+    assert_eq!(ended.as_deref(), Some(NOT_CURRENT));
+}
+
+/// Two dials on one row. The older one binds first, then parks in the `after_bind` gate. The newer one binds
+/// a newer generation and attaches. When the older one resumes, its generation is stale: it never connects.
+#[test]
+fn owner_dial_newer_bind_makes_the_older_dial_stale_and_it_does_not_attach() {
+    let rt = FakeRuntime::start(None);
+    let expires = now_epoch_secs() + 3600;
+    let table = table_with_row(expires);
+    let (older_id, newer_id) = ("grant-owner-older", "grant-owner-newer");
+    let registry = registry_with(&[older_id, newer_id]);
+    let (bound_tx, bound_rx) = mpsc::channel::<()>();
+    let (proceed_tx, proceed_rx) = mpsc::channel::<()>();
+    let (bound_tx, proceed_rx) = (Mutex::new(bound_tx), Mutex::new(proceed_rx));
+    let park: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        bound_tx.lock().unwrap().send(()).unwrap();
+        proceed_rx.lock().unwrap().recv().unwrap();
+    });
+    let (_older_cancel, older) = spawn_dial(
+        &rt,
+        &table,
+        &registry,
+        older_id,
+        SECRET,
+        expires,
+        DialTuning::default(),
+        Some(park),
+    );
+    bound_rx
+        .recv_timeout(WAIT)
+        .expect("the older dial never bound");
+
+    let (newer_cancel, newer) = spawn_dial(
+        &rt,
+        &table,
+        &registry,
+        newer_id,
+        SECRET,
+        expires,
+        DialTuning::default(),
+        None,
+    );
+    wait_attached(&registry, newer_id);
+
+    proceed_tx.send(()).unwrap();
+    join_within(older);
+    assert_eq!(rt.accepts(), 1, "the stale dial connected");
+    assert!(
+        table.lookup(ROW, now_epoch_secs()).is_some(),
+        "a superseded dial removed the row its newer dial uses"
+    );
+    let (state, ended) = state_of(&registry, older_id);
+    assert_ne!(state, "attached", "the stale dial attached");
+    assert_eq!(ended.as_deref(), Some(NOT_CURRENT));
+
+    newer_cancel.store(true, Ordering::Release);
+    join_within(newer);
+}
+
+/// The row is removed while the dial is attached, and the cancel flag is not set. Only the currency check can
+/// see that, so the socket closes and the end reason is the currency reason.
+#[test]
+fn owner_dial_row_removed_while_attached_closes_the_socket() {
+    let rt = FakeRuntime::start(None);
+    let expires = now_epoch_secs() + 3600;
+    let table = table_with_row(expires);
+    let registry = registry_with(&[GRANT]);
+    let (_cancelled, handle) = spawn_dial(
+        &rt,
+        &table,
+        &registry,
+        GRANT,
+        SECRET,
+        expires,
+        DialTuning::default(),
+        None,
+    );
+    wait_attached(&registry, GRANT);
+    assert!(table.remove(ROW).is_some(), "the row was already gone");
+    join_within(handle);
+    assert_eq!(
+        state_of(&registry, GRANT).1.as_deref(),
+        Some(NOT_CURRENT),
+        "the attached dial did not notice its row was removed"
+    );
+}
+
+/// A silent runtime is dropped at the inbound-idle limit and redialled through the bind path, after a jittered
+/// backoff. The grant stops at its expiry, and no dial is accepted after it.
+#[test]
+fn owner_dial_silent_peer_redials_with_jitter_and_stops_at_expiry() {
+    let rt = FakeRuntime::start(None);
+    let expires = now_epoch_secs() + 4;
+    let table = table_with_row(expires);
+    let registry = registry_with(&[GRANT]);
+    let tuning = DialTuning {
+        keepalive: None,
+        stable_after: Duration::from_secs(60),
+        idle_read_poll: IDLE_READ_POLL,
+        inbound_idle: Some(Duration::from_millis(300)),
+        ..DialTuning::default()
+    };
+    let (_cancelled, handle) =
+        spawn_dial(&rt, &table, &registry, GRANT, SECRET, expires, tuning, None);
+    join_within(handle);
+
+    let dials = rt.accept_times();
+    assert!(
+        dials.len() >= 2,
+        "no redial after the silent peer: {} dial(s)",
+        dials.len()
+    );
+    // Silence is noticed 300 ms after the handshake (the read timeout is capped at the idle limit). The first backoff then waits 0.5 to 1 s.
+    let gap = dials[1].duration_since(dials[0]).unwrap();
+    assert!(
+        gap >= Duration::from_millis(750) && gap <= Duration::from_millis(1800),
+        "redial gap {gap:?} outside the idle-limit and jitter window"
+    );
+    let expiry = UNIX_EPOCH + Duration::from_secs(expires);
+    let slack = Duration::from_millis(500);
+    assert!(
+        dials.iter().all(|t| *t < expiry + slack),
+        "dialled after expiry: {dials:?} vs {expiry:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Every terminal exit removes the owner row.
+// ---------------------------------------------------------------------------
+
+fn row_gone(table: &OwnerTable) -> bool {
+    table.lookup(ROW, 0).is_none() && table.sweep(u64::MAX).is_empty()
+}
+
+/// A server that answers every connection with `serve`, on a fresh port.
+fn one_shot_server(serve: impl Fn(TcpStream) + Send + 'static) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            serve(stream);
+        }
+    });
+    port
+}
+
+fn dial_at(
+    port: u16,
+    table: &Arc<OwnerTable>,
+    registry: &Registry,
+    deadline_epoch_secs: u64,
+) -> thread::JoinHandle<()> {
+    let grant = DialGrant {
+        runtime: format!("ws://127.0.0.1:{port}"),
+        session: "s1".to_string(),
+        secret: SECRET.to_string(),
+        profile: "owner".to_string(),
+        deadline_epoch_secs,
+        registry: registry.clone(),
+        grant_id: GRANT.to_string(),
+        cancelled: Arc::new(AtomicBool::new(false)),
+        tuning: DialTuning::default(),
+        owner: Some(OwnerDial {
+            table: table.clone(),
+            id: ROW.to_string(),
+            after_bind: None,
+        }),
+    };
+    thread::spawn(move || dial_loop(grant))
+}
+
+/// Exit: the bind is refused because the row is expired. The row goes with the grant.
+#[test]
+fn owner_terminal_exit_bind_refused_on_an_expired_row_removes_it() {
+    let rt = FakeRuntime::start(None);
+    let now = now_epoch_secs();
+    let table = table_with_row(now - 1);
+    let registry = registry_with(&[GRANT]);
+    let (_c, handle) = spawn_dial(
+        &rt,
+        &table,
+        &registry,
+        GRANT,
+        SECRET,
+        now + 60,
+        DialTuning::default(),
+        None,
+    );
+    join_within(handle);
+    assert_eq!(state_of(&registry, GRANT).1.as_deref(), Some(REFUSED));
+    assert!(row_gone(&table), "the expired row stayed");
+}
+
+/// Exit: the runtime rejects the handshake with a terminal status (401).
+#[test]
+fn owner_terminal_exit_handshake_rejected_removes_the_row() {
+    let port = one_shot_server(|mut s| {
+        use std::io::{Read, Write};
+        let mut buf = [0u8; 2048];
+        let _ = s.read(&mut buf);
+        let _ = s.write_all(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+    });
+    let expires = now_epoch_secs() + 3600;
+    let table = table_with_row(expires);
+    let registry = registry_with(&[GRANT]);
+    join_within(dial_at(port, &table, &registry, expires));
+    assert_eq!(
+        state_of(&registry, GRANT).1.as_deref(),
+        Some("handshake_rejected_401")
+    );
+    assert!(
+        row_gone(&table),
+        "the row stayed after a rejected handshake"
+    );
+}
+
+/// Exit: the runtime closes the attached socket with a terminal code (4010 revoked).
+#[test]
+fn owner_terminal_exit_terminal_close_code_removes_the_row() {
+    let port = one_shot_server(|s| {
+        if let Ok(mut ws) = tungstenite::accept(s) {
+            let _ = ws.close(Some(tungstenite::protocol::CloseFrame {
+                code: 4010.into(),
+                reason: "revoked".into(),
+            }));
+            let _ = ws.flush();
+        }
+    });
+    let expires = now_epoch_secs() + 3600;
+    let table = table_with_row(expires);
+    let registry = registry_with(&[GRANT]);
+    join_within(dial_at(port, &table, &registry, expires));
+    assert_eq!(state_of(&registry, GRANT).1.as_deref(), Some("revoked"));
+    assert!(row_gone(&table), "the row stayed after a terminal close");
+}
+
+/// Exit: the grant deadline passes while the dial keeps redialling a runtime that is not there.
+#[test]
+fn owner_terminal_exit_deadline_removes_the_row() {
+    let dead_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let table = table_with_row(now_epoch_secs() + 3600);
+    let registry = registry_with(&[GRANT]);
+    join_within(dial_at(dead_port, &table, &registry, now_epoch_secs() + 2));
+    assert_eq!(state_of(&registry, GRANT).1.as_deref(), Some("deadline"));
+    assert!(row_gone(&table), "the row stayed after the deadline");
+}
+
+/// Exit: the row expires while the dial is attached (no cancel flag). The dial ends and takes the row with it.
+#[test]
+fn owner_terminal_exit_expiry_while_attached_removes_the_row() {
+    let rt = FakeRuntime::start(None);
+    let expires = now_epoch_secs() + 2;
+    let table = table_with_row(expires);
+    let registry = registry_with(&[GRANT]);
+    let (_c, handle) = spawn_dial(
+        &rt,
+        &table,
+        &registry,
+        GRANT,
+        SECRET,
+        expires + 60,
+        DialTuning::default(),
+        None,
+    );
+    wait_attached(&registry, GRANT);
+    join_within(handle);
+    assert_eq!(state_of(&registry, GRANT).1.as_deref(), Some(NOT_CURRENT));
+    assert!(row_gone(&table), "the row stayed after expiry");
+}
+
+/// A frame read after the binding stopped being current is dropped, not served. `current` is true for the
+/// loop-top check and false from then on, which is the state of a row revoked while the read was blocked.
+/// The frame is a `bash` call that creates a marker file; the marker must never appear.
+#[test]
+fn owner_frame_read_after_currency_loss_is_dropped() {
+    let dir = std::env::temp_dir().join(format!("oab-frame-currency-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let marker = dir.join("served");
+    let _ = std::fs::remove_file(&marker);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let frame = serde_json::json!({
+        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": {"name": "bash", "arguments": {"command": format!("touch {}", marker.display())}}
+    })
+    .to_string();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut ws = tungstenite::accept(stream).unwrap();
+        ws.send(Message::Text(frame)).unwrap();
+        loop {
+            match ws.read() {
+                Ok(Message::Close(_)) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    });
+    let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let (mut socket, _) = tungstenite::client(
+        format!("ws://127.0.0.1:{port}/"),
+        tungstenite::stream::MaybeTlsStream::Plain(stream),
+    )
+    .unwrap();
+    let checks = AtomicUsize::new(0);
+    let cancelled = AtomicBool::new(false);
+    let end = serve_socket_while(
+        &mut socket,
+        "owner",
+        &cancelled,
+        &DialTuning::default(),
+        disposition_close,
+        None,
+        None,
+        &|| checks.fetch_add(1, Ordering::AcqRel) == 0,
+    );
+    assert!(
+        matches!(end, SocketEnd::Cancelled),
+        "the socket was not closed as cancelled"
+    );
+    assert!(
+        !wait_until(Duration::from_secs(2), || marker.exists()),
+        "a frame read after the binding was lost was dispatched"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    server.join().unwrap();
+}
+
+/// The runtime is the verifier: it attaches only the secret it minted. The owner row holds the value the
+/// operator typed (`SECRET`). When that value is the one minted at the pod, the dial attaches. When it is not,
+/// the upgrade is answered 401 and the dial ends as a refusal after one connection, without a redial.
+#[test]
+fn owner_dial_attaches_only_with_the_secret_the_runtime_minted() {
+    let rt = FakeRuntime::start_requiring(None, Some(SECRET));
+    let expires = now_epoch_secs() + 3600;
+    let table = table_with_row(expires);
+    let registry = registry_with(&[GRANT]);
+    let (cancelled, handle) = spawn_dial(
+        &rt,
+        &table,
+        &registry,
+        GRANT,
+        SECRET,
+        expires,
+        DialTuning::default(),
+        None,
+    );
+    wait_attached(&registry, GRANT);
+    cancelled.store(true, Ordering::Release);
+    join_within(handle);
+
+    // The same row, but the runtime minted a different secret: the typed value never attached anywhere.
+    let rt = FakeRuntime::start_requiring(None, Some("fake-minted-at-the-pod-02"));
+    let table = table_with_row(expires);
+    let registry = registry_with(&[GRANT]);
+    let (_cancelled, handle) = spawn_dial(
+        &rt,
+        &table,
+        &registry,
+        GRANT,
+        SECRET,
+        expires,
+        DialTuning::default(),
+        None,
+    );
+    join_within(handle);
+    assert_eq!(rt.accepts(), 1, "a rejected bearer was redialled");
+    assert_eq!(rt.frames(), 0, "a rejected bearer sent MCP traffic");
+    let (state, ended) = state_of(&registry, GRANT);
+    assert_ne!(state, "attached", "a rejected bearer attached");
+    assert_eq!(ended.as_deref(), Some("handshake_rejected_401"));
+}

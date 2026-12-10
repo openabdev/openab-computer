@@ -21,7 +21,7 @@ flate2 = { version = "1.1", default-features = false, features = ["rust_backend"
 # openat/mkdirat/symlinkat/renameat2/flock under a directory fd; `process` for geteuid (directory
 # ownership checks), kill, waitid and PR_SET_PDEATHSIG for the installer's child processes (L1b);
 # L2 adds pidfd_open and pidfd_send_signal (process) and the self-pipe of the signal handler (pipe).
-rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process", "pipe"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process", "pipe", "termios", "net"] }
 # Synchronous HTTPS client on the same rustls ring provider. No proxy, cookie, gzip or json features.
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 # The system root store for the https mint (#140). Already in the tree through tungstenite's
@@ -34,3 +34,5 @@ rustls-pemfile = "2.2"
 # Test-only certificate generation for the wss mint tests (#157), so `cargo test` needs no
 # `openssl` command line tool. ring backend only (aws-lc-rs is banned by CI); not in the release binary.
 rcgen = { version = "0.13", default-features = false, features = ["ring"] }
+# The owner CLI tests drive a real pty pair. Test-only; no new crate.
+rustix = { version = "1.1", default-features = false, features = ["pty"] }

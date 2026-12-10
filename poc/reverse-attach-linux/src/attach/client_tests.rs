@@ -199,6 +199,7 @@ fn dial_loop_against_refusing_runtime(
         grant_id: grant_id.clone(),
         cancelled: Arc::new(AtomicBool::new(false)),
         tuning: DialTuning::default(),
+        owner: None,
     });
     let (state, ended) = {
         let map = registry.lock().unwrap();
@@ -395,6 +396,7 @@ fn wss_tls_failure_in_dial_loop_redials_and_ends_at_deadline() {
         grant_id: grant_id.clone(),
         cancelled: Arc::new(AtomicBool::new(false)),
         tuning: DialTuning::default(),
+        owner: None,
     };
     let dialer = thread::spawn(move || dial_loop(grant));
     let mut states = Vec::new();
