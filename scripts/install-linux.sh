@@ -17,11 +17,11 @@
 #                         means nothing is downloaded.
 # --no-browser            same as --browser none (kept for existing automation)
 # --yes                   agree to the browser download without asking. Runs no root action.
-# --access-mode direct|serve  serve (default): the daemon listens on loopback and `tailscale serve`
+# --access-mode direct|serve  serve (legacy serve mode, the default): the daemon listens on loopback and `tailscale serve`
 #                         publishes it on port 8444. direct: the daemon binds the tailnet address and
 #                         terminates TLS itself on port 8443 (opt-in; WhoIs is recorded in audit mode only).
 # --apply-system-changes  run the root actions this script prints, each with sudo (linger,
-#                         `tailscale serve` in serve mode, the AppArmor profile, missing libraries, fonts).
+#                         `tailscale serve` in legacy serve mode, `tailscale set --operator` in direct mode, the AppArmor profile, missing libraries, fonts).
 #                         Without it they are only printed. Nothing here runs sudo by itself.
 # --headless-seat         for a server install with no desktop (Ubuntu Server, a mini PC in a
 #                         closet): needs sway already installed (apt-get install sway; exit 78
@@ -268,7 +268,8 @@ fi
 # forwarded-header identity. Direct bind is opt-in (`--access-mode direct`): the daemon binds the
 # tailnet address itself and records first-hand WhoIs in audit mode only.
 if [ "$ACCESS_MODE" = direct ]; then
-  ACCESS_ENV="Environment=MCP_DIRECT_BIND=1
+  ACCESS_ENV="# With MCP_WHOIS_MODE=audit (installer default), MCP_REQUIRE_USER labels the audit decision only; set MCP_WHOIS_MODE=enforce to gate access.
+Environment=MCP_DIRECT_BIND=1
 Environment=MCP_DIRECT_BIND_PORT=$SERVE_PORT
 Environment=MCP_REQUIRE_USER=$ALLOW_LOGIN
 Environment=MCP_WHOIS_MODE=audit
