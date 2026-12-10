@@ -34,4 +34,15 @@ public enum StatePaths {
         }
         return home.map { FirstRunSetup.grantsURL(home: $0) } ?? FileGrantStore.defaultURL
     }
+
+    /// The installer migration notes file (`#285`): `<state>/migration-notes.json`, or the default
+    /// `~/Library/Application Support/oab-computer/migration-notes.json` (respecting `HOME` for isolated tests).
+    public static func migrationNotesURL(stateDirectory: String?,
+                                         home: String = FirstRunSetup.homeDirectory()) -> URL {
+        if let stateDirectory {
+            return URL(fileURLWithPath: stateDirectory).appendingPathComponent("migration-notes.json")
+        }
+        return URL(fileURLWithPath: home)
+            .appendingPathComponent("Library/Application Support/oab-computer/migration-notes.json")
+    }
 }

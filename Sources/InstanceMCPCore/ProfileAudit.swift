@@ -51,6 +51,26 @@ public enum ProfileAudit {
     }
 }
 
+/// Audit records emitted during upgrades (`#283`), written to the same `audit.jsonl` file.
+public enum UpgradeAudit {
+    public static let tailscaleServe8444RemovedEvent = "tailscale_serve_8444_removed"
+
+    /// One `tailscale_serve_8444_removed` record emitted when the installer removes a retired
+    /// app-owned `tailscale serve :8444` mapping.
+    public static func tailscaleServeRemoved(stanza: String, target: String, port: Int = 8444,
+                                             at now: Date = Date()) -> JSONValue {
+        .object([
+            "event": .string(tailscaleServe8444RemovedEvent),
+            "source": .string("installer"),
+            "port": .number(Double(port)),
+            "stanza": .string(stanza),
+            "target": .string(target),
+            "action": .string("tailscale serve --https=\(port) off"),
+            "ts_epoch_secs": .number(now.timeIntervalSince1970.rounded(.down)),
+        ])
+    }
+}
+
 public final class FileAuditLog: AuditLog, @unchecked Sendable {
     public let url: URL
     private let log: @Sendable (String) -> Void

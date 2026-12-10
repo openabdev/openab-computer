@@ -55,5 +55,9 @@ written as placeholders or as "an M4 Mac mini".
   flag set and automatically removes `:8444` `tailscale serve` mappings that match the historical
   app-created shape — a single `(tailnet only)` stanza (never Funnel) with a single `|-- /` proxy
   handler targeting `http://127.0.0.1:8795`, `http://[::1]:8795`, or `http://localhost:8795` with
-  no subpath; Funnel, subpath, multi-handler, or user-managed `:8444` mappings are left untouched
-  with a warning.
+  no subpath — appending a `tailscale_serve_8444_removed` record to
+  `~/Library/Application Support/oab-computer/audit.jsonl` (mode `600`). Funnel, subpath,
+  multi-handler, or user-managed `:8444` mappings are left untouched with a warning. Installer
+  migration notes and warnings are written to `~/Library/Application Support/oab-computer/migration-notes.json`
+  and opened once in the **Upgrade Migration Notes** GUI window on first menu-bar launch (also
+  accessible via **Upgrade Migration Notes…** in the menu bar), without altering CLI installer output.

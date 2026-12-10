@@ -277,6 +277,14 @@ if grep -q '^serve' "$TS_LOG"; then
   echo "packaging test: fresh install on macOS 15+ must not invoke tailscale serve" >&2
   exit 1
 fi
+if [ -e "$HOME2/Library/Application Support/oab-computer/audit.jsonl" ]; then
+  echo "packaging test: fresh install unexpectedly created audit.jsonl" >&2
+  exit 1
+fi
+if [ -e "$HOME2/Library/Application Support/oab-computer/migration-notes.json" ]; then
+  echo "packaging test: fresh install with no warnings unexpectedly created migration-notes.json" >&2
+  exit 1
+fi
 # macOS 14 (< 15) must be rejected before installing, because direct-bind requires macOS 15+ and we do not fall back
 # to tailscale serve. Stub `sw_vers` via PATH so no test seam is needed in the shipped installer.
 STUB_BIN="$TMP/stub-bin"
@@ -349,18 +357,60 @@ if ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-full-null" SKIP_LAUNCH=1 \
 fi
 grep -q 'could not determine the Tailscale login' "$TMP/full-null.out"
 
-# #290: provably app-owned :8444 serve mapping (proxy to 127.0.0.1:8795) is removed;
-# user-managed :8444 mapping is left untouched with a warning.
+# #290 / #283 / #285: provably app-owned :8444 serve mapping (proxy to 127.0.0.1|[::1]|localhost:8795) is removed,
+# recorded in audit.jsonl, and surfaced in migration-notes.json; user-managed :8444 mapping is left untouched with a warning.
 TS_LOG_APP8444="$TMP/ts-app-8444.log"
-APP8444_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-app-8444" SKIP_LAUNCH=1 \
+HOME_APP8444="$TMP/home-app-8444"
+APP8444_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_APP8444" SKIP_LAUNCH=1 \
   TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_APP8444" \
   FAKE_TS_SERVE_STATUS=$'https://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://127.0.0.1:8795' \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1 >/dev/null)
 echo "$APP8444_ERR" | grep -q 'removed stale app-owned tailscale serve :8444 mapping'
 grep -qx 'serve --https=8444 off' "$TS_LOG_APP8444"
+AUDIT_APP8444="$HOME_APP8444/Library/Application Support/oab-computer/audit.jsonl"
+NOTES_APP8444="$HOME_APP8444/Library/Application Support/oab-computer/migration-notes.json"
+[ -f "$AUDIT_APP8444" ] && [ "$(stat -f '%Lp' "$AUDIT_APP8444")" = 600 ]
+[ "$(stat -f '%Lp' "$HOME_APP8444/Library/Application Support/oab-computer")" = 700 ]
+jq -e '.event == "tailscale_serve_8444_removed" and .source == "installer" and .port == 8444 and .stanza == "https://fixture.tail.example:8444" and .target == "http://127.0.0.1:8795" and (.ts_epoch_secs | type == "number")' "$AUDIT_APP8444" >/dev/null
+[ -f "$NOTES_APP8444" ] && [ "$(stat -f '%Lp' "$NOTES_APP8444")" = 600 ]
+jq -e '.pending == true and ([.notes[].id] | index("tailscale-serve-8444-removed") != null)' "$NOTES_APP8444" >/dev/null
+
+# Multi-stanza tailscale serve status (unrelated :443 /wdyt alongside app-owned :8444, with or without blank lines, and IPv6/localhost targets):
+# only :8444 is removed and audited; :443 backend targeting :8444 without a :8444 listener is left untouched with no warning.
+for ms_idx in 1 2 3 4; do
+  case "$ms_idx" in
+    1) MS_SERVE=$'https://fixture.tail.example (tailnet only)\n|-- /wdyt proxy http://127.0.0.1:8080\n\nhttps://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://127.0.0.1:8795'; MS_TARGET="http://127.0.0.1:8795" ;;
+    2) MS_SERVE=$'https://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://[::1]:8795\nhttps://fixture.tail.example (tailnet only)\n|-- /wdyt proxy http://127.0.0.1:8080'; MS_TARGET="http://[::1]:8795" ;;
+    3) MS_SERVE=$'https://fixture.tail.example (tailnet only)\n|-- /wdyt proxy http://127.0.0.1:8080\nhttps://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://localhost:8795'; MS_TARGET="http://localhost:8795" ;;
+    4) MS_SERVE=$'https://fixture.tail.example (tailnet only)\n|-- /other proxy http://127.0.0.1:8444'; MS_TARGET="" ;;
+  esac
+  HOME_MS="$TMP/home-ms-$ms_idx"
+  TS_LOG_MS="$TMP/ts-ms-$ms_idx.log"
+  MS_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_MS" SKIP_LAUNCH=1 \
+    TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_MS" \
+    FAKE_TS_SERVE_STATUS="$MS_SERVE" \
+    "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1 >/dev/null)
+  if [ -n "$MS_TARGET" ]; then
+    grep -qx 'serve --https=8444 off' "$TS_LOG_MS"
+    jq -e --arg t "$MS_TARGET" '.event == "tailscale_serve_8444_removed" and .target == $t' \
+      "$HOME_MS/Library/Application Support/oab-computer/audit.jsonl" >/dev/null
+    jq -e '.pending == true and ([.notes[].id] | index("tailscale-serve-8444-removed") != null)' \
+      "$HOME_MS/Library/Application Support/oab-computer/migration-notes.json" >/dev/null
+  else
+    if grep -q '^serve' "$TS_LOG_MS"; then
+      echo "packaging test: :443 backend on :8444 triggered serve command" >&2; exit 1
+    fi
+    if echo "$MS_ERR" | grep -q 'WARNING: pre-existing tailscale serve :8444'; then
+      echo "packaging test: :443 backend on :8444 triggered false :8444 warning" >&2; exit 1
+    fi
+    [ ! -e "$HOME_MS/Library/Application Support/oab-computer/audit.jsonl" ]
+    [ ! -e "$HOME_MS/Library/Application Support/oab-computer/migration-notes.json" ]
+  fi
+done
 
 TS_LOG_USR8444="$TMP/ts-usr-8444.log"
-USR8444_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-usr-8444" SKIP_LAUNCH=1 \
+HOME_USR8444="$TMP/home-usr-8444"
+USR8444_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_USR8444" SKIP_LAUNCH=1 \
   TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_USR8444" \
   FAKE_TS_SERVE_STATUS=$'https://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://127.0.0.1:9999' \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1 >/dev/null)
@@ -369,6 +419,9 @@ if grep -q '^serve --https=8444 off' "$TS_LOG_USR8444"; then
   echo "packaging test: user-managed :8444 serve mapping was removed" >&2
   exit 1
 fi
+[ ! -e "$HOME_USR8444/Library/Application Support/oab-computer/audit.jsonl" ]
+jq -e '.pending == true and (.notes | any(.id == "tailscale-serve-8444-untouched" and .severity == "warning"))' \
+  "$HOME_USR8444/Library/Application Support/oab-computer/migration-notes.json" >/dev/null
 
 # Non-app-owned or ambiguous :8444 shapes must be left untouched with a warning:
 # 1) Funnel stanza, 2) subpath mount, 3) backend subpath, 4) non-`|--` handler line, 5) mixed backends.
@@ -381,7 +434,8 @@ for case_idx in 1 2 3 4 5; do
     5) SERVE_CASE=$'https://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://127.0.0.1:8795\n|-- /other proxy http://127.0.0.1:9000' ;;
   esac
   TS_LOG_CASE="$TMP/ts-8444-case-$case_idx.log"
-  CASE_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-8444-case-$case_idx" SKIP_LAUNCH=1 \
+  HOME_CASE="$TMP/home-8444-case-$case_idx"
+  CASE_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_CASE" SKIP_LAUNCH=1 \
     TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_CASE" \
     FAKE_TS_SERVE_STATUS="$SERVE_CASE" \
     "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1 >/dev/null)
@@ -390,7 +444,53 @@ for case_idx in 1 2 3 4 5; do
     echo "packaging test: ambiguous :8444 case $case_idx was removed" >&2
     exit 1
   fi
+  [ ! -e "$HOME_CASE/Library/Application Support/oab-computer/audit.jsonl" ]
+  jq -e '.pending == true and (.notes | any(.id == "tailscale-serve-8444-untouched" and .severity == "warning"))' \
+    "$HOME_CASE/Library/Application Support/oab-computer/migration-notes.json" >/dev/null
 done
+
+# 0.13.x -> current upgrade: pre-existing 0.13.0 app + old plist (--port 8795) + desktop profile + stale :8444
+# writes comprehensive pending migration notes and audit record; a subsequent clean reinstall clears pending notes.
+HOME_UPG="$TMP/home-upgrade-013"
+mkdir -p "$HOME_UPG/.local/oab-computer/oab-computer.app/Contents" \
+  "$HOME_UPG/Library/LaunchAgents" "$HOME_UPG/.config/oab-computer"
+cat >"$HOME_UPG/.local/oab-computer/oab-computer.app/Contents/Info.plist" <<'PLIST_OLD'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>dev.openab.computer</string>
+  <key>CFBundleShortVersionString</key><string>0.13.0</string>
+</dict></plist>
+PLIST_OLD
+/usr/bin/plutil -create xml1 "$HOME_UPG/Library/LaunchAgents/dev.openab.computer.plist"
+/usr/libexec/PlistBuddy -c 'Add :Label string dev.openab.computer' "$HOME_UPG/Library/LaunchAgents/dev.openab.computer.plist"
+/usr/libexec/PlistBuddy -c 'Add :ProgramArguments array' "$HOME_UPG/Library/LaunchAgents/dev.openab.computer.plist"
+/usr/libexec/PlistBuddy -c 'Add :ProgramArguments:0 string /tmp/old/oab-computer' "$HOME_UPG/Library/LaunchAgents/dev.openab.computer.plist"
+/usr/libexec/PlistBuddy -c 'Add :ProgramArguments:1 string --port' "$HOME_UPG/Library/LaunchAgents/dev.openab.computer.plist"
+/usr/libexec/PlistBuddy -c 'Add :ProgramArguments:2 string 8795' "$HOME_UPG/Library/LaunchAgents/dev.openab.computer.plist"
+echo 'wss://sb.example.invalid/vm/attach' >"$HOME_UPG/.config/oab-computer/switchboard.url"
+echo 'not-a-real-secret' >"$HOME_UPG/.config/oab-computer/switchboard.secret"
+echo 'desktop' >"$HOME_UPG/.config/oab-computer/switchboard.profile"
+TS_LOG_UPG="$TMP/ts-upgrade-013.log"
+ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_UPG" SKIP_LAUNCH=1 \
+  TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_UPG" \
+  FAKE_TS_SERVE_STATUS=$'https://fixture.tail.example (tailnet only)\n|-- /wdyt proxy http://127.0.0.1:8080\n\nhttps://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://127.0.0.1:8795' \
+  "$ROOT/scripts/install-prebuilt.sh" "$APP" >/dev/null 2>&1
+UPG_NOTES="$HOME_UPG/Library/Application Support/oab-computer/migration-notes.json"
+jq -e '
+  .previousVersion == "0.13.0" and
+  .pending == true and
+  ([.notes[].id] | index("loopback-retired-direct-bind") != null) and
+  ([.notes[].id] | index("tailscale-serve-8444-removed") != null) and
+  ([.notes[].id] | index("switchboard-profile-desktop") != null)
+' "$UPG_NOTES" >/dev/null
+jq -e '.event == "tailscale_serve_8444_removed"' "$HOME_UPG/Library/Application Support/oab-computer/audit.jsonl" >/dev/null
+# Subsequent clean upgrade (no warnings, no :8444, no <0.14.0 version) removes pending notes (no-op).
+rm -f "$HOME_UPG/.config/oab-computer/switchboard.profile"
+ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_UPG" SKIP_LAUNCH=1 \
+  TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_UPG" FAKE_TS_SERVE_STATUS='' \
+  "$ROOT/scripts/install-prebuilt.sh" "$APP" >/dev/null 2>&1
+[ ! -e "$UPG_NOTES" ]
 
 # Build and inspect the unsigned package shape. A real release passes both sign
 # identities and notarizes; CI cannot access those secrets on a PR.
