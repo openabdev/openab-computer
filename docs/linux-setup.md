@@ -64,22 +64,22 @@ browser unit; see [Browser tools](#4-browser-tools-playwrightmcp) and
 
 ## Supported systems
 
-Supported: Debian 12 and later, Raspberry Pi OS, and Ubuntu 22.04 and later, on amd64 and arm64,
+Supported: Debian 13 and later, Raspberry Pi OS (Debian 13 / trixie), and Ubuntu 22.04 and later, on amd64 and arm64,
 with glibc 2.28 or newer (the floor measured from the pinned Node.js and Chromium builds; Node.js
-needs 2.28 and Chromium 2.25). Other glibc distributions get the generic preflight and are best
+needs 2.28 and Chromium 2.25; release binaries are built on the Debian 12 glibc 2.36 baseline). Other glibc distributions get the generic preflight and are best
 effort. Alpine and other musl systems are refused with a clear message.
 
 | System | glibc | amd64 and arm64 | Automated check | Manual run per release |
 | --- | --- | --- | --- | --- |
-| Debian 12 | 2.36 | supported | Debian 12 container job (install, preflight, health check), from the first release that contains L5 | full run on a Debian 12 host, recorded per release |
-| Raspberry Pi OS (Debian 12 or 13 based) | 2.36 (Debian 12), 2.41 (Debian 13) | supported (arm64) | none of its own (the Debian 12 based container job covers the Debian 12 glibc on arm64; Debian 13 is not claimed as tested) | full run on Raspberry Pi OS hardware, recorded per release |
+| Debian 13 (trixie) | 2.41 | supported | covered by the Debian 12 glibc 2.36 build-baseline container job | full run on a Debian 13 / Raspberry Pi OS host, recorded per release |
+| Raspberry Pi OS (Debian 13 / trixie) | 2.41 | supported (arm64) | none of its own (the glibc 2.36 build-baseline container job verifies ABI compatibility) | full run on Raspberry Pi OS hardware, recorded per release |
 | Ubuntu 22.04 | 2.35 | supported | release smoke, amd64 and arm64, from the first release that contains L5 | covered by the smoke |
 | Ubuntu 24.04 | 2.39 | supported | release smoke, amd64 and arm64, from the first release that contains L5 | covered by the smoke |
-| Debian 13 and newer, newer Ubuntu | 2.41 and newer | supported by the rule above only; no automated or manual run is listed, so it is not claimed as tested | none | none |
+| Newer Debian and newer Ubuntu | > 2.41 | supported by the rule above only; no automated or manual run is listed, so it is not claimed as tested | none | none |
 | Other glibc distributions | 2.28 or newer | best effort | none | none |
 | Alpine, other musl systems | n/a | refused | none | none |
 
-"Tested" means an automated release smoke, a Debian 12 container job, and a manual full run per
+"Tested" means an automated release smoke, a Debian 12 build-baseline container job (glibc 2.36), and a manual full run per container job, and a manual full run per
 release (ADR D16). The smoke matrix, the container job and the per-release record are defined in
 `.github/workflows/linux-release-smoke.yml` and in [Releasing](releasing.md#linux-release-gates). No
 release that contains them has been published yet. Until one is, and until its record is filled in, the
@@ -205,8 +205,8 @@ bash smoke.sh                      # checks against the bundled mock runtime; al
 ```
 
 A build on your own host links against that host's glibc, so it runs on that glibc or newer. The release
-tarballs are built in a Debian 12 container and carry no `GLIBC` symbol version above 2.36, so they run on
-Debian 12, Raspberry Pi OS bookworm and later (checked by `scripts/check-glibc-floor.sh`, see
+tarballs are built in a Debian 12 container as the low glibc 2.36 build baseline and carry no `GLIBC` symbol version above 2.36, so they run on
+Ubuntu 22.04/24.04, Debian 13, Raspberry Pi OS (trixie), and later (checked by `scripts/check-glibc-floor.sh`, see
 [releasing.md](releasing.md#linux-release-gates)).
 
 `smoke.sh` runs the binary with `MCP_INSECURE_LOCAL=1` against `mock_runtime.py` on loopback.

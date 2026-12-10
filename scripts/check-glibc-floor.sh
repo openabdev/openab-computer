@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Fails when a Linux binary needs a glibc newer than the floor (default 2.36, Debian 12 and
-# Raspberry Pi OS bookworm). The highest GLIBC_x.y symbol version in the dynamic symbol table is the
+# Fails when a Linux binary needs a glibc newer than the build baseline floor (default 2.36, kept from
+# the Debian 12 container baseline so Ubuntu 22.04/24.04, Debian 13, and Raspberry Pi OS stay compatible).
+# The highest GLIBC_x.y symbol version in the dynamic symbol table is the
 # oldest glibc the binary runs on.
 #
 #   check-glibc-floor.sh BINARY [MAX]

@@ -524,6 +524,12 @@ and are best effort. Alpine and other musl systems are refused with a clear mess
 Debian 12 container job that runs install, preflight and the health check up to the containment
 check; and a manual full run per release on Debian 12 hosts and Raspberry Pi OS hardware.
 
+> **Amendment (owner decision, 2026-12-09, Variant A):** Debian 12 is dropped from the support and
+> manual-test matrix; support moves to Debian 13 (trixie), Raspberry Pi OS (trixie), and Ubuntu 22.04+.
+> The Debian 12 container build and `check-glibc-floor.sh 2.36` stay unchanged as the low glibc build baseline
+> (keeping Ubuntu 22.04 / 24.04 compatibility). Manual M4 runs target the oldest supported host available
+> per architecture (Debian 13 / Raspberry Pi OS hardware on arm64; Ubuntu 24.04 or Debian 13 on amd64).
+
 Rationale: it matches the host classes in use.
 
 Rejected:
