@@ -1,0 +1,31 @@
+name: Installer ownership and postinstall checks
+
+# The only suites with real root-owned fixtures (scripts/test-move-aside.sh), the behavioural check of the root
+# phase of the package (scripts/test-postinstall.sh), the rollback suite and the config-aside warning suite. They use
+# `sudo -n` and run on every push and pull request, on a GitHub-hosted macOS runner. They use no secrets.
+on:
+  push:
+  pull_request:
+
+# Least privilege: read-only token.
+permissions:
+  contents: read
+
+jobs:
+  move-aside:
+    name: Move-aside and postinstall tests
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: ShellCheck (installer, package postinstall and every security suite)
+        run: shellcheck -S warning scripts/install-prebuilt.sh scripts/pkg/postinstall scripts/test-move-aside.sh scripts/test-postinstall.sh scripts/test-rollback.sh scripts/test-config-aside-warning.sh scripts/test-ci-wiring.sh
+      - name: Every security suite is wired into this workflow
+        run: bash scripts/test-ci-wiring.sh
+      - name: Move-aside cases (root-owned fixtures via sudo -n, fake HOMEs under /tmp)
+        run: bash scripts/test-move-aside.sh
+      - name: Postinstall root phase (stubs, fake home snapshot, mutant must be detected)
+        run: bash scripts/test-postinstall.sh
+      - name: Rollback to the previous app and agent (stub launchctl, injected failures, fake HOMEs under /tmp)
+        run: bash scripts/test-rollback.sh
+      - name: Config dir moved aside (token and switchboard carry-over, warning, no privilege flags)
+        run: bash scripts/test-config-aside-warning.sh
