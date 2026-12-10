@@ -355,9 +355,9 @@ Browser tools keep working afterwards, because the app reaches Playwright over l
 | On-demand Playwright install, HTTPS | The app's own downloads (Node, Chromium) go to `nodejs.org` and `storage.googleapis.com` and refuse redirects to any other host. The downloaded Node's `npm ci` then connects to `registry.npmjs.org`; the app does not bound or inspect npm's connections or redirects, and the lockfile pins every package to that host and to a `sha512` digest. The install's final health check also starts the installed Chromium once, and its own connections are Chromium's (see below) | Only when you choose to install or update Playwright (the install step is offered, pre-checked, and you can uncheck it). Never at launch, never in the background | Download Node, the pinned `@playwright/mcp` and the pinned Chromium. See [What the app downloads](#what-the-app-downloads) |
 | Upstream MCP, HTTP(S) | The URL given to `--upstream`. The installer uses `http://127.0.0.1:8794/mcp`. The app does not require loopback | Only with `--upstream`. The installer adds it when the Playwright agent is loaded | Browser tools |
 | Switchboard, WebSocket | `wss://<switchboard-host>.<tailnet>.ts.net/vm/attach`. `ws://` only to loopback | Only with `--switchboard` or a saved switchboard config. Redials for the life of the process | [Serving a switchboard](#serving-a-switchboard---switchboard) |
-| Reverse attach, WebSocket | `ws(s)://<runtime>/tools/attach/<session>`. The runtime and port come from the grant | Only after a `POST /attach`. Saved grants are redialled at launch | [Reverse attach](#lending-this-mac-to-a-sandboxed-agent-reverse-attach) |
-| Mint call, HTTP(S) | `http(s)://<runtime>/admin/sessions/<session>/tools-attach` | Only when the `/attach` body carries an `admin_credential` | Get a one-time attach secret |
-| `tailscale status --self --peers=false --json` | Local child process (read-only) | On the no-flag first-run launch, on every menu-bar launch with an allow list (to read the login), and when resolving direct-bind status | Find your Tailscale login and tailnet name, and tell whether `tailscaled` is running |
+| Reverse attach, WebSocket | `ws(s)://<runtime>/tools/attach/<session>`. The runtime and port come from the grant | Only after a `POST /attach` (`observe`) or a locally created owner grant. Saved `observe` grants are redialled at launch; owner grants are memory only and are cleared by a restart | [Reverse attach](#lending-this-mac-to-a-sandboxed-agent-reverse-attach) |
+| Mint call, HTTP(S) | `http(s)://<runtime>/admin/sessions/<session>/tools-attach` | Only when the `/attach` body carries an `admin_credential` (`observe`), or when an owner grant is created from the menu bar's **Create owner grant…** on macOS. On Linux, `oab-computer owner create` makes no mint call: the operator mints the secret at the pod and the CLI posts it to the local owner socket | Get a one-time attach secret |
+| `tailscale status --self --peers=false --json` | Local child process (read-only) | On the no-flag first-run launch, on every menu-bar launch with an allow list (to read the login), when the app reads the existing mapping at launch, and when resolving direct-bind status | Find your Tailscale login and tailnet name, and tell whether `tailscaled` is running |
 | `tailscale status --json` | Local child process (read-only) | Only when the login is looked up and the self-only status above has no user entry for this node, as with Tailscale 1.94.1 on macOS ([#188](https://github.com/openabdev/openab-computer/issues/188)). The installer does the same. This output lists every peer; the app reads only the login of this node from it | Find your Tailscale login |
 | `tailscale ip -4` | Local child process (read-only) | On direct-bind listener startup and every 30 s tick | Resolve the node's tailnet IPv4 address (`100.64.0.0/10`) to bind |
 | `tailscale cert --cert-file … --key-file … <fqdn>` | Local child process | At launch and every 12 hours (10 min retry on failure) | Issue or renew the node's TLS certificate for direct-bind `:8443` |
@@ -480,9 +480,10 @@ macOS:
 - `/attach` is always on. There is no `--no-attach`.
 - There is no switchboard and no menu bar.
 - The Linux node does use a Unix domain socket: it connects, as a client, to the Wayland socket for
-  display and pointer control. The daemon itself does not listen on one; the managed browser's process
+  display and pointer control. The daemon itself listens on one: `owner.sock` (`$XDG_STATE_HOME/oab-computer/owner.sock`, else
+  `~/.local/state/oab-computer/owner.sock`), the local-only route behind `oab-computer owner create`, which `/attach` cannot reach. The managed browser's process
   tree holds two listening Unix sockets of its own in a private `0700` directory (see above).
-- The mint call is plain `http://` only. A `wss://` runtime with `admin_credential` is refused.
+- The mint call follows the runtime scheme: `ws://` mints over `http://`, `wss://` over `https://` with the system trust roots.
 
 0.12.0 and earlier, and any host that still runs the old browser unit:
 
@@ -530,8 +531,9 @@ An agent in an `openab-pty` session cannot reach this Mac — the pod has no tai
 
 ```sh
 # "lend my Mac to session laptop for an hour, look only"; the Mac mints the attach secret at
-# the runtime with its admin credential (used once, not stored) and dials in. Use "owner" for
-# full control (shell, input and browser).
+# the runtime with its admin credential (used once, not stored) and dials in. This route is
+# observe-only: "owner" returns 403. Owner grants are created on the computer itself, by the macOS
+# menu bar action or the Linux `oab-computer owner create` CLI (see docs/tool-profiles.md).
 curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"runtime":"ws://<pod>.<tailnet>.ts.net:8090","session":"laptop","profile":"observe",
        "ttl_secs":3600,"admin_credential":"<openab-pty admin credential>"}' \
@@ -561,8 +563,12 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/
 - Either `secret` (already minted by the operator at the runtime) or `admin_credential` (the Mac
   mints, TTL is the runtime's) — exactly one. A new grant for the same runtime+session replaces the
   old one; that is renewal. `ttl_secs` is forwarded all the way to the runtime (not just held by
-  the Mac): Connect/Remote offer exactly 1/2/4/12/24 hours; OpenAB Computer accepts up to 24h, and a
-  runtime with a lower operator ceiling rejects the request rather than silently shortening it.
+  the Mac). For `observe` grants, Connect/Remote offer exactly 1/2/4/12/24 hours and OpenAB Computer
+  accepts up to 24h; a runtime with a lower operator ceiling rejects the request rather than silently
+  shortening it (on the macOS mint path, the runtime-returned expiry shortens the lease when earlier
+  than requested). `owner` grants are created locally only (macOS menu bar **Create owner grant…**;
+  Linux `oab-computer owner create`), are memory-only, are cleared on restart, and are capped at
+  365 days; `POST /attach` with `"profile": "owner"` is refused with `403`.
 - **Redial:** close codes and backoff follow openab-pty
   [CLIENT-CONTRACT §9.2](https://github.com/openabdev/openab-pty/blob/main/runtime/CLIENT-CONTRACT.md).
   Tool lists per profile are in [`docs/tool-profiles.md`](docs/tool-profiles.md).
@@ -591,7 +597,10 @@ oab-computer --token-file ~/.config/oab-computer/token \
 
 - **Profile:** the profile here is this computer's ceiling. The switchboard's per-caller
   allowlist applies on top, so a caller gets the intersection. With `owner` that allowlist is the
-  only limit. The retired `desktop` serves `observe` with a warning in the agent log, and the
+  only limit. This is outside the local-only, memory-only owner grant model: the `owner` switchboard
+  profile is served from the on-disk secret, with no owner table, creation gate, expiry cap or
+  per-frame currency check, and no per-grant revoke. It is a documented residual risk.
+  The retired `desktop` serves `observe` with a warning in the agent log, and the
   installer writes `observe` for a `switchboard.profile` file that still says `desktop` (#59).
 - **Audit exposure:** the switchboard writes its audit line before it forwards a call, so this
   daemon cannot keep argument values out of that log. openab-sb 0.2.2 or later
@@ -924,7 +933,9 @@ and the profiles in [docs/tool-profiles.md](docs/tool-profiles.md). The menu off
   installer is re-run, so until then the daemon starts with the switchboard off.
 - **Reverse-attach grants:** each live grant, with its session, profile, state and expiry. `owner`
   grants are marked shell-equivalent. A grant whose request named a retired profile shows that name
-  and the warning. **Revoke** asks for confirmation, then ends the grant on this Mac.
+  and the warning. **Revoke** asks for confirmation, then ends the grant on this Mac. An owner grant is
+  created from a row's **Create owner grant…** item (on Linux, with `oab-computer owner create` on the
+  node); `POST /attach` refuses `owner`.
 
 ## Operate
 

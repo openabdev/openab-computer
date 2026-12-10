@@ -1,9 +1,12 @@
 # Tool profiles
 
-When a computer is lent to an `openab-pty` session (reverse attach, `POST /attach {profile}`),
+When a computer is lent to an `openab-pty` session (reverse attach: `POST /attach {profile}` for `observe`; an `owner` grant is created locally, see below),
 the **profile decides which tools the agent in that session can see and call**. In IAM terms:
-a profile is a managed policy, a grant attaches it to a principal (the session), and the lease
-(1–24 hours) is the session duration.
+a profile is a managed policy, a grant attaches it to a principal (the session), and the lease is the
+session duration: 1–24 hours for `observe`, up to 365 days for memory-only locally created `owner`
+grants. An `owner` grant is created locally only (macOS: **Create owner grant…** in the menu bar;
+Linux: `oab-computer owner create`) and is held in memory only; `POST /attach` refuses `owner` with
+`403`.
 
 There are two profiles, `observe` and `owner` ([#59](https://github.com/openabdev/openab-computer/issues/59)).
 They are named after the one boundary that is real: shell-equivalent or not.
@@ -175,8 +178,9 @@ the change is reported to the granter.
 > and screenshot only. Grant `owner` explicitly for shell and browser access.
 
 For a stored row, `requested_profile` is display only. The effective profile is the narrower of
-`profile` and `requested_profile`, so editing the file to `{"profile":"owner",
-"requested_profile":"desktop"}` still loads as `observe`. A `requested_profile` that is not a
+`profile` and `requested_profile`, so editing the file to `{"profile":"observe",
+"requested_profile":"desktop"}` loads as `observe`. A stored `owner` row is never resumed: owner grants
+are memory only and a restart drops any `owner` row found in the file. A `requested_profile` that is not a
 string counts as absent on both platforms: the row keeps its stored profile.
 
 **Audit file.** Every mapping is also appended as one JSON line to an audit file, separate from
@@ -194,14 +198,29 @@ is only appended to. A record looks like this:
 every restart while the grant lives) or `switchboard` (macOS `--switchboard-profile desktop`, with
 no `grant`, `session` or `principal`). A write failure is logged and never blocks the grant.
 
-**To restore shell or browser access**, grant `owner` explicitly: pick Owner in OpenAB Connect or
-OpenAB Remote, or send `POST /attach` with `"profile":"owner"`. The new grant replaces the old one
-for the same runtime and session. For a switchboard, choose `owner` in the menu bar's Configure…
+**To restore shell or browser access**, create an `owner` grant on the computer itself. `POST /attach`
+with `"profile":"owner"` returns 403 and creates nothing. On macOS use the
+menu-bar item "Create owner grant for …" under an existing grant, which asks for confirmation and a
+duration. On Linux run `oab-computer owner create --runtime wss://… --session <name>` on the node
+(see [linux-setup](linux-setup.md)). An owner grant lives in memory only, is local-only to create, is
+not redialled at launch and is cleared by a restart or reboot, so create it again afterwards. The new
+grant replaces the old one for the same runtime and session. For a switchboard, choose `owner` in the menu bar's Configure…
 (it asks for confirmation), or write `owner` to `~/.config/oab-computer/switchboard.profile`
 and re-run the installer, which bakes the file into the LaunchAgent plist. A hand-edited profile
 file alone does not apply: the daemon ignores it until the menu bar saves again, so a restart
 serves the profile in the plist. To keep `observe` and silence the warning, write `observe` there
 and re-run the installer. The menu bar's Configure… offers only `observe` and `owner`.
+
+> ⚠ **Residual risk: the switchboard `owner` profile is outside the owner grant model.**
+> A switchboard with profile `owner` serves shell-equivalent tools from an
+> on-disk secret (`switchboard.secret`), with the profile baked into the LaunchAgent plist (on Linux, passed
+> as `--switchboard-profile owner` with `--switchboard-secret-file`). It does
+> not use the owner table, the local-only creation gate, the 365-day cap or the per-frame currency
+> check, and it has no per-grant revoke route and no lifetime ceiling: it redials for the life of
+> the process. The memory-only, locally created, cleared-on-restart model described here covers owner
+> grants made through the macOS menu item and the Linux owner socket, not the switchboard. Narrowing
+> the switchboard path is follow-up work. Until then, keep a switchboard at `observe` unless you
+> accept this.
 
 **Rolling back** to 0.8.x keeps migrated grants at `observe`: the old daemon reads
 `profile: observe` and ignores the extra field. The file `version` stays 1.

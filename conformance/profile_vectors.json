@@ -4,6 +4,7 @@
   "profiles": ["owner", "observe"],
   "default_profile": "observe",
   "rejection_message": "profile must be one of [owner, observe]",
+  "owner_local_only_message": "owner grants are not created over /attach; create one on the machine it will control",
   "retired_warning": "The `desktop` profile was removed (openab-computer#59). This grant runs as `observe`: sys_info and screenshot only. Grant `owner` explicitly for shell and browser access.",
   "local_tools": {
     "macos": ["sys_info", "screenshot", "exec", "exec_start", "exec_poll", "exec_list", "exec_cancel", "osascript", "key", "mouse", "ui_snapshot", "ui_action"],
@@ -37,7 +38,7 @@
     "observe": {"local": ["sys_info", "screenshot"], "upstream": [], "shell_equivalent": false}
   },
   "attach_requests": [
-    {"name": "owner", "body": {"profile": "owner"}, "expect": {"status": 202, "profile": "owner", "requested_profile": "owner", "warning": false}},
+    {"name": "owner", "body": {"profile": "owner"}, "expect": {"status": 403}},
     {"name": "observe", "body": {"profile": "observe"}, "expect": {"status": 202, "profile": "observe", "requested_profile": "observe", "warning": false}},
     {"name": "no profile field gets the default", "body": {}, "expect": {"status": 202, "profile": "observe", "requested_profile": "observe", "warning": false}},
     {"name": "null profile gets the default", "body": {"profile": null}, "expect": {"status": 202, "profile": "observe", "requested_profile": "observe", "warning": false}},

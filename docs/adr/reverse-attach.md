@@ -97,6 +97,12 @@ allowlist), not something this design provides.
    The grant lives on the Mac: explicit, per-session, time-bounded, revocable from either
    client, attributed to the human login; the granting device need not stay online.
 
+   > **Amendment (2026-12).** The `POST /attach` flow above, remote renewal
+   > and the 24 h ceiling now apply to `observe` grants only. `owner` grants are never created over
+   > `/attach` (the daemon answers 403). They are created locally only: the macOS menu action
+   > **Create owner grant…**, or `oab-computer owner create` on Linux. They are memory-only, are
+   > cleared by a restart, and are capped at 365 days. The text above is kept as history.
+
 ### Prior art
 
 This is the OpenClaw node ↔ gateway shape: nodes (the side with hands) dial a WebSocket hub,
@@ -127,8 +133,9 @@ sits on the Mac.
   and Remote.
   Both runtimes already have the building blocks (WS handling, verifier store, `MCPServer`).
 - "Who dials whom" needs Connect (or a later CP rendezvous) — the Mac cannot discover pods.
-- Retry/reconnect is the Mac's job. Pod recreated ⇒ verifier gone ⇒ Connect re-mints; the Mac
-  keeps redialling for the remainder of the grant TTL.
+- Retry/reconnect is the Mac's job. Pod recreated ⇒ verifier gone ⇒ (observe) Connect re-mints; the Mac
+  keeps redialling for the remainder of the grant TTL. An owner grant has no remote re-mint: it is
+  recreated locally (menu action **Create owner grant…** or `oab-computer owner create`).
 - **Assumption that must hold in deployment: the k8s node is not itself a tailnet member.** If it
   is, pods reach the whole tailnet through the node's tailscale routing regardless of the
   sidecar (measured on the k3s node, 2026-09-26; see the requirement doc's 4a results). Document it in
@@ -141,7 +148,7 @@ sits on the Mac.
 
 - Egress from the sandbox of any kind. If reverse attach proves unworkable, the fallback is
   ACL-scoped egress under the conditions listed in the requirement doc, as a separate ADR.
-- Pod discovery on the Mac. The Mac dials only what `POST /attach` tells it to.
+- Pod discovery on the Mac. The Mac dials only what `POST /attach` tells it to (observe) or what a local owner action creates (menu action **Create owner grant…**, `oab-computer owner create`).
 - A new wire protocol. The reverse socket carries plain MCP JSON-RPC frames.
 
 ## Acceptance criteria
