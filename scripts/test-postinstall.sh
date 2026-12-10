@@ -54,7 +54,9 @@ echo "root"
 SH
 cat >"$S/scutil" <<SH
 #!/bin/bash
-echo "uid=\$(/usr/bin/id -u) scutil \$*" >>"$CALLS"
+QUERY=\$(cat)
+echo "uid=\$(/usr/bin/id -u) scutil \$* query=\$QUERY" >>"$CALLS"
+[ "\$QUERY" = "show State:/Users/ConsoleUser" ] || { echo "unexpected scutil query: \$QUERY" >&2; exit 64; }
 U=\$(cat "$T/console-user")
 cat <<EOF
 <dictionary> {
@@ -62,8 +64,13 @@ cat <<EOF
 EOF
 if [ -n "\$U" ]; then
   printf '  Name : %s\n' "\$U"
+else
+  printf '  Name : \n'
 fi
 cat <<EOF
+  SessionInfo : <dictionary> {
+    Name : nesteduser
+  }
   UID : 501
 }
 EOF
@@ -128,8 +135,8 @@ snap "$FH" >"$T/A.before"
 run_phase "$T/pkg/postinstall" A
 RC=$(cat "$T/A.rc")
 [ "$RC" = 0 ] && ok "case A: postinstall exit 0" || { cat "$T/A.out" >&2; fail "case A: postinstall exit $RC"; }
-grep -q '^uid=0 scutil' "$CALLS" && grep -q '^uid=0 dscl' "$CALLS" \
-  && ok "case A: the console-user lookup ran as root (uid 0) via scutil" || fail "case A: the scutil console-user lookup did not run as root"
+grep -q '^uid=0 scutil .*query=show State:/Users/ConsoleUser$' "$CALLS" && grep -q '^uid=0 dscl' "$CALLS" \
+  && ok "case A: the console-user lookup ran as root (uid 0) via scutil for State:/Users/ConsoleUser" || fail "case A: the scutil console-user lookup did not run as root for State:/Users/ConsoleUser"
 if grep -q 'stat ' "$CALLS"; then
   fail "case A: postinstall still invoked stat instead of scutil"
 else

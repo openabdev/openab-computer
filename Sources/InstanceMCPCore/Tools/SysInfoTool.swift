@@ -19,10 +19,17 @@ public struct SysInfoTool: Tool {
     /// never a URL, tab title or page text, so `sys_info` can stay visible to `observe`.
     public let browser: (@Sendable () async -> BrowserReport)?
     /// Resolves the active Aqua console user; defaults to SystemConfiguration's dynamic store.
-    public let consoleUserProvider: @Sendable () -> String?
+    let consoleUserProvider: @Sendable () -> String?
     public init(agentVersion: String,
-                browser: (@Sendable () async -> BrowserReport)? = nil,
-                consoleUserProvider: @escaping @Sendable () -> String? = { SysInfoTool.dynamicStoreConsoleUser() }) {
+                browser: (@Sendable () async -> BrowserReport)? = nil) {
+        self.init(agentVersion: agentVersion,
+                  browser: browser,
+                  consoleUserProvider: { SysInfoTool.dynamicStoreConsoleUser() })
+    }
+
+    init(agentVersion: String,
+         browser: (@Sendable () async -> BrowserReport)? = nil,
+         consoleUserProvider: @escaping @Sendable () -> String?) {
         self.agentVersion = agentVersion
         self.browser = browser
         self.consoleUserProvider = consoleUserProvider
@@ -67,8 +74,8 @@ public struct SysInfoTool: Tool {
         case .unknown: fullDiskAccessState = "unknown"
         }
 
-        let console = consoleUser()
-        let inGUISession = Self.isHumanConsoleUser(console) && console == NSUserName()
+        let console = Self.normalizedConsoleUser(consoleUserProvider())
+        let inGUISession = Self.isInGUISession(consoleUser: console, currentUser: NSUserName())
         let tail = tailnetAddresses()
 
         let browserReport = await browser?()
@@ -122,22 +129,25 @@ public struct SysInfoTool: Tool {
 
     static let nonHumanConsoleUsers: Set<String> = ["", "root", "loginwindow", "_mbsetupuser"]
 
+    static func normalizedConsoleUser(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty else { return nil }
+        return raw
+    }
+
     /// Reads the console user from SystemConfiguration's dynamic store rather than `/dev/console` ownership.
-    public static func dynamicStoreConsoleUser() -> String? {
-        var uid: uid_t = 0
-        var gid: gid_t = 0
-        guard let cfName = SCDynamicStoreCopyConsoleUser(nil, &uid, &gid) else { return nil }
-        let name = cfName as String
-        return name.isEmpty ? nil : name
+    static func dynamicStoreConsoleUser() -> String? {
+        guard let cfName = SCDynamicStoreCopyConsoleUser(nil, nil, nil) else { return nil }
+        return normalizedConsoleUser(cfName as String)
     }
 
     static func isHumanConsoleUser(_ user: String?) -> Bool {
-        guard let user else { return false }
+        guard let user = normalizedConsoleUser(user) else { return false }
         return !nonHumanConsoleUsers.contains(user)
     }
 
-    func consoleUser() -> String? {
-        consoleUserProvider()
+    static func isInGUISession(consoleUser: String?, currentUser: String) -> Bool {
+        guard let console = normalizedConsoleUser(consoleUser) else { return false }
+        return isHumanConsoleUser(console) && console == currentUser
     }
 
     /// Interfaces with a CGNAT (100.64/10) v4 or fd7a:115c:a1e0::/48 v6 address — Tailscale's ranges.
