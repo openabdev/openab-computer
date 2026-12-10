@@ -11,8 +11,11 @@
 # Env: DIRECT_PORT (default 8443; deprecated HTTPS_PORT also accepted, planned removal in 0.15.0).
 # Deprecated flag: --https-port <n> (compatibility alias for --direct-bind-port; planned removal in 0.15.0).
 # Test seams (not used by the package): INSTALL_HOME, ALLOW_UNSIGNED=1,
-# SKIP_LAUNCH=1, SKIP_TAILSCALE=1, LEGACY_LAUNCHCTL (a stub launchctl for the old-agent warning).
-set -euo pipefail
+# SKIP_LAUNCH=1, SKIP_TAILSCALE=1, LEGACY_LAUNCHCTL (a stub launchctl for the old-agent warning),
+# OAB_TEST_LAUNCHCTL (a stub launchctl for the stop/start window) and OAB_TEST_FAIL=swap|plist|bootstrap
+# (fails that step to exercise the rollback), OAB_TEST_SIGNAL=INT|TERM|HUP (sends that signal to the installer just before the app swap);
+# the stop-window signal test needs no seam (its stub launchctl signals the installer at the bootout). Both OAB_TEST_* are unset in production.
+set -Eeuo pipefail
 
 SOURCE="${1:?usage: install-prebuilt.sh <app> [--allow-login <email|auto>]}"
 shift
@@ -31,7 +34,7 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || exit 64
       echo "installer: --https-port is deprecated (planned removal in 0.15.0); use --direct-bind-port" >&2
       DIRECT_PORT=$2; shift 2 ;;
-    -h|--help) sed -n '2,/^set -euo pipefail/{/^set /d;p;}' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^set -Eeuo pipefail/{/^set /d;p;}' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 64 ;;
   esac
 done
@@ -59,6 +62,14 @@ OLDEST_TOKEN_FILE="$HOME_DIR/.config/oab-mac-agent/token"
 PLIST="$HOME_DIR/Library/LaunchAgents/$LABEL.plist"
 LOG_DIR="$HOME_DIR/Library/Logs/oab-computer"
 UID_=$(id -u)
+# The four user paths this installer writes. v0.6.0 could leave a root-owned copy at one of them;
+# install-prebuilt.sh renames unsafe entries aside before writing (see MOVE-ASIDE below).
+REPAIR_PATHS=(
+  "$HOME_DIR/.local/oab-computer"
+  "$HOME_DIR/.config/oab-computer"
+  "$HOME_DIR/Library/Logs/oab-computer"
+  "$HOME_DIR/Library/LaunchAgents/dev.openab.computer.plist"
+)
 
 case "$SOURCE" in *.app) ;; *) echo "installer: source must be an .app bundle" >&2; exit 64 ;; esac
 [ -x "$SOURCE/Contents/MacOS/oab-computer" ] || {
@@ -171,6 +182,77 @@ fi
     ''|*'Could not extract'*) echo "installer: could not determine the Tailscale login" >&2; exit 69 ;;
   esac
 
+# Keep an entry only when its lstat owner is this user and, if it is a symlink, its resolved target
+# exists, has the same owner, and (when kind=dir) is a directory.
+entry_safe_owner() {
+  local p="$1" kind="${2:-any}"
+  [ "$(/usr/bin/stat -f %u "$p")" = "$UID_" ] || return 1
+  if [ -L "$p" ]; then
+    [ -e "$p" ] || return 1
+    [ "$(/usr/bin/stat -Lf %u "$p")" = "$UID_" ] || return 1
+    if [ "$kind" = dir ] && [ ! -d "$p" ]; then
+      return 1
+    fi
+  fi
+  return 0
+}
+
+# A token file that is a symlink, or that this uid does not own, is refused here, before anything is moved aside, the token
+# directory, the agent or the app is touched. The test is by owner and link type, never by mode, so the outcome is
+# the same for any mode. The file is not moved aside: that would rotate the token that clients already hold.
+# When the config directory is itself not owned safely by this user, it is moved aside below with the token inside it;
+# when it is absent or safely user-owned (including a user-owned symlink to a user-owned directory), check the token file here.
+TOKEN_DIR="$(dirname "$TOKEN_FILE")"
+if { [ ! -e "$TOKEN_DIR" ] && [ ! -L "$TOKEN_DIR" ]; } || entry_safe_owner "$TOKEN_DIR" dir; then
+  if [ -L "$TOKEN_FILE" ] || { [ -e "$TOKEN_FILE" ] && [ "$(/usr/bin/stat -f %u "$TOKEN_FILE")" != "$UID_" ]; }; then
+    echo "installer: refusing: the token file $TOKEN_FILE is a symlink or is not owned by this user, so the agent cannot use it reliably." >&2
+    echo "The agent was not stopped and no app was written. Remove the file with an administrator (sudo rm \"$TOKEN_FILE\"), then run the installer again. The token is not printed." >&2
+    exit 73
+  fi
+fi
+
+# MOVE-ASIDE-BEGIN
+# Before any write, check ownership first: an entry whose lstat owner is this user (and, when a symlink, whose
+# resolved target exists, is owned by this user, and matches the expected directory kind) stays untouched.
+# Any entry not safely owned by this user (including the app bundle checked recursively with find -H) is
+# renamed to a sibling name before any write. Nothing is re-owned, deleted, or copied here, and all entries
+# are checked before the first rename.
+ASIDE=()
+CONFIG_ASIDE=""
+ASIDE_MOVED="" # where each moved-aside entry went, named by the rollback if the previous app cannot be restored
+for p in "${REPAIR_PATHS[@]}"; do
+  [ -e "$p" ] || [ -L "$p" ] || continue
+  kind=dir
+  [ "$p" = "$PLIST" ] && kind=any
+  entry_safe_owner "$p" "$kind" || ASIDE+=("$p")
+done
+# The app bundle is checked recursively with find -H (follows $APP if it is a safe user symlink): a root-owned
+# entry inside it cannot be emptied by this uid, so backup removal below would fail after bootout. It is skipped
+# when its parent ($BASE) is already moved aside above.
+owned_tree() { [ -z "$(/usr/bin/find -H "$1" ! -user "$UID_" 2>/dev/null)" ]; }
+if [ "${ASIDE[0]:-}" != "$BASE" ] && { [ -L "$APP" ] || [ -e "$APP" ]; }; then
+  if ! entry_safe_owner "$APP" dir || ! owned_tree "$APP"; then
+    ASIDE+=("$APP")
+  fi
+fi
+n=0
+for p in "${ASIDE[@]+"${ASIDE[@]}"}"; do
+  dest=""
+  while :; do
+    n=$((n + 1))
+    dest="$(dirname "$p")/.$(basename "$p").moved-aside.$$.$n"
+    [ -e "$dest" ] || [ -L "$dest" ] || break
+  done
+  mv "$p" "$dest" || {
+    echo "installer: cannot move $p aside; move or remove it by hand, then run the installer again" >&2
+    exit 73
+  }
+  ASIDE_MOVED="$ASIDE_MOVED $p -> $dest;"
+  echo "installer: moved aside $p to $dest (not safely owned by this user; contents not changed)"
+  [ "$p" != "$HOME_DIR/.config/oab-computer" ] || CONFIG_ASIDE="$dest"
+done
+# MOVE-ASIDE-END
+
 VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$SOURCE/Contents/Info.plist")
 NEW_REQ=$(/usr/bin/codesign -d -r- "$SOURCE" 2>&1 | /usr/bin/sed -n 's/^designated => //p' || true)
 OLD_REQ=""
@@ -185,6 +267,47 @@ mkdir -p "$BASE" "$LOG_DIR" "$(dirname "$PLIST")" "$(dirname "$(dirname "$TOKEN_
 # rotates it. FirstRunSetup.swift applies the same rule and the same source order.
 MAY_MIGRATE=0
 if mkdir -m 700 "$(dirname "$TOKEN_FILE")" 2>/dev/null; then MAY_MIGRATE=1; fi
+# When the config directory was moved aside, carry over what is safely readable, by CONTENT only.
+# Each file must be a regular file, not a symlink, with a single link, and readable by this uid; it is read through
+# its path (never followed, never re-owned) and written as a new user-owned 0600 file. The old directory is untouched.
+CARRIED=""
+LOST=""
+if [ "$MAY_MIGRATE" = 1 ] && [ -n "$CONFIG_ASIDE" ]; then
+  # Only the URL, the switchboard secret and the token are carried. switchboard.profile and
+  # switchboard.secure-set-value are privilege flags: never read from a directory this user did not own.
+  for f in token switchboard.url switchboard.secret; do
+    src="$CONFIG_ASIDE/$f"
+    if [ ! -L "$CONFIG_ASIDE" ] && [ ! -L "$src" ] && [ ! -e "$src" ]; then continue; fi
+    dst="$(dirname "$TOKEN_FILE")/$f"
+    tmp="$(dirname "$TOKEN_FILE")/.$f.carry.$$"
+    if [ ! -L "$CONFIG_ASIDE" ] && [ ! -L "$src" ] && [ -f "$src" ] && [ -r "$src" ] &&
+       [ "$(/usr/bin/stat -f %l "$src")" = 1 ] && [ -n "$(/usr/bin/tr -d '[:space:]' <"$src" 2>/dev/null)" ] &&
+       (
+         umask 077
+         if [ "$f" = token ]; then
+           got=0
+           for _ in $(/usr/bin/seq 1 50); do
+             if mkdir "$TOKEN_FILE.lock" 2>/dev/null; then got=1; break; fi
+             sleep 0.1
+           done
+           [ "$got" = 1 ] || exit 1
+           trap 'rm -rf "$TOKEN_FILE.lock"' EXIT
+         fi
+         /bin/cat "$src" >"$tmp" && mv "$tmp" "$dst"
+       ) 2>/dev/null; then
+      chmod 600 "$dst"
+      CARRIED="$CARRIED $f"
+    else
+      rm -f "$tmp"
+      LOST="$LOST $f"
+    fi
+  done
+  # The carried switchboard settings always run as observe, whatever the old directory said.
+  case "$CARRIED" in *" switchboard.url"*" switchboard.secret"*)
+    (umask 077; printf 'observe\n' >"$(dirname "$TOKEN_FILE")/switchboard.profile")
+    echo "installer: switchboard.profile is set to observe; switchboard.profile and switchboard.secure-set-value in $CONFIG_ASIDE were not carried over (edit $(dirname "$TOKEN_FILE")/switchboard.profile to change it)." >&2 ;;
+  esac
+fi
 # A usable token has a non-whitespace character, the same test as FirstRunSetup.readToken.
 usable_token() { [ -f "$1" ] && [ -n "$(/usr/bin/tr -d '[:space:]' <"$1")" ]; }
 
@@ -221,39 +344,136 @@ usable_token() { [ -f "$1" ] && [ -n "$(/usr/bin/tr -d '[:space:]' <"$1")" ]; }
 )
 chmod 600 "$TOKEN_FILE"
 
-if [ "${SKIP_LAUNCH:-0}" != "1" ]; then
-  /bin/launchctl bootout "gui/$UID_/$LABEL" >/dev/null 2>&1 || true
-  /bin/launchctl bootout "gui/$UID_/$OLD_LABEL" >/dev/null 2>&1 || true
-  for _ in $(/usr/bin/seq 1 40); do
-    /bin/launchctl print "gui/$UID_/$LABEL" >/dev/null 2>&1 || break
-    sleep 0.25
-  done
-  if /bin/launchctl print "gui/$UID_/$LABEL" >/dev/null 2>&1; then
-    echo "installer: the old LaunchAgent did not stop after 10 seconds; app was not replaced" >&2
-    echo "Try: launchctl bootout gui/$UID_/$LABEL, then run the installer again." >&2
-    exit 70
+LCTL="${OAB_TEST_LAUNCHCTL:-/bin/launchctl}"
+inject() { # test seam: fail the named step on purpose
+  [ "${OAB_TEST_FAIL:-}" != "$1" ] || { echo "installer: injected failure at $1" >&2; return 1; }
+}
+PLIST_PREV="$PLIST.previous.$$"
+OLD_PLIST="$HOME_DIR/Library/LaunchAgents/$OLD_LABEL.plist"
+OLD_PLIST_PREV="$OLD_PLIST.previous.$$"
+# Snapshot the plist BEFORE the agent is stopped and before the ERR trap is armed: if the copy fails, the agent was
+# not stopped and the plist is in place, and the rollback never deletes a plist it holds no copy of.
+HAD_PLIST=0
+rm -f "$PLIST_PREV" "$OLD_PLIST_PREV"
+if [ -f "$OLD_PLIST" ]; then # the pre-0.6.0 agent is removed below, so keep a copy for the rollback
+  if ! { inject snapshot && cp -p "$OLD_PLIST" "$OLD_PLIST_PREV"; }; then
+    rm -f "$PLIST_PREV" "$OLD_PLIST_PREV"
+    echo "installer: could not snapshot $OLD_PLIST; the agent was not stopped and the plist is left in place, but earlier steps of this run (config move-aside, carry-over, token rotation) may already have changed things" >&2
+    exit 1
   fi
 fi
-rm -f "$HOME_DIR/Library/LaunchAgents/$OLD_LABEL.plist"
+if [ -e "$PLIST" ]; then
+  HAD_PLIST=1
+  if ! { inject snapshot && cp -p "$PLIST" "$PLIST_PREV"; }; then
+    rm -f "$PLIST_PREV" "$OLD_PLIST_PREV"
+    echo "installer: could not snapshot $PLIST; the agent was not stopped and the plist is left in place, but earlier steps of this run (config move-aside, carry-over, token rotation) may already have changed things" >&2
+    exit 1
+  fi
+fi
+STAGED="$BASE/.oab-computer.app.installing.$$"
+BACKUP="$BASE/.oab-computer.app.previous.$$"
+BOOTSTRAPPED=0
+rollback() {
+  # shellcheck disable=SC2320  # $? is the status that fired the ERR trap, read before any command runs
+  local rc=${1:-$?}
+  trap - ERR INT TERM HUP
+  set +e
+  echo "installer: FAILED (exit $rc) after the agent was stopped; restoring the previous app and LaunchAgent" >&2
+  rm -rf "$STAGED"
+  local recovered=1
+  if [ -e "$BACKUP" ] || [ -L "$BACKUP" ]; then
+    if rm -rf "$APP" && mv "$BACKUP" "$APP"; then echo "installer: restored the previous app at $APP" >&2
+    else recovered=0; echo "installer: could not restore the previous app from $BACKUP to $APP" >&2; fi
+  fi
+  if [ -e "$PLIST_PREV" ]; then
+    if rm -f "$PLIST" && mv "$PLIST_PREV" "$PLIST"; then echo "installer: restored the previous plist $PLIST" >&2
+    else recovered=0; echo "installer: could not restore the previous plist from $PLIST_PREV to $PLIST" >&2; fi
+  elif [ "$HAD_PLIST" = 0 ]; then rm -f "$PLIST"; fi
+  local old_restored=0
+  if [ -e "$OLD_PLIST_PREV" ]; then
+    if rm -f "$OLD_PLIST" && mv "$OLD_PLIST_PREV" "$OLD_PLIST"; then old_restored=1; echo "installer: restored the previous plist $OLD_PLIST" >&2
+    else recovered=0; echo "installer: could not restore the previous plist from $OLD_PLIST_PREV to $OLD_PLIST" >&2; fi
+  fi
+  if [ "$BOOTSTRAPPED" = 1 ]; then
+    "$LCTL" bootout "gui/$UID_/$LABEL" >/dev/null 2>&1
+    for _ in $(/usr/bin/seq 1 40); do "$LCTL" print "gui/$UID_/$LABEL" >/dev/null 2>&1 || break; sleep 0.25; done
+  fi
+  local prog_bad=""
+  prog_of() {
+    local p
+    p=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$1" 2>/dev/null) || p=""
+    [ -n "$p" ] || p="$APP/Contents/MacOS/oab-computer"
+    printf '%s' "$p"
+  }
+  if [ -e "$PLIST" ] && [ ! -x "$(prog_of "$PLIST")" ]; then prog_bad="$(prog_of "$PLIST")"; fi
+  if [ "$old_restored" = 1 ] && [ ! -x "$(prog_of "$OLD_PLIST")" ]; then prog_bad="${prog_bad:+$prog_bad, }$(prog_of "$OLD_PLIST")"; fi
+  if [ -n "$prog_bad" ]; then
+    recovered=0
+    echo "installer: the previous app is not runnable (no executable at $prog_bad).${ASIDE_MOVED:+ Moved aside by this run:$ASIDE_MOVED}" >&2
+  fi
+  if [ "$recovered" = 0 ]; then
+    local have="" boot=""
+    [ -e "$BACKUP" ] || [ -L "$BACKUP" ] && have="$have previous app: $BACKUP;"
+    [ -e "$PLIST_PREV" ] && have="$have previous plist: $PLIST_PREV;"
+    [ -e "$OLD_PLIST_PREV" ] && have="$have previous old-label plist: $OLD_PLIST_PREV;"
+    [ -e "$PLIST" ] && boot="launchctl bootstrap gui/$UID_ $PLIST"
+    [ "$old_restored" = 1 ] && boot="${boot:+$boot, or }launchctl bootstrap gui/$UID_ $OLD_PLIST"
+    echo "installer: RECOVERY FAILED: the previous app or plist could not be restored, so the previous agent was NOT started.${have:+ Recovery copies still on disk:${have%;}.} ${boot:+After the previous app is runnable, run: $boot}${boot:-No LaunchAgent plist is in place; restore one from the recovery copies first.}" >&2
+    exit 75
+  fi
+  if [ -e "$PLIST" ] && [ "${SKIP_LAUNCH:-0}" != "1" ] && ! "$LCTL" print "gui/$UID_/$LABEL" >/dev/null 2>&1; then
+    echo "installer: bootstrapping the previous agent again" >&2
+    if ! "$LCTL" bootstrap "gui/$UID_" "$PLIST"; then
+      echo "installer: RECOVERY FAILED: could not bootstrap the previous agent; run: launchctl bootstrap gui/$UID_ $PLIST" >&2
+      exit 75
+    fi
+  fi
+  if [ "$old_restored" = 1 ] && [ "${SKIP_LAUNCH:-0}" != "1" ] && ! "$LCTL" print "gui/$UID_/$OLD_LABEL" >/dev/null 2>&1; then
+    echo "installer: bootstrapping the previous old-label agent again" >&2
+    if ! "$LCTL" bootstrap "gui/$UID_" "$OLD_PLIST"; then
+      echo "installer: RECOVERY FAILED: could not bootstrap the previous old-label agent; run: launchctl bootstrap gui/$UID_ $OLD_PLIST" >&2
+      exit 75
+    fi
+  fi
+  exit "$rc"
+}
+trap rollback ERR
+trap 'rollback 130' INT
+trap 'rollback 143' TERM
+trap 'rollback 129' HUP
+if [ "${SKIP_LAUNCH:-0}" != "1" ]; then
+  "$LCTL" bootout "gui/$UID_/$LABEL" >/dev/null 2>&1 || true
+  "$LCTL" bootout "gui/$UID_/$OLD_LABEL" >/dev/null 2>&1 || true
+  for _ in $(/usr/bin/seq 1 40); do
+    "$LCTL" print "gui/$UID_/$LABEL" >/dev/null 2>&1 || break
+    sleep 0.25
+  done
+  if "$LCTL" print "gui/$UID_/$LABEL" >/dev/null 2>&1; then
+    echo "installer: the old LaunchAgent did not stop after 10 seconds; app was not replaced" >&2
+    echo "Try: launchctl bootout gui/$UID_/$LABEL, then run the installer again." >&2
+    rollback 70
+  fi
+fi
+rm -f "$OLD_PLIST"
 
 # Copy to a sibling and verify there, then replace atomically. `ditto` preserves
 # the Developer ID signature and notarization ticket; we never run codesign here.
-STAGED="$BASE/.oab-computer.app.installing.$$"
-BACKUP="$BASE/.oab-computer.app.previous.$$"
 rm -rf "$STAGED" "$BACKUP"
 /usr/bin/ditto "$SOURCE" "$STAGED"
 if [ "${ALLOW_UNSIGNED:-0}" != "1" ]; then
   /usr/bin/codesign --verify --deep --strict "$STAGED"
 fi
-if [ -e "$APP" ]; then mv "$APP" "$BACKUP"; fi
+if [ -e "$APP" ] || [ -L "$APP" ]; then mv "$APP" "$BACKUP"; fi
+[ -z "${OAB_TEST_SIGNAL:-}" ] || kill -s "$OAB_TEST_SIGNAL" "$$" # test seam: a signal in the stop/start window
+inject swap
 mv "$STAGED" "$APP"
-rm -rf "$BACKUP"
 
 MCP_URL="https://$DNSNAME:$DIRECT_PORT/mcp"
 
 # Build the plist with PlistBuddy rather than interpolated XML: paths/logins with
 # XML metacharacters remain data, not markup.
 rm -f "$PLIST"
+inject plist
 /usr/bin/plutil -create xml1 "$PLIST"
 PB=/usr/libexec/PlistBuddy
 "$PB" -c "Add :Label string $LABEL" "$PLIST"
@@ -266,7 +486,7 @@ ARGS=(
   --direct-bind-port "$DIRECT_PORT"
   --public-url "$MCP_URL"
 )
-if [ "${SKIP_LAUNCH:-0}" != "1" ] && /bin/launchctl print "gui/$UID_/dev.openab.computer.pw-mcp" >/dev/null 2>&1; then
+if [ "${SKIP_LAUNCH:-0}" != "1" ] && "$LCTL" print "gui/$UID_/dev.openab.computer.pw-mcp" >/dev/null 2>&1; then
   ARGS+=(--upstream browser=http://127.0.0.1:8794/mcp)
 elif [ "${TEST_WITH_UPSTREAM:-0}" = "1" ]; then
   ARGS+=(--upstream browser=http://127.0.0.1:8794/mcp)
@@ -309,9 +529,18 @@ for i in "${!ARGS[@]}"; do "$PB" -c "Add :ProgramArguments:$i string ${ARGS[$i]}
 "$PB" -c "Add :StandardErrorPath string $LOG_DIR/agent.log" "$PLIST"
 /usr/bin/plutil -lint "$PLIST" >/dev/null
 
-if [ "${SKIP_LAUNCH:-0}" != "1" ]; then
-  /bin/launchctl bootstrap "gui/$UID_" "$PLIST"
-  AGENT_PID=$(/bin/launchctl print "gui/$UID_/$LABEL" 2>/dev/null | /usr/bin/awk '/pid = / { print $3; exit }' || true)
+commit_install() { # the new agent is up: the rollback copies are no longer needed
+  trap - ERR INT TERM HUP
+  rm -rf "$BACKUP" "$PLIST_PREV" "$OLD_PLIST_PREV" || echo "installer: warning: could not remove $BACKUP; it is left in place (remove it with an administrator if it is root-owned)" >&2
+}
+if [ "${SKIP_LAUNCH:-0}" = "1" ]; then
+  commit_install
+else
+  inject bootstrap
+  BOOTSTRAPPED=1
+  "$LCTL" bootstrap "gui/$UID_" "$PLIST"
+  commit_install
+  AGENT_PID=$("$LCTL" print "gui/$UID_/$LABEL" 2>/dev/null | /usr/bin/awk '/pid = / { print $3; exit }' || true)
   DIRECT_READY=0
   if [ -n "$AGENT_PID" ]; then
     for _ in $(/usr/bin/seq 1 20); do
@@ -365,6 +594,17 @@ fi
 if [ -n "$OLD_REQ" ] && [ -n "$NEW_REQ" ] && [ "$OLD_REQ" != "$NEW_REQ" ]; then
   echo "NOTE: the signing requirement changed; macOS may ask once to re-grant TCC permissions."
   echo "Future Developer-ID releases keep this requirement stable."
+fi
+
+if [ -n "$CONFIG_ASIDE" ]; then
+  [ -z "$CARRIED" ] || echo "installer: $HOME_DIR/.config/oab-computer was moved aside to $CONFIG_ASIDE; carried over as user-owned 0600 copies:$CARRIED" >&2
+  [ -z "$CARRIED" ] || echo "installer: WARNING: $CONFIG_ASIDE still holds the OLD live token and switchboard secret at their original mode and is root-owned, so this installer cannot delete it. Once you have verified the new install, delete it with: sudo rm -rf \"$CONFIG_ASIDE\"" >&2
+  if [ -n "$LOST" ]; then
+    echo "installer: WARNING: $HOME_DIR/.config/oab-computer was moved aside to $CONFIG_ASIDE; these files were not readable, or not regular single-link files, and were NOT carried over:$LOST" >&2
+    case "$LOST" in *" token"*) echo "installer: WARNING: the agent token was rotated (clients holding the old token must fetch the new one)." >&2 ;; esac
+    case "$LOST" in *" switchboard."*) echo "installer: WARNING: switchboard settings were lost, so --switchboard arguments may be missing from the generated plist $PLIST." >&2
+      echo "installer: WARNING: to restore them, copy the lost files from $CONFIG_ASIDE (with an administrator if needed) into $HOME_DIR/.config/oab-computer, then run the installer again." >&2 ;; esac
+  fi
 fi
 
 echo "installed oab-computer $VERSION"
