@@ -2,9 +2,11 @@
 # End-to-end driver: exec_start a build on the RAID path, poll incrementally, print result.
 import json, os, subprocess, sys, time, urllib.request
 
-BASE = "http://127.0.0.1:8795/mcp"
-HDR = ["-H", "Content-Type: application/json", "-H", "Connection: close",
-       "-H", "Tailscale-User-Login: " + os.environ.get("ALLOW_LOGIN", "you@example.com")]
+BASE = os.environ.get("OAB_MCP_URL", "https://<host>.<tailnet>.ts.net:8443/mcp")
+TOKEN = os.environ.get("OAB_MCP_TOKEN", "")
+HDR = ["-H", "Content-Type: application/json", "-H", "Connection: close"]
+if TOKEN:
+    HDR += ["-H", f"Authorization: Bearer {TOKEN}"]
 
 def curl(body, sid=None, want_headers=False):
     args = ["curl", "-s", "-m", "60", "-X", "POST", BASE] + HDR

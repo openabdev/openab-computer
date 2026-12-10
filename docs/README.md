@@ -14,6 +14,7 @@ and its status. Status is as of v0.12.0, except the Linux browser tier rows, whi
 | [Tool profiles](tool-profiles.md) | Which tools `owner` and `observe` see, per platform | Current |
 | [UI tools](ui-tools.md) | `ui_snapshot` and `ui_action` (macOS only) | Current |
 | [Operator notes and gotchas](operators.md) | Lessons from deploys and operation | Current |
+| [Using with Antigravity (`agy`)](agy.md) | Configure `mcp_config.json` or use injected `OPENAB_TOOLS_MCP_URL` session grants | Current |
 | [Releasing](releasing.md) | Artifacts, signing, notarization, Playwright pins, cutting a release | Current (maintainers) |
 
 ## Design records

@@ -18,23 +18,28 @@ public final class DirectBindRenewal: @unchecked Sendable {
     private let cli: String
     private let runner: FirstRunSetup.TailscaleCommandRunner
     private let directory: URL
+    private let cliStaging: URL
     private let log: @Sendable (String) -> Void
     private let onIdentity: @Sendable (SecIdentity) -> Void
+    private let onFQDN: @Sendable (String) -> Void
     private let onTick: @Sendable () -> Void
     private let addressEvery: TimeInterval
     private let loadIdentity: @Sendable (URL) throws -> SecIdentity
     private var task: Task<Void, Never>?
 
-    public init(cli: String, runner: @escaping FirstRunSetup.TailscaleCommandRunner, directory: URL,
+    public init(cli: String, runner: @escaping FirstRunSetup.TailscaleCommandRunner, directory: URL, cliStaging: URL,
                 log: @escaping @Sendable (String) -> Void, onIdentity: @escaping @Sendable (SecIdentity) -> Void,
+                onFQDN: @escaping @Sendable (String) -> Void = { _ in },
                 onTick: @escaping @Sendable () -> Void = {},
                 addressEvery: TimeInterval = DirectBindRenewal.addressEvery,
                 loadIdentity: @escaping @Sendable (URL) throws -> SecIdentity = { try DirectBindCertificate.identity(bundleURL: $0) }) {
         self.cli = cli
         self.runner = runner
         self.directory = directory
+        self.cliStaging = cliStaging
         self.log = log
         self.onIdentity = onIdentity
+        self.onFQDN = onFQDN
         self.onTick = onTick
         self.addressEvery = addressEvery
         self.loadIdentity = loadIdentity
@@ -43,6 +48,7 @@ public final class DirectBindRenewal: @unchecked Sendable {
     /// Removes leftovers of a run that was killed between export and import, then starts the loop.
     public func start() {
         DirectBindCertificate.sweepStaging(directory: directory)
+        DirectBindCertificate.sweepCLIStaging(cliStaging: cliStaging, log: log)
         task = Task.detached { [self] in await run() }
     }
 
@@ -54,10 +60,8 @@ public final class DirectBindRenewal: @unchecked Sendable {
     public func step(fqdn: inout String?, loaded: inout Data?) -> TimeInterval {
         do {
             let name = try DirectBindCertificate.fqdn(cli: cli, runner: runner)
-            if let old = fqdn, old != name {
-                log("direct-bind: certificate name changed \(old) -> \(name)")
-            }
-            let changed = try DirectBindCertificate.issueOrRenew(cli: cli, runner: runner, directory: directory, fqdn: name)
+            let changed = try DirectBindCertificate.issueOrRenew(cli: cli, runner: runner, directory: directory, fqdn: name,
+                                                                 cliStaging: cliStaging)
             let bundleURL = DirectBindCertificate.bundleURL(directory: directory, fqdn: name)
             let bytes = try Data(contentsOf: bundleURL)
             if bytes != loaded {
@@ -71,7 +75,13 @@ public final class DirectBindRenewal: @unchecked Sendable {
             // leave a retired name's bundle behind, which the sweep also covers.
             DirectBindCertificate.sweepRetiredBundles(directory: directory,
                                                       keeping: DirectBindCertificate.bundleURL(directory: directory, fqdn: name))
-            fqdn = name
+            if fqdn != name {
+                if let old = fqdn {
+                    log("direct-bind: certificate name changed \(old) -> \(name)")
+                }
+                fqdn = name
+                onFQDN(name)
+            }
             return DirectBindRenewal.renewEvery
         } catch {
             log("direct-bind: certificate not updated: \(error)")

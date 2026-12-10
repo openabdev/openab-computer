@@ -34,17 +34,17 @@ public struct AuthPolicy: Sendable, Equatable {
         public let description: String
     }
 
-    /// The startup refusal for `--direct-bind` without `--token`. The direct listener needs a bearer, and a WhoIs login
+    /// The startup refusal for direct-bind without `--token`. The direct listener needs a bearer, and a WhoIs login
     /// alone never authorizes a request there. nil when the combination is fine.
     public func directBindRefusal(directBind: Bool) -> String? {
         guard directBind, bearerToken == nil else { return nil }
-        return "--direct-bind needs --token: the direct listener requires a bearer, and a tailnet login alone is not enough"
+        return "--token (or --token-file) is required: the direct listener needs a bearer, and a tailnet login alone is not enough"
     }
 
     public func validate() throws {
         if allowedLogins.isEmpty && bearerToken == nil && !allowLocalUnauthenticated {
             throw ValidationError(description:
-                "refusing to start with no auth: set --allow-login and/or --token (or --insecure-local for loopback-only debugging)")
+                "refusing to start with no auth: set --allow-login and --token (or --token-file)")
         }
         if bearerToken == "" {
             throw ValidationError(description: "--token is empty")
@@ -57,7 +57,8 @@ public struct AuthPolicy: Sendable, Equatable {
     /// On the direct (TLS) listener the caller replaces `tailscale-user-login` with the login from `tailscale whois`
     /// for the peer, and drops any login the client sent (openabdev/openab-computer#257). The same two checks then
     /// apply there: a valid bearer and an allowed login.
-    public func decide(headers: [String: String], remoteIsLoopback: Bool) -> Decision {
+    public func decide(headers: [String: String], remoteIsLoopback: Bool,
+                       direct: Bool = false, peerNode: String? = nil) -> Decision {
         let login = headers["tailscale-user-login"]?.lowercased()
         let viaTailscale = login != nil || headers["x-forwarded-for"] != nil
 
@@ -78,8 +79,12 @@ public struct AuthPolicy: Sendable, Equatable {
 
         // Loopback has no trusted identity source of its own. A bearer alone never passes an allow list: with
         // --allow-login, a loopback request needs a login header (stamped by `tailscale serve`) or it is refused.
+        // On the direct listener, a peer with no resolvable login (e.g. a tagged node) returns 403 (`peer-has-no-login`).
         if !allowedLogins.isEmpty {
             guard let login else {
+                if direct {
+                    return .forbidden(reason: "peer-has-no-login")
+                }
                 if remoteIsLoopback && !viaTailscale && allowLocalUnauthenticated {
                     return .allow(principal: "local")
                 }
@@ -92,7 +97,10 @@ public struct AuthPolicy: Sendable, Equatable {
         }
 
         if let login { return .allow(principal: login) }
-        if bearerToken != nil { return .allow(principal: "token") }
+        if bearerToken != nil {
+            if direct, let peerNode, !peerNode.isEmpty { return .allow(principal: peerNode) }
+            return .allow(principal: "token")
+        }
         if remoteIsLoopback && !viaTailscale && allowLocalUnauthenticated {
             return .allow(principal: "local")
         }

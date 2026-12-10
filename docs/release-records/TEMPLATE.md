@@ -51,7 +51,7 @@ Rules for the person filling it in:
 | M1 amd64 desktop host with a seat: install, consent text, sign-in, restart, session persists | PENDING | PENDING | PENDING | PENDING |
 | M2 arm64 desktop host with a seat: the same, plus memory in use | PENDING | PENDING | PENDING | PENDING |
 | M3 Headless-seat host with the AppArmor restriction: profile listed, health check fails without it and succeeds with it, sign-in through `screenshot`, `mouse` and `key` | PENDING | PENDING | PENDING | PENDING |
-| M4 Each architecture: full install and run on a Debian 12 host and on Raspberry Pi OS hardware, glibc floor against the oldest supported OS | PENDING | PENDING | PENDING | PENDING |
+| M4 Each architecture: full install and run on the oldest supported host available (Debian 13 / Raspberry Pi OS hardware on arm64; Ubuntu 24.04 or Debian 13 on amd64), and glibc floor check against the build baseline (<= 2.36) | PENDING | PENDING | PENDING | PENDING |
 | M5 Transient-unit mode: `kill -9` the daemon, restart, `systemctl stop`, reboot; `browser signin` over SSH and `kill -9` the CLI; a hand-started daemon is refused (`daemon_not_unit_main`) | PENDING | PENDING | PENDING | PENDING |
 | M6 `browser update` with a deliberately broken pin (debug build) keeps the old version | PENDING | PENDING | PENDING | PENDING |
 | M7 `browser remove` with an unrelated directory inside the data root: it stays and is reported | PENDING | PENDING | PENDING | PENDING |
@@ -87,7 +87,7 @@ The wording of each check is in section 3.4 of
 
 | Row of the supported-systems table in `docs/linux-setup.md` | Automated check | Manual run |
 | --- | --- | --- |
-| Debian 12 | PENDING | PENDING |
+| Debian 13 | PENDING | PENDING |
 | Raspberry Pi OS | PENDING | PENDING |
 | Ubuntu 22.04 | PENDING | PENDING |
 | Ubuntu 24.04 | PENDING | PENDING |

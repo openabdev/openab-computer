@@ -29,7 +29,7 @@ const RENEW_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
 const RETRY_EVERY: Duration = Duration::from_secs(30);
 const CLI_TIMEOUT: Duration = Duration::from_secs(60);
 const WHOIS_TIMEOUT: Duration = Duration::from_secs(2);
-const WHOIS_TTL: Duration = Duration::from_secs(10);
+const WHOIS_TTL: Duration = Duration::from_secs(5);
 const WHOIS_CACHE_CAP: usize = 1024;
 /// Renew when the certificate has less than this much validity left. `tailscale cert` returns
 /// the unchanged certificate while it still has this validity, so the normal 12-hourly check is
@@ -43,9 +43,7 @@ pub(crate) type TlsHolder = Arc<RwLock<Option<Arc<ServerConfig>>>>;
 pub(crate) enum WhoIsMode {
     /// Log the first-hand identity and what would happen, but do not use it in authorization.
     Audit,
-    /// Reject callers that do not satisfy the configured user/tag binding with 403. Not reachable
-    /// from configuration in this build (step 3 follow-up); kept so the decision logic is tested.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Reject callers that do not satisfy the configured user/tag binding with 403.
     Enforce,
 }
 
@@ -84,27 +82,27 @@ impl Config {
             None | Some("") => DEFAULT_PORT,
             Some(p) => parse_port(p)?,
         };
-        // Step 3 (WhoIs 403 enforcement) is a follow-up. This PR accepts audit only, so no
-        // enforce behaviour ships through configuration.
         let mode = match mode.unwrap_or("audit") {
             "audit" => WhoIsMode::Audit,
-            "enforce" => {
-                return Err(
-                    "MCP_WHOIS_MODE=enforce is not available in this build (step 3 follow-up)"
-                        .to_string(),
-                )
-            }
+            "enforce" => WhoIsMode::Enforce,
             other => {
                 return Err(format!(
-                    "MCP_WHOIS_MODE must be audit (enforce is not available yet), got {other:?}"
+                    "MCP_WHOIS_MODE must be audit or enforce, got {other:?}"
                 ))
             }
         };
+        let require_users = comma_list(users, true);
+        let require_tags = comma_list(tags, true);
+        if mode == WhoIsMode::Enforce && require_users.is_empty() && require_tags.is_empty() {
+            return Err(
+                "MCP_WHOIS_MODE=enforce requires MCP_REQUIRE_USER or MCP_REQUIRE_TAG".to_string(),
+            );
+        }
         Ok(Some(Config {
             port,
             mode,
-            require_users: comma_list(users, true),
-            require_tags: comma_list(tags, true),
+            require_users,
+            require_tags,
         }))
     }
 }
@@ -593,7 +591,7 @@ mod tests {
     }
 
     #[test]
-    fn config_defaults_to_off_and_audit_and_refuses_enforce() {
+    fn config_defaults_to_off_and_audit_and_accepts_enforce() {
         assert_eq!(Config::from_values(None, None, None, None, None), Ok(None));
         let c = Config::from_values(
             Some("1"),
@@ -607,6 +605,22 @@ mod tests {
         assert_eq!(c.port, DEFAULT_PORT);
         assert_eq!(c.mode, WhoIsMode::Audit);
         assert!(Config::from_values(Some("1"), None, Some("enforce"), None, None).is_err());
+        let enforced_user = Config::from_values(
+            Some("1"),
+            None,
+            Some("enforce"),
+            Some("User@Example.com"),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(enforced_user.mode, WhoIsMode::Enforce);
+        let enforced_tag =
+            Config::from_values(Some("1"), None, Some("enforce"), None, Some("tag:example"))
+                .unwrap()
+                .unwrap();
+        assert_eq!(enforced_tag.mode, WhoIsMode::Enforce);
+        assert_eq!(WHOIS_TTL, Duration::from_secs(5));
         assert_eq!(c.require_users, ["user@example.com"]);
         assert_eq!(c.require_tags, ["tag:example"]);
         assert!(Config::from_values(Some("1"), Some("0"), None, None, None).is_err());

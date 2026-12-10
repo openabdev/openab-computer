@@ -6,8 +6,10 @@
 # Full Disk Access / Screen Recording / Accessibility grants. CI release artifacts
 # arrive Developer-ID signed; local deploy.sh signs first, then calls this script.
 #
-# Usage: install-prebuilt.sh <app> [--allow-login <email|auto>]
+# Usage: install-prebuilt.sh <app> [--allow-login <email|auto>] [--direct-bind-port <n>]
 #
+# Env: DIRECT_PORT (default 8443; deprecated HTTPS_PORT also accepted, planned removal in 0.15.0).
+# Deprecated flag: --https-port <n> (compatibility alias for --direct-bind-port; planned removal in 0.15.0).
 # Test seams (not used by the package): INSTALL_HOME, ALLOW_UNSIGNED=1,
 # SKIP_LAUNCH=1, SKIP_TAILSCALE=1, LEGACY_LAUNCHCTL (a stub launchctl for the old-agent warning).
 set -euo pipefail
@@ -15,17 +17,34 @@ set -euo pipefail
 SOURCE="${1:?usage: install-prebuilt.sh <app> [--allow-login <email|auto>]}"
 shift
 LOGIN=auto
-PORT="${PORT:-8795}"
-HTTPS_PORT="${HTTPS_PORT:-8444}"
+if [ -n "${DIRECT_PORT:-}" ] && [ -n "${HTTPS_PORT:-}" ]; then
+  echo "installer: HTTPS_PORT is ignored because DIRECT_PORT is set (HTTPS_PORT planned removal in 0.15.0)" >&2
+elif [ -z "${DIRECT_PORT:-}" ] && [ -n "${HTTPS_PORT:-}" ]; then
+  echo "installer: HTTPS_PORT is deprecated (planned removal in 0.15.0); use DIRECT_PORT" >&2
+fi
+DIRECT_PORT="${DIRECT_PORT:-${HTTPS_PORT:-8443}}"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --allow-login) [ "$#" -ge 2 ] || { echo "missing --allow-login value" >&2; exit 64; }; LOGIN=$2; shift 2 ;;
-    --port) [ "$#" -ge 2 ] || exit 64; PORT=$2; shift 2 ;;
-    --https-port) [ "$#" -ge 2 ] || exit 64; HTTPS_PORT=$2; shift 2 ;;
-    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    --direct-bind-port) [ "$#" -ge 2 ] || exit 64; DIRECT_PORT=$2; shift 2 ;;
+    --https-port)
+      [ "$#" -ge 2 ] || exit 64
+      echo "installer: --https-port is deprecated (planned removal in 0.15.0); use --direct-bind-port" >&2
+      DIRECT_PORT=$2; shift 2 ;;
+    -h|--help) sed -n '2,/^set -euo pipefail/{/^set /d;p;}' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 64 ;;
   esac
 done
+
+validate_port() {
+  case "$2" in
+    ''|*[!0-9]*) echo "installer: invalid $1 '$2' (expected 1-65535)" >&2; exit 64 ;;
+  esac
+  if [ "${#2}" -gt 5 ] || [ "$((10#$2))" -lt 1 ] || [ "$((10#$2))" -gt 65535 ]; then
+    echo "installer: invalid $1 '$2' (expected 1-65535)" >&2; exit 64
+  fi
+}
+validate_port "direct-bind port" "$DIRECT_PORT"
 
 LABEL=dev.openab.computer
 OLD_LABEL=dev.openab.mac-agent
@@ -62,8 +81,17 @@ if [ "${ALLOW_UNSIGNED:-0}" != "1" ]; then
   }
 fi
 
+MACOS_MAJOR="$(sw_vers -productVersion | /usr/bin/cut -d. -f1)"
+case "$MACOS_MAJOR" in
+  ''|*[!0-9]*) echo "installer: cannot determine macOS major version: '$MACOS_MAJOR'" >&2; exit 69 ;;
+esac
+if [ "$MACOS_MAJOR" -lt 15 ]; then
+  echo "installer: macOS 15 or later is required (found macOS $MACOS_MAJOR); direct-bind TLS cannot run on macOS 14" >&2
+  exit 69
+fi
+
 # Warn only (read-only: never stops, removes or changes the old agent). A 0.11 or earlier agent is
-# named dev.openab.instance-mcp; it listens on the same port 8795 and would fight this one.
+# named dev.openab.instance-mcp; its Playwright agent on 8794 would fight the new Playwright agent.
 # Test seam: LEGACY_LAUNCHCTL replaces /bin/launchctl for this check (and enables it under SKIP_LAUNCH=1).
 LEGACY_LABEL=dev.openab.instance-mcp
 LEGACY_FOUND=()
@@ -78,8 +106,7 @@ done
 if [ "${#LEGACY_FOUND[@]}" -gt 0 ]; then
   {
     echo "installer: WARNING: the old LaunchAgent ${LEGACY_FOUND[*]} (0.11 or earlier) is still installed."
-    echo "The old main agent listens on port 8795 (the default; the new agent uses $PORT) and the old Playwright agent on 8794; they will fight the new agents for those ports;"
-    echo "until it is removed, /healthz may be answered by the old agent, so a healthy check does not prove the new agent is bound."
+    echo "The old main agent listens on port 8795 and the old Playwright agent on 8794 (which conflicts with the new Playwright agent)."
     echo "This installer does not touch it. To stop and remove it, run:"
     for L in "${LEGACY_FOUND[@]}"; do
       echo "  launchctl bootout gui/$UID_/$L"
@@ -255,6 +282,8 @@ if [ -e "$APP" ]; then mv "$APP" "$BACKUP"; fi
 mv "$STAGED" "$APP"
 rm -rf "$BACKUP"
 
+MCP_URL="https://$DNSNAME:$DIRECT_PORT/mcp"
+
 # Build the plist with PlistBuddy rather than interpolated XML: paths/logins with
 # XML metacharacters remain data, not markup.
 rm -f "$PLIST"
@@ -264,11 +293,11 @@ PB=/usr/libexec/PlistBuddy
 "$PB" -c 'Add :ProgramArguments array' "$PLIST"
 ARGS=(
   "$APP/Contents/MacOS/oab-computer"
-  --port "$PORT"
   --allow-login "$LOGIN"
   --token-file "$TOKEN_FILE"
   --menu-bar
-  --public-url "https://$DNSNAME:$HTTPS_PORT/mcp"
+  --direct-bind-port "$DIRECT_PORT"
+  --public-url "$MCP_URL"
 )
 if [ "${SKIP_LAUNCH:-0}" != "1" ] && /bin/launchctl print "gui/$UID_/dev.openab.computer.pw-mcp" >/dev/null 2>&1; then
   ARGS+=(--upstream browser=http://127.0.0.1:8794/mcp)
@@ -316,17 +345,55 @@ for i in "${!ARGS[@]}"; do "$PB" -c "Add :ProgramArguments:$i string ${ARGS[$i]}
 
 if [ "${SKIP_LAUNCH:-0}" != "1" ]; then
   /bin/launchctl bootstrap "gui/$UID_" "$PLIST"
-  for _ in $(/usr/bin/seq 1 20); do
-    /usr/bin/curl -s -m 1 "http://127.0.0.1:$PORT/healthz" >/dev/null && break
-    sleep 0.25
-  done
-  /usr/bin/curl -fsS -m 2 "http://127.0.0.1:$PORT/healthz" >/dev/null || {
-    echo "installer: LaunchAgent did not become healthy; see $LOG_DIR/agent.log" >&2
-    exit 70
-  }
+  AGENT_PID=$(/bin/launchctl print "gui/$UID_/$LABEL" 2>/dev/null | /usr/bin/awk '/pid = / { print $3; exit }' || true)
+  DIRECT_READY=0
+  if [ -n "$AGENT_PID" ]; then
+    for _ in $(/usr/bin/seq 1 20); do
+      if /usr/sbin/lsof -nP -a -p "$AGENT_PID" -iTCP:"$DIRECT_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+        DIRECT_READY=1
+        break
+      fi
+      sleep 0.25
+    done
+  fi
+  if [ "$DIRECT_READY" != 1 ]; then
+    echo "installer: WARNING: direct-bind listener on port $DIRECT_PORT is not listening yet (first certificate issuance may still be in progress); see $LOG_DIR/agent.log" >&2
+  fi
 fi
 if [ "${SKIP_TAILSCALE:-0}" != "1" ]; then
-  "$TS" serve --bg --https="$HTTPS_PORT" "http://127.0.0.1:$PORT" >/dev/null
+  SERVE_STATUS=$("$TS" serve status 2>/dev/null || true)
+  if printf '%s\n' "$SERVE_STATUS" | grep -Eq '(^|[[:space:]]|https?://[^ ]*):8444([[:space:]]|$)'; then
+    # Only remove :8444 when it matches the historical app-created invariant:
+    # single (tailnet only) stanza, never Funnel, single `|-- / proxy http://(127.0.0.1|[::1]|localhost):8795` handler with no subpath.
+    APP_OWNED_8444=$(printf '%s\n' "$SERVE_STATUS" | awk '
+      BEGIN { in_8444=0; stanzas=0; handlers=0; matched=0; bad=0 }
+      /^[[:space:]]*$/ { in_8444=0; next }
+      /^[^[:space:]|]/ {
+        if ($0 ~ /^https:\/\/[^[:space:]]+:8444[[:space:]]+\(tailnet only\)[[:space:]]*$/) {
+          stanzas++; in_8444=1; next
+        } else {
+          in_8444=0
+          if ($0 ~ /(^|[[:space:]]|https?:\/\/[^ ]*):8444([[:space:]]|$)/) { bad=1 }
+          next
+        }
+      }
+      in_8444 {
+        handlers++
+        if ($0 ~ /^[[:space:]]*\|--[[:space:]]+\/[[:space:]]+proxy[[:space:]]+http:\/\/(127\.0\.0\.1|\[::1\]|localhost):8795[[:space:]]*$/) {
+          matched++
+        } else {
+          bad=1
+        }
+      }
+      END { print (stanzas == 1 && handlers == 1 && matched == 1 && bad == 0) ? "yes" : "no" }
+    ')
+    if [ "$APP_OWNED_8444" = "yes" ] && "$TS" serve --https=8444 off >/dev/null 2>&1; then
+      echo "installer: removed stale app-owned tailscale serve :8444 mapping (http://127.0.0.1:8795)" >&2
+    else
+      echo "installer: WARNING: pre-existing tailscale serve :8444 mapping is still active and forwards over loopback (left untouched by this installer). Remove it with:" >&2
+      echo "  tailscale serve --https=8444 off" >&2
+    fi
+  fi
 fi
 
 if [ -n "$OLD_REQ" ] && [ -n "$NEW_REQ" ] && [ "$OLD_REQ" != "$NEW_REQ" ]; then
@@ -337,6 +404,10 @@ fi
 echo "installed oab-computer $VERSION"
 echo "  app: $APP"
 echo "  login: $LOGIN"
-echo "  MCP: https://$DNSNAME:$HTTPS_PORT/mcp"
+if [ "${SKIP_LAUNCH:-0}" != "1" ] && [ "${DIRECT_READY:-0}" != "1" ]; then
+  echo "  MCP: $MCP_URL (NOT yet listening on port $DIRECT_PORT; check $LOG_DIR/agent.log)"
+else
+  echo "  MCP: $MCP_URL (direct-bind TLS on port $DIRECT_PORT)"
+fi
 echo "  token: $TOKEN_FILE (copy it from the menu bar; not printed)"
 echo "  first launch: use the Set Up Mac Permissions window (also in the menu bar) for optional TCC grants"

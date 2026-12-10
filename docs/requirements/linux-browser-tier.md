@@ -360,7 +360,7 @@ unit, and restart the daemon.
 
 - The offline pins job is unchanged and covers schema 2.
 - A **release-time Linux smoke**, as a matrix over Ubuntu 22.04 and 24.04 on amd64 and arm64, and a
-  Debian 12 container job that covers install, preflight and the health check up to the containment
+  Debian 12 build-baseline container job (glibc 2.36) that covers install, preflight and the health check up to the containment
   check. Each smoke does a real `browser install` into a temporary `HOME`, a real health check, the
   listener self-check on the live tree, a `kill -9` of the harness and a survivor check.
   - The smoke relaxes the unprivileged-user-namespace restriction on the ephemeral runner only, and
@@ -383,7 +383,7 @@ A person records each result against its check.
 | M1 | amd64 desktop host with a seat: install, consent text, sign-in, restart, session persists. |
 | M2 | arm64 desktop host with a seat: the same, plus memory in use (informs `MemoryMax`). |
 | M3 | Headless-seat host with the AppArmor restriction: preflight lists the profile, the health check fails without it and succeeds with it, and sign-in works through `screenshot`, `mouse` and `key`. |
-| M4 | Each architecture, per release: a full install and run on a Debian 12 host and on Raspberry Pi OS hardware, and the glibc floor against the oldest supported OS. |
+| M4 | Each architecture, per release: a full install and run on the oldest supported host available (Debian 13 / Raspberry Pi OS hardware on arm64; Ubuntu 24.04 or Debian 13 on amd64), and the glibc floor against the build baseline (`<= 2.36`). |
 | M5 | Transient-unit mode: `kill -9` the daemon, restart it, `systemctl stop`, and reboot. Run `browser signin` over SSH, drop the SSH client, then `kill -9` the CLI, and confirm no survivor after the next child start. Start the daemon by hand outside the unit, `kill -9` it, and confirm unit mode was refused (`daemon_not_unit_main`), no second daemon was pulled in and no browser process exists. |
 | M6 | `browser update` with a deliberately broken pin (debug build) keeps the old version. |
 | M7 | `browser remove` with an unrelated directory inside the data root: it stays and is reported. |

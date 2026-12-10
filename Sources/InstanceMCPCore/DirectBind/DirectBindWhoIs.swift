@@ -192,13 +192,14 @@ public final class DirectBindAudit: @unchecked Sendable {
         guard request.path != "/healthz" else { return nil }
         let (would, reason) = DirectBindWhoIs.decide(id, allowLogins: allowLogins)
         let tags = (id?.tags ?? []).isEmpty ? "-" : (id?.tags ?? []).joined(separator: ",")
-        let line = "direct-bind audit: peer=\(peerIP):\(peerPort) node=\(id?.node ?? "-") user=\(id?.user ?? "-") tags=\(tags) would=\(would) reason=\(reason) auth=\(auth) enforced=\(allowLogins.isEmpty ? "false" : "true")"
+        let line = "direct-bind audit: peer=\(peerIP):\(peerPort) node=\(id?.node ?? "-") user=\(id?.user ?? "-") tags=\(tags) path=\(request.path) would=\(would) reason=\(reason) auth=\(auth) enforced=\(allowLogins.isEmpty ? "false" : "true")"
         auditLog?.append(.object([
             "event": .string("direct_bind_whois"),
             "peer": .string("\(peerIP):\(peerPort)"),
             "node": id.map { .string($0.node) } ?? .null,
             "user": id?.user.map { .string($0) } ?? .null,
             "tags": .array((id?.tags ?? []).map { .string($0) }),
+            "path": .string(request.path),
             "would": .string(would),
             "reason": .string(reason),
             "auth": .string(auth),

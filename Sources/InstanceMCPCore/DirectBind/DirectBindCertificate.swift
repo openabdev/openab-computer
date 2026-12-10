@@ -5,10 +5,14 @@ import Security
 
 /// The certificate for the direct listener, from the Tailscale CLI (openabdev/openab-computer#257).
 ///
-/// Files live in `~/.config/oab-computer/direct-bind/`. The directory is 0700. The live file is `<fqdn>.pem`, mode
-/// 0600, holding the certificate chain followed by the private key. Issuance writes into `.staging/` and installs the
-/// bundle with a single rename, so the certificate and the key can never be out of step. Nothing here is written into
-/// the repository, and no key bytes are logged.
+/// Files live in `~/.config/oab-computer/direct-bind/` (or the `--state-dir` equivalent). The directory is 0700. The
+/// live file is `<fqdn>.pem`, mode 0600, holding the certificate chain followed by the private key. The bundle is
+/// assembled in `.staging/` and installed with a single rename, so the certificate and the key can never be out of
+/// step. Nothing here is written into the repository, and no key bytes are logged.
+///
+/// The Tailscale CLI is sandboxed and cannot write into the directory above. It writes its certificate and key into
+/// `cliStagingDirectory()` (`~/.kube/oab-computer-direct-bind/`), the one home-relative write grant in its
+/// entitlements, and this code reads them from there. See `cliStagingDirectory()` for the reasoning.
 public enum DirectBindCertificate {
     public static let cliTimeout: TimeInterval = 60
 
@@ -41,6 +45,20 @@ public enum DirectBindCertificate {
     /// `~/.config/oab-computer/direct-bind`.
     public static func directory(home: String = NSHomeDirectory()) -> URL {
         URL(fileURLWithPath: home).appendingPathComponent(".config/oab-computer/direct-bind")
+    }
+
+    /// Where the sandboxed Tailscale CLI writes `tailscale cert` output: `~/.kube/oab-computer-direct-bind`.
+    ///
+    /// Measured from the app's entitlements (`codesign -d --entitlements -`, read only, 2026-12): Tailscale.app is
+    /// sandboxed (`com.apple.security.app-sandbox`). Its file grants are `files.downloads.read-write` (`~/Downloads`),
+    /// `files.user-selected.read-write` (files chosen in a panel) and one home-relative temporary exception,
+    /// `temporary-exception.files.home-relative-path.read-write` = `/.kube/`. Nothing else under home is writable, so
+    /// `~/.config`, `~/Library/Application Support` and `/tmp` all refuse the CLI's writes ("operation not permitted").
+    /// `~/.kube/` is the choice: it needs no TCC prompt when this unsandboxed daemon reads it, unlike `~/Downloads`
+    /// or another app's container. Its contents are deleted after each run. The grant is an exception Tailscale may
+    /// remove; then the issue step fails and logs the CLI exit status. Staging must not be shared by two daemons.
+    public static func cliStagingDirectory(home: String = NSHomeDirectory()) -> URL {
+        URL(fileURLWithPath: home).appendingPathComponent(".kube/oab-computer-direct-bind")
     }
 
     /// The live PEM bundle for `fqdn` inside `directory`.
@@ -80,31 +98,37 @@ public enum DirectBindCertificate {
         }
     }
 
-    /// Runs `tailscale cert` into `.staging/` and installs the bundle over the live one with one rename. Returns `true`
-    /// when the bytes differ from the live bundle, or there is none. On any error the live bundle is untouched.
+    /// Runs `tailscale cert` with its output in `cliStaging`, then assembles the bundle in `directory/.staging/` and
+    /// installs it over the live one with one rename. Returns `true` when the bytes differ from the live bundle, or
+    /// there is none. On any error the live bundle is untouched. A failed CLI run throws `cliFailed` with its exit
+    /// status and stderr.
     public static func issueOrRenew(cli: String, runner: FirstRunSetup.TailscaleCommandRunner,
-                                    directory: URL, fqdn: String) throws -> Bool {
+                                    directory: URL, fqdn: String, cliStaging: URL) throws -> Bool {
         guard validName(fqdn) else { throw Failure.invalidName }
         try ensurePrivateDirectory(directory)
         let staging = directory.appendingPathComponent(".staging")
         try ensurePrivateDirectory(staging)
-        let stageCrt = staging.appendingPathComponent("\(fqdn).crt")
-        let stageKey = staging.appendingPathComponent("\(fqdn).key")
+        try ensurePrivateDirectory(cliStaging)
+        // Each run gets its own directory, so two daemons on one host never share or mix a certificate and a key. The
+        // directory is removed when the run ends; a run killed midway leaves it for `sweepCLIStaging` at the next start.
+        let runDir = cliStaging.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try ensurePrivateDirectory(runDir)
+        defer { try? FileManager.default.removeItem(at: runDir) }
+        let cliCrt = runDir.appendingPathComponent("\(fqdn).crt")
+        let cliKey = runDir.appendingPathComponent("\(fqdn).key")
         let stagePem = staging.appendingPathComponent("\(fqdn).pem")
         let live = bundleURL(directory: directory, fqdn: fqdn)
-        let scratch = [stageCrt, stageKey, stagePem]
-        defer { for url in scratch { try? FileManager.default.removeItem(at: url) } }
-        for url in scratch { try? FileManager.default.removeItem(at: url) }
+        defer { try? FileManager.default.removeItem(at: stagePem) }
 
-        guard case .finished(_, let status) = runner(cli, ["cert", "--cert-file", stageCrt.path, "--key-file", stageKey.path, fqdn], cliTimeout),
-              status == 0 else {
-            throw Failure.cliFailed("did not finish")
+        let run = runner(cli, ["cert", "--cert-file", cliCrt.path, "--key-file", cliKey.path, fqdn], cliTimeout)
+        guard case .finished(_, let status) = run, status == 0 else {
+            throw Failure.cliFailed(describe(run))
         }
-        try setPrivate(stageCrt)
-        try setPrivate(stageKey)
-        guard try publicKeysMatch(certURL: stageCrt, keyURL: stageKey) else { throw Failure.keyMismatch }
-        let crt = try Data(contentsOf: stageCrt)
-        let key = try Data(contentsOf: stageKey)
+        try setPrivate(cliCrt)
+        try setPrivate(cliKey)
+        guard try publicKeysMatch(certURL: cliCrt, keyURL: cliKey) else { throw Failure.keyMismatch }
+        let crt = try Data(contentsOf: cliCrt)
+        let key = try Data(contentsOf: cliKey)
         guard !crt.isEmpty, !key.isEmpty else { throw Failure.cliFailed("empty output") }
         var bundle = crt
         if bundle.last != UInt8(ascii: "\n") { bundle.append(UInt8(ascii: "\n")) }
@@ -155,6 +179,67 @@ public enum DirectBindCertificate {
 
     // MARK: - files
 
+    /// One line for a failed CLI run: the exit status and up to 400 characters of its output (the first 200 and last
+    /// 200 characters when longer, from stderr appended by the runner for a failing exit). A run that timed out or
+    /// did not start says so. No key bytes are in the output.
+    static func describe(_ run: FirstRunSetup.TailscaleRun) -> String {
+        switch run {
+        case .finished(let output, let status):
+            let text = String(decoding: output, as: UTF8.self)
+                .split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " | ")
+            guard !text.isEmpty else { return "exit status \(status): no output" }
+            let shown = text.count > 400 ? "\(text.prefix(200)) ... \(text.suffix(200))" : text
+            return "exit status \(status): \(shown)"
+        case .timeout:
+            return "timed out after \(Int(cliTimeout)) seconds"
+        case .launchFailed:
+            return "the CLI could not be started"
+        }
+    }
+
+    /// Removes entries under the CLI staging directory older than `maxAge` (default: twice `cliTimeout`), so a
+    /// startup sweep never deletes another daemon's in-flight `tailscale cert` run. Called once at startup. A missing
+    /// directory is not an error.
+    public static func sweepCLIStaging(cliStaging: URL, maxAge: TimeInterval = cliTimeout * 2,
+                                       now: Date = Date(), log: @Sendable (String) -> Void = { _ in }) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: cliStaging.path) else { return }
+        let names: [String]
+        do {
+            names = try fm.contentsOfDirectory(atPath: cliStaging.path)
+        } catch {
+            log("direct-bind: cli staging sweep failed: \(error.localizedDescription)")
+            return
+        }
+        var removed = 0
+        var failed = 0
+        for name in names {
+            let entry = cliStaging.appendingPathComponent(name)
+            // Use lstat so a symlink's own mtime is checked and removeItem never follows it.
+            var info = stat()
+            guard lstat(entry.path, &info) == 0 else {
+                failed += 1
+                continue
+            }
+            let modified = Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec)
+                + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000)
+            guard now.timeIntervalSince(modified) >= maxAge else { continue }
+            do {
+                try fm.removeItem(at: entry)
+                removed += 1
+            } catch {
+                failed += 1
+                log("direct-bind: cli staging sweep could not remove \(name): \(error.localizedDescription)")
+            }
+        }
+        if removed > 0 || failed > 0 {
+            log("direct-bind: cli staging sweep removed \(removed) stale entry(ies), \(failed) failed")
+        }
+    }
+
     /// Removes `identity-*.p12` files that a run killed between export and import left in `.staging/`. Each one holds
     /// a private key, and nothing else removes it. A missing staging directory is not an error.
     public static func sweepStaging(directory: URL) {
@@ -201,6 +286,11 @@ public enum DirectBindCertificate {
 
     static func ensurePrivateDirectory(_ url: URL) throws {
         let fm = FileManager.default
+        // A symbolic link at the leaf would send the files, and the 0700 change, to wherever it points.
+        var info = stat()
+        if lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFLNK {
+            throw Failure.io("\(url.lastPathComponent) is a symbolic link")
+        }
         do {
             try fm.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)

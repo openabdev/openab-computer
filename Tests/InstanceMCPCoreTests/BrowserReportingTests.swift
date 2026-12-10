@@ -8,8 +8,8 @@ final class BrowserReportingTests: XCTestCase {
                       backends: [.init(id: .playwright, state: state, errorClass: cls, mode: mode, ownerSummary: owner)])
     }
     private func section(upstreams: [NetworkUpstream] = [], browser: NetworkBrowser?) -> NetworkSection {
-        MenuModel.networkSection(bindHost: "127.0.0.1", bindPort: 8795, path: "/mcp", upstreams: upstreams, tailnet: .off,
-                                 switchboard: nil, liveGrants: 0, attachEnabled: true, browser: browser)
+        MenuModel.directBindNetworkSection(directBindURL: nil, upstreams: upstreams,
+                                           switchboard: nil, liveGrants: 0, attachEnabled: true, browser: browser)
     }
     private func row(_ s: NetworkSection) -> String? { s.rows.first { $0.kind == .browser }?.text }
 

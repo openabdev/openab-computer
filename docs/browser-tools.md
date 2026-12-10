@@ -73,7 +73,7 @@ full list of what the app fetches and never does is in the README
 ### Install
 
 - **Wizard.** The **Set Up Mac Permissions** window has a **Browser tools** page after Full Disk
-  Access and before the optional tailnet page. The Playwright box is pre-checked and the text shows
+  Access. The Playwright box is pre-checked and the text shows
   the download size, the hosts, the folder and the free disk needed. Uncheck it to skip; nothing is
   downloaded until you press **Continue** with it checked. Offline or after a failed download the page
   offers **Retry** and **Continue without**, and Playwright simply stays not installed.

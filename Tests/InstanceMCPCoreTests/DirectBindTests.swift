@@ -9,6 +9,9 @@ import XCTest
 final class DirectBindTests: XCTestCase {
     private var dir: URL!
 
+    /// The CLI's output directory for these tests: inside the temporary directory, never `~/.kube`.
+    private var cliStage: URL { dir.appendingPathComponent("cli-staging") }
+
     override func setUpWithError() throws {
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("direct-bind-tests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -107,7 +110,7 @@ final class DirectBindTests: XCTestCase {
         let target = dir.appendingPathComponent("direct-bind")
         let runner = fakeCert(from: fixture)
         let first = try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale", runner: runner,
-                                                           directory: target, fqdn: "box.example.ts.net")
+                                                           directory: target, fqdn: "box.example.ts.net", cliStaging: cliStage)
         XCTAssertTrue(first)
         let dirMode = try FileManager.default.attributesOfItem(atPath: target.path)[.posixPermissions] as? Int
         XCTAssertEqual(dirMode, 0o700)
@@ -117,7 +120,7 @@ final class DirectBindTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: target.appendingPathComponent("box.example.ts.net.crt").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: target.appendingPathComponent("box.example.ts.net.key").path))
         let second = try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale", runner: runner,
-                                                            directory: target, fqdn: "box.example.ts.net")
+                                                            directory: target, fqdn: "box.example.ts.net", cliStaging: cliStage)
         XCTAssertFalse(second, "same bytes must not count as a renewal")
     }
 
@@ -126,7 +129,7 @@ final class DirectBindTests: XCTestCase {
         let fixture = try makeCertificate(names: "box.example.ts.net", prefix: "fixture2")
         let target = dir.appendingPathComponent("direct-bind")
         _ = try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale", runner: fakeCert(from: fixture),
-                                                   directory: target, fqdn: "box.example.ts.net")
+                                                   directory: target, fqdn: "box.example.ts.net", cliStaging: cliStage)
         let live = target.appendingPathComponent("box.example.ts.net.pem")
         let liveBefore = try Data(contentsOf: live)
         let partial: FirstRunSetup.TailscaleCommandRunner = { _, args, _ in
@@ -136,7 +139,7 @@ final class DirectBindTests: XCTestCase {
             return .finished(output: Data(), status: 1)
         }
         XCTAssertThrowsError(try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale", runner: partial,
-                                                                    directory: target, fqdn: "box.example.ts.net"))
+                                                                    directory: target, fqdn: "box.example.ts.net", cliStaging: cliStage))
         XCTAssertEqual(try Data(contentsOf: live), liveBefore)
         XCTAssertFalse(FileManager.default.fileExists(atPath: target.appendingPathComponent(".staging/box.example.ts.net.pem").path))
     }
@@ -146,12 +149,12 @@ final class DirectBindTests: XCTestCase {
         let other = try makeCertificate(names: "box.example.ts.net", prefix: "pair-b")
         let target = dir.appendingPathComponent("direct-bind")
         _ = try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale", runner: fakeCert(from: good),
-                                                   directory: target, fqdn: "box.example.ts.net")
+                                                   directory: target, fqdn: "box.example.ts.net", cliStaging: cliStage)
         let live = target.appendingPathComponent("box.example.ts.net.pem")
         let liveBefore = try Data(contentsOf: live)
         XCTAssertThrowsError(try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale",
                                                                     runner: fakeCert(from: (cert: good.cert, key: other.key)),
-                                                                    directory: target, fqdn: "box.example.ts.net")) { error in
+                                                                    directory: target, fqdn: "box.example.ts.net", cliStaging: cliStage)) { error in
             XCTAssertEqual(error as? DirectBindCertificate.Failure, .keyMismatch)
         }
         XCTAssertEqual(try Data(contentsOf: live), liveBefore)
@@ -186,6 +189,107 @@ final class DirectBindTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: other.path))
         // A missing staging directory is not an error.
         DirectBindCertificate.sweepStaging(directory: dir.appendingPathComponent("never-created"))
+    }
+
+    /// `--state-dir` moves the bundle and the audit file under the given directory, and nothing is written to the
+    /// home directory the defaults would use.
+    func testStateDirectoryMovesTheBundleAndTheAudit() throws {
+        let fixture = try makeCertificate(names: "box.example.ts.net", prefix: "state-dir")
+        let state = dir.appendingPathComponent("state").path
+        let home = dir.appendingPathComponent("home").path
+        let target = StatePaths.directBindDirectory(stateDirectory: state, home: home)
+        XCTAssertEqual(target.path, state + "/direct-bind")
+        XCTAssertTrue(try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale", runner: fakeCert(from: fixture),
+                                                             directory: target, fqdn: "box.example.ts.net", cliStaging: cliStage))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: state + "/direct-bind/box.example.ts.net.pem"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home + "/.config/oab-computer/direct-bind"))
+
+        let audit = FileAuditLog(url: StatePaths.auditURL(stateDirectory: state))
+        audit.append(.object(["event": .string("test")]))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: state + "/audit.jsonl"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home + "/Library/Application Support/oab-computer/audit.jsonl"))
+    }
+
+    /// A failed `tailscale cert` run is logged with its exit status and its stderr, not only as the catch-all text.
+    func testCLIFailureLogsExitStatusAndStderr() {
+        let runner: FirstRunSetup.TailscaleCommandRunner = { _, args, _ in
+            if args.first == "status" {
+                return .finished(output: Data(#"{"Self":{"DNSName":"box.example.ts.net."}}"#.utf8), status: 0)
+            }
+            return .finished(output: Data("Error: no certificate for this node\n".utf8), status: 2)
+        }
+        let lines = LogLines()
+        let renewal = DirectBindRenewal(cli: "/fake/tailscale", runner: runner, directory: dir, cliStaging: cliStage,
+                                        log: { lines.add($0) }, onIdentity: { _ in })
+        var fqdn: String?
+        var loaded: Data?
+        XCTAssertEqual(renewal.step(fqdn: &fqdn, loaded: &loaded), DirectBindRenewal.retryEvery)
+        XCTAssertTrue(lines.contains("certificate not updated: tailscale cert: exit status 2: Error: no certificate for this node"),
+                      "\(lines.all)")
+    }
+
+    /// The per-run CLI directory is removed when the run ends, on success and on failure.
+    func testCLIOutputIsRemovedAfterEachRun() throws {
+        let fixture = try makeCertificate(names: "box.example.ts.net", prefix: "cleanup")
+        _ = try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale", runner: fakeCert(from: fixture),
+                                                   directory: dir.appendingPathComponent("direct-bind"),
+                                                   fqdn: "box.example.ts.net", cliStaging: cliStage)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cliStage.path), [])
+        XCTAssertThrowsError(try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale",
+                                                                    runner: { _, _, _ in .finished(output: Data(), status: 1) },
+                                                                    directory: dir.appendingPathComponent("direct-bind"),
+                                                                    fqdn: "box.example.ts.net", cliStaging: cliStage))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cliStage.path), [])
+    }
+
+    /// A killed run leaves its directory behind; the startup sweep removes stale entries older than `maxAge` while
+    /// keeping fresh in-flight directories from another daemon intact.
+    func testStartupSweepRemovesOnlyStaleCLIOutput() throws {
+        let stale = cliStage.appendingPathComponent("stale-run", isDirectory: true)
+        let active = cliStage.appendingPathComponent("active-run", isDirectory: true)
+        try FileManager.default.createDirectory(at: stale, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: active, withIntermediateDirectories: true)
+        try Data("key".utf8).write(to: stale.appendingPathComponent("box.example.ts.net.key"))
+        try Data("key".utf8).write(to: active.appendingPathComponent("box.example.ts.net.key"))
+        let past = Date().addingTimeInterval(-(DirectBindCertificate.cliTimeout * 2 + 10))
+        try FileManager.default.setAttributes([.modificationDate: past], ofItemAtPath: stale.path)
+
+        let logs = LogLines()
+        DirectBindCertificate.sweepCLIStaging(cliStaging: cliStage, log: { logs.add($0) })
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cliStage.path), ["active-run"])
+        XCTAssertTrue(logs.contains("removed 1 stale entry(ies), 0 failed"))
+        DirectBindCertificate.sweepCLIStaging(cliStaging: dir.appendingPathComponent("never-created"))
+    }
+
+    /// A symbolic link at the CLI staging path is refused, so nothing is written through it.
+    func testSymlinkedCLIStagingIsRefused() throws {
+        let fixture = try makeCertificate(names: "box.example.ts.net", prefix: "symlink")
+        let elsewhere = dir.appendingPathComponent("elsewhere")
+        try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: cliStage, withDestinationURL: elsewhere)
+        XCTAssertThrowsError(try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale", runner: fakeCert(from: fixture),
+                                                                    directory: dir.appendingPathComponent("direct-bind"),
+                                                                    fqdn: "box.example.ts.net", cliStaging: cliStage))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: elsewhere.path), [])
+    }
+
+    /// Long output keeps its last part, where the cause usually is. The timeout and launch failure have their own text.
+    func testFailureDescriptionKeepsTailAndCoversTimeoutAndLaunch() throws {
+        let long = String(repeating: "a", count: 500) + " END-CAUSE"
+        let failing: [(FirstRunSetup.TailscaleRun, String)] = [
+            (.finished(output: Data(long.utf8), status: 3), "exit status 3:"),
+            (.timeout, "timed out after 60 seconds"),
+            (.launchFailed, "could not be started"),
+        ]
+        for (run, expected) in failing {
+            XCTAssertThrowsError(try DirectBindCertificate.issueOrRenew(cli: "/fake/tailscale", runner: { _, _, _ in run },
+                                                                        directory: dir.appendingPathComponent("direct-bind"),
+                                                                        fqdn: "box.example.ts.net", cliStaging: cliStage)) { error in
+                let text = String(describing: error)
+                XCTAssertTrue(text.contains(expected), text)
+                if case .finished = run { XCTAssertTrue(text.hasSuffix("END-CAUSE"), text) }
+            }
+        }
     }
 
     // MARK: - step 2: WhoIs audit
@@ -404,8 +508,9 @@ final class DirectBindTests: XCTestCase {
         let request = HTTPRequest(method: "POST", path: "/mcp", query: "", headers: [:], body: Data())
         let id = DirectBindWhoIs.parse(Self.whoisJSON)
         let line = audit.record(peerIP: "100.64.0.9", peerPort: 5555, request: request, auth: "deny", identity: id)
-        XCTAssertEqual(line, "direct-bind audit: peer=100.64.0.9:5555 node=box user=user@example.com tags=- would=allow reason=matched auth=deny enforced=true")
+        XCTAssertEqual(line, "direct-bind audit: peer=100.64.0.9:5555 node=box user=user@example.com tags=- path=/mcp would=allow reason=matched auth=deny enforced=true")
         XCTAssertEqual(log.entries.first?["event"], .string("direct_bind_whois"))
+        XCTAssertEqual(log.entries.first?["path"], .string("/mcp"))
         XCTAssertEqual(log.entries.first?["enforced"], .bool(true))
         let health = HTTPRequest(method: "GET", path: "/healthz", query: "", headers: [:], body: Data())
         let none = audit.record(peerIP: "100.64.0.9", peerPort: 5555, request: health, auth: "allow", identity: id)
@@ -440,9 +545,11 @@ final class DirectBindTests: XCTestCase {
         }
         let loads = DirectBindCallCounter()
         let installs = DirectBindCallCounter()
+        let fqdnCallbacks = DirectBindCallCounter()
         let renewal = DirectBindRenewal(
-            cli: "/fake/tailscale", runner: runner, directory: dir, log: { _ in },
+            cli: "/fake/tailscale", runner: runner, directory: dir, cliStaging: cliStage, log: { _ in },
             onIdentity: { _ in installs.bump() },
+            onFQDN: { _ in fqdnCallbacks.bump() },
             loadIdentity: { url in
                 loads.bump()
                 if loads.value == 1 { throw SimulatedLoadFailure() }
@@ -453,12 +560,15 @@ final class DirectBindTests: XCTestCase {
         XCTAssertEqual(renewal.step(fqdn: &fqdn, loaded: &loaded), DirectBindRenewal.retryEvery)
         XCTAssertNil(loaded)
         XCTAssertEqual(installs.value, 0)
+        XCTAssertEqual(fqdnCallbacks.value, 0, "onFQDN must not fire before identity load succeeds")
         XCTAssertEqual(renewal.step(fqdn: &fqdn, loaded: &loaded), DirectBindRenewal.renewEvery)
         XCTAssertNotNil(loaded)
         XCTAssertEqual(installs.value, 1, "the bundle whose first load failed is loaded on the retry")
+        XCTAssertEqual(fqdnCallbacks.value, 1, "onFQDN fires once identity load succeeds")
         XCTAssertEqual(renewal.step(fqdn: &fqdn, loaded: &loaded), DirectBindRenewal.renewEvery)
         XCTAssertEqual(loads.value, 2, "unchanged bytes after a good load are not loaded again")
         XCTAssertEqual(installs.value, 1)
+        XCTAssertEqual(fqdnCallbacks.value, 1)
     }
 
     /// The node name is read on every step. A change is logged, and the new name gets its own certificate.
@@ -475,7 +585,7 @@ final class DirectBindTests: XCTestCase {
             return copy(cli, args, timeout)
         }
         let lines = LogLines()
-        let renewal = DirectBindRenewal(cli: "/fake/tailscale", runner: runner, directory: dir,
+        let renewal = DirectBindRenewal(cli: "/fake/tailscale", runner: runner, directory: dir, cliStaging: cliStage,
                                         log: { lines.add($0) }, onIdentity: { _ in })
         var fqdn: String?
         var loaded: Data?
@@ -498,7 +608,7 @@ final class DirectBindTests: XCTestCase {
             return .finished(output: Data(), status: 1)
         }
         let ticks = DirectBindCallCounter()
-        let renewal = DirectBindRenewal(cli: "/fake/tailscale", runner: runner, directory: dir, log: { _ in },
+        let renewal = DirectBindRenewal(cli: "/fake/tailscale", runner: runner, directory: dir, cliStaging: cliStage, log: { _ in },
                                         onIdentity: { _ in }, onTick: { ticks.bump() }, addressEvery: 0.02)
         renewal.start()
         try await Task.sleep(nanoseconds: 300_000_000)
@@ -520,7 +630,7 @@ final class DirectBindTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let stale = dir.appendingPathComponent("old.example.ts.net.pem")
         try Data("stale".utf8).write(to: stale)
-        let renewal = DirectBindRenewal(cli: "/fake/tailscale", runner: runner, directory: dir,
+        let renewal = DirectBindRenewal(cli: "/fake/tailscale", runner: runner, directory: dir, cliStaging: cliStage,
                                         log: { _ in }, onIdentity: { _ in })
         var fqdn: String?
         var loaded: Data?
@@ -570,7 +680,7 @@ final class DirectBindTests: XCTestCase {
             + "Tailscale-User-Login: user@example.com\r\nX-Forwarded-For: 127.0.0.1\r\n"
             + "Content-Length: \(Self.initializeBody.utf8.count)\r\nConnection: close\r\n\r\n\(Self.initializeBody)"
         let reply = try await tlsExchange(port: bound, anchor: try anchor(for: fixture), raw: raw)
-        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 401"), reply)
+        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 403"), reply)
     }
 
     /// The direct listener as the app wires it with `--allow-login` and `--token`: the login for each peer comes from
@@ -578,9 +688,10 @@ final class DirectBindTests: XCTestCase {
     private func verifiedDirectListener(prefix: String, login: String?) async throws -> (LoopbackHTTPServer, UInt16, (cert: URL, key: URL)) {
         let fixture = try makeCertificate(names: "localhost", prefix: prefix)
         let identity = try DirectBindCertificate.identity(bundleURL: try makeBundle(fixture, name: "\(prefix)-bundle"))
-        let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []),
-                                       auth: AuthPolicy(allowedLogins: ["user@example.com"], bearerToken: "x"))
         let lines = LogLines()
+        let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []),
+                                       auth: AuthPolicy(allowedLogins: ["user@example.com"], bearerToken: "x"),
+                                       log: { lines.add($0) })
         let server = try LoopbackHTTPServer(host: "127.0.0.1", port: 0, endpoint: endpoint,
                                             log: { lines.add($0) }, identity: identity,
                                             identify: { _ in login.map { WhoIsIdentity(node: "box", user: $0, tags: []) } })
@@ -614,7 +725,7 @@ final class DirectBindTests: XCTestCase {
         let raw = Self.mcpRaw(bearer: "x").replacingOccurrences(
             of: "Content-Length:", with: "Tailscale-User-Login: user@example.com\r\nContent-Length:")
         let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: raw)
-        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 401"), reply)
+        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 403"), reply)
     }
 
     /// An invalid bearer is refused even when the WhoIs login is allowed.
@@ -625,12 +736,105 @@ final class DirectBindTests: XCTestCase {
         XCTAssertTrue(reply.hasPrefix("HTTP/1.1 401"), reply)
     }
 
-    /// A valid bearer with no WhoIs login (lookup failed, or a tagged node) is refused.
+    /// A valid bearer with no WhoIs login (lookup failed, or a tagged node) is refused with 403 (`peer-has-no-login`).
     func testMissingLoginIsRefusedOnTheDirectListener() async throws {
         let (server, port, fixture) = try await verifiedDirectListener(prefix: "login-none", login: nil)
         defer { server.stop() }
         let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.mcpRaw(bearer: "x"))
-        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 401"), reply)
+        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 403"), reply)
+    }
+
+    /// Tagged-node peers (WhoIs resolves a node with no user login) never silently drop after TLS:
+    /// with --allow-login, /healthz is 200 (unaudited), unknown path is 404 (audited), /mcp valid bearer is 403
+    /// (`peer-has-no-login`) with daemon log + audit (`node`, `peer`, `path`, `reason`), and wrong bearer is 401.
+    func testTaggedNodeWithNoLoginGetsHTTPResponsesAndAuditWithAllowLogin() async throws {
+        let fixture = try makeCertificate(names: "localhost", prefix: "tagged-allow")
+        let identity = try DirectBindCertificate.identity(bundleURL: try makeBundle(fixture, name: "tagged-allow-bundle"))
+        let lines = LogLines()
+        let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []),
+                                       auth: AuthPolicy(allowedLogins: ["user@example.com"], bearerToken: "x"),
+                                       log: { lines.add($0) })
+        let auditLog = InMemoryAuditLog()
+        let audit = DirectBindAudit(allowLogins: ["user@example.com"], auditLog: auditLog, log: { lines.add($0) })
+        let tagged = WhoIsIdentity(node: "tagged-box", user: nil, tags: ["tag:bot"])
+        let server = try LoopbackHTTPServer(host: "127.0.0.1", port: 0, endpoint: endpoint,
+                                            log: { lines.add($0) }, identity: identity,
+                                            identify: { _ in tagged },
+                                            whois: { ip, port, req, auth, id in
+                                                audit.record(peerIP: ip, peerPort: port, request: req, auth: auth, identity: id)
+                                            })
+        server.start()
+        defer { server.stop() }
+        let ready = await waitUntil { lines.contains("listening") }
+        XCTAssertTrue(ready)
+        let port = try XCTUnwrap(server.port)
+        let anc = try anchor(for: fixture)
+
+        let health = try await tlsExchange(port: port, anchor: anc, raw: Self.health)
+        XCTAssertTrue(health.hasPrefix("HTTP/1.1 200"), health)
+
+        let nope = try await tlsExchange(port: port, anchor: anc,
+                                         raw: "GET /nope HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer x\r\nConnection: close\r\n\r\n")
+        XCTAssertTrue(nope.hasPrefix("HTTP/1.1 404"), nope)
+
+        let mcp403 = try await tlsExchange(port: port, anchor: anc, raw: Self.mcpRaw(bearer: "x"))
+        XCTAssertTrue(mcp403.hasPrefix("HTTP/1.1 403"), mcp403)
+
+        let mcp401 = try await tlsExchange(port: port, anchor: anc, raw: Self.mcpRaw(bearer: "wrong"))
+        XCTAssertTrue(mcp401.hasPrefix("HTTP/1.1 401"), mcp401)
+
+        let audited = await waitUntil { auditLog.entries.count >= 3 }
+        XCTAssertTrue(audited)
+        XCTAssertEqual(auditLog.entries.count, 3, "healthz must not be audited")
+        XCTAssertEqual(auditLog.entries[0]["path"], .string("/nope"))
+        XCTAssertEqual(auditLog.entries[1]["node"], .string("tagged-box"))
+        XCTAssertEqual(auditLog.entries[1]["path"], .string("/mcp"))
+        XCTAssertEqual(auditLog.entries[1]["reason"], .string("tagged-node-no-user"))
+        XCTAssertEqual(auditLog.entries[1]["auth"], .string("deny"))
+        XCTAssertTrue(lines.contains("peer-has-no-login"))
+        XCTAssertTrue(lines.contains("bad token"))
+        XCTAssertTrue(lines.contains("path=/mcp"))
+    }
+
+    /// In token-only mode (no --allow-login), a tagged-node peer with a valid bearer is allowed and uses the node
+    /// name as the auth principal; a wrong bearer is refused with 401.
+    func testTaggedNodeWithNoLoginIsAllowedInTokenOnlyModeWithNodePrincipal() async throws {
+        let auth = AuthPolicy(bearerToken: "x")
+        XCTAssertEqual(auth.decide(headers: ["authorization": "Bearer x"], remoteIsLoopback: false,
+                                   direct: true, peerNode: "tagged-box"),
+                       .allow(principal: "tagged-box"))
+
+        let fixture = try makeCertificate(names: "localhost", prefix: "tagged-token")
+        let identity = try DirectBindCertificate.identity(bundleURL: try makeBundle(fixture, name: "tagged-token-bundle"))
+        let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []), auth: auth)
+        let lines = LogLines()
+        let auditLog = InMemoryAuditLog()
+        let audit = DirectBindAudit(allowLogins: [], auditLog: auditLog, log: { lines.add($0) })
+        let tagged = WhoIsIdentity(node: "tagged-box", user: nil, tags: ["tag:bot"])
+        let server = try LoopbackHTTPServer(host: "127.0.0.1", port: 0, endpoint: endpoint,
+                                            log: { lines.add($0) }, identity: identity,
+                                            identify: { _ in tagged },
+                                            whois: { ip, port, req, auth, id in
+                                                audit.record(peerIP: ip, peerPort: port, request: req, auth: auth, identity: id)
+                                            })
+        server.start()
+        defer { server.stop() }
+        let ready = await waitUntil { lines.contains("listening") }
+        XCTAssertTrue(ready)
+        let port = try XCTUnwrap(server.port)
+        let anc = try anchor(for: fixture)
+
+        let mcp200 = try await tlsExchange(port: port, anchor: anc, raw: Self.mcpRaw(bearer: "x"))
+        XCTAssertTrue(mcp200.hasPrefix("HTTP/1.1 200"), mcp200)
+
+        let mcp401 = try await tlsExchange(port: port, anchor: anc, raw: Self.mcpRaw(bearer: "wrong"))
+        XCTAssertTrue(mcp401.hasPrefix("HTTP/1.1 401"), mcp401)
+
+        let audited = await waitUntil { auditLog.entries.count >= 2 }
+        XCTAssertTrue(audited)
+        XCTAssertEqual(auditLog.entries[0]["node"], .string("tagged-box"))
+        XCTAssertEqual(auditLog.entries[0]["path"], .string("/mcp"))
+        XCTAssertEqual(auditLog.entries[0]["auth"], .string("allow"))
     }
 
     /// Port conflict: a plain socket holds the port, so the first bind fails asynchronously. The listener must retry

@@ -143,6 +143,10 @@ fn the_launch_vector_always_carries_the_password_store_and_never_the_forbidden_f
             }
         }
         assert!(v.args.contains(&"--sandbox".to_string()), "{name}");
+        assert!(
+            v.args.contains(&"--shared-browser-context".to_string()),
+            "{name}"
+        );
         assert!(!v.config.contains("no-sandbox") && !v.config.contains("--port"));
     }
     assert!(vector(None).args.contains(&"--headless".to_string()));
@@ -158,6 +162,38 @@ fn the_launch_vector_always_carries_the_password_store_and_never_the_forbidden_f
             ["headless"],
         false
     );
+}
+
+#[test]
+fn the_signin_vector_omits_shared_browser_context_so_browser_close_succeeds() {
+    let seat = Seat {
+        runtime_dir: PathBuf::from("/run/user/1000"),
+        display: "wayland-1".into(),
+    };
+    let v = launch_vector_for_signin(
+        &rec("pw-1"),
+        Path::new("/d/oab-computer/playwright"),
+        Path::new("/run/user/1000/oab-ps-ab"),
+        &seat,
+    );
+    assert!(
+        !v.args.contains(&"--shared-browser-context".to_string()),
+        "signin must omit --shared-browser-context: {:?}",
+        v.args
+    );
+    assert!(!v.args.contains(&"--headless".to_string()));
+    assert!(v.args.contains(&"--sandbox".to_string()));
+    assert!(v.args.contains(&"--user-data-dir".to_string()));
+    for a in &v.args {
+        for bad in ["--no-sandbox", "--port", "--host", "--allowed-hosts"] {
+            assert!(!a.starts_with(bad), "{a}");
+        }
+    }
+    let cfg: Value = serde_json::from_str(&v.config).unwrap();
+    let chromium_args = cfg["browser"]["launchOptions"]["args"].as_array().unwrap();
+    assert!(chromium_args.contains(&json!(PASSWORD_STORE)));
+    assert!(chromium_args.contains(&json!(OZONE_PLATFORM_WAYLAND)));
+    assert_eq!(cfg["browser"]["launchOptions"]["headless"], false);
 }
 
 #[test]

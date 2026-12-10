@@ -76,6 +76,12 @@ cmp "$APP/Contents/MacOS/oab-computer" "$INSTALLED/Contents/MacOS/oab-computer"
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -A1 -x ' *--token-file' | grep -qx " *$TOKEN"
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -q -- '--allow-login'
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -q 'test@example.invalid'
+/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -A1 -x ' *--direct-bind-port' | grep -qx ' *8443'
+if /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -qxE ' *(--port|--direct-bind)'; then
+  echo "packaging test: retired --port or --direct-bind flag present in plist" >&2
+  exit 1
+fi
+/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -q 'https://localhost:8443/mcp'
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -q 'browser=http://127.0.0.1:8794/mcp'
 
 # The migration is one-shot: delete the new token and the next install generates a fresh one, never the old one.
@@ -243,7 +249,13 @@ case "$1" in
     fi
     printf '%s\n' "$*" >>"$TEST_TS_LOG"
     ;;
-  serve) printf '%s\n' "$*" >>"$TEST_TS_LOG" ;;
+  serve)
+    if [ "${2:-}" = status ]; then
+      printf '%s\n' "${FAKE_TS_SERVE_STATUS:-}"
+    else
+      printf '%s\n' "$*" >>"$TEST_TS_LOG"
+    fi
+    ;;
   *) exit 64 ;;
 esac
 SH
@@ -259,8 +271,56 @@ TOKEN2="$HOME2/.config/oab-computer/token"
 [ "$(wc -c <"$TOKEN2" | tr -d ' ')" = 65 ]
 grep -qE '^[0-9a-f]{64}$' "$TOKEN2"
 /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -A1 -x ' *--token-file' | grep -qx " *$TOKEN2"
-/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -q 'https://fixture.tail.example:8444/mcp'
-grep -q 'serve --bg --https=8444 http://127.0.0.1:8795' "$TS_LOG"
+/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -A1 -x ' *--direct-bind-port' | grep -qx ' *8443'
+/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -q 'https://fixture.tail.example:8443/mcp'
+if grep -q '^serve' "$TS_LOG"; then
+  echo "packaging test: fresh install on macOS 15+ must not invoke tailscale serve" >&2
+  exit 1
+fi
+# macOS 14 (< 15) must be rejected before installing, because direct-bind requires macOS 15+ and we do not fall back
+# to tailscale serve. Stub `sw_vers` via PATH so no test seam is needed in the shipped installer.
+STUB_BIN="$TMP/stub-bin"
+mkdir -p "$STUB_BIN"
+cat >"$STUB_BIN/sw_vers" <<'SH'
+#!/bin/bash
+echo "14.7.1"
+SH
+chmod 755 "$STUB_BIN/sw_vers"
+HOME14="$TMP/home-macos14"
+if PATH="$STUB_BIN:$PATH" ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME14" SKIP_LAUNCH=1 \
+     TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TMP/tailscale-macos14.log" \
+     "$ROOT/scripts/install-prebuilt.sh" "$APP" >"$TMP/macos14.out" 2>&1; then
+  echo "packaging test: macOS 14 was accepted, expected refusal" >&2
+  exit 1
+fi
+grep -q 'macOS 15 or later is required' "$TMP/macos14.out"
+if [ -e "$HOME14/Library/LaunchAgents/dev.openab.computer.plist" ]; then
+  echo "packaging test: refused macOS 14 install wrote a LaunchAgent plist" >&2
+  exit 1
+fi
+# Deprecated --https-port alias still maps to --direct-bind-port with a warning.
+HOME_DEP="$TMP/home-deprecated-port"
+DEP_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_DEP" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
+  "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid --https-port 9443 2>&1 >/dev/null)
+echo "$DEP_ERR" | grep -q -- '--https-port is deprecated'
+/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$HOME_DEP/Library/LaunchAgents/dev.openab.computer.plist" | grep -A1 -x ' *--direct-bind-port' | grep -qx ' *9443'
+# Invalid ports are rejected with exit 64, and DIRECT_PORT takes precedence over HTTPS_PORT with a warning.
+for bad_port in abc 0 65536 999999999999999999999; do
+  if ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-bad-port" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
+       "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid --direct-bind-port "$bad_port" >/dev/null 2>&1; then
+    echo "packaging test: invalid port '$bad_port' was accepted" >&2
+    exit 1
+  fi
+done
+HTTPS_ENV_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-https-env" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
+  HTTPS_PORT=9666 "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid 2>&1 >/dev/null)
+echo "$HTTPS_ENV_ERR" | grep -q 'HTTPS_PORT is deprecated'
+/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$TMP/home-https-env/Library/LaunchAgents/dev.openab.computer.plist" | grep -A1 -x ' *--direct-bind-port' | grep -qx ' *9666'
+PREC_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-prec" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
+  DIRECT_PORT=9555 HTTPS_PORT=9444 \
+  "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid 2>&1 >/dev/null)
+echo "$PREC_ERR" | grep -q 'HTTPS_PORT is ignored because DIRECT_PORT is set'
+/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$TMP/home-prec/Library/LaunchAgents/dev.openab.computer.plist" | grep -A1 -x ' *--direct-bind-port' | grep -qx ' *9555'
 if ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-bad-ts" SKIP_LAUNCH=1 \
      TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG" FAKE_TS_BAD=1 \
      "$ROOT/scripts/install-prebuilt.sh" "$APP" >"$TMP/bad-ts.out" 2>&1; then
@@ -288,6 +348,49 @@ if ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-full-null" SKIP_LAUNCH=1 \
   exit 1
 fi
 grep -q 'could not determine the Tailscale login' "$TMP/full-null.out"
+
+# #290: provably app-owned :8444 serve mapping (proxy to 127.0.0.1:8795) is removed;
+# user-managed :8444 mapping is left untouched with a warning.
+TS_LOG_APP8444="$TMP/ts-app-8444.log"
+APP8444_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-app-8444" SKIP_LAUNCH=1 \
+  TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_APP8444" \
+  FAKE_TS_SERVE_STATUS=$'https://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://127.0.0.1:8795' \
+  "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1 >/dev/null)
+echo "$APP8444_ERR" | grep -q 'removed stale app-owned tailscale serve :8444 mapping'
+grep -qx 'serve --https=8444 off' "$TS_LOG_APP8444"
+
+TS_LOG_USR8444="$TMP/ts-usr-8444.log"
+USR8444_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-usr-8444" SKIP_LAUNCH=1 \
+  TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_USR8444" \
+  FAKE_TS_SERVE_STATUS=$'https://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://127.0.0.1:9999' \
+  "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1 >/dev/null)
+echo "$USR8444_ERR" | grep -q 'WARNING: pre-existing tailscale serve :8444 mapping'
+if grep -q '^serve --https=8444 off' "$TS_LOG_USR8444"; then
+  echo "packaging test: user-managed :8444 serve mapping was removed" >&2
+  exit 1
+fi
+
+# Non-app-owned or ambiguous :8444 shapes must be left untouched with a warning:
+# 1) Funnel stanza, 2) subpath mount, 3) backend subpath, 4) non-`|--` handler line, 5) mixed backends.
+for case_idx in 1 2 3 4 5; do
+  case "$case_idx" in
+    1) SERVE_CASE=$'https://fixture.tail.example:8444 (Funnel on)\n|-- / proxy http://127.0.0.1:8795' ;;
+    2) SERVE_CASE=$'https://fixture.tail.example:8444 (tailnet only)\n|-- /api proxy http://127.0.0.1:8795' ;;
+    3) SERVE_CASE=$'https://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://127.0.0.1:8795/sub' ;;
+    4) SERVE_CASE=$'https://fixture.tail.example:8444 (tailnet only)\n  / proxy http://127.0.0.1:8795' ;;
+    5) SERVE_CASE=$'https://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://127.0.0.1:8795\n|-- /other proxy http://127.0.0.1:9000' ;;
+  esac
+  TS_LOG_CASE="$TMP/ts-8444-case-$case_idx.log"
+  CASE_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-8444-case-$case_idx" SKIP_LAUNCH=1 \
+    TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_CASE" \
+    FAKE_TS_SERVE_STATUS="$SERVE_CASE" \
+    "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1 >/dev/null)
+  echo "$CASE_ERR" | grep -q 'WARNING: pre-existing tailscale serve :8444 mapping'
+  if grep -q '^serve --https=8444 off' "$TS_LOG_CASE"; then
+    echo "packaging test: ambiguous :8444 case $case_idx was removed" >&2
+    exit 1
+  fi
+done
 
 # Build and inspect the unsigned package shape. A real release passes both sign
 # identities and notarizes; CI cannot access those secrets on a PR.

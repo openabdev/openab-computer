@@ -31,9 +31,9 @@ The installer:
    - Either platform: a user who never had an old token gets a new one and must update clients.
 5. writes/starts the Aqua-user LaunchAgent `dev.openab.computer`;
 6. adds the Playwright upstream when `dev.openab.computer.pw-mcp` is installed; and
-7. configures `tailscale serve --https=8444` to loopback port 8795.
+7. configures tailnet direct-bind on port `8443` (`--direct-bind-port 8443`, `--public-url https://<dnsname>:8443/mcp`) without configuring `tailscale serve`.
 
-A logged-in GUI user and a logged-in Tailscale app are prerequisites. Package scripts run as root,
+A logged-in GUI user, macOS 15 or later, and a logged-in Tailscale app are prerequisites. Package scripts run as root,
 but immediately enter the console user's GUI bootstrap namespace and drop to that user; no token,
 LaunchAgent or config is written to root's home.
 
@@ -251,8 +251,8 @@ The release is blocked when any of these is red.
 | `smoke` Ubuntu 22.04 arm64 | `ubuntu-22.04-arm` | the same |
 | `smoke` Ubuntu 24.04 amd64 | `ubuntu-24.04` | the same, with the AppArmor user-namespace restriction relaxed on the runner |
 | `smoke` Ubuntu 24.04 arm64 | `ubuntu-24.04-arm` | the same |
-| `debian12` amd64 | `ubuntu-24.04`, Debian 12 container pinned by digest | install, preflight and the health check, as a non-root user (the preflight root actions run as root inside the throwaway container), up to the containment check (a container has no user manager) |
-| `debian12` arm64 | `ubuntu-24.04-arm`, the same image | the same |
+| `debian12` amd64 | `ubuntu-24.04`, Debian 12 build-baseline container pinned by digest (glibc 2.36) | install, preflight and the health check, as a non-root user (the preflight root actions run as root inside the throwaway container), up to the containment check (a container has no user manager) |
+| `debian12` arm64 | `ubuntu-24.04-arm`, the same glibc 2.36 build-baseline image | the same |
 | `record` | `ubuntu-latest` | `scripts/check-release-record.sh VERSION` (fails a release, reports on a dispatch) |
 
 The smoke cells provide their own user manager (linger, the per-user service of the runner uid, `XDG_RUNTIME_DIR`) and
@@ -266,22 +266,22 @@ namespace), and its log says so. Inside that container the install runs as a non
 root actions it needs (apt packages from `browser preflight --root-actions`) run as root. The image has
 no `sudo`, so the container path never calls it: `root_command` removes a leading "sudo" followed by a space and runs the
 line as root, and the host-side `sudo sysctl` line runs before the container starts. The binary under test is built in the same Debian 12 container as the release tarballs
-(`scripts/build-linux-debian12.sh`, the digest-pinned image above, on the runner's architecture) and is the
-one that runs on Debian 12, so the job shows that it runs on glibc 2.36.
+(`scripts/build-linux-debian12.sh`, the digest-pinned image above, on the runner's architecture) and proves
+the shipped glibc 2.36 floor baseline runs end-to-end.
 
-The release tarballs are built in that Debian 12 container on `ubuntu-24.04` (amd64) and `ubuntu-24.04-arm`
+The release tarballs are built in that Debian 12 build-baseline container on `ubuntu-24.04` (amd64) and `ubuntu-24.04-arm`
 (arm64), not on the bare runner: a binary built on Ubuntu 24.04 can reference glibc 2.39 symbols
 (`pidfd_spawnp`, `pidfd_getpid`, from the Rust standard library), which the arm64 0.13.0 candidate did, and
-it then fails on Debian 12 and Raspberry Pi OS bookworm with `GLIBC_2.39 not found`. The glibc floor gate,
+it fails the glibc 2.36 build baseline check (needed for Ubuntu 22.04 compatibility). The glibc floor gate,
 `scripts/check-glibc-floor.sh BINARY 2.36`, runs after every such build (the release job, the Debian 12
-smoke job, and the `Linux glibc floor` job of `ci.yml` on each pull request, both architectures). It fails
+build-baseline container job, and the `Linux glibc floor` job of `ci.yml` on each pull request, both architectures). It fails
 when the highest `GLIBC_x.y` symbol version in `objdump -T` is above 2.36. Raising the floor is an explicit
 edit of the gate's argument and of the supported-systems table in `linux-setup.md`. The Ubuntu smoke cells
 still build on their own runner, so they test the runner toolchain, not the shipped binary; the shipped
-binary is the one the Debian 12 jobs run.
+binary is the one the Debian 12 build-baseline jobs run.
 
-Not automated, a person does them once per release and records them: Debian 12 hosts and Raspberry Pi
-OS hardware (a full run per architecture, M4), and M1 to M3 and M5 to M10 of
+Not automated, a person does them once per release and records them: the oldest supported host available per architecture (Debian 13 / Raspberry Pi
+OS hardware on arm64; Ubuntu 24.04 or Debian 13 on amd64, M4), and M1 to M3 and M5 to M10 of
 [the requirements](requirements/linux-browser-tier.md#34-manual-checklist-on-real-nodes).
 
 ### Gates, as the requirements define them
