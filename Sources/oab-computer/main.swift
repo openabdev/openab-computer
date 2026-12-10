@@ -507,12 +507,16 @@ if opts.menuBar {
     if !browserServedExternally { let h = managedRetryHandle; browserRetry = { await h.retry() } }
     let retryAction = browserRetry
     statusItem = MainActor.assumeIsolated {
+        let migrationNotesStore = MigrationNotesStore(
+            url: StatePaths.migrationNotesURL(stateDirectory: opts.stateDirectory),
+            log: log)
         let ctrl = StatusItemController(version: version, url: publicURL, logPath: logPath, token: opts.token,
                                         attach: attachManager, switchboard: switchboardSupervisor, notice: firstRunNotice,
                                         upstreams: opts.upstreams.map { NetworkUpstream(name: $0.0, url: $0.1) },
                                         attachEnabled: opts.attach, browserReport: { await browserRouter.report() },
                                         browserTools: browserTools,
-                                        browserRetry: retryAction)
+                                        browserRetry: retryAction,
+                                        migrationNotesStore: migrationNotesStore)
         ctrl.directBindURL = resolvedDirectBindURL
         return ctrl
     }
@@ -523,7 +527,10 @@ if opts.menuBar {
         }
     }
     DispatchQueue.main.async {
-        MainActor.assumeIsolated { statusItem?.showPermissionSetupIfNeeded() }
+        MainActor.assumeIsolated {
+            statusItem?.showPermissionSetupIfNeeded()
+            statusItem?.showMigrationNotesIfPending()
+        }
     }
     app.run()
 } else {

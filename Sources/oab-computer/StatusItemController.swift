@@ -27,7 +27,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private let notice: String?
     private let defaults: UserDefaults
     private let store: SetupWizardStore
+    private let migrationNotesStore: MigrationNotesStore
     private var permissionSetupWindow: PermissionSetupWindowController?
+    private var migrationNotesWindow: MigrationNotesWindowController?
     /// Relaunches the app for Screen Recording (design Q3): the new instance is started first, then this one quits.
     private lazy var relaunchCoordinator = RelaunchCoordinator(
         store: store,
@@ -100,12 +102,14 @@ final class StatusItemController: NSObject, NSMenuDelegate {
          browserReport: (@Sendable () async -> BrowserReport)? = nil,
          browserTools: BrowserToolsController? = nil,
          browserRetry: (@Sendable () async -> Void)? = nil,
+         migrationNotesStore: MigrationNotesStore = MigrationNotesStore(),
          environment: [String: String] = ProcessInfo.processInfo.environment) {
         self.upstreams = upstreams
         self.attachEnabled = attachEnabled
         self.browserReport = browserReport
         self.browserTools = browserTools
         self.browserRetry = browserRetry
+        self.migrationNotesStore = migrationNotesStore
         self.launchdJobLabel = LaunchdJob.jobLabel(environment: environment)
         self.version = version
         self.url = url
@@ -163,6 +167,28 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     @objc func showPermissionSetup() {
         openPermissionSetup(page: nil)
+    }
+
+    /// Shows installer migration notes automatically once on first GUI launch after an upgrade (`#285`).
+    /// No-op when no migration notes are pending.
+    func showMigrationNotesIfPending() {
+        guard let bundle = migrationNotesStore.pendingBundle() else { return }
+        openMigrationNotes(bundle: bundle)
+    }
+
+    @objc func showMigrationNotes() {
+        guard let bundle = migrationNotesStore.load() else { return }
+        openMigrationNotes(bundle: bundle)
+    }
+
+    private func openMigrationNotes(bundle: MigrationNotesBundle) {
+        if migrationNotesWindow == nil {
+            migrationNotesWindow = MigrationNotesWindowController(
+                store: migrationNotesStore,
+                onOpenLog: { [weak self] in self?.openLog() }
+            )
+        }
+        migrationNotesWindow?.show(bundle: bundle)
     }
 
     private func showAlert(_ title: String, _ text: String) {
@@ -339,6 +365,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         }
         menu.addItem(.separator())
 
+        if let migrationTitle = MigrationNotesPresentation.menuItemTitle(bundle: migrationNotesStore.load()) {
+            menu.addItem(label(migrationTitle, action: #selector(showMigrationNotes),
+                               tip: "Review upgrade changes and warnings from the installer"))
+        }
         menu.addItem(label("Open Log", action: #selector(openLog)))
         menu.addItem(label("Restart Agent", action: #selector(restart)))
         menu.addItem(label(MenuModel.quitTitle(underLaunchd: underLaunchd), action: #selector(quit)))

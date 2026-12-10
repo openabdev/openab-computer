@@ -58,7 +58,128 @@ LEGACY_TOKEN_FILE="$HOME_DIR/.config/oab-instance-mcp/token"
 OLDEST_TOKEN_FILE="$HOME_DIR/.config/oab-mac-agent/token"
 PLIST="$HOME_DIR/Library/LaunchAgents/$LABEL.plist"
 LOG_DIR="$HOME_DIR/Library/Logs/oab-computer"
+SUPPORT_DIR="$HOME_DIR/Library/Application Support/oab-computer"
+AUDIT_FILE="$SUPPORT_DIR/audit.jsonl"
+MIGRATION_NOTES_FILE="$SUPPORT_DIR/migration-notes.json"
 UID_=$(id -u)
+
+NOTE_IDS=()
+NOTE_SEVS=()
+NOTE_TITLES=()
+NOTE_DETAILS=()
+add_migration_note() {
+  NOTE_IDS+=("$1")
+  NOTE_SEVS+=("$2")
+  NOTE_TITLES+=("$3")
+  NOTE_DETAILS+=("$4")
+}
+
+json_escape() {
+  LC_ALL=C /usr/bin/awk '
+    BEGIN {
+      ORS = ""
+      for (i = 0; i < 32; i++) {
+        c = sprintf("%c", i)
+        if (length(c) == 1) {
+          if (i == 8)       esc[c] = "\\b"
+          else if (i == 9)  esc[c] = "\\t"
+          else if (i == 10) esc[c] = "\\n"
+          else if (i == 12) esc[c] = "\\f"
+          else if (i == 13) esc[c] = "\\r"
+          else              esc[c] = sprintf("\\u%04x", i)
+        }
+      }
+      esc["\\"] = "\\\\"
+      esc["\""] = "\\\""
+    }
+    {
+      if (NR > 1) printf "\\n"
+      n = length($0)
+      for (i = 1; i <= n; i++) {
+        c = substr($0, i, 1)
+        if (c in esc) printf "%s", esc[c]
+        else printf "%s", c
+      }
+    }
+  ' <<<"$1"
+}
+
+is_pre_0_14() {
+  [ -n "${1:-}" ] || return 1
+  /usr/bin/awk -v v="$1" 'BEGIN {
+    n = split(v, a, ".")
+    maj = (n >= 1 ? a[1] + 0 : 0)
+    min = (n >= 2 ? a[2] + 0 : 0)
+    exit !(maj == 0 && min < 14)
+  }'
+}
+
+append_serve_8444_audit() {
+  local stanza="$1" target="$2" ts esc_stanza esc_target
+  ts=$(/bin/date +%s) || return 1
+  esc_stanza=$(json_escape "$stanza") || return 1
+  esc_target=$(json_escape "$target") || return 1
+  (
+    umask 077 &&
+      mkdir -p "$SUPPORT_DIR" &&
+      chmod 700 "$SUPPORT_DIR" &&
+      { [ -f "$AUDIT_FILE" ] || : >"$AUDIT_FILE"; } &&
+      chmod 600 "$AUDIT_FILE" &&
+      printf '{"event":"tailscale_serve_8444_removed","source":"installer","port":8444,"stanza":"%s","target":"%s","action":"tailscale serve --https=8444 off","ts_epoch_secs":%s}\n' \
+        "$esc_stanza" "$esc_target" "$ts" >>"$AUDIT_FILE"
+  )
+}
+
+write_migration_notes() {
+  if [ "${#NOTE_IDS[@]}" -eq 0 ]; then
+    if [ -e "$MIGRATION_NOTES_FILE" ] || [ -L "$MIGRATION_NOTES_FILE" ]; then
+      rm -f "$MIGRATION_NOTES_FILE" || return 1
+    fi
+    return 0
+  fi
+  local now_iso
+  now_iso=$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ) || return 1
+  (
+    tmp_notes=""
+    cleanup_tmp_notes() {
+      [ -z "${tmp_notes:-}" ] || rm -f "$tmp_notes"
+    }
+    trap cleanup_tmp_notes EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    umask 077 &&
+      mkdir -p "$SUPPORT_DIR" &&
+      chmod 700 "$SUPPORT_DIR" &&
+      tmp_notes=$(mktemp "$SUPPORT_DIR/.migration-notes.XXXXXX") &&
+      chmod 600 "$tmp_notes" &&
+      {
+        printf '{\n'
+        printf '  "version": "%s",\n' "$(json_escape "$VERSION")"
+        if [ -n "${OLD_VERSION:-}" ]; then
+          printf '  "previousVersion": "%s",\n' "$(json_escape "$OLD_VERSION")"
+        else
+          printf '  "previousVersion": null,\n'
+        fi
+        printf '  "generatedAt": "%s",\n' "$(json_escape "$now_iso")"
+        printf '  "pending": true,\n'
+        printf '  "notes": [\n'
+        local i last_idx=$(( ${#NOTE_IDS[@]} - 1 ))
+        for i in "${!NOTE_IDS[@]}"; do
+          printf '    {"id": "%s", "severity": "%s", "title": "%s", "detail": "%s"}' \
+            "$(json_escape "${NOTE_IDS[$i]}")" \
+            "$(json_escape "${NOTE_SEVS[$i]}")" \
+            "$(json_escape "${NOTE_TITLES[$i]}")" \
+            "$(json_escape "${NOTE_DETAILS[$i]}")"
+          if [ "$i" -lt "$last_idx" ]; then printf ',\n'; else printf '\n'; fi
+        done
+        printf '  ]\n'
+        printf '}\n'
+      } >"$tmp_notes" &&
+      [ ! -d "$MIGRATION_NOTES_FILE" ] &&
+      mv "$tmp_notes" "$MIGRATION_NOTES_FILE" &&
+      tmp_notes=""
+  )
+}
 
 case "$SOURCE" in *.app) ;; *) echo "installer: source must be an .app bundle" >&2; exit 64 ;; esac
 [ -x "$SOURCE/Contents/MacOS/oab-computer" ] || {
@@ -114,6 +235,11 @@ if [ "${#LEGACY_FOUND[@]}" -gt 0 ]; then
     done
     echo "Leftovers this installer also does not touch: the old payload under \"/Library/Application Support/OpenAB/instance-mcp\" and the old Keychain items (service dev.openab.instance-mcp.grant)."
   } >&2
+  add_migration_note \
+    "legacy-instance-mcp" \
+    "warning" \
+    "Legacy 0.11 or earlier LaunchAgent still installed" \
+    "Found ${LEGACY_FOUND[*]} (0.11 or earlier), which uses ports 8795/8794 and is left untouched by this installer. Stop and remove its plist(s) with launchctl bootout gui/$UID_/<label> and rm \"$HOME_DIR/Library/LaunchAgents/<label>.plist\"; old leftovers under /Library/Application Support/OpenAB/instance-mcp and Keychain service dev.openab.instance-mcp.grant are also untouched."
 fi
 
 TS="${TAILSCALE_CLI:-}"
@@ -206,9 +332,22 @@ fi
 
 VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$SOURCE/Contents/Info.plist")
 NEW_REQ=$(/usr/bin/codesign -d -r- "$SOURCE" 2>&1 | /usr/bin/sed -n 's/^designated => //p' || true)
+OLD_VERSION=""
 OLD_REQ=""
 if [ -d "$APP" ]; then
+  OLD_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist" 2>/dev/null || true)
   OLD_REQ=$(/usr/bin/codesign -d -r- "$APP" 2>&1 | /usr/bin/sed -n 's/^designated => //p' || true)
+fi
+OLD_PLIST_RETIRED_FLAGS=""
+if [ -f "$PLIST" ]; then
+  OLD_PLIST_ARGS=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" 2>/dev/null || true)
+  OLD_PLIST_RETIRED_FLAGS=$(printf '%s\n' "$OLD_PLIST_ARGS" | /usr/bin/awk '
+    /^[[:space:]]*(--port|--host|--insecure-local|--direct-bind)[[:space:]]*$/ {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "")
+      if (!seen[$0]++) { out = (out ? out " " : "") $0 }
+    }
+    END { print out }
+  ')
 fi
 
 mkdir -p "$BASE" "$LOG_DIR" "$(dirname "$PLIST")" "$(dirname "$(dirname "$TOKEN_FILE")")"
@@ -317,6 +456,11 @@ if [ -s "$SB_DIR/switchboard.url" ] && [ -s "$SB_DIR/switchboard.secret" ]; then
     SB_PROFILE=$(/usr/bin/head -n 1 "$SB_DIR/switchboard.profile" | /usr/bin/tr -d '[:space:]')
     if [ "$SB_PROFILE" = "desktop" ]; then
       echo "installer: warning: $SB_DIR/switchboard.profile says 'desktop', which was removed (openab-computer#59); serving 'observe' (sys_info and screenshot only). Write 'observe' or 'owner' to that file and re-run the installer." >&2
+      add_migration_note \
+        "switchboard-profile-desktop" \
+        "warning" \
+        "Retired switchboard profile 'desktop' mapped to 'observe'" \
+        "$SB_DIR/switchboard.profile says 'desktop', which was removed (openab-computer#59). Serving 'observe' (sys_info and screenshot only). Write 'observe' or 'owner' to that file and re-run the installer."
       SB_PROFILE=observe
     fi
     ARGS+=(--switchboard-profile "$SB_PROFILE")
@@ -331,6 +475,11 @@ if [ -s "$SB_DIR/switchboard.url" ] && [ -s "$SB_DIR/switchboard.secret" ]; then
       ARGS+=(--switchboard-allow-secure-set-value)
     else
       echo "installer: warning: $SB_DIR/switchboard.secure-set-value says '$SB_SECURE', not 'allow'; secure set_value stays refused through the switchboard." >&2
+      add_migration_note \
+        "switchboard-secure-set-value" \
+        "warning" \
+        "Switchboard secure set_value stays refused" \
+        "$SB_DIR/switchboard.secure-set-value says '$SB_SECURE', not 'allow'; secure set_value stays refused through the switchboard."
     fi
   fi
 fi
@@ -342,6 +491,98 @@ for i in "${!ARGS[@]}"; do "$PB" -c "Add :ProgramArguments:$i string ${ARGS[$i]}
 "$PB" -c "Add :StandardOutPath string $LOG_DIR/agent.log" "$PLIST"
 "$PB" -c "Add :StandardErrorPath string $LOG_DIR/agent.log" "$PLIST"
 /usr/bin/plutil -lint "$PLIST" >/dev/null
+
+if is_pre_0_14 "$OLD_VERSION" || [ -n "$OLD_PLIST_RETIRED_FLAGS" ]; then
+  add_migration_note \
+    "loopback-retired-direct-bind" \
+    "info" \
+    "Direct-bind TLS (:$DIRECT_PORT) replaced loopback & tailscale serve (:8444)" \
+    "OpenAB Computer now requires macOS 15+ and binds only your tailnet IPv4 address with TLS on port $DIRECT_PORT ($MCP_URL). The loopback HTTP listener (127.0.0.1:8795) and retired flags${OLD_PLIST_RETIRED_FLAGS:+ ($OLD_PLIST_RETIRED_FLAGS)} were removed, and your LaunchAgent plist ($PLIST) was rewritten. Re-apply any custom LaunchAgent flags if needed and update clients to $MCP_URL."
+fi
+
+if [ "${SKIP_TAILSCALE:-0}" != "1" ]; then
+  SERVE_STATUS=$("$TS" serve status 2>/dev/null || true)
+  # Only remove :8444 when it matches the historical app-created invariant:
+  # single (tailnet only) stanza, never Funnel, single `|-- / proxy http://(127.0.0.1|[::1]|localhost):8795` handler with no subpath.
+  SERVE_8444_RESULT=$(printf '%s\n' "$SERVE_STATUS" | /usr/bin/awk '
+    BEGIN { in_8444=0; stanzas=0; handlers=0; matched=0; bad=0; other_8444=0; stanza=""; target="" }
+    { sub(/\r$/, "") }
+    /^[[:space:]]*$/ { in_8444=0; next }
+    /^[^[:space:]|]/ {
+      if ($0 ~ /^https:\/\/[^[:space:]]+:8444[[:space:]]+\(tailnet only\)[[:space:]]*$/) {
+        stanzas++; in_8444=1
+        stanza = $1
+        next
+      } else {
+        in_8444=0
+        if ($0 ~ /(^|[[:space:]]|https?:\/\/[^[:space:]]*|tcp:\/\/[^[:space:]]*|tls-terminated-tcp:\/\/[^[:space:]]*):8444([[:space:]\/]|$)/) {
+          other_8444=1
+        }
+        next
+      }
+    }
+    in_8444 {
+      handlers++
+      if ($0 ~ /^[[:space:]]*\|--[[:space:]]+\/[[:space:]]+proxy[[:space:]]+http:\/\/(127\.0\.0\.1|\[::1\]|localhost):8795[[:space:]]*$/) {
+        matched++
+        target = $4
+      } else {
+        bad=1
+      }
+      next
+    }
+    {
+      if ($0 !~ /^[[:space:]]*\|--/ && $0 ~ /(^|[[:space:]]|https?:\/\/[^[:space:]]*|tcp:\/\/[^[:space:]]*|tls-terminated-tcp:\/\/[^[:space:]]*):8444([[:space:]\/]|$)/) {
+        other_8444=1
+      }
+    }
+    END {
+      if (stanzas == 1 && handlers == 1 && matched == 1 && bad == 0 && other_8444 == 0) {
+        print "owned|" stanza "|" target
+      } else if (stanzas > 0 || other_8444 > 0) {
+        print "other||"
+      } else {
+        print "none||"
+      }
+    }
+  ')
+  IFS='|' read -r SERVE_8444_KIND SERVE_STANZA_8444 SERVE_TARGET_8444 <<<"$SERVE_8444_RESULT"
+  if [ "$SERVE_8444_KIND" = "owned" ] && "$TS" serve --https=8444 off >/dev/null 2>&1; then
+    echo "installer: removed stale app-owned tailscale serve :8444 mapping ($SERVE_TARGET_8444)" >&2
+    if ! append_serve_8444_audit "$SERVE_STANZA_8444" "$SERVE_TARGET_8444"; then
+      echo "installer: WARNING: failed to record tailscale serve :8444 removal in $AUDIT_FILE" >&2
+    fi
+    add_migration_note \
+      "tailscale-serve-8444-removed" \
+      "info" \
+      "Removed retired tailscale serve :8444 mapping" \
+      "Removed the stale app-owned tailscale serve :8444 mapping ($SERVE_STANZA_8444 -> $SERVE_TARGET_8444) and recorded the removal in $AUDIT_FILE. Clients should connect to $MCP_URL instead."
+  elif [ "$SERVE_8444_KIND" != "none" ]; then
+    echo "installer: WARNING: pre-existing tailscale serve :8444 mapping is still active and forwards over loopback (left untouched by this installer). Remove it with:" >&2
+    echo "  tailscale serve --https=8444 off" >&2
+    add_migration_note \
+      "tailscale-serve-8444-untouched" \
+      "warning" \
+      "Pre-existing tailscale serve :8444 mapping left untouched" \
+      "A pre-existing tailscale serve :8444 mapping did not match the retired app-owned loopback route (or could not be removed) and was left untouched. If it is leftover from an earlier OpenAB Computer install, remove it manually: tailscale serve --https=8444 off"
+  fi
+fi
+
+SIGNING_REQ_CHANGED=0
+if [ -n "$OLD_REQ" ] && [ -n "$NEW_REQ" ] && [ "$OLD_REQ" != "$NEW_REQ" ]; then
+  SIGNING_REQ_CHANGED=1
+  add_migration_note \
+    "signing-requirement-changed" \
+    "warning" \
+    "Code-signing requirement changed" \
+    "The signing requirement changed; macOS may ask once to re-grant TCC permissions (Screen Recording, Accessibility, Full Disk Access). Future Developer-ID releases keep this requirement stable."
+fi
+
+# Write (or clear) pending GUI migration notes before bootstrapping the LaunchAgent so the app reads the
+# final state without racing the installer. Failure is warn-and-continue so LaunchAgent bootstrap still runs.
+if ! write_migration_notes; then
+  echo "installer: WARNING: failed to update migration notes at $MIGRATION_NOTES_FILE" >&2
+fi
 
 if [ "${SKIP_LAUNCH:-0}" != "1" ]; then
   /bin/launchctl bootstrap "gui/$UID_" "$PLIST"
@@ -360,43 +601,8 @@ if [ "${SKIP_LAUNCH:-0}" != "1" ]; then
     echo "installer: WARNING: direct-bind listener on port $DIRECT_PORT is not listening yet (first certificate issuance may still be in progress); see $LOG_DIR/agent.log" >&2
   fi
 fi
-if [ "${SKIP_TAILSCALE:-0}" != "1" ]; then
-  SERVE_STATUS=$("$TS" serve status 2>/dev/null || true)
-  if printf '%s\n' "$SERVE_STATUS" | grep -Eq '(^|[[:space:]]|https?://[^ ]*):8444([[:space:]]|$)'; then
-    # Only remove :8444 when it matches the historical app-created invariant:
-    # single (tailnet only) stanza, never Funnel, single `|-- / proxy http://(127.0.0.1|[::1]|localhost):8795` handler with no subpath.
-    APP_OWNED_8444=$(printf '%s\n' "$SERVE_STATUS" | awk '
-      BEGIN { in_8444=0; stanzas=0; handlers=0; matched=0; bad=0 }
-      /^[[:space:]]*$/ { in_8444=0; next }
-      /^[^[:space:]|]/ {
-        if ($0 ~ /^https:\/\/[^[:space:]]+:8444[[:space:]]+\(tailnet only\)[[:space:]]*$/) {
-          stanzas++; in_8444=1; next
-        } else {
-          in_8444=0
-          if ($0 ~ /(^|[[:space:]]|https?:\/\/[^ ]*):8444([[:space:]]|$)/) { bad=1 }
-          next
-        }
-      }
-      in_8444 {
-        handlers++
-        if ($0 ~ /^[[:space:]]*\|--[[:space:]]+\/[[:space:]]+proxy[[:space:]]+http:\/\/(127\.0\.0\.1|\[::1\]|localhost):8795[[:space:]]*$/) {
-          matched++
-        } else {
-          bad=1
-        }
-      }
-      END { print (stanzas == 1 && handlers == 1 && matched == 1 && bad == 0) ? "yes" : "no" }
-    ')
-    if [ "$APP_OWNED_8444" = "yes" ] && "$TS" serve --https=8444 off >/dev/null 2>&1; then
-      echo "installer: removed stale app-owned tailscale serve :8444 mapping (http://127.0.0.1:8795)" >&2
-    else
-      echo "installer: WARNING: pre-existing tailscale serve :8444 mapping is still active and forwards over loopback (left untouched by this installer). Remove it with:" >&2
-      echo "  tailscale serve --https=8444 off" >&2
-    fi
-  fi
-fi
 
-if [ -n "$OLD_REQ" ] && [ -n "$NEW_REQ" ] && [ "$OLD_REQ" != "$NEW_REQ" ]; then
+if [ "$SIGNING_REQ_CHANGED" = 1 ]; then
   echo "NOTE: the signing requirement changed; macOS may ask once to re-grant TCC permissions."
   echo "Future Developer-ID releases keep this requirement stable."
 fi
