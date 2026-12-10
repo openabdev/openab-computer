@@ -99,7 +99,9 @@ pub(crate) fn load() -> Vec<Persisted> {
 }
 
 fn persistable(g: &GrantInfo) -> Option<Persisted> {
+    // Owner grants are memory-only: they never reach the store.
     let live = g.state != "ended"
+        && g.profile != "owner"
         && !g.cancelled.load(std::sync::atomic::Ordering::Acquire)
         && g.expires_at_epoch_secs > now_epoch_secs();
     live.then(|| Persisted {
@@ -124,6 +126,8 @@ impl GrantStore {
 
     pub(crate) fn write(&self, grants: &[Persisted]) -> std::io::Result<()> {
         let _guard = self.write.lock().unwrap_or_else(|p| p.into_inner());
+        // Owner grants are memory-only: the store refuses an owner row.
+        let grants: Vec<&Persisted> = grants.iter().filter(|g| g.profile != "owner").collect();
         if let Some(dir) = self.path.parent() {
             fs::DirBuilder::new()
                 .recursive(true)
@@ -230,8 +234,8 @@ mod tests {
             id: id.into(),
             runtime: "ws://127.0.0.1:1".into(),
             session: "s".into(),
-            profile: "owner".into(),
-            requested_profile: "owner".into(),
+            profile: "observe".into(),
+            requested_profile: "observe".into(),
             principal: "you@example.com".into(),
             expires_at_epoch_secs: expires,
             secret: "sec".into(),
@@ -246,6 +250,20 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         dir.join("sub/grants.json")
+    }
+
+    /// the store itself refuses an owner row.
+    #[test]
+    fn the_store_refuses_an_owner_row() {
+        let path = scratch("refuse");
+        let store = GrantStore::new(path.clone());
+        let later = now_epoch_secs() + 3600;
+        let mut owner = grant("owner-row", later);
+        owner.profile = "owner".into();
+        store.write(&[owner, grant("obs", later)]).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("owner-row"));
+        assert_eq!(store.read().unwrap(), vec![grant("obs", later)]);
+        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
     #[test]

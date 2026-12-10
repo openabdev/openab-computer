@@ -239,6 +239,7 @@ impl Client {
             grant_id: GRANT.to_string(),
             cancelled: cancelled.clone(),
             tuning,
+            owner: None,
         };
         let handle = thread::spawn(move || dial_loop(grant));
         Client {

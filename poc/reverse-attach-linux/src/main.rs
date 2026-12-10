@@ -43,6 +43,11 @@ mod manifest;
 mod manifest_conformance;
 mod mcp;
 mod npm;
+mod owner_cli;
+#[cfg(test)]
+mod owner_cli_tests;
+mod owner_passphrase;
+mod owner_socket;
 mod platform;
 mod preflight;
 mod probe;
@@ -98,6 +103,19 @@ fn main() {
             std::process::exit(2);
         };
         std::process::exit(browser_cli::run(&rest));
+    }
+    // `oab-computer owner create`: the node CLI that creates an owner grant. It talks to
+    // the daemon's owner socket, not to `/attach`.
+    if args.get(1).is_some_and(|a| a == "owner") {
+        let Some(rest) = args[2..]
+            .iter()
+            .map(|a| a.to_str().map(str::to_string))
+            .collect::<Option<Vec<String>>>()
+        else {
+            eprintln!("owner: arguments must be UTF-8");
+            std::process::exit(2);
+        };
+        std::process::exit(owner_cli::run(&rest));
     }
     let switchboard =
         switchboard::Config::parse(args.get(1..).unwrap_or(&[])).unwrap_or_else(|error| {
