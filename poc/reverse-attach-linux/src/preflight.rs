@@ -294,10 +294,12 @@ fn parse_major_minor(s: &str) -> Option<(u32, u32)> {
     Some((maj, min))
 }
 
-/// Whether this Debian-family host uses the time64 `libasound2t64` package instead of `libasound2`.
-/// On Ubuntu >= 24.04 (`noble`+) and Debian >= 13 (`trixie`+), `libasound2` is a virtual package
-/// with multiple providers (`libasound2t64` and `liboss4-salsa-asound2`), so `apt-get install`
-/// fails unless `libasound2t64` is named explicitly.
+/// Whether this Debian-family host should name the time64 `libasound2t64` package directly instead
+/// of `libasound2`. On Ubuntu >= 24.04 (`noble`+) with main+universe enabled, `libasound2` is a
+/// virtual package with multiple providers (`libasound2t64` and `liboss4-salsa-asound2`), so
+/// `apt-get install` fails unless `libasound2t64` is named explicitly. Debian 13 (`trixie`) uses
+/// `libasound2t64` as the real package providing `libasound2` (while `forky`/`sid` may also carry
+/// `liboss4-salsa-asound2`), so emitting `libasound2t64` names the real package consistently.
 fn uses_t64_asound(os_release: &str) -> bool {
     let id = os_field(os_release, "ID").map(str::to_ascii_lowercase);
     if let (Some(id), Some(ver)) = (id.as_deref(), os_field(os_release, "VERSION_ID")) {
