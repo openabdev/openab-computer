@@ -113,7 +113,7 @@ After=graphical-session.target
 ExecStart=@BASE@/oab-computer
 Environment=BIND=127.0.0.1:@PORT@
 Environment=MCP_TOKEN_FILE=@CFG@/token
-# MCP_REQUIRE_USER labels the audit decision only (audit mode; enforce is refused): it does not gate access.
+# With MCP_WHOIS_MODE=audit (installer default), MCP_REQUIRE_USER labels the audit decision only; set MCP_WHOIS_MODE=enforce to gate access.
 Environment=MCP_DIRECT_BIND=1
 Environment=MCP_DIRECT_BIND_PORT=@SERVE@
 Environment=MCP_REQUIRE_USER=@LOGIN@

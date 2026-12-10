@@ -268,7 +268,7 @@ fi
 # forwarded-header identity. Direct bind is opt-in (`--access-mode direct`): the daemon binds the
 # tailnet address itself and records first-hand WhoIs in audit mode only.
 if [ "$ACCESS_MODE" = direct ]; then
-  ACCESS_ENV="# MCP_REQUIRE_USER labels the audit decision only (audit mode; enforce is refused): it does not gate access.
+  ACCESS_ENV="# With MCP_WHOIS_MODE=audit (installer default), MCP_REQUIRE_USER labels the audit decision only; set MCP_WHOIS_MODE=enforce to gate access.
 Environment=MCP_DIRECT_BIND=1
 Environment=MCP_DIRECT_BIND_PORT=$SERVE_PORT
 Environment=MCP_REQUIRE_USER=$ALLOW_LOGIN

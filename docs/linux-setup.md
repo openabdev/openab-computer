@@ -735,7 +735,7 @@ authentication.
 
 ## 6. Verify from another tailnet machine
 
-Default serve install (port 8444). After `--access-mode direct`, use port 8443 instead.
+Legacy serve mode install (port 8444). After `--access-mode direct`, use port 8443 instead.
 
 ```sh
 TOKEN=$(ssh <host> 'cat ~/.config/oab-computer/token')
