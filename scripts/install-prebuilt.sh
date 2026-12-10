@@ -75,15 +75,31 @@ add_migration_note() {
 }
 
 json_escape() {
-  /usr/bin/awk '
-    BEGIN { ORS = "" }
+  LC_ALL=C /usr/bin/awk '
+    BEGIN {
+      ORS = ""
+      for (i = 0; i < 32; i++) {
+        c = sprintf("%c", i)
+        if (length(c) == 1) {
+          if (i == 8)       esc[c] = "\\b"
+          else if (i == 9)  esc[c] = "\\t"
+          else if (i == 10) esc[c] = "\\n"
+          else if (i == 12) esc[c] = "\\f"
+          else if (i == 13) esc[c] = "\\r"
+          else              esc[c] = sprintf("\\u%04x", i)
+        }
+      }
+      esc["\\"] = "\\\\"
+      esc["\""] = "\\\""
+    }
     {
       if (NR > 1) printf "\\n"
-      gsub(/\\/, "\\\\")
-      gsub(/"/, "\\\"")
-      gsub(/\t/, "\\t")
-      gsub(/\r/, "\\r")
-      printf "%s", $0
+      n = length($0)
+      for (i = 1; i <= n; i++) {
+        c = substr($0, i, 1)
+        if (c in esc) printf "%s", esc[c]
+        else printf "%s", c
+      }
     }
   ' <<<"$1"
 }
@@ -99,57 +115,69 @@ is_pre_0_14() {
 }
 
 append_serve_8444_audit() {
-  local stanza="$1" target="$2" ts
-  ts=$(/bin/date +%s)
+  local stanza="$1" target="$2" ts esc_stanza esc_target
+  ts=$(/bin/date +%s) || return 1
+  esc_stanza=$(json_escape "$stanza") || return 1
+  esc_target=$(json_escape "$target") || return 1
   (
-    umask 077
-    mkdir -p "$SUPPORT_DIR"
-    chmod 700 "$SUPPORT_DIR"
-    [ -f "$AUDIT_FILE" ] || : >"$AUDIT_FILE"
-    chmod 600 "$AUDIT_FILE"
-    printf '{"event":"tailscale_serve_8444_removed","source":"installer","port":8444,"stanza":"%s","target":"%s","action":"tailscale serve --https=8444 off","ts_epoch_secs":%s}\n' \
-      "$(json_escape "$stanza")" "$(json_escape "$target")" "$ts" >>"$AUDIT_FILE"
+    umask 077 &&
+      mkdir -p "$SUPPORT_DIR" &&
+      chmod 700 "$SUPPORT_DIR" &&
+      { [ -f "$AUDIT_FILE" ] || : >"$AUDIT_FILE"; } &&
+      chmod 600 "$AUDIT_FILE" &&
+      printf '{"event":"tailscale_serve_8444_removed","source":"installer","port":8444,"stanza":"%s","target":"%s","action":"tailscale serve --https=8444 off","ts_epoch_secs":%s}\n' \
+        "$esc_stanza" "$esc_target" "$ts" >>"$AUDIT_FILE"
   )
 }
 
 write_migration_notes() {
   if [ "${#NOTE_IDS[@]}" -eq 0 ]; then
-    rm -f "$MIGRATION_NOTES_FILE"
+    if [ -e "$MIGRATION_NOTES_FILE" ] || [ -L "$MIGRATION_NOTES_FILE" ]; then
+      rm -f "$MIGRATION_NOTES_FILE" || return 1
+    fi
     return 0
   fi
   local now_iso
-  now_iso=$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)
+  now_iso=$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ) || return 1
   (
-    umask 077
-    mkdir -p "$SUPPORT_DIR"
-    chmod 700 "$SUPPORT_DIR"
-    local tmp_notes
-    tmp_notes=$(mktemp "$SUPPORT_DIR/.migration-notes.XXXXXX")
-    chmod 600 "$tmp_notes"
-    {
-      printf '{\n'
-      printf '  "version": "%s",\n' "$(json_escape "$VERSION")"
-      if [ -n "${OLD_VERSION:-}" ]; then
-        printf '  "previousVersion": "%s",\n' "$(json_escape "$OLD_VERSION")"
-      else
-        printf '  "previousVersion": null,\n'
-      fi
-      printf '  "generatedAt": "%s",\n' "$(json_escape "$now_iso")"
-      printf '  "pending": true,\n'
-      printf '  "notes": [\n'
-      local i last_idx=$(( ${#NOTE_IDS[@]} - 1 ))
-      for i in "${!NOTE_IDS[@]}"; do
-        printf '    {"id": "%s", "severity": "%s", "title": "%s", "detail": "%s"}' \
-          "$(json_escape "${NOTE_IDS[$i]}")" \
-          "$(json_escape "${NOTE_SEVS[$i]}")" \
-          "$(json_escape "${NOTE_TITLES[$i]}")" \
-          "$(json_escape "${NOTE_DETAILS[$i]}")"
-        if [ "$i" -lt "$last_idx" ]; then printf ',\n'; else printf '\n'; fi
-      done
-      printf '  ]\n'
-      printf '}\n'
-    } >"$tmp_notes"
-    mv "$tmp_notes" "$MIGRATION_NOTES_FILE"
+    tmp_notes=""
+    cleanup_tmp_notes() {
+      [ -z "${tmp_notes:-}" ] || rm -f "$tmp_notes"
+    }
+    trap cleanup_tmp_notes EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    umask 077 &&
+      mkdir -p "$SUPPORT_DIR" &&
+      chmod 700 "$SUPPORT_DIR" &&
+      tmp_notes=$(mktemp "$SUPPORT_DIR/.migration-notes.XXXXXX") &&
+      chmod 600 "$tmp_notes" &&
+      {
+        printf '{\n'
+        printf '  "version": "%s",\n' "$(json_escape "$VERSION")"
+        if [ -n "${OLD_VERSION:-}" ]; then
+          printf '  "previousVersion": "%s",\n' "$(json_escape "$OLD_VERSION")"
+        else
+          printf '  "previousVersion": null,\n'
+        fi
+        printf '  "generatedAt": "%s",\n' "$(json_escape "$now_iso")"
+        printf '  "pending": true,\n'
+        printf '  "notes": [\n'
+        local i last_idx=$(( ${#NOTE_IDS[@]} - 1 ))
+        for i in "${!NOTE_IDS[@]}"; do
+          printf '    {"id": "%s", "severity": "%s", "title": "%s", "detail": "%s"}' \
+            "$(json_escape "${NOTE_IDS[$i]}")" \
+            "$(json_escape "${NOTE_SEVS[$i]}")" \
+            "$(json_escape "${NOTE_TITLES[$i]}")" \
+            "$(json_escape "${NOTE_DETAILS[$i]}")"
+          if [ "$i" -lt "$last_idx" ]; then printf ',\n'; else printf '\n'; fi
+        done
+        printf '  ]\n'
+        printf '}\n'
+      } >"$tmp_notes" &&
+      [ ! -d "$MIGRATION_NOTES_FILE" ] &&
+      mv "$tmp_notes" "$MIGRATION_NOTES_FILE" &&
+      tmp_notes=""
   )
 }
 
@@ -521,7 +549,9 @@ if [ "${SKIP_TAILSCALE:-0}" != "1" ]; then
   IFS='|' read -r SERVE_8444_KIND SERVE_STANZA_8444 SERVE_TARGET_8444 <<<"$SERVE_8444_RESULT"
   if [ "$SERVE_8444_KIND" = "owned" ] && "$TS" serve --https=8444 off >/dev/null 2>&1; then
     echo "installer: removed stale app-owned tailscale serve :8444 mapping ($SERVE_TARGET_8444)" >&2
-    append_serve_8444_audit "$SERVE_STANZA_8444" "$SERVE_TARGET_8444"
+    if ! append_serve_8444_audit "$SERVE_STANZA_8444" "$SERVE_TARGET_8444"; then
+      echo "installer: WARNING: failed to record tailscale serve :8444 removal in $AUDIT_FILE" >&2
+    fi
     add_migration_note \
       "tailscale-serve-8444-removed" \
       "info" \
@@ -549,8 +579,10 @@ if [ -n "$OLD_REQ" ] && [ -n "$NEW_REQ" ] && [ "$OLD_REQ" != "$NEW_REQ" ]; then
 fi
 
 # Write (or clear) pending GUI migration notes before bootstrapping the LaunchAgent so the app reads the
-# final state without racing the installer.
-write_migration_notes
+# final state without racing the installer. Failure is warn-and-continue so LaunchAgent bootstrap still runs.
+if ! write_migration_notes; then
+  echo "installer: WARNING: failed to update migration notes at $MIGRATION_NOTES_FILE" >&2
+fi
 
 if [ "${SKIP_LAUNCH:-0}" != "1" ]; then
   /bin/launchctl bootstrap "gui/$UID_" "$PLIST"

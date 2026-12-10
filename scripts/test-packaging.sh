@@ -371,7 +371,7 @@ AUDIT_APP8444="$HOME_APP8444/Library/Application Support/oab-computer/audit.json
 NOTES_APP8444="$HOME_APP8444/Library/Application Support/oab-computer/migration-notes.json"
 [ -f "$AUDIT_APP8444" ] && [ "$(stat -f '%Lp' "$AUDIT_APP8444")" = 600 ]
 [ "$(stat -f '%Lp' "$HOME_APP8444/Library/Application Support/oab-computer")" = 700 ]
-jq -e '.event == "tailscale_serve_8444_removed" and .source == "installer" and .port == 8444 and .stanza == "https://fixture.tail.example:8444" and .target == "http://127.0.0.1:8795" and (.ts_epoch_secs | type == "number")' "$AUDIT_APP8444" >/dev/null
+jq -e '.event == "tailscale_serve_8444_removed" and .source == "installer" and .port == 8444 and .stanza == "https://fixture.tail.example:8444" and .target == "http://127.0.0.1:8795" and .action == "tailscale serve --https=8444 off" and (.ts_epoch_secs | type == "number")' "$AUDIT_APP8444" >/dev/null
 [ -f "$NOTES_APP8444" ] && [ "$(stat -f '%Lp' "$NOTES_APP8444")" = 600 ]
 jq -e '.pending == true and ([.notes[].id] | index("tailscale-serve-8444-removed") != null)' "$NOTES_APP8444" >/dev/null
 
@@ -491,6 +491,64 @@ ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_UPG" SKIP_LAUNCH=1 \
   TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_UPG" FAKE_TS_SERVE_STATUS='' \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" >/dev/null 2>&1
 [ ! -e "$UPG_NOTES" ]
+
+# json_escape handles backslashes, double quotes, and C0 control characters (0x00..0x1f) cleanly in macOS BSD awk.
+HOME_ESC="$TMP/home-json-escape"
+mkdir -p "$HOME_ESC/.local/oab-computer/oab-computer.app/Contents" "$HOME_ESC/.config/oab-computer"
+cat >"$HOME_ESC/.local/oab-computer/oab-computer.app/Contents/Info.plist" <<'PLIST_ESC'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>dev.openab.computer</string>
+  <key>CFBundleShortVersionString</key><string>0.13.0\tab&#9;"q&#13;</string>
+</dict></plist>
+PLIST_ESC
+echo 'wss://sb.example.invalid/vm/attach' >"$HOME_ESC/.config/oab-computer/switchboard.url"
+echo 'not-a-real-secret' >"$HOME_ESC/.config/oab-computer/switchboard.secret"
+printf 'bad\\val"x\b\001\037\n' >"$HOME_ESC/.config/oab-computer/switchboard.secure-set-value"
+ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_ESC" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
+  "$ROOT/scripts/install-prebuilt.sh" "$APP" >/dev/null 2>&1
+ESC_NOTES="$HOME_ESC/Library/Application Support/oab-computer/migration-notes.json"
+[ -f "$ESC_NOTES" ]
+jq -e '
+  .previousVersion == "0.13.0\\tab\t\"q\r" and
+  (.notes[] | select(.id == "switchboard-secure-set-value") | .detail | contains("says '\''bad\\val\"x\b\u0001\u001f'\''"))
+' "$ESC_NOTES" >/dev/null
+
+# Failing writes to audit.jsonl / migration-notes.json must warn on stderr, clean up temp files, update the plist, and exit 0.
+HOME_FAIL="$TMP/home-write-fail"
+SUP_FAIL="$HOME_FAIL/Library/Application Support/oab-computer"
+mkdir -p "$SUP_FAIL/audit.jsonl" "$SUP_FAIL/migration-notes.json"
+FAIL_OUT="$TMP/fail-write.out"
+FAIL_ERR="$TMP/fail-write.err"
+ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_FAIL" SKIP_LAUNCH=1 \
+  TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TMP/ts-fail-write.log" \
+  FAKE_TS_SERVE_STATUS=$'https://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://127.0.0.1:8795' \
+  "$ROOT/scripts/install-prebuilt.sh" "$APP" >"$FAIL_OUT" 2>"$FAIL_ERR"
+grep -q 'WARNING: failed to record tailscale serve :8444 removal' "$FAIL_ERR"
+grep -q 'WARNING: failed to update migration notes' "$FAIL_ERR"
+grep -q 'installed oab-computer' "$FAIL_OUT"
+[ -f "$HOME_FAIL/Library/LaunchAgents/dev.openab.computer.plist" ]
+[ -d "$HOME_FAIL/.local/oab-computer/oab-computer.app" ]
+if find "$SUP_FAIL" -maxdepth 1 -name '.migration-notes.*' | grep -q .; then
+  echo "packaging test: leftover temp file after failed write_migration_notes" >&2
+  exit 1
+fi
+# Also verify read-only parent directory (unwritable Application Support) warns and still completes.
+HOME_RO="$TMP/home-write-ro"
+mkdir -p "$HOME_RO/Library/Application Support"
+chmod 500 "$HOME_RO/Library/Application Support"
+RO_OUT="$TMP/ro-write.out"
+RO_ERR="$TMP/ro-write.err"
+ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_RO" SKIP_LAUNCH=1 \
+  TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TMP/ts-ro-write.log" \
+  FAKE_TS_SERVE_STATUS=$'https://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://127.0.0.1:8795' \
+  "$ROOT/scripts/install-prebuilt.sh" "$APP" >"$RO_OUT" 2>"$RO_ERR"
+chmod 700 "$HOME_RO/Library/Application Support"
+grep -q 'WARNING: failed to record tailscale serve :8444 removal' "$RO_ERR"
+grep -q 'WARNING: failed to update migration notes' "$RO_ERR"
+grep -q 'installed oab-computer' "$RO_OUT"
+[ -f "$HOME_RO/Library/LaunchAgents/dev.openab.computer.plist" ]
 
 # Build and inspect the unsigned package shape. A real release passes both sign
 # identities and notarizes; CI cannot access those secrets on a PR.

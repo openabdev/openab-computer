@@ -7,7 +7,7 @@ import InstanceMCPCore
 final class MigrationNotesWindowController: NSWindowController, NSWindowDelegate {
     private let store: MigrationNotesStore
     private let onOpenLog: (() -> Void)?
-    private let onDismiss: (() -> Void)?
+    private var onDismiss: (() -> Void)?
     private var bundle: MigrationNotesBundle?
 
     private let titleLabel = NSTextField(wrappingLabelWithString: MigrationNotesPresentation.headerTitle)
@@ -16,7 +16,7 @@ final class MigrationNotesWindowController: NSWindowController, NSWindowDelegate
     private let cardsStack = NSStackView()
     private let openLogButton = NSButton(title: "Open Log", target: nil, action: nil)
     private let copyButton = NSButton(title: "Copy Notes", target: nil, action: nil)
-    private let dismissButton = NSButton(title: "Dismiss", target: nil, action: nil)
+    let dismissButton = NSButton(title: "Dismiss", target: nil, action: nil)
 
     private(set) var renderedTitles: [String] = []
     private(set) var renderedDetails: [String] = []
@@ -48,13 +48,19 @@ final class MigrationNotesWindowController: NSWindowController, NSWindowDelegate
 
     @objc func dismissNotes() {
         store.markDismissed()
+        fireOnDismissOnce()
         window?.close()
-        onDismiss?()
     }
 
     func windowWillClose(_ notification: Notification) {
         store.markDismissed()
-        onDismiss?()
+        fireOnDismissOnce()
+    }
+
+    private func fireOnDismissOnce() {
+        guard let callback = onDismiss else { return }
+        onDismiss = nil
+        callback()
     }
 
     @objc private func copyNotesTapped() {

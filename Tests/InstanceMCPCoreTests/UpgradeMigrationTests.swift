@@ -30,32 +30,6 @@ final class UpgradeMigrationTests: XCTestCase {
         )
     }
 
-    func testUpgradeAuditWritesExpectedJSONLineToAuditLog() throws {
-        let auditURL = tempDir.appendingPathComponent("audit.jsonl")
-        let log = FileAuditLog(url: auditURL)
-        let when = Date(timeIntervalSince1970: 1_765_000_000)
-
-        log.append(UpgradeAudit.tailscaleServeRemoved(
-            stanza: "https://host.tail.example.ts.net:8444",
-            target: "http://127.0.0.1:8795",
-            at: when
-        ))
-
-        let raw = try String(contentsOf: auditURL, encoding: .utf8)
-        let lines = raw.split(separator: "\n")
-        XCTAssertEqual(lines.count, 1)
-        let obj = try XCTUnwrap(
-            JSONSerialization.jsonObject(with: Data(lines[0].utf8)) as? [String: Any]
-        )
-        XCTAssertEqual(obj["event"] as? String, "tailscale_serve_8444_removed")
-        XCTAssertEqual(obj["source"] as? String, "installer")
-        XCTAssertEqual(obj["port"] as? Int, 8444)
-        XCTAssertEqual(obj["stanza"] as? String, "https://host.tail.example.ts.net:8444")
-        XCTAssertEqual(obj["target"] as? String, "http://127.0.0.1:8795")
-        XCTAssertEqual(obj["action"] as? String, "tailscale serve --https=8444 off")
-        XCTAssertEqual(obj["ts_epoch_secs"] as? Int, 1_765_000_000)
-    }
-
     func testMigrationNotesStoreIsNoOpWhenAbsentOrEmptyOrCorrupt() throws {
         let notesURL = tempDir.appendingPathComponent("migration-notes.json")
         let lock = NSLock()
@@ -181,19 +155,59 @@ final class UpgradeMigrationTests: XCTestCase {
         XCTAssertEqual(controller.renderedDetails[0], bundle.notes[0].detail)
         XCTAssertEqual(controller.renderedDetails[1], bundle.notes[1].detail)
 
-        controller.dismissNotes()
+        controller.dismissButton.performClick(nil)
 
         XCTAssertFalse(controller.isWindowVisible)
         XCTAssertFalse(store.hasPendingNotes(), "dismissing clears pending so next launch is a no-op")
         XCTAssertNil(store.pendingBundle())
-        XCTAssertGreaterThanOrEqual(dismissedCount, 1)
+        XCTAssertEqual(dismissedCount, 1)
 
-        // Reopening from the menu bar works even after pending was cleared.
+        // Reopening from the menu bar works even after pending was cleared, and later closes do not re-fire onDismiss.
         let archived = try XCTUnwrap(store.load())
         controller.show(bundle: archived, activate: false)
         XCTAssertTrue(controller.isWindowVisible)
         XCTAssertEqual(controller.renderedTitles.count, 2)
         controller.window?.close()
+        controller.dismissNotes()
+        XCTAssertEqual(dismissedCount, 1)
+    }
+
+    @MainActor
+    func testMigrationNotesWindowControllerWindowWillCloseFiresDismissOnce() throws {
+        _ = NSApplication.shared
+        let notesURL = tempDir.appendingPathComponent("gui-close/migration-notes.json")
+        let store = MigrationNotesStore(url: notesURL)
+        let bundle = MigrationNotesBundle(
+            version: "0.14.1",
+            previousVersion: "0.13.0",
+            generatedAt: "2026-12-10T03:00:00Z",
+            pending: true,
+            notes: [
+                MigrationNote(
+                    id: "loopback-retired-direct-bind",
+                    severity: .info,
+                    title: "Direct-bind TLS (:8443) replaced loopback",
+                    detail: "Updated plist to --direct-bind-port 8443."
+                ),
+            ]
+        )
+        try store.save(bundle)
+
+        var dismissedCount = 0
+        let controller = MigrationNotesWindowController(
+            store: store,
+            onDismiss: { dismissedCount += 1 }
+        )
+        controller.show(bundle: try XCTUnwrap(store.pendingBundle()), activate: false)
+
+        // Closing via windowWillClose, then triggering Dismiss button / dismissNotes() must still fire exactly once.
+        controller.window?.close()
+        controller.dismissButton.performClick(nil)
+        controller.dismissNotes()
+
+        XCTAssertFalse(controller.isWindowVisible)
+        XCTAssertFalse(store.hasPendingNotes())
+        XCTAssertEqual(dismissedCount, 1)
     }
 
     func testProductionWiringConnectsMigrationNotes() throws {
