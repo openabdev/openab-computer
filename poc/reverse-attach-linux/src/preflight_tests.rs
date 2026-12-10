@@ -428,3 +428,51 @@ fn the_apparmor_path_follows_a_symlinked_base_and_a_plain_one_is_unchanged() {
         PathBuf::from("nope-x/y")
     );
 }
+
+#[test]
+fn apt_hint_maps_libasound2_to_libasound2t64_on_ubuntu_2404_and_debian_13_only() {
+    let m = Manifest::embedded();
+    let s = arm(m);
+    let mut f = healthy(m, &s);
+    f.ld = Some(ld()); // missing libraries trigger the apt root action
+
+    let apt_tokens = |os_release: &str, f: &mut Facts| -> Vec<String> {
+        f.os_release = os_release.into();
+        let r = evaluate(m, &s, f, 1_000_000);
+        assert_eq!(r.root_actions.len(), 1, "{os_release}");
+        r.root_actions[0]
+            .command
+            .split_whitespace()
+            .map(str::to_string)
+            .collect()
+    };
+
+    // Ubuntu 24.04+ and Debian 13+ (time64) map libasound2 -> libasound2t64.
+    for os in [
+        "ID=ubuntu\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\n",
+        "ID=ubuntu\nVERSION_ID=\"24.04\"\n",
+        "ID=ubuntu\nVERSION_ID=\"25.04\"\n",
+        "ID=debian\nVERSION_ID=\"13\"\nVERSION_CODENAME=trixie\n",
+        "ID=debian\nVERSION_ID=\"13\"\n",
+        "ID=debian\nVERSION_CODENAME=trixie\n",
+        "ID=debian\nVERSION_CODENAME=forky\n",
+        "ID=raspbian\nVERSION_ID=\"13\"\nVERSION_CODENAME=trixie\n",
+        "ID=linuxmint\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"22\"\nUBUNTU_CODENAME=noble\n",
+    ] {
+        let toks = apt_tokens(os, &mut f);
+        assert!(toks.iter().any(|t| t == "libasound2t64"), "{os}: {toks:?}");
+        assert!(!toks.iter().any(|t| t == "libasound2"), "{os}: {toks:?}");
+    }
+
+    // Older Ubuntu / Debian and unspecified VERSION_ID keep libasound2.
+    for os in [
+        "ID=ubuntu\nVERSION_ID=\"22.04\"\nVERSION_CODENAME=jammy\n",
+        "ID=debian\nVERSION_ID=\"12\"\nVERSION_CODENAME=bookworm\n",
+        "ID=debian\n",
+        "ID=ubuntu\n",
+    ] {
+        let toks = apt_tokens(os, &mut f);
+        assert!(toks.iter().any(|t| t == "libasound2"), "{os}: {toks:?}");
+        assert!(!toks.iter().any(|t| t == "libasound2t64"), "{os}: {toks:?}");
+    }
+}
