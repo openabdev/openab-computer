@@ -261,27 +261,69 @@ impl Facts {
     }
 }
 
+/// Unquoted value of `key` in an `os-release` file (last occurrence wins).
+fn os_field<'a>(os_release: &'a str, key: &str) -> Option<&'a str> {
+    os_release.lines().rev().find_map(|l| {
+        let rest = l.trim().strip_prefix(key)?.strip_prefix('=')?;
+        Some(rest.trim().trim_matches(|c| c == '"' || c == '\''))
+    })
+}
+
 /// `ID` and `ID_LIKE` of an os-release file, lowercased.
 fn os_ids(os_release: &str) -> Vec<String> {
-    let mut ids = Vec::new();
-    for l in os_release.lines() {
-        for key in ["ID=", "ID_LIKE="] {
-            if let Some(v) = l.strip_prefix(key) {
-                ids.extend(
-                    v.trim_matches(|c| c == '"' || c == '\'')
-                        .split_whitespace()
-                        .map(str::to_lowercase),
-                );
-            }
-        }
-    }
-    ids
+    ["ID", "ID_LIKE"]
+        .into_iter()
+        .filter_map(|k| os_field(os_release, k))
+        .flat_map(|v| v.split_whitespace().map(str::to_lowercase))
+        .collect()
 }
 
 fn is_debian_family(os_release: &str) -> bool {
     os_ids(os_release)
         .iter()
         .any(|i| i == "debian" || i == "ubuntu" || i == "raspbian")
+}
+
+fn parse_major_minor(s: &str) -> Option<(u32, u32)> {
+    let mut it = s.split('.');
+    let maj = it.next()?.parse().ok()?;
+    let min = match it.next() {
+        Some(m) => m.parse().ok()?,
+        None => 0,
+    };
+    Some((maj, min))
+}
+
+/// Whether this Debian-family host uses the time64 `libasound2t64` package instead of `libasound2`.
+/// On Ubuntu >= 24.04 (`noble`+) and Debian >= 13 (`trixie`+), `libasound2` is a virtual package
+/// with multiple providers (`libasound2t64` and `liboss4-salsa-asound2`), so `apt-get install`
+/// fails unless `libasound2t64` is named explicitly.
+fn uses_t64_asound(os_release: &str) -> bool {
+    let id = os_field(os_release, "ID").map(str::to_ascii_lowercase);
+    if let (Some(id), Some(ver)) = (id.as_deref(), os_field(os_release, "VERSION_ID")) {
+        if id == "ubuntu" {
+            if let Some((maj, min)) = parse_major_minor(ver) {
+                return (maj, min) >= (24, 4);
+            }
+        } else if id == "debian" || id == "raspbian" {
+            if let Some((maj, _)) = parse_major_minor(ver) {
+                return maj >= 13;
+            }
+        }
+    }
+    const T64_CODENAMES: &[&str] = &[
+        // Ubuntu >= 24.04
+        "noble", "oracular", "plucky", "questing", "resolute",
+        // Debian >= 13 (and testing/unstable)
+        "trixie", "forky", "duke", "sid",
+    ];
+    ["VERSION_CODENAME", "UBUNTU_CODENAME", "DEBIAN_CODENAME"]
+        .into_iter()
+        .filter_map(|k| os_field(os_release, k))
+        .any(|c| {
+            let lower = c.to_ascii_lowercase();
+            T64_CODENAMES.contains(&lower.as_str())
+        })
 }
 
 /// `2.28` to `(2, 28)`.
@@ -534,9 +576,17 @@ pub fn evaluate(m: &Manifest, sel: &Selection<'_>, f: &Facts, needed_disk: u64) 
     }
     if matches!(f.libc, Libc::Glibc(_)) && is_debian_family(&f.os_release) && !r.missing.is_empty()
     {
+        let t64_asound = uses_t64_asound(&f.os_release);
         let pkgs: BTreeSet<&str> = [sel.node, sel.chromium]
             .iter()
             .flat_map(|a| a.package_hints_apt.iter().flatten().map(String::as_str))
+            .map(|p| {
+                if t64_asound && p == "libasound2" {
+                    "libasound2t64"
+                } else {
+                    p
+                }
+            })
             .collect();
         r.root_actions.push(RootAction {
             command: format!(

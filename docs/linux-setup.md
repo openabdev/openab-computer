@@ -79,7 +79,7 @@ effort. Alpine and other musl systems are refused with a clear message.
 | Other glibc distributions | 2.28 or newer | best effort | none | none |
 | Alpine, other musl systems | n/a | refused | none | none |
 
-"Tested" means an automated release smoke, a Debian 12 build-baseline container job (glibc 2.36), and a manual full run per container job, and a manual full run per
+"Tested" means an automated release smoke, a Debian 12 build-baseline container job (glibc 2.36), and a manual full run per
 release (ADR D16). The smoke matrix, the container job and the per-release record are defined in
 `.github/workflows/linux-release-smoke.yml` and in [Releasing](releasing.md#linux-release-gates). No
 release that contains them has been published yet. Until one is, and until its record is filled in, the

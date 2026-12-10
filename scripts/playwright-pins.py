@@ -218,8 +218,9 @@ MAX_ELF_TABLE = 16 * 1000 * 1000
 
 # Debian package that provides a shared library the pinned binaries ask the host for. The hint is
 # advice printed by the installer, never a command it runs. A name that is not here fails generate,
-# so a new dependency is noticed by a person. Ubuntu 24.04 renamed some of these (a "t64" suffix) and
-# keeps the old name as a provided name, so the same list works with apt there.
+# so a new dependency is noticed by a person. Ubuntu 24.04 / Debian 13 renamed some of these (a
+# "t64" suffix) and kept the old name as a provided name, except libasound2 (multiple providers on
+# Ubuntu 24.04+, so preflight.rs maps it to libasound2t64 on Ubuntu >= 24.04 / Debian >= 13).
 APT_HINTS = {
     "libasound.so.2": "libasound2",
     "libatk-1.0.so.0": "libatk1.0-0",
