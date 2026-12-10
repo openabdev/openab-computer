@@ -285,6 +285,17 @@ final class AuthPolicyTests: XCTestCase {
         if case .allow = p.decide(headers: ["authorization": "Bearer t"], remoteIsLoopback: true) { XCTFail("login missing must deny") }
         if case .allow = p.decide(headers: ["tailscale-user-login": "x@y", "authorization": "Bearer t"], remoteIsLoopback: true) { XCTFail("wrong login must deny") }
     }
+
+    func testDirectListenerUsesCanonicalWhoIsRefusalReasons() {
+        let p = AuthPolicy(allowedLogins: ["a@b"], bearerToken: "t")
+        XCTAssertEqual(p.decide(headers: ["authorization": "Bearer t"], remoteIsLoopback: false, direct: true, peerNode: nil),
+                       .forbidden(reason: "no-whois"))
+        XCTAssertEqual(p.decide(headers: ["authorization": "Bearer t"], remoteIsLoopback: false, direct: true, peerNode: "tagged-box"),
+                       .forbidden(reason: "tagged-node-no-user"))
+        XCTAssertEqual(p.decide(headers: ["authorization": "Bearer t", "tailscale-user-login": "x@y"],
+                                remoteIsLoopback: false, direct: true, peerNode: "box"),
+                       .forbidden(reason: "login-not-in-allow-list"))
+    }
 }
 
 // MARK: - Endpoint (HTTP ↔ MCP glue)

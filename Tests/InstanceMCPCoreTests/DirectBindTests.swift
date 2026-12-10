@@ -736,7 +736,7 @@ final class DirectBindTests: XCTestCase {
         XCTAssertTrue(reply.hasPrefix("HTTP/1.1 401"), reply)
     }
 
-    /// A valid bearer with no WhoIs login (lookup failed, or a tagged node) is refused with 403 (`peer-has-no-login`).
+    /// A valid bearer with no WhoIs login (lookup failed, or a tagged node) is refused with 403 (`no-whois` / `tagged-node-no-user`).
     func testMissingLoginIsRefusedOnTheDirectListener() async throws {
         let (server, port, fixture) = try await verifiedDirectListener(prefix: "login-none", login: nil)
         defer { server.stop() }
@@ -746,7 +746,7 @@ final class DirectBindTests: XCTestCase {
 
     /// Tagged-node peers (WhoIs resolves a node with no user login) never silently drop after TLS:
     /// with --allow-login, /healthz is 200 (unaudited), unknown path is 404 (audited), /mcp valid bearer is 403
-    /// (`peer-has-no-login`) with daemon log + audit (`node`, `peer`, `path`, `reason`), and wrong bearer is 401.
+    /// (`tagged-node-no-user`) with daemon log + audit (`node`, `peer`, `path`, `reason`), and wrong bearer is 401.
     func testTaggedNodeWithNoLoginGetsHTTPResponsesAndAuditWithAllowLogin() async throws {
         let fixture = try makeCertificate(names: "localhost", prefix: "tagged-allow")
         let identity = try DirectBindCertificate.identity(bundleURL: try makeBundle(fixture, name: "tagged-allow-bundle"))
@@ -791,9 +791,54 @@ final class DirectBindTests: XCTestCase {
         XCTAssertEqual(auditLog.entries[1]["path"], .string("/mcp"))
         XCTAssertEqual(auditLog.entries[1]["reason"], .string("tagged-node-no-user"))
         XCTAssertEqual(auditLog.entries[1]["auth"], .string("deny"))
-        XCTAssertTrue(lines.contains("peer-has-no-login"))
+        XCTAssertTrue(lines.contains("deny POST /mcp from local: tagged-node-no-user"))
+        XCTAssertTrue(lines.contains("reason=tagged-node-no-user"))
+        XCTAssertFalse(lines.contains("peer-has-no-login"))
         XCTAssertTrue(lines.contains("bad token"))
         XCTAssertTrue(lines.contains("path=/mcp"))
+    }
+
+    /// Each direct-bind 403 refusal cause emits the exact same canonical reason in the daemon `deny` log line,
+    /// the `direct-bind audit:` log line, and the `audit.jsonl` record, distinguishing `no-whois` from `tagged-node-no-user`.
+    func testDirectBindRefusalReasonsMatchBetweenDaemonLogAndAudit() async throws {
+        let cases: [(label: String, identity: WhoIsIdentity?, expectedReason: String)] = [
+            ("no-whois", nil, "no-whois"),
+            ("tagged", WhoIsIdentity(node: "tagged-box", user: nil, tags: ["tag:bot"]), "tagged-node-no-user"),
+            ("disallowed", WhoIsIdentity(node: "other-box", user: "evil@example.com", tags: []), "login-not-in-allow-list"),
+        ]
+        for c in cases {
+            let fixture = try makeCertificate(names: "localhost", prefix: "reason-\(c.label)")
+            let identity = try DirectBindCertificate.identity(bundleURL: try makeBundle(fixture, name: "reason-\(c.label)-bundle"))
+            let lines = LogLines()
+            let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []),
+                                           auth: AuthPolicy(allowedLogins: ["user@example.com"], bearerToken: "x"),
+                                           log: { lines.add($0) })
+            let auditLog = InMemoryAuditLog()
+            let audit = DirectBindAudit(allowLogins: ["user@example.com"], auditLog: auditLog, log: { lines.add($0) })
+            let whoisIdentity = c.identity
+            let server = try LoopbackHTTPServer(host: "127.0.0.1", port: 0, endpoint: endpoint,
+                                                log: { lines.add($0) }, identity: identity,
+                                                identify: { _ in whoisIdentity },
+                                                whois: { ip, port, req, auth, id in
+                                                    audit.record(peerIP: ip, peerPort: port, request: req, auth: auth, identity: id)
+                                                })
+            server.start()
+            defer { server.stop() }
+            let ready = await waitUntil { lines.contains("listening") }
+            XCTAssertTrue(ready, c.label)
+            let port = try XCTUnwrap(server.port)
+
+            let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.mcpRaw(bearer: "x"))
+            XCTAssertTrue(reply.hasPrefix("HTTP/1.1 403"), "\(c.label): \(reply)")
+
+            let audited = await waitUntil { auditLog.entries.count >= 1 && lines.contains("direct-bind audit:") }
+            XCTAssertTrue(audited, c.label)
+            XCTAssertEqual(auditLog.entries[0]["reason"], .string(c.expectedReason), c.label)
+            XCTAssertEqual(auditLog.entries[0]["auth"], .string("deny"), c.label)
+            XCTAssertTrue(lines.contains("deny POST /mcp from local: \(c.expectedReason)"), "\(c.label): \(lines.all)")
+            XCTAssertTrue(lines.contains("reason=\(c.expectedReason)"), "\(c.label): \(lines.all)")
+            XCTAssertFalse(lines.contains("peer-has-no-login"), c.label)
+        }
     }
 
     /// In token-only mode (no --allow-login), a tagged-node peer with a valid bearer is allowed and uses the node
@@ -1100,11 +1145,12 @@ final class DirectBindTests: XCTestCase {
         XCTAssertTrue(ready)
         let port = try XCTUnwrap(server.port)
 
-        // One silent socket takes the only slot. After the idle timeout the server closes it.
+        // One silent socket takes the only slot. After the idle timeout the server closes it and logs the timeout.
         let silent = try rawConnect(port)
         defer { Darwin.close(silent) }
         try await Task.sleep(nanoseconds: 1_500_000_000)
         XCTAssertTrue(readsEndOfStream(silent), "an idle connection must be closed by the server")
+        XCTAssertTrue(lines.contains("direct-bind: idle timeout from "), "\(lines.all)")
 
         var reply = ""
         for _ in 0..<100 {
@@ -1116,6 +1162,64 @@ final class DirectBindTests: XCTestCase {
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         XCTAssertTrue(reply.hasPrefix("HTTP/1.1 200"), "the idle slot must be free again")
+    }
+
+    /// All direct-bind connection-failure and pre-HTTP drop paths emit a `direct-bind:` daemon log line:
+    /// `.failed` during TLS, receive error after `.ready`, idle timeout, pre-HTTP clean close, and pre-HTTP partial-request close.
+    func testDirectBindConnectionFailureLogPaths() async throws {
+        let fixture = try makeCertificate(names: "localhost", prefix: "diag-drops")
+        let identity = try DirectBindCertificate.identity(bundleURL: try makeBundle(fixture, name: "diag-drops-bundle"))
+        let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []), auth: AuthPolicy(bearerToken: "x"))
+        let lines = LogLines()
+        let server = try LoopbackHTTPServer(host: "127.0.0.1", port: 0, endpoint: endpoint,
+                                            log: { lines.add($0) }, identity: identity, idleTimeout: 0.4)
+        server.start()
+        defer { server.stop() }
+        let ready = await waitUntil { lines.contains("listening") }
+        XCTAssertTrue(ready)
+        let port = try XCTUnwrap(server.port)
+        let anc = try anchor(for: fixture)
+
+        // 1. Connection `.failed`: plaintext HTTP bytes sent to the TLS listener fail the handshake.
+        let badTLS = try rawConnect(port)
+        _ = Data("GET /healthz HTTP/1.1\r\n\r\n".utf8).withUnsafeBytes { raw in
+            Darwin.send(badTLS, raw.baseAddress!, raw.count, 0)
+        }
+        Darwin.close(badTLS)
+        let sawFailed = await waitUntil { lines.contains("direct-bind: connection failed from ") }
+        XCTAssertTrue(sawFailed, "\(lines.all)")
+
+        // 2. Pre-HTTP clean close: complete TLS handshake, close cleanly with 0 HTTP bytes.
+        let cleanConn = try await tlsConnect(port: port, anchor: anc)
+        try await tlsCloseCleanly(cleanConn)
+        let sawCleanClose = await waitUntil { lines.contains("direct-bind: peer closed before HTTP request from ") }
+        XCTAssertTrue(sawCleanClose, "\(lines.all)")
+
+        // 3. Pre-HTTP partial-request close (#280): send partial HTTP request, then close cleanly before `\r\n\r\n`.
+        let partial = Data("POST /mcp HTTP/1.1\r\nHost: localhost".utf8)
+        let partialConn = try await tlsConnect(port: port, anchor: anc)
+        try await tlsSend(partialConn, data: partial)
+        try await tlsCloseCleanly(partialConn)
+        let sawPartialClose = await waitUntil {
+            lines.contains("direct-bind: peer closed after partial HTTP request (\(partial.count) bytes) from ")
+        }
+        XCTAssertTrue(sawPartialClose, "\(lines.all)")
+
+        // 4. Receive error after `.ready`: complete a keep-alive request so the server is guaranteed inside `readLoop`,
+        // then force-reset the connection.
+        let rstConn = try await tlsConnect(port: port, anchor: anc)
+        try await tlsSend(rstConn, data: Data("GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n".utf8))
+        let healthReply = try await tlsReceiveChunk(rstConn)
+        XCTAssertTrue(healthReply.hasPrefix("HTTP/1.1 200"), healthReply)
+        rstConn.forceCancel()
+        let sawReceiveError = await waitUntil { lines.contains("direct-bind: receive error from ") }
+        XCTAssertTrue(sawReceiveError, "\(lines.all)")
+
+        // 5. Idle timeout after `.ready`: establish TLS and send nothing past `idleTimeout`.
+        let idleConn = try await tlsConnect(port: port, anchor: anc)
+        defer { idleConn.cancel() }
+        let sawIdle = await waitUntil { lines.contains("direct-bind: idle timeout from ") }
+        XCTAssertTrue(sawIdle, "\(lines.all)")
     }
 
     /// A TLS direct listener on loopback whose audit hook records each `served` label.
@@ -1209,8 +1313,8 @@ final class DirectBindTests: XCTestCase {
         return condition()
     }
 
-    /// One raw request over TLS with `anchor` as the only trusted certificate. Returns the raw response.
-    private func tlsExchange(port: UInt16, anchor: SecCertificate, raw: String) async throws -> String {
+    /// Connects to 127.0.0.1:`port` over TLS with `anchor` as the only trusted certificate.
+    private func tlsConnect(port: UInt16, anchor: SecCertificate) async throws -> NWConnection {
         let queue = DispatchQueue(label: "direct-bind.tests.tls")
         let tls = NWProtocolTLS.Options()
         let secOptions = tls.securityProtocolOptions
@@ -1240,8 +1344,12 @@ final class DirectBindTests: XCTestCase {
             }
             conn.start(queue: queue)
         }
+        return conn
+    }
+
+    private func tlsSend(_ conn: NWConnection, data: Data) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            conn.send(content: Data(raw.utf8), completion: .contentProcessed { error in
+            conn.send(content: data, completion: .contentProcessed { error in
                 if let error {
                     conn.cancel()
                     cont.resume(throwing: error)
@@ -1250,6 +1358,39 @@ final class DirectBindTests: XCTestCase {
                 }
             })
         }
+    }
+
+    private func tlsCloseCleanly(_ conn: NWConnection) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { error in
+                conn.cancel()
+                if let error {
+                    cont.resume(throwing: error)
+                } else {
+                    cont.resume()
+                }
+            })
+        }
+    }
+
+    private func tlsReceiveChunk(_ conn: NWConnection) async throws -> String {
+        let data: Data = try await withCheckedThrowingContinuation { cont in
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, error in
+                if let error {
+                    conn.cancel()
+                    cont.resume(throwing: error)
+                    return
+                }
+                cont.resume(returning: data ?? Data())
+            }
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// One raw request over TLS with `anchor` as the only trusted certificate. Returns the raw response.
+    private func tlsExchange(port: UInt16, anchor: SecCertificate, raw: String) async throws -> String {
+        let conn = try await tlsConnect(port: port, anchor: anchor)
+        try await tlsSend(conn, data: Data(raw.utf8))
         var collected = Data()
         while true {
             let (chunk, done): (Data?, Bool) = try await withCheckedThrowingContinuation { cont in
