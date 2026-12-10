@@ -64,17 +64,7 @@ public final class DirectBindRenewal: @unchecked Sendable {
                                                                  cliStaging: cliStaging)
             let bundleURL = DirectBindCertificate.bundleURL(directory: directory, fqdn: name)
             let bytes = try Data(contentsOf: bundleURL)
-            if bytes != loaded {
-                let identity = try loadIdentity(bundleURL)
-                onIdentity(identity)
-                loaded = bytes
-                log("direct-bind: certificate \(changed ? "issued or renewed" : "loaded"); TLS identity ready")
-            }
-            // The listener holds the new identity in memory, so bundles of retired names can go. The name is recorded
-            // only after the new identity loaded, so a failed load is retried with the same comparison. A restart can
-            // leave a retired name's bundle behind, which the sweep also covers.
-            DirectBindCertificate.sweepRetiredBundles(directory: directory,
-                                                      keeping: DirectBindCertificate.bundleURL(directory: directory, fqdn: name))
+            let newIdentity = bytes != loaded ? try loadIdentity(bundleURL) : nil
             if fqdn != name {
                 if let old = fqdn {
                     log("direct-bind: certificate name changed \(old) -> \(name)")
@@ -82,6 +72,15 @@ public final class DirectBindRenewal: @unchecked Sendable {
                 fqdn = name
                 onFQDN(name)
             }
+            if let identity = newIdentity {
+                onIdentity(identity)
+                loaded = bytes
+                log("direct-bind: certificate \(changed ? "issued or renewed" : "loaded"); TLS identity ready")
+            }
+            // The listener holds the new identity in memory, so bundles of retired names can go. A restart can
+            // leave a retired name's bundle behind, which the sweep also covers.
+            DirectBindCertificate.sweepRetiredBundles(directory: directory,
+                                                      keeping: DirectBindCertificate.bundleURL(directory: directory, fqdn: name))
             return DirectBindRenewal.renewEvery
         } catch {
             log("direct-bind: certificate not updated: \(error)")

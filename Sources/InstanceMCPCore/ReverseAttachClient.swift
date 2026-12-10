@@ -1,5 +1,25 @@
 import Foundation
 
+/// When the peer last proved it was alive. The receive loop and the keepalive's
+/// pong handler write it, and the dead-peer watch reads it.
+final class PeerClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var last: Date
+    init(_ now: Date) { last = now }
+    func heard(at now: Date) { lock.lock(); last = now; lock.unlock() }
+    var lastHeard: Date { lock.lock(); defer { lock.unlock() }; return last }
+}
+
+/// Which dial may still take effect. Each dial takes a new value, and `cancel`
+/// supersedes every value taken so far, so a dial started before a cancel cannot
+/// attach after it.
+struct DialGeneration: Equatable {
+    private(set) var current = 0
+    mutating func next() -> Int { current += 1; return current }
+    mutating func supersede() { current += 1 }
+    func accepts(_ generation: Int) -> Bool { generation == current }
+}
+
 /// The Mac's half of reverse attach: dial an `openab-pty` runtime's
 /// `GET /tools/attach/{session}`, then act as the MCP **server** on that socket
 /// with a per-grant tool profile. Contract: openab-pty `CLIENT-CONTRACT.md` §9.2.
@@ -17,7 +37,10 @@ import Foundation
 /// (the runtime allows many in flight). When a socket ends, for any reason, the
 /// calls it still has running are cancelled, and `exec` kills its process group.
 /// As a second safeguard we send our own ping every `keepaliveInterval` while
-/// attached; any inbound frame counts as alive on the runtime side.
+/// attached; any inbound frame counts as alive on the runtime side. If the
+/// runtime stays silent for `deadPeerAfter` (60 s by default), we close the
+/// socket and redial with a jittered backoff, so a half-open TCP path cannot
+/// hold an attach forever.
 ///
 /// Retry ownership is ours (the pod cannot reach us). Close codes decide:
 ///
@@ -99,6 +122,26 @@ public actor ReverseAttachClient {
         /// How often we ping the peer while attached, below the runtime's 20 s
         /// ping interval. 0 turns our own pings off (tests).
         public var keepaliveInterval: TimeInterval = 15
+        /// Silence past this, since the peer last proved it was alive (a frame, or
+        /// a pong to our own ping), closes the socket and redials. Three of the
+        /// runtime's 20 s ping intervals: the budget the runtime gives us.
+        public var deadPeerAfter: TimeInterval = 60
+        /// Owner grants only: the owner row every dial must bind before it may attach.
+        /// nil for observe grants and switchboard dials.
+        public var owner: OwnerLink? = nil
+        /// The clock for every owner-binding check. Tests pass a fake one.
+        public var now: @Sendable () -> Date = { Date() }
+
+        /// The owner row a dial is bound to. Each dial, including each jittered redial, calls `OwnerTable.bind`.
+        public struct OwnerLink: Sendable {
+            public let table: OwnerTable
+            public let id: String
+
+            public init(table: OwnerTable, id: String) {
+                self.table = table
+                self.id = id
+            }
+        }
 
         public init(runtime: URL, session: String, secret: String, profile: ToolProfile, deadline: Date) {
             self.runtime = runtime; self.session = session; self.secret = secret
@@ -189,6 +232,8 @@ public actor ReverseAttachClient {
     public private(set) var attachedSince: Date?
     /// Calls still running, so our own cancellation can reach them.
     private var inflight: [UUID: Task<Void, Never>] = [:]
+    private var onDroppedReply: (@Sendable () -> Void)?
+    private var generation = DialGeneration()
 
     /// `server` should already be `scoped(to: config.profile)`; this type does
     /// not re-scope so a caller can pass a pre-built, instruction-tailored server.
@@ -208,6 +253,7 @@ public actor ReverseAttachClient {
     public func cancel() {
         runLoopTask?.cancel()
         runLoopTask = nil
+        generation.supersede()
         task?.cancel(with: .normalClosure, reason: nil)
         task = nil
         // Directly, not via the receive loop: during a redial backoff there is
@@ -246,16 +292,32 @@ public actor ReverseAttachClient {
             }
             let remaining = config.deadline.timeIntervalSinceNow
             guard remaining > 0 else { set(.ended(.deadline)); return }
-            let wait = min(config.kind == .switchboard ? Self.jitter(base) : base, remaining)
-            set(.waitingToRedial(seconds: wait))
-            log("attach \(config.session): redial in \(Int(wait))s")
-            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            let scheduled = config.kind == .switchboard
+                ? Self.jitter(base)
+                : Self.redialDelay(base, unit: Double.random(in: 0...1))
+            // The grant expires before the redial would happen: no redial.
+            guard scheduled < remaining else { set(.ended(.deadline)); return }
+            set(.waitingToRedial(seconds: scheduled))
+            log("attach \(config.session): redial in \(Int(scheduled))s")
+            try? await Task.sleep(nanoseconds: UInt64(scheduled * 1_000_000_000))
         }
     }
 
     /// ±20 %, so many daemons restarted together do not redial in lockstep.
     static func jitter(_ base: TimeInterval) -> TimeInterval {
         base * Double.random(in: 0.8...1.2)
+    }
+
+    /// The openab-pty redial wait for one backoff step: a point in
+    /// [backoff × 0.5, backoff], so Macs that lost one runtime together do not
+    /// redial in lockstep. `unit` is in [0, 1].
+    static func redialDelay(_ backoff: TimeInterval, unit: Double) -> TimeInterval {
+        backoff * (0.5 + 0.5 * min(max(unit, 0), 1))
+    }
+
+    /// The dead-peer rule: no proof of life for `after` seconds, as of `now`.
+    static func isDeadPeer(lastHeard: Date, now: Date, after: TimeInterval) -> Bool {
+        now.timeIntervalSince(lastHeard) >= after
     }
 
     /// The secret for the next dial: the file's current contents when one is
@@ -270,10 +332,10 @@ public actor ReverseAttachClient {
         return config.secret
     }
 
-    /// The upgrade request for the next dial, with the current secret.
-    func attachRequest() -> URLRequest {
+    /// The upgrade request for the next dial, with `secret` (the one the dial bound with).
+    func attachRequest(secret: String? = nil) -> URLRequest {
         var req = URLRequest(url: config.attachURL)
-        req.setValue("Bearer \(currentSecret())", forHTTPHeaderField: "Authorization")
+        req.setValue("Bearer \(secret ?? currentSecret())", forHTTPHeaderField: "Authorization")
         req.timeoutInterval = 15
         return req
     }
@@ -284,13 +346,28 @@ public actor ReverseAttachClient {
     /// task and the reply is queued to a single writer, so a `receive()` is
     /// always outstanding and URLSession keeps answering the runtime's pings.
     private func dialOnce() async -> Disposition {
-        let req = attachRequest()
+        let gen = generation.next()
+        // Owner grants: bind the presented secret under the table lock before dialling. A refused bind never opens a socket.
+        let secret = currentSecret()
+        var binding: OwnerTable.Binding?
+        if let link = config.owner {
+            guard let bound = link.table.bind(link.id, secret: secret, now: config.now()) else {
+                return ownerRefusal(link, otherwise: .handshakeRejected(401))
+            }
+            binding = bound
+        }
+        let req = attachRequest(secret: secret)
         let session = URLSession(configuration: .ephemeral)
         defer { session.finishTasksAndInvalidate() }
         let ws = session.webSocketTask(with: req)
         ws.maximumMessageSize = 16 * 1024 * 1024
         task = ws
         ws.resume()
+        let clock = PeerClock(Date())
+        let deadPeer = LockedFlag()
+        let watchdog = watchDeadPeer(ws, clock: clock, deadPeer: deadPeer)
+        let ownerGone = LockedFlag()
+        let ownerWatch = watchOwnerBinding(ws, binding: binding, gone: ownerGone)
 
         // One writer per socket: WebSocket sends must not interleave.
         let (outbox, outboxIn) = AsyncStream<String>.makeStream()
@@ -318,6 +395,8 @@ public actor ReverseAttachClient {
             outboxIn.finish()
             writer.cancel()
             keepalive?.cancel()
+            watchdog.cancel()
+            ownerWatch?.cancel()
         }
 
         // The handshake outcome is only observable by receiving. A rejected
@@ -329,6 +408,17 @@ public actor ReverseAttachClient {
                 message = try await ws.receive()
             } catch {
                 if Task.isCancelled { return .stop(.cancelled) }
+                if ownerGone.isSet, let link = config.owner {
+                    log("attach \(config.session): owner grant is no longer current (expired, revoked or superseded); closed")
+                    finishAttached(ws)
+                    return ownerRefusal(link, otherwise: .replaced)
+                }
+                if deadPeer.isSet {
+                    log("attach \(config.session): silent for \(Int(config.deadPeerAfter)) s, redialing")
+                    lastClose = CloseRecord(code: nil, handshakeStatus: nil, at: Date())
+                    finishAttached(ws)
+                    return .redial
+                }
                 if let http = ws.response as? HTTPURLResponse, http.statusCode != 101, firstFrame {
                     log("attach \(config.session): handshake rejected \(http.statusCode)")
                     lastClose = CloseRecord(code: nil, handshakeStatus: http.statusCode, at: Date())
@@ -338,21 +428,41 @@ public actor ReverseAttachClient {
                 if code != 0, !sendFailed.isSet {
                     log("attach \(config.session): closed \(code) after \(callsServed) calls")
                     lastClose = CloseRecord(code: code, handshakeStatus: nil, at: Date())
-                    finishAttached()
+                    finishAttached(ws)
                     return Self.disposition(closeCode: code, kind: config.kind)
                 }
                 log("attach \(config.session): socket error \(error.localizedDescription)")
                 lastClose = CloseRecord(code: nil, handshakeStatus: nil, at: Date())
-                finishAttached()
+                finishAttached(ws)
                 return .redial
             }
+            clock.heard(at: Date())
             if firstFrame {
+                // A dial superseded by a cancel is closed here and leaves the actor's state alone.
+                guard generation.accepts(gen), !Task.isCancelled else {
+                    log("attach \(config.session): stale dial closed")
+                    ws.cancel(with: .goingAway, reason: nil)
+                    return .stop(.cancelled)
+                }
+                // Owner grants: attach only while this dial's binding is still the newest and the row is live.
+                // A revoke or a newer bind during the handshake makes it stale.
+                if let link = config.owner, let bound = binding, !link.table.isCurrent(bound, now: config.now()) {
+                    log("attach \(config.session): owner grant is no longer current; not attaching")
+                    ws.cancel(with: .goingAway, reason: nil)
+                    return ownerRefusal(link, otherwise: .replaced)
+                }
                 firstFrame = false
                 attachedSince = Date()
                 callsServed = 0
                 set(.attached)
                 log("attach \(config.session): attached as \(config.profile.rawValue) to \(config.runtime.host ?? "?")")
-                keepalive = startKeepalive(ws)
+                keepalive = startKeepalive(ws, clock: clock)
+            } else if let link = config.owner, let bound = binding, !link.table.isCurrent(bound, now: config.now()) {
+                // Every later frame: an expired, revoked or superseded row ends the socket.
+                log("attach \(config.session): owner grant is no longer current; closing")
+                ws.cancel(with: .goingAway, reason: nil)
+                finishAttached(ws)
+                return ownerRefusal(link, otherwise: .replaced)
             }
             let text: String
             switch message {
@@ -367,14 +477,62 @@ public actor ReverseAttachClient {
             let id = UUID()
             inflight[id] = Task { [weak self] in
                 guard let self else { return }
-                if let reply = await self.answer(text) { outboxIn.yield(reply) }
+                let reply = await self.answer(text)
+                await self.deliver(reply, to: outboxIn, binding: binding)
                 await self.inflightDone(id)
             }
         }
     }
 
+    /// The stop for an owner dial that cannot bind or attach. Expiry is read from the deadline (the grant expiry in
+    /// production). A removed row is a revoke. Otherwise the row is live and the dial lost its binding.
+    private func ownerRefusal(_ link: Config.OwnerLink, otherwise: Terminal) -> Disposition {
+        if config.now() >= config.deadline { return .stop(.grantExpired) }
+        if !link.table.ids.contains(link.id) { return .stop(.revoked) }
+        return .stop(otherwise)
+    }
+
+    /// Owner grants: closes the socket within 250 ms of the row ceasing to be current (expired, revoked or superseded), without
+    /// waiting for a frame. A pong or any other traffic does not extend it.
+    private func watchOwnerBinding(_ ws: URLSessionWebSocketTask, binding: OwnerTable.Binding?,
+                                   gone: LockedFlag) -> Task<Void, Never>? {
+        guard let link = config.owner, let bound = binding else { return nil }
+        let now = config.now
+        return Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                if Task.isCancelled { return }
+                if !link.table.isCurrent(bound, now: now()) {
+                    _ = gone.trySet()
+                    ws.cancel(with: .goingAway, reason: nil)
+                    return
+                }
+            }
+        }
+    }
+
+    /// Cancels the socket once the peer has been silent for `deadPeerAfter`. The
+    /// receive loop then ends with `deadPeer` set, and the dial redials.
+    private func watchDeadPeer(_ ws: URLSessionWebSocketTask, clock: PeerClock,
+                               deadPeer: LockedFlag) -> Task<Void, Never> {
+        let after = config.deadPeerAfter
+        let poll = min(0.25, after / 4)
+        return Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64(poll * 1_000_000_000))
+                if Task.isCancelled { return }
+                if Self.isDeadPeer(lastHeard: clock.lastHeard, now: Date(), after: after) {
+                    _ = deadPeer.trySet()
+                    ws.cancel(with: .goingAway, reason: nil)
+                    return
+                }
+            }
+        }
+    }
+
     /// Our own ping, so the runtime hears from us even if nothing else is sent.
-    private func startKeepalive(_ ws: URLSessionWebSocketTask) -> Task<Void, Never>? {
+    /// A pong to it is proof of life for the dead-peer watch.
+    private func startKeepalive(_ ws: URLSessionWebSocketTask, clock: PeerClock) -> Task<Void, Never>? {
         let interval = config.keepaliveInterval
         guard interval > 0 else { return nil }
         let session = config.session
@@ -384,7 +542,11 @@ public actor ReverseAttachClient {
                 try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
                 if Task.isCancelled { return }
                 ws.sendPing { error in
-                    if let error { log("attach \(session): keepalive ping failed: \(error.localizedDescription)") }
+                    if let error {
+                        log("attach \(session): keepalive ping failed: \(error.localizedDescription)")
+                    } else {
+                        clock.heard(at: Date())
+                    }
                 }
             }
         }
@@ -394,6 +556,28 @@ public actor ReverseAttachClient {
 
     private func inflightDone(_ id: UUID) { inflight[id] = nil }
 
+    /// Queue one reply for the writer, unless its call was cancelled. Runs on the actor, so it cannot interleave with
+    /// `cancelInflight`: a reply computed after `cancel()` never reaches the socket.
+    private func deliver(_ reply: String?, to outbox: AsyncStream<String>.Continuation,
+                         binding: OwnerTable.Binding?) {
+        guard let reply else { return }
+        // Owner grants: a reply computed after the row stopped being current is dropped, not sent.
+        var stale = false
+        if let link = config.owner, let bound = binding {
+            stale = !link.table.isCurrent(bound, now: config.now())
+        }
+        if Task.isCancelled || stale {
+            onDroppedReply?()
+            return
+        }
+        outbox.yield(reply)
+    }
+
+    /// Test seam: called each time a reply is dropped because its call was cancelled.
+    func setOnDroppedReply(_ hook: (@Sendable () -> Void)?) {
+        onDroppedReply = hook
+    }
+
     /// On every socket exit and on our own `cancel()`: the calls of a dead
     /// socket cannot be answered, so none of them carries into the next one.
     private func cancelInflight() {
@@ -401,7 +585,9 @@ public actor ReverseAttachClient {
         inflight.removeAll()
     }
 
-    private func finishAttached() {
+    private func finishAttached(_ ws: URLSessionWebSocketTask) {
+        // A dial that a newer one replaced must not clear that dial's state.
+        guard task === ws else { return }
         attachedSince = nil
         task = nil
     }

@@ -62,8 +62,12 @@ public struct ServeOptions: Equatable, Sendable {
 
 /// Builds the manager the daemon serves with, so a test can check the configured cap
 /// reaches `GET /attach` and `POST /attach`.
-public func makeAttachManager(options: ServeOptions, server: MCPServer, store: GrantStore?, audit: AuditLog?,
+public func makeAttachManager(options: ServeOptions, server: MCPServer,
+                              ownerGate: OwnerPresenceGate = DenyingOwnerGate(),
+                              notifier: GrantNotifier = NullGrantNotifier(),
+                              store: GrantStore?, audit: AuditLog?,
                               log: @escaping @Sendable (String) -> Void) -> AttachManager {
-    AttachManager(server: server, store: store, audit: audit,
+    AttachManager(server: server, ownerGate: ownerGate, notifier: notifier,
+                  store: store, audit: audit,
                   maxLease: TimeInterval(options.maxLeaseSecs ?? LeaseCap.defaultSecs), log: log)
 }

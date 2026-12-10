@@ -117,26 +117,22 @@ final class LeaseCapTests: XCTestCase {
         XCTAssertEqual(plain.maxLease, 86_400)
     }
 
-    func testOwnerIsCappedAtThirtyDaysWhileOtherProfilesKeepTheDaemonCeiling() async {
+    func testOwnerOverPostAttachReturns403WhileObserveKeepsTheDaemonCeiling() async {
         let (ep, mgr) = endpoint(maxLease: Double(LeaseCap.maxSecs))
+        let rejected = await post(ep, ownerBody(ttl: LeaseCap.ownerMaxSecs))
+        XCTAssertEqual(rejected.status, 403)
+        XCTAssertEqual(decodeJSON(rejected.body)["error"]?.stringValue, AttachManager.ownerLocalOnlyMessage)
         let over = await post(ep, ownerBody(ttl: LeaseCap.ownerMaxSecs + 86_400))
-        XCTAssertEqual(over.status, 400)
-        let j = decodeJSON(over.body)
-        XCTAssertEqual(j["error"]?.stringValue, "ttl_secs must be 1...2592000")
-        XCTAssertEqual(j["max_ttl_secs"]?.intValue, 2_592_000)
-        let exact = await post(ep, ownerBody(ttl: LeaseCap.ownerMaxSecs))
-        XCTAssertEqual(exact.status, 202, String(decoding: exact.body, as: UTF8.self))
+        XCTAssertEqual(over.status, 403)
         let observe = await post(ep, secretBody(ttl: LeaseCap.maxSecs))
         XCTAssertEqual(observe.status, 202, String(decoding: observe.body, as: UTF8.self))
         for g in await mgr.list() { await mgr.revoke(g.id) }
     }
 
-    func testOwnerCapFollowsALowerDaemonCeiling() async {
-        let (ep, mgr) = endpoint(maxLease: 604_800)
-        let over = await post(ep, ownerBody(ttl: 604_801))
-        XCTAssertEqual(over.status, 400)
-        XCTAssertEqual(decodeJSON(over.body)["max_ttl_secs"]?.intValue, 604_800)
-        for g in await mgr.list() { await mgr.revoke(g.id) }
+    func testLeaseCapForNonLocalOrObserveFollowsLowerDaemonCeiling() {
+        XCTAssertEqual(Int(LeaseCap.ceiling(for: .owner, daemon: Double(LeaseCap.maxSecs))), LeaseCap.ownerMaxSecs)
+        XCTAssertEqual(Int(LeaseCap.ceiling(for: .owner, daemon: 604_800)), 604_800)
+        XCTAssertEqual(Int(LeaseCap.ceiling(for: .observe, daemon: Double(LeaseCap.maxSecs))), LeaseCap.maxSecs)
     }
 
     func testDiscoveryReportsTheOwnerCeilingNextToTheDaemonCeiling() async {
@@ -150,15 +146,16 @@ final class LeaseCapTests: XCTestCase {
 
     func testARejectionNamesTheProfileWhoseCeilingItReports() async {
         let (ep, _) = endpoint(maxLease: Double(LeaseCap.maxSecs))
-        let owner = decodeJSON(await post(ep, ownerBody(ttl: LeaseCap.ownerMaxSecs + 1)).body)
-        XCTAssertEqual(owner["max_ttl_profile"]?.stringValue, "owner")
+        let owner = await post(ep, ownerBody(ttl: LeaseCap.ownerMaxSecs + 1))
+        XCTAssertEqual(owner.status, 403)
         let observe = decodeJSON(await post(ep, secretBody(ttl: LeaseCap.maxSecs + 1)).body)
         XCTAssertEqual(observe["max_ttl_secs"]?.intValue, LeaseCap.maxSecs)
         XCTAssertEqual(observe["max_ttl_profile"]?.stringValue, "observe")
     }
 
     /// The per-profile cases in conformance/lease_cap_vectors.json, shared with the Linux daemon and
-    /// scripts/test-packaging.sh: each case's effective ceiling and its status over POST /attach.
+    /// scripts/test-packaging.sh: `LeaseCap.ceiling` matches the vector table, `observe` routes follow
+    /// `status`, and `owner` over `POST /attach` always fails closed with 403.
     func testProfileCasesMatchTheSharedVectors() async throws {
         let doc = try loadConformanceVector("lease_cap_vectors.json")
         XCTAssertEqual(doc["owner_max_secs"] as? Int, LeaseCap.ownerMaxSecs)
@@ -176,10 +173,14 @@ final class LeaseCapTests: XCTestCase {
             let (ep, mgr) = endpoint(maxLease: Double(daemon))
             let r = await post(ep, ["runtime": "ws://127.0.0.1:9", "session": "s", "secret": "x",
                                     "ttl_secs": .number(Double(requested)), "profile": .string(name)])
-            XCTAssertEqual(r.status, status, label)
-            if status == 400 {
-                XCTAssertEqual(decodeJSON(r.body)["max_ttl_secs"]?.intValue, effective, label)
-                XCTAssertEqual(decodeJSON(r.body)["max_ttl_profile"]?.stringValue, name, label)
+            if profile == .owner {
+                XCTAssertEqual(r.status, 403, label)
+            } else {
+                XCTAssertEqual(r.status, status, label)
+                if status == 400 {
+                    XCTAssertEqual(decodeJSON(r.body)["max_ttl_secs"]?.intValue, effective, label)
+                    XCTAssertEqual(decodeJSON(r.body)["max_ttl_profile"]?.stringValue, name, label)
+                }
             }
             for g in await mgr.list() { await mgr.revoke(g.id) }
         }
@@ -189,20 +190,24 @@ final class LeaseCapTests: XCTestCase {
     /// 24-hour grant is not.
     func testALeaseOverTheDefaultIsAuditedWithItsCapAndDeadline() async throws {
         let audit = InMemoryAuditLog()
-        let mgr = AttachManager(server: fullServer(), audit: audit, maxLease: TimeInterval(LeaseCap.maxSecs))
+        let mgr = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate(.allowed), audit: audit,
+                                maxLease: TimeInterval(LeaseCap.maxSecs))
         let ep = MCPHTTPEndpoint(server: fullServer(), auth: AuthPolicy(allowedLogins: ["a@b"]), attach: mgr)
-        let r = await post(ep, ownerBody(ttl: LeaseCap.ownerMaxSecs))
-        XCTAssertEqual(r.status, 202, String(decoding: r.body, as: UTF8.self))
+        let owner = try await mgr.createOwner(
+            AttachManager.Request(runtime: "wss://127.0.0.1:9", session: "s", profile: .owner,
+                                  ttl: AttachManager.ownerGrantMaxSeconds, secret: "x"),
+            principal: "a@b")
         XCTAssertEqual(audit.entries.count, 1)
         let entry = try XCTUnwrap(audit.entries.first)
         XCTAssertEqual(entry["event"]?.stringValue, "lease_over_default")
         XCTAssertEqual(entry["profile"]?.stringValue, "owner")
-        XCTAssertEqual(entry["cap_secs"]?.intValue, LeaseCap.ownerMaxSecs)
+        XCTAssertEqual(entry["cap_secs"]?.intValue, Int(AttachManager.ownerGrantMaxSeconds))
         let deadline = try XCTUnwrap(entry["expires_at_epoch_secs"]?.intValue)
-        XCTAssertEqual(Double(deadline), Date().addingTimeInterval(Double(LeaseCap.ownerMaxSecs)).timeIntervalSince1970, accuracy: 5)
+        XCTAssertEqual(Double(deadline), Date().addingTimeInterval(AttachManager.ownerGrantMaxSeconds).timeIntervalSince1970, accuracy: 5)
         let short = await post(ep, secretBody(ttl: LeaseCap.defaultSecs))
         XCTAssertEqual(short.status, 202)
         XCTAssertEqual(audit.entries.count, 1)
+        await mgr.revoke(owner.id)
         for g in await mgr.list() { await mgr.revoke(g.id) }
     }
 
@@ -285,14 +290,25 @@ final class LeaseCapTests: XCTestCase {
          "ttl_secs": .number(Double(LeaseCap.ownerMaxSecs)), "profile": "owner"]
     }
 
-    /// An owner lease minted by the runtime is stored at the shorter of the 30-day request and the runtime's
-    /// `expires_in_secs`. Without a positive field it is min(request, 24h).
+    /// An `admin_credential` mint stores the shorter of the requested lease and the runtime's `expires_in_secs`
+    /// (`min(request, 24h)` when absent or non-positive) for `observe` over `/attach` and local `createOwner`.
+    /// Remote `POST /attach` with `profile: "owner"` is refused with 403 before minting.
     func testOwnerAdminMintStoresTheRuntimeLeaseOrTheRequestUpToTwentyFourHours() async throws {
-        // Shorter than 30 days, through the real HTTP stub so the `expires_in_secs` parse in grantedLease runs.
-        let shorter = try await ownerMintThroughStub(#"{"secret":"attach-owner","expires_in_secs":604799}"#)
+        // Remote POST /attach with profile: "owner" and admin_credential is refused with 403 before minting.
+        let (ep0, mgr0) = endpoint(maxLease: Double(LeaseCap.maxSecs), mint: { _, _, _, _ in
+            XCTFail("POST /attach owner must not mint")
+            return ("sec", 60)
+        })
+        let refused = await post(ep0, ownerAdminBody())
+        XCTAssertEqual(refused.status, 403, String(decoding: refused.body, as: UTF8.self))
+        let listed0 = await mgr0.list()
+        XCTAssertTrue(listed0.isEmpty)
+
+        // Shorter than 30 days, through the real HTTP stub (`observe`) so expires_in_secs parsing runs.
+        let shorter = try await observeMintThroughStub(#"{"secret":"attach-obs","expires_in_secs":604799}"#)
         XCTAssertTrue(shorter <= 604_799 && shorter >= 604_794, "shorter: \(shorter)")
         // Zero is not a positive lease: min(request, 24h).
-        let zero = try await ownerMintThroughStub(#"{"secret":"attach-owner","expires_in_secs":0}"#)
+        let zero = try await observeMintThroughStub(#"{"secret":"attach-obs","expires_in_secs":0}"#)
         XCTAssertTrue(zero <= 86_400 && zero >= 86_395, "zero: \(zero)")
         let cases: [(reported: Int, expected: Int)] = [
             (2_592_000, 2_592_000),      // equal
@@ -300,30 +316,43 @@ final class LeaseCapTests: XCTestCase {
         ]
         for c in cases {
             let (ep, mgr) = endpoint(maxLease: Double(LeaseCap.maxSecs), mint: { _, _, _, _ in ("sec", TimeInterval(c.reported)) })
-            let r = await post(ep, ownerAdminBody())
+            let r = await post(ep, ["runtime": "ws://127.0.0.1:9", "session": "s",
+                                    "admin_credential": "cred", "ttl_secs": 2_592_000, "profile": "observe"])
             XCTAssertEqual(r.status, 202, "\(c.reported)")
             let left = decodeJSON(r.body)["expires_in_secs"]?.intValue ?? -1
             XCTAssertTrue(left <= c.expected && left >= c.expected - 5, "\(c.reported): \(left)")
             for g in await mgr.list() { await mgr.revoke(g.id) }
         }
-        let stub = try StubHTTPServer { _ in HTTPResponse(status: 201, body: Data(#"{"secret":"attach-owner"}"#.utf8)) }
+        let stub = try StubHTTPServer { _ in HTTPResponse(status: 201, body: Data(#"{"secret":"attach-obs"}"#.utf8)) }
         defer { stub.stop() }
         let (ep, mgr) = endpoint(maxLease: Double(LeaseCap.maxSecs))
         let r = await post(ep, ["runtime": .string("ws://127.0.0.1:\(stub.port)"), "session": "s",
-                                "admin_credential": "cred", "ttl_secs": .number(Double(LeaseCap.ownerMaxSecs)), "profile": "owner"])
+                                "admin_credential": "cred", "ttl_secs": 2_592_000, "profile": "observe"])
         XCTAssertEqual(r.status, 202, String(decoding: r.body, as: UTF8.self))
         let left = decodeJSON(r.body)["expires_in_secs"]?.intValue ?? -1
         XCTAssertTrue(left <= 86_400 && left >= 86_395, "absent field: \(left)")
         for g in await mgr.list() { await mgr.revoke(g.id) }
+
+        // Local owner mint clamps stored expiresAt to the runtime-returned expiry too.
+        let localMgr = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate(.allowed),
+                                     mint: { _, _, _, _ in ("sec", 604_799) })
+        let og = try await localMgr.createOwner(
+            AttachManager.Request(runtime: "wss://127.0.0.1:9", session: "s-own-mint",
+                                  profile: .owner, ttl: 2_592_000,
+                                  secret: nil, adminCredential: "cred",
+                                  requestedProfile: "owner"),
+            principal: "local")
+        XCTAssertTrue(og.expiresAt.timeIntervalSinceNow <= 604_800 && og.expiresAt.timeIntervalSinceNow >= 604_790)
+        await localMgr.revoke(og.id)
     }
 
-    /// Mints an owner lease from a runtime stub that answers 201 with `body`, and returns the lease granted.
-    private func ownerMintThroughStub(_ body: String) async throws -> Int {
+    /// Mints an observe lease from a runtime stub that answers 201 with `body`, and returns the lease granted.
+    private func observeMintThroughStub(_ body: String) async throws -> Int {
         let stub = try StubHTTPServer { _ in HTTPResponse(status: 201, body: Data(body.utf8)) }
         defer { stub.stop() }
         let (ep, mgr) = endpoint(maxLease: Double(LeaseCap.maxSecs))
         let r = await post(ep, ["runtime": .string("ws://127.0.0.1:\(stub.port)"), "session": "s",
-                                "admin_credential": "cred", "ttl_secs": .number(Double(LeaseCap.ownerMaxSecs)), "profile": "owner"])
+                                "admin_credential": "cred", "ttl_secs": 2_592_000, "profile": "observe"])
         XCTAssertEqual(r.status, 202, String(decoding: r.body, as: UTF8.self))
         for g in await mgr.list() { await mgr.revoke(g.id) }
         return decodeJSON(r.body)["expires_in_secs"]?.intValue ?? -1

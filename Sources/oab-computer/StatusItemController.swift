@@ -704,7 +704,71 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             let revoke = label("   Revoke \(row.session)…", action: #selector(revokeGrant(_:)))
             revoke.representedObject = row.id
             insert(revoke)
+            // Owner grants are created only here, from a grant row on this Mac.
+            if row.profile != ToolProfile.owner.rawValue {
+                let makeOwner = label("   Create owner grant for \(row.session)…", action: #selector(createOwnerGrant(_:)))
+                makeOwner.representedObject = row.id
+                insert(makeOwner)
+            }
         }
+    }
+
+    /// Creates an owner grant to the same runtime and session as `sender`'s row. The admin credential is typed here,
+    /// used for one mint and never stored. `AttachManager.createOwner` asks for presence before any mint.
+    @objc private func createOwnerGrant(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String, let attach else { return }
+        Task {
+            guard let grant = await attach.get(id), let input = ownerGrantInput(session: grant.session) else { return }
+            let request = AttachManager.Request(runtime: grant.runtime, session: grant.session, profile: .owner,
+                                                ttl: input.duration, secret: nil, adminCredential: input.credential)
+            do {
+                _ = try await attach.createOwner(request, principal: "local user \(NSUserName())")
+            } catch let failure as AttachManager.Failure {
+                showOwnerGrantFailure(failure.description)
+            } catch {
+                showOwnerGrantFailure("\(error)")
+            }
+            renderGrants(await attach.liveGrants())
+        }
+    }
+
+    /// Asks for the runtime's admin credential and the lifetime. Returns nil when cancelled or left empty.
+    private func ownerGrantInput(session: String) -> (credential: String, duration: TimeInterval)? {
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "Create owner grant for \(session)?"
+        alert.informativeText = "An owner grant gives full control of this Mac, including the shell. "
+            + "Touch ID or your password is asked next. The admin credential is used once and not stored."
+        let credentialField = NSSecureTextField(frame: NSRect(x: 0, y: 30, width: 300, height: 24))
+        credentialField.placeholderString = "Runtime admin credential"
+        let lifetime = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 300, height: 26), pullsDown: false)
+        let options: [(String, TimeInterval)] = [("1 hour", 3600), ("24 hours", 86400),
+                                                 ("365 days", AttachManager.ownerGrantMaxSeconds)]
+        for (title, seconds) in options {
+            lifetime.addItem(withTitle: title)
+            lifetime.lastItem?.tag = Int(seconds)
+        }
+        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 60))
+        accessory.addSubview(credentialField)
+        accessory.addSubview(lifetime)
+        alert.accessoryView = accessory
+        alert.addButton(withTitle: "Continue")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        let credential = credentialField.stringValue
+        guard !credential.isEmpty else { return nil }
+        return (credential, TimeInterval(lifetime.selectedItem?.tag ?? Int(AttachManager.defaultTTL)))
+    }
+
+    private func showOwnerGrantFailure(_ message: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Owner grant not created"
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        _ = alert.runModal()
     }
 
     @objc private func revokeGrant(_ sender: NSMenuItem) {

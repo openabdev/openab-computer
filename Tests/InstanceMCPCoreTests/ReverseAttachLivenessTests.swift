@@ -32,12 +32,14 @@ final class LivenessRuntime: @unchecked Sendable {
     private var _evicted = false
     private var _pongs = 0
     private var _clientPings = 0
+    private var _connections = 0
     private var _replyOrder: [Int] = []
     let finished = XCTestExpectation(description: "both calls answered")
 
     var evicted: Bool { queue.sync { _evicted } }
     var pongs: Int { queue.sync { _pongs } }
     var clientPings: Int { queue.sync { _clientPings } }
+    var connections: Int { queue.sync { _connections } }
     var replyOrder: [Int] { queue.sync { _replyOrder } }
 
     /// `pingInterval == nil`: never ping (to observe the client's own pings).
@@ -65,6 +67,7 @@ final class LivenessRuntime: @unchecked Sendable {
     }
 
     private func accept(_ c: NWConnection) {
+        _connections += 1
         conn = c
         c.stateUpdateHandler = { [weak self] st in
             if case .ready = st { self?.ready(c) }
