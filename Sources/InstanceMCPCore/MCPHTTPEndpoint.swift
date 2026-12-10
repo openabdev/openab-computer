@@ -147,7 +147,7 @@ extension MCPHTTPEndpoint {
                   let body = try? JSONCoding.decoder.decode(JSONValue.self, from: req.body) else {
                 return .json(400, JSONValue.object(["error": "body must be a JSON object"]))
             }
-            guard let runtimeStr = body["runtime"]?.stringValue, let runtime = URL(string: runtimeStr) else {
+            guard let runtimeStr = body["runtime"]?.stringValue else {
                 return .json(400, JSONValue.object(["error": "runtime (ws:// or wss:// URL) is required"]))
             }
             guard let session = body["session"]?.stringValue else {
@@ -161,7 +161,7 @@ extension MCPHTTPEndpoint {
                 return .json(400, JSONValue.object(["error": .string(ToolProfile.rejectionMessage)]))
             }
             let ttl = TimeInterval(body["ttl_secs"]?.intValue ?? Int(AttachManager.defaultTTL))
-            let request = AttachManager.Request(runtime: runtime, session: session, profile: resolved.profile, ttl: ttl,
+            let request = AttachManager.Request(runtime: runtimeStr, session: session, profile: resolved.profile, ttl: ttl,
                                                 secret: body["secret"]?.stringValue,
                                                 adminCredential: body["admin_credential"]?.stringValue,
                                                 requestedProfile: resolved.requested)
@@ -178,6 +178,7 @@ extension MCPHTTPEndpoint {
                     return .json(400, JSONValue.object(["error": .string(f.description), "max_ttl_secs": .number(Double(max)),
                                                         "max_ttl_profile": .string("runtime")]))
                 case .mintFailed: return .json(502, JSONValue.object(["error": .string(f.description)]))
+                case .mintResponseInvalid: return .json(502, JSONValue.object(["error": .string(f.description)]))
                 case .notFound: return .json(404, JSONValue.object(["error": .string(f.description)]))
                 }
             } catch {

@@ -216,7 +216,7 @@ final class LeaseCapTests: XCTestCase {
         let j = decodeJSON(r.body)
         XCTAssertEqual(j["error"]?.stringValue, ToolProfile.rejectionMessage)
         XCTAssertNil(j["max_ttl_secs"])
-        let req = AttachManager.Request(runtime: URL(string: "ws://127.0.0.1:9")!, session: "s", profile: .owner,
+        let req = AttachManager.Request(runtime: "ws://127.0.0.1:9", session: "s", profile: .owner,
                                         ttl: 999_999_999, secret: "x", requestedProfile: "sandbox")
         do {
             _ = try await mgr.create(req, principal: "a@b")

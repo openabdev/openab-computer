@@ -800,3 +800,19 @@ fn runtime_cap_takes_whole_seconds_in_range_only() {
     assert_eq!(runtime_cap(r#"{"max_ttl_secs":86400.0}"#), Some(86_400));
     assert_eq!(runtime_cap(r#"{"max_ttl_secs":86400.5}"#), None);
 }
+
+#[test]
+fn an_empty_minted_secret_is_refused() {
+    let p = pki();
+    let server = fake(Some(&p), |_| {
+        http(
+            "201 Created",
+            "Content-Type: application/json\r\n",
+            br#"{"secret":"","expires_in_secs":60}"#,
+        )
+    });
+    let runtime = format!("wss://127.0.0.1:{}", server.port);
+    let err = mint_with(&trust_for(&p), &runtime, "s", CRED, 60).unwrap_err();
+    assert!(err.contains("empty"), "{err}");
+    assert_no_credential(&err);
+}

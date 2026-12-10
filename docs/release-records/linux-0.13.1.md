@@ -12,7 +12,7 @@ Release record for `v0.13.1`, filled against the final `release/0.13.1` candidat
 | Commit | `6a3c997386` (cherry-pick PR #299 of PR #298 onto `release/0.13.1`) |
 | Date | 2026-12-10 |
 | Person | Release verification operator (`OpenAB` automation + owner sign-off flow) |
-| Smoke run URL (`linux-release-smoke.yml`, dispatched on the release candidate) | https://github.com/openabdev/openab-computer/actions/runs/48436925016 |
+| Smoke run URL (`linux-release-smoke.yml`, dispatched on the release candidate) | <https://github.com/openabdev/openab-computer/actions/runs/48436925016> |
 
 ## Automated smoke cells (section 3.3, from the smoke run above)
 

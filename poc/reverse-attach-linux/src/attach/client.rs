@@ -190,14 +190,15 @@ fn runtime_cap(body: &str) -> Option<u64> {
     (1..=crate::lease_cap::MAX_SECS).contains(&n).then_some(n)
 }
 
-fn mint_inner(
-    trust: &MintTrust,
-    runtime: &str,
-    session: &str,
-    admin_credential: &str,
-    ttl_secs: u64,
-    cap_out: &mut Option<u64>,
-) -> Result<(String, u64), String> {
+struct MintTarget {
+    https: bool,
+    rest: String,
+}
+
+/// Pure validation of the caller-controlled mint inputs, before any request or
+/// persistence. Kept separate so the Swift conformance vectors exercise the same
+/// rules on both implementations.
+fn mint_target(runtime: &str, session: &str, admin_credential: &str) -> Result<MintTarget, String> {
     // Map scheme ws->http, wss->https. Plain http stays what it was: any ws:// runtime.
     let (https, rest) = if let Some(rest) = runtime.strip_prefix("wss://") {
         (true, rest)
@@ -251,7 +252,34 @@ fn mint_inner(
                 .to_string(),
         );
     }
-    let authority = rest.split('/').next().unwrap_or(rest).to_string();
+    Ok(MintTarget {
+        https,
+        rest: rest.to_string(),
+    })
+}
+
+/// Test-only entry point for the shared conformance vectors. `mint_inner` calls
+/// `mint_target` directly; this wrapper exists so the vectors can assert the
+/// accept/reject decision without a runtime.
+#[cfg(test)]
+pub(crate) fn validate_mint_inputs(
+    runtime: &str,
+    session: &str,
+    admin_credential: &str,
+) -> Result<(), String> {
+    mint_target(runtime, session, admin_credential).map(|_| ())
+}
+
+fn mint_inner(
+    trust: &MintTrust,
+    runtime: &str,
+    session: &str,
+    admin_credential: &str,
+    ttl_secs: u64,
+    cap_out: &mut Option<u64>,
+) -> Result<(String, u64), String> {
+    let MintTarget { https, rest } = mint_target(runtime, session, admin_credential)?;
+    let authority = rest.split('/').next().unwrap_or(&rest).to_string();
     let url = format!(
         "{}://{}/admin/sessions/{}/tools-attach",
         if https { "https" } else { "http" },
@@ -337,6 +365,9 @@ fn mint_inner(
         .and_then(|s| s.as_str())
         .ok_or_else(|| "mint response missing secret".to_string())?
         .to_string();
+    if secret.is_empty() {
+        return Err("mint response returned an empty attach secret; refused".to_string());
+    }
     // Checked on the decoded value: a JSON-escaped echo of the credential only shows up
     // here, and would otherwise be stored in grants.json as the attach secret.
     if !admin_credential.is_empty() && secret.contains(admin_credential) {
