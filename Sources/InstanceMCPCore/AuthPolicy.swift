@@ -79,11 +79,14 @@ public struct AuthPolicy: Sendable, Equatable {
 
         // Loopback has no trusted identity source of its own. A bearer alone never passes an allow list: with
         // --allow-login, a loopback request needs a login header (stamped by `tailscale serve`) or it is refused.
-        // On the direct listener, a peer with no resolvable login (e.g. a tagged node) returns 403 (`peer-has-no-login`).
+        // On the direct listener, a peer with no resolvable login returns 403 with the canonical WhoIs reason:
+        // `no-whois` when WhoIs lookup failed, or `tagged-node-no-user` when WhoIs resolved a node without a user.
         if !allowedLogins.isEmpty {
             guard let login else {
                 if direct {
-                    return .forbidden(reason: "peer-has-no-login")
+                    let hasPeerNode = peerNode.map { !$0.isEmpty } ?? false
+                    let reason = hasPeerNode ? DirectBindWhoIs.Reason.taggedNodeNoUser : DirectBindWhoIs.Reason.noWhoIs
+                    return .forbidden(reason: reason)
                 }
                 if remoteIsLoopback && !viaTailscale && allowLocalUnauthenticated {
                     return .allow(principal: "local")
@@ -91,7 +94,8 @@ public struct AuthPolicy: Sendable, Equatable {
                 return .deny(reason: "no Tailscale identity on request")
             }
             guard allowedLogins.contains(login) else {
-                return .forbidden(reason: "login \(login) not allowed")
+                let reason = direct ? DirectBindWhoIs.Reason.loginNotInAllowList : "login \(login) not allowed"
+                return .forbidden(reason: reason)
             }
             return .allow(principal: login)
         }

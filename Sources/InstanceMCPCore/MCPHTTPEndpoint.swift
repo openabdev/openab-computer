@@ -388,8 +388,11 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
             switch HTTPParser.parse(buf) {
             case .incomplete:
                 if isComplete {
-                    if self.isTLS && buf.isEmpty {
-                        self.log("direct-bind: peer closed before HTTP request from \(peer.ip):\(peer.port)")
+                    if self.isTLS {
+                        let detail = buf.isEmpty
+                            ? "before HTTP request"
+                            : "after partial HTTP request (\(buf.count) bytes)"
+                        self.log("direct-bind: peer closed \(detail) from \(peer.ip):\(peer.port)")
                     }
                     conn.cancel()
                 } else {

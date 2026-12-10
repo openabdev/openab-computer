@@ -18,6 +18,15 @@ public struct WhoIsIdentity: Equatable, Sendable {
 /// WhoIs for direct requests. The listener takes the login from `tailscale whois` and checks it against the allow
 /// list. `decide` names that decision for the audit line.
 public enum DirectBindWhoIs {
+    /// Canonical WhoIs / direct-bind refusal and allow reasons shared by `AuthPolicy`, daemon logs, and `DirectBindAudit`.
+    public enum Reason {
+        public static let identityNotRequired = "identity-not-required"
+        public static let noWhoIs = "no-whois"
+        public static let taggedNodeNoUser = "tagged-node-no-user"
+        public static let matched = "matched"
+        public static let loginNotInAllowList = "login-not-in-allow-list"
+    }
+
     /// `Node.Name` gives the node, `UserProfile.LoginName` the user and `Node.Tags` the tags. Nil when `Node.Name`
     /// is missing.
     public static func parse(_ json: Data) -> WhoIsIdentity? {
@@ -39,10 +48,10 @@ public enum DirectBindWhoIs {
     /// The decision the allow list would give: `(decision, reason)`. The same table as the Rust daemon.
     public static func decide(_ id: WhoIsIdentity?, allowLogins: Set<String>) -> (decision: String, reason: String) {
         // An empty allow list means the policy does not check identity, so nothing would be denied.
-        if allowLogins.isEmpty { return ("allow", "identity-not-required") }
-        guard let id else { return ("deny", "no-whois") }
-        guard let user = id.user else { return ("deny", "tagged-node-no-user") }
-        return allowLogins.contains(user) ? ("allow", "matched") : ("deny", "login-not-in-allow-list")
+        if allowLogins.isEmpty { return ("allow", Reason.identityNotRequired) }
+        guard let id else { return ("deny", Reason.noWhoIs) }
+        guard let user = id.user else { return ("deny", Reason.taggedNodeNoUser) }
+        return allowLogins.contains(user) ? ("allow", Reason.matched) : ("deny", Reason.loginNotInAllowList)
     }
 }
 
