@@ -561,11 +561,33 @@ EXPANDED="$TMP/expanded"
 /usr/sbin/pkgutil --expand "$PKG" "$EXPANDED"
 [ -x "$EXPANDED/Scripts/postinstall" ]
 [ -x "$EXPANDED/Scripts/install-prebuilt.sh" ]
-# v0.6.0 could leave a root-owned relocated app in ~/.local. A later package
-# must repair only our paths before dropping root, or the user installer cannot
-# atomically rename it.
-grep -q '/usr/sbin/chown -R' "$EXPANDED/Scripts/postinstall"
-grep -q '\.local/oab-computer' "$EXPANDED/Scripts/postinstall"
+# Test hook: a command that mutates the shipped copy, to prove the assertions below read it.
+[ -z "${PACKAGING_TEST_MUTATE:-}" ] || eval "$PACKAGING_TEST_MUTATE"
+# v0.6.0 could leave a root-owned relocated app in ~/.local. The unprivileged
+# installer moves unsafe entries aside before it writes (checked below).
+# The package runs as root and must not touch the user's home: no chown, and no
+# reference to the user paths. The user-level installer owns those paths.
+if grep -q 'chown' "$EXPANDED/Scripts/postinstall"; then
+  echo "packaging test: postinstall calls chown" >&2
+  exit 1
+fi
+if grep -qE '\.local/oab-computer|\.config/oab-computer|Library/Logs/oab-computer|LaunchAgents/dev\.openab\.computer\.plist|Library/Application Support/oab-computer' \
+     "$EXPANDED/Scripts/postinstall"; then
+  echo "packaging test: postinstall refers to a user-home path" >&2
+  exit 1
+fi
+# The move-aside loop covers exactly the installer's user paths and nothing that re-owns or deletes.
+REPAIR=$(sed -n '/^REPAIR_PATHS=(/,/^)/p' "$EXPANDED/Scripts/install-prebuilt.sh" \
+  | sed -n 's|^ *"\$HOME_DIR/\([^"]*\)"$|\1|p' | sort | tr '\n' ' ')
+WANT=$(printf '%s\n' .local/oab-computer .config/oab-computer "Library/Application Support/oab-computer" \
+  Library/Logs/oab-computer Library/LaunchAgents/dev.openab.computer.plist | sort | tr '\n' ' ')
+[ "$REPAIR" = "$WANT" ] || { echo "packaging test: move-aside paths are '$REPAIR', want '$WANT'" >&2; exit 1; }
+MOVE=$(sed -n '/^# MOVE-ASIDE-BEGIN/,/^# MOVE-ASIDE-END/p' "$EXPANDED/Scripts/install-prebuilt.sh")
+[ -n "$MOVE" ] || { echo "packaging test: move-aside block markers missing" >&2; exit 1; }
+if echo "$MOVE" | grep -qE 'chown|rm -r|cp -R|chmod'; then
+  echo "packaging test: move-aside block re-owns, deletes or copies" >&2
+  exit 1
+fi
 # A bundle listed under <relocate> is moved to any existing matching bundle on
 # the target Mac; then postinstall's payload path vanishes (the first v0.6.0
 # install failed exactly this way). The explicit component plist must remove it.

@@ -79,6 +79,17 @@ eq "package-pkg.sh default identifier" "$PKG_IDENT" "$PKG_ID"
 # The package scripts directory must hold the installer that postinstall calls (package-pkg.sh copies it).
 has "package-pkg.sh ships install-prebuilt.sh" "$HERE/package-pkg.sh" "install-prebuilt.sh"
 
+# ------------------------------------------------------------------ root never touches the user home
+if grep -q 'chown' "$HERE/pkg/postinstall"; then fail "postinstall calls chown (root must not touch the user home)"; else ok "postinstall has no chown"; fi
+# The move-aside loop in install-prebuilt.sh covers exactly the installer's user paths, and re-owns, deletes or copies nothing.
+OWNED=$(sed -n '/^REPAIR_PATHS=(/,/^)/p' "$HERE/install-prebuilt.sh" | sed -n 's|^ *"\$HOME_DIR/\([^"]*\)"$|\1|p' | sort | tr '\n' ' ')
+WANT=$(printf '%s\n' ".local/$NAME" ".config/$NAME" "Library/Application Support/$NAME" "Library/Logs/$NAME" "Library/LaunchAgents/$BUNDLE.plist" | sort | tr '\n' ' ')
+eq "move-aside paths" "$OWNED" "$WANT"
+MOVE=$(sed -n '/^# MOVE-ASIDE-BEGIN/,/^# MOVE-ASIDE-END/p' "$HERE/install-prebuilt.sh")
+if [ -z "$MOVE" ]; then fail "move-aside block markers missing"
+elif echo "$MOVE" | grep -qE 'chown|rm -r|cp -R|chmod'; then fail "move-aside block re-owns, deletes or copies"
+else ok "move-aside block only renames"; fi
+
 # ------------------------------------------------------------------ macOS: assemble + install + parse
 if [ -x /usr/libexec/PlistBuddy ]; then
   PB=/usr/libexec/PlistBuddy
@@ -127,12 +138,9 @@ if [ -x /usr/libexec/PlistBuddy ]; then
     has "installer probes the pw-mcp label" "$HERE/install-prebuilt.sh" "gui/\$UID_/$PW_LABEL"
     if grep -v '^print ' "$T/launchctl.log" 2>/dev/null | grep -q .; then fail "installer called launchctl with a mutating subcommand under SKIP_LAUNCH=1"; fi
 
-    # postinstall chowns exactly the paths the installer created for the console user.
-    OWNED=$(sed -n '/^for owned in/,/; do$/p' "$HERE/pkg/postinstall" | sed -n 's|.*"\$HOME_DIR/\([^"]*\)".*|\1|p' | sort | tr '\n' ' ')
-    WANT=$(printf '%s\n' ".local/$NAME" ".config/$NAME" "Library/Logs/$NAME" "Library/LaunchAgents/$BUNDLE.plist" | sort | tr '\n' ' ')
-    eq "postinstall owned paths" "$OWNED" "$WANT"
+    # The installer creates the four always-created paths the move-aside loop covers (Application Support is created on demand).
     for p in ".local/$NAME" ".config/$NAME" "Library/Logs/$NAME" "Library/LaunchAgents/$BUNDLE.plist"; do
-      [ -e "$HOME1/$p" ] && ok "the installer created $p" || fail "postinstall owns $p but the installer did not create it"
+      [ -e "$HOME1/$p" ] && ok "the installer created $p" || fail "the installer did not create $p"
     done
   fi
 else
