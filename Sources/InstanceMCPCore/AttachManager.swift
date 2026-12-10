@@ -24,6 +24,8 @@ public actor AttachManager {
         public let createdAt: Date
         public let expiresAt: Date
         public var state: ReverseAttachClient.State
+        public var reconnectAttempts: Int = 0
+        public var lastConnectedAt: Date? = nil
     }
 
     public struct Request: Sendable {
@@ -424,6 +426,17 @@ public actor AttachManager {
         return started
     }
 
+    /// Stop every active client on daemon shutdown without tearing down persisted state.
+    public func cancelAll() async {
+        for (_, c) in clients {
+            await c.cancel()
+        }
+        clients.removeAll()
+        grants.removeAll()
+        secrets.removeAll()
+        ownerTable.sweep(now: .distantFuture)
+    }
+
     /// Revoke, in this order. The owner row is removed under the table lock first, so a
     /// reconnect that takes the lock afterwards finds nothing, and a mint still running for `id` finds nothing when it
     /// commits. Only then do we drop the grant and close its socket and calls, which the lock does not cover.
@@ -464,6 +477,11 @@ public actor AttachManager {
 
     func update(_ id: String, state: ReverseAttachClient.State) async {
         grants[id]?.state = state
+        if let c = clients[id] {
+            let metrics = await c.reconnectMetrics()
+            grants[id]?.reconnectAttempts = metrics.attempts
+            grants[id]?.lastConnectedAt = metrics.lastConnectedAt
+        }
         if case .ended = state {
             // an ended owner grant is retired through the revoke path at once, so its row and
             // minted secret do not wait for a sweep.
@@ -772,6 +790,10 @@ extension AttachManager.Grant {
             "expires_in_secs": .number(max(0, expiresAt.timeIntervalSinceNow).rounded()),
         ]
         if let warning { o["warning"] = .string(warning) }
+        if reconnectAttempts > 0 { o["reconnect_attempts"] = .number(Double(reconnectAttempts)) }
+        if let lastConnectedAt {
+            o["last_connected_at"] = .string(ISO8601DateFormatter().string(from: lastConnectedAt))
+        }
         switch state {
         case .idle: o["state"] = "idle"
         case .dialing: o["state"] = "dialing"

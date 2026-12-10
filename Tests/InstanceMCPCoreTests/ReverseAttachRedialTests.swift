@@ -1,6 +1,115 @@
 import Foundation
+import Network
 import XCTest
 @testable import InstanceMCPCore
+
+/// Fake WebSocket relay that can drop active sessions, simulate temporary network outages
+/// by refusing upgrades until restored, and exercise MCP `echo` across reconnects.
+final class OutageRelayRuntime: @unchecked Sendable {
+    private(set) var port: UInt16 = 0
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "outage-relay-runtime")
+    private var accepting = true
+    private var conn: NWConnection?
+    private var _acceptedSessions = 0
+    private var _rejectedAttempts = 0
+    private var _echoReplies: [String] = []
+    private var callSeq = 10
+
+    var acceptedSessions: Int { queue.sync { _acceptedSessions } }
+    var rejectedAttempts: Int { queue.sync { _rejectedAttempts } }
+    var echoReplies: [String] { queue.sync { _echoReplies } }
+
+    init() throws {
+        let params = NWParameters.tcp
+        let ws = NWProtocolWebSocket.Options()
+        ws.autoReplyPing = true
+        params.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
+        listener = try NWListener(using: params, on: .any)
+        let sem = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { [weak self] st in
+            if case .ready = st { self?.port = self?.listener.port?.rawValue ?? 0; sem.signal() }
+            if case .failed = st { sem.signal() }
+        }
+        listener.newConnectionHandler = { [weak self] c in self?.handle(c) }
+        listener.start(queue: queue)
+        sem.wait()
+    }
+
+    func stop() {
+        queue.sync {
+            accepting = false
+            conn?.cancel()
+            conn = nil
+        }
+        listener.cancel()
+    }
+
+    func simulateOutage() {
+        queue.sync {
+            accepting = false
+            conn?.cancel()
+            conn = nil
+        }
+    }
+
+    func restoreRelay() {
+        queue.sync {
+            accepting = true
+        }
+    }
+
+    private func handle(_ c: NWConnection) {
+        guard accepting else {
+            _rejectedAttempts += 1
+            c.cancel()
+            return
+        }
+        _acceptedSessions += 1
+        let sessionIndex = _acceptedSessions
+        conn = c
+        c.stateUpdateHandler = { [weak self] st in
+            if case .ready = st { self?.onReady(c, sessionIndex: sessionIndex) }
+        }
+        c.start(queue: queue)
+    }
+
+    private func onReady(_ c: NWConnection, sessionIndex: Int) {
+        receiveLoop(c, sessionIndex: sessionIndex)
+        sendText(c, ["jsonrpc": "2.0", "id": 1, "method": "initialize",
+                     "params": ["protocolVersion": "2025-06-18", "capabilities": [:],
+                                "clientInfo": ["name": "openab-pty", "version": "t"]]])
+    }
+
+    private func sendText(_ c: NWConnection, _ v: JSONValue) {
+        let meta = NWProtocolWebSocket.Metadata(opcode: .text)
+        let ctx = NWConnection.ContentContext(identifier: "t", metadata: [meta])
+        c.send(content: try! JSONCoding.encoder.encode(v), contentContext: ctx, isComplete: true, completion: .idempotent)
+    }
+
+    private func receiveLoop(_ c: NWConnection, sessionIndex: Int) {
+        c.receiveMessage { [weak self] data, _, _, error in
+            guard let self, error == nil, let data else { return }
+            if let v = try? JSONCoding.decoder.decode(JSONValue.self, from: data),
+               let id = v["id"]?.intValue {
+                if id == 1 {
+                    self.sendText(c, ["jsonrpc": "2.0", "method": "notifications/initialized"])
+                    self.callSeq += 1
+                    let cid = self.callSeq
+                    self.sendText(c, [
+                        "jsonrpc": "2.0",
+                        "id": .number(Double(cid)),
+                        "method": "tools/call",
+                        "params": ["name": "echo", "arguments": ["msg": .string("session-\(sessionIndex)")]]
+                    ])
+                } else if let text = v["result"]?["content"]?.arrayValue?.first?["text"]?.stringValue {
+                    self._echoReplies.append(text)
+                }
+            }
+            self.receiveLoop(c, sessionIndex: sessionIndex)
+        }
+    }
+}
 
 /// Dead-peer deadline and jittered redial ( step 7, plan §5). The pure
 /// rules take the time and the random draw as arguments, so they run on a fake
@@ -98,5 +207,123 @@ final class ReverseAttachRedialTests: XCTestCase {
         XCTAssertEqual(runtime.connections, 1, "a redial after expiry: \(states.all)")
         let scheduled = states.all.contains { if case .waitingToRedial = $0 { return true }; return false }
         XCTAssertFalse(scheduled, "a redial was scheduled past expiry: \(states.all)")
+    }
+
+    func testNetworkOutageAutoReconnectsWithBackoffLogsAndFreshSessionState() async throws {
+        let relay = try OutageRelayRuntime()
+        defer { relay.stop() }
+        let states = StateSink()
+        let logs = LogSink()
+        var cfg = ReverseAttachClient.Config(
+            runtime: URL(string: "ws://127.0.0.1:\(relay.port)")!,
+            session: "router-drop",
+            secret: "s",
+            profile: .owner,
+            deadline: Date().addingTimeInterval(30)
+        )
+        cfg.initialBackoff = 0.08
+        cfg.maxBackoff = 0.25
+        cfg.keepaliveInterval = 0
+        cfg.deadPeerAfter = 10
+        let server = MCPServer(name: "t", version: "0", tools: [EchoTool()])
+        let client = ReverseAttachClient(
+            config: cfg, server: server,
+            onStateChange: { states.push($0) },
+            log: { logs.append($0) }
+        )
+        await client.start()
+        let attachedFirst = await pollUntil(5) { relay.echoReplies == ["session-1"] }
+        XCTAssertTrue(attachedFirst, "initial attach failed: \(logs.all)")
+
+        // Drop active socket & refuse incoming connects long enough for multiple backoff retries.
+        relay.simulateOutage()
+        let retriedMultiple = await pollUntil(5) { relay.rejectedAttempts >= 2 }
+        XCTAssertTrue(retriedMultiple, "expected >= 2 rejected redial attempts during outage: \(logs.all)")
+
+        relay.restoreRelay()
+        let reconnected = await pollUntil(6) { relay.echoReplies.contains("session-2") }
+        XCTAssertTrue(reconnected, "did not auto-reconnect after relay recovery: \(logs.all)")
+        let deadlineReached = await pollUntil(2) {
+            logs.all.contains(where: { $0.contains("reconnected after ") })
+        }
+        XCTAssertTrue(deadlineReached, "missing reconnect log: \(logs.all)")
+
+        let metrics = await client.reconnectMetrics()
+        XCTAssertEqual(metrics.attempts, 0, "reconnectAttempts should reset after successful attach")
+        XCTAssertNotNil(metrics.lastConnectedAt)
+        let lines = logs.all
+        XCTAssertTrue(lines.contains(where: { $0.contains("redial attempt #1") }), "\(lines)")
+        XCTAssertTrue(lines.contains(where: { $0.contains("redial attempt #2") }), "\(lines)")
+        XCTAssertTrue(lines.contains(where: { $0.contains("reconnected after ") }), "\(lines)")
+        await client.cancel()
+    }
+
+    func testBackoffEscalatesToCapAndDoesNotResetOnFailedDialPastStableAfter() async throws {
+        let relay = try OutageRelayRuntime()
+        defer { relay.stop() }
+        relay.simulateOutage()
+        let states = StateSink()
+        var cfg = ReverseAttachClient.Config(
+            runtime: URL(string: "ws://127.0.0.1:\(relay.port)")!,
+            session: "cap-check",
+            secret: "s",
+            profile: .observe,
+            deadline: Date().addingTimeInterval(30)
+        )
+        cfg.initialBackoff = 0.04
+        cfg.maxBackoff = 0.12
+        cfg.stableAfter = 0.05  // shorter than total failed outage to verify failed dials don't reset backoff
+        cfg.keepaliveInterval = 0
+        let client = ReverseAttachClient(
+            config: cfg,
+            server: MCPServer(name: "t", version: "0", tools: [EchoTool()]),
+            onStateChange: { states.push($0) }
+        )
+        await client.start()
+        let collected = await pollUntil(5) {
+            states.all.filter { if case .waitingToRedial = $0 { return true }; return false }.count >= 4
+        }
+        await client.cancel()
+        XCTAssertTrue(collected, "expected >=4 backoff waits: \(states.all)")
+
+        let waits = states.all.compactMap { s -> Double? in
+            if case .waitingToRedial(let w) = s { return w }
+            return nil
+        }
+        // Step 1: [0.02, 0.04], Step 2: [0.04, 0.08], Step 3 & 4 capped at [0.06, 0.12].
+        XCTAssertTrue(waits[0] <= 0.04 + 1e-9, "waits=\(waits)")
+        XCTAssertTrue(waits[2] >= 0.06 - 1e-9 && waits[2] <= 0.12 + 1e-9, "waits=\(waits)")
+        XCTAssertTrue(waits[3] >= 0.06 - 1e-9 && waits[3] <= 0.12 + 1e-9, "waits=\(waits)")
+    }
+
+    func testNormalShutdownDoesNotTriggerReconnectLoop() async throws {
+        let relay = try OutageRelayRuntime()
+        defer { relay.stop() }
+        let logs = LogSink()
+        var cfg = ReverseAttachClient.Config(
+            runtime: URL(string: "ws://127.0.0.1:\(relay.port)")!,
+            session: "clean-stop",
+            secret: "s",
+            profile: .observe,
+            deadline: Date().addingTimeInterval(30)
+        )
+        cfg.initialBackoff = 0.05
+        cfg.keepaliveInterval = 0
+        let client = ReverseAttachClient(
+            config: cfg,
+            server: MCPServer(name: "t", version: "0", tools: [EchoTool()]),
+            log: { logs.append($0) }
+        )
+        await client.start()
+        let ready = await pollUntil(5) { relay.echoReplies == ["session-1"] }
+        XCTAssertTrue(ready)
+
+        await client.cancel()
+        let state = await client.state
+        XCTAssertEqual(state, .ended(.cancelled))
+        try await Task.sleep(nanoseconds: 400_000_000)
+        XCTAssertEqual(relay.acceptedSessions, 1)
+        XCTAssertFalse(logs.all.contains(where: { $0.contains("redial attempt") }), "\(logs.all)")
+        XCTAssertTrue(logs.all.contains(where: { $0.contains("shutting down; stopping reconnect loop") }), "\(logs.all)")
     }
 }

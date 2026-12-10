@@ -190,14 +190,28 @@ fn switchboard_close(code: u16) -> Disposition {
     }
 }
 
-fn wait_for_retry(backoff: &mut u64) {
+fn next_retry_wait(backoff: &mut u64) -> Duration {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .subsec_nanos();
     let (delay, next) = next_delay(*backoff, nanos % 401);
-    thread::sleep(delay);
     *backoff = next;
+    delay
+}
+
+fn sleep_cancellable(delay: Duration, cancelled: &AtomicBool) -> bool {
+    let until = Instant::now() + delay;
+    loop {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        thread::sleep(left.min(Duration::from_millis(50)));
+    }
 }
 
 fn next_delay(seconds: u64, jitter: u32) -> (Duration, u64) {
@@ -318,6 +332,14 @@ pub(crate) fn run(config: Config) -> i32 {
 }
 
 fn run_with_retry_policy(config: Config, retry: RetryPolicy) -> i32 {
+    run_with_retry_policy_and_cancel(config, retry, Arc::new(AtomicBool::new(false)))
+}
+
+fn run_with_retry_policy_and_cancel(
+    config: Config,
+    retry: RetryPolicy,
+    cancelled: Arc<AtomicBool>,
+) -> i32 {
     if config.profile == "owner" {
         crate::platform::linux::seat::warm_up(crate::platform::linux::wlroots::seat_command);
         let ups = crate::backend::build_for_daemon(&crate::backend::EnvIn::from_env());
@@ -325,7 +347,6 @@ fn run_with_retry_policy(config: Config, retry: RetryPolicy) -> i32 {
             *store = ups;
         }
     }
-    let cancelled = AtomicBool::new(false);
     let tuning = DialTuning {
         inbound_idle: Some(Duration::from_secs(75)),
         max_calls: Some(16),
@@ -334,16 +355,30 @@ fn run_with_retry_policy(config: Config, retry: RetryPolicy) -> i32 {
     // Calls that are still unwinding after a redial count against the limit too.
     let in_flight = Arc::new(AtomicUsize::new(0));
     let mut backoff = 1;
+    let mut reconnect_attempts: u32 = 0;
     eprintln!(
         "switchboard: outbound-only; serving profile {}",
         config.profile
     );
     loop {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            eprintln!("switchboard: shutting down; stopping reconnect loop");
+            return 0;
+        }
         let secret = match read_secret(&config.secret_file) {
             Ok(secret) => secret,
             Err(error) => {
-                eprintln!("{error}; retrying");
-                wait_for_retry(&mut backoff);
+                reconnect_attempts = reconnect_attempts.saturating_add(1);
+                let prev_backoff = backoff;
+                let delay = next_retry_wait(&mut backoff);
+                eprintln!(
+                    "{error}; retrying (attempt #{reconnect_attempts} in {:.1}s, backoff {prev_backoff}s, max 60s)",
+                    delay.as_secs_f64()
+                );
+                if !sleep_cancellable(delay, &cancelled) {
+                    eprintln!("switchboard: shutting down; stopping reconnect loop");
+                    return 0;
+                }
                 continue;
             }
         };
@@ -354,10 +389,19 @@ fn run_with_retry_policy(config: Config, retry: RetryPolicy) -> i32 {
                 return 2;
             }
         };
+        let failure_reason: String;
         match dial(request, HANDSHAKE_TIMEOUT) {
             Ok(mut socket) => {
                 let connected_at = Instant::now();
-                eprintln!("switchboard: attached");
+                if reconnect_attempts > 0 {
+                    eprintln!(
+                        "switchboard: reconnected after {reconnect_attempts} attempt(s) at {}",
+                        crate::attach::now_epoch_secs()
+                    );
+                } else {
+                    eprintln!("switchboard: attached");
+                }
+                reconnect_attempts = 0;
                 let end = serve_socket(
                     &mut socket,
                     config.profile,
@@ -369,43 +413,61 @@ fn run_with_retry_policy(config: Config, retry: RetryPolicy) -> i32 {
                 );
                 backoff = retry.after_attachment(backoff, connected_at.elapsed());
                 match end {
-                    SocketEnd::Cancelled => return TERMINAL_EXIT,
+                    SocketEnd::Cancelled => {
+                        eprintln!("switchboard: shutting down; stopping reconnect loop");
+                        return TERMINAL_EXIT;
+                    }
                     SocketEnd::Stop(reason) => {
                         eprintln!("switchboard: stopped ({reason})");
                         return TERMINAL_EXIT;
                     }
-                    SocketEnd::Redial => eprintln!("switchboard: disconnected; retrying"),
+                    SocketEnd::Redial => failure_reason = String::from("disconnected"),
                 }
             }
-            Err(DialError::Network(class)) => eprintln!("switchboard: {class}; retrying"),
-            Err(DialError::Handshake(error)) => {
-                match handshake_status(&error) {
-                    Some(status) if retry.auth_delay_for(status).is_some() => {
-                        let delay = retry.auth_delay_for(status).expect("401 or 403");
-                        eprintln!("switchboard: credential refused (HTTP {status}); retrying in {} seconds", delay.as_secs());
-                        thread::sleep(delay);
-                        continue;
+            Err(DialError::Network(class)) => failure_reason = String::from(class),
+            Err(DialError::Handshake(error)) => match handshake_status(&error) {
+                Some(status) if retry.auth_delay_for(status).is_some() => {
+                    let delay = retry.auth_delay_for(status).expect("401 or 403");
+                    reconnect_attempts = reconnect_attempts.saturating_add(1);
+                    eprintln!(
+                            "switchboard: credential refused (HTTP {status}); redial attempt #{reconnect_attempts} in {} seconds",
+                            delay.as_secs()
+                        );
+                    if !sleep_cancellable(delay, &cancelled) {
+                        eprintln!("switchboard: shutting down; stopping reconnect loop");
+                        return 0;
                     }
-                    Some(status) => eprintln!("switchboard: attach HTTP {status}; retrying"),
-                    None => {
-                        let class = match *error {
-                            Error::Tls(_) => "TLS verification or negotiation failed",
-                            Error::Io(ref error)
-                                if error
-                                    .get_ref()
-                                    .is_some_and(|source| source.is::<rustls::Error>()) =>
-                            {
-                                "TLS verification or negotiation failed"
-                            }
-                            Error::Io(_) => "handshake I/O failed",
-                            _ => "WebSocket handshake rejected",
-                        };
-                        eprintln!("switchboard: {class}; retrying");
-                    }
+                    continue;
                 }
-            }
+                Some(status) => failure_reason = format!("attach HTTP {status}"),
+                None => {
+                    let class = match *error {
+                        Error::Tls(_) => "TLS verification or negotiation failed",
+                        Error::Io(ref error)
+                            if error
+                                .get_ref()
+                                .is_some_and(|source| source.is::<rustls::Error>()) =>
+                        {
+                            "TLS verification or negotiation failed"
+                        }
+                        Error::Io(_) => "handshake I/O failed",
+                        _ => "WebSocket handshake rejected",
+                    };
+                    failure_reason = String::from(class);
+                }
+            },
         }
-        wait_for_retry(&mut backoff);
+        reconnect_attempts = reconnect_attempts.saturating_add(1);
+        let prev_backoff = backoff;
+        let delay = next_retry_wait(&mut backoff);
+        eprintln!(
+            "switchboard: {failure_reason}; retrying (attempt #{reconnect_attempts} in {:.1}s, backoff {prev_backoff}s, max 60s)",
+            delay.as_secs_f64()
+        );
+        if !sleep_cancellable(delay, &cancelled) {
+            eprintln!("switchboard: shutting down; stopping reconnect loop");
+            return 0;
+        }
     }
 }
 
@@ -595,5 +657,104 @@ mod tests {
         assert!(matches!(end, SocketEnd::Redial));
         assert!(start.elapsed() >= Duration::from_millis(120));
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn switchboard_outage_reconnects_and_cancel_stops_loop() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        crate::install_crypto_provider();
+        let scratch = TempDir::new();
+        let path = scratch.path.join("secret");
+        fs::write(&path, "synthetic-test\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let accepting = Arc::new(AtomicBool::new(true));
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let rejected = Arc::new(AtomicUsize::new(0));
+
+        let srv_accept = accepting.clone();
+        let srv_stop = stop_server.clone();
+        let srv_acc_count = accepted.clone();
+        let srv_rej_count = rejected.clone();
+        let srv = thread::spawn(move || {
+            while !srv_stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if !srv_accept.load(Ordering::Acquire) {
+                            srv_rej_count.fetch_add(1, Ordering::AcqRel);
+                            drop(stream);
+                            continue;
+                        }
+                        stream.set_nonblocking(false).unwrap();
+                        let Ok(mut ws) = tungstenite::accept(stream) else {
+                            continue;
+                        };
+                        let n = srv_acc_count.fetch_add(1, Ordering::AcqRel) + 1;
+                        if n == 1 {
+                            // Drop first session after a brief moment to simulate network drop.
+                            thread::sleep(Duration::from_millis(60));
+                            drop(ws);
+                        } else {
+                            while !srv_stop.load(Ordering::Acquire) {
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                            let _ = ws.close(None);
+                        }
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(15)),
+                }
+            }
+        });
+
+        let config = Config {
+            url: format!("ws://127.0.0.1:{port}/vm/attach"),
+            secret_file: path,
+            profile: "observe",
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let c_clone = cancelled.clone();
+        let handle = thread::spawn(move || {
+            run_with_retry_policy_and_cancel(config, RetryPolicy::default(), c_clone)
+        });
+
+        fn wait(limit: Duration, mut pred: impl FnMut() -> bool) -> bool {
+            let until = Instant::now() + limit;
+            while Instant::now() < until {
+                if pred() {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            pred()
+        }
+
+        assert!(wait(Duration::from_secs(4), || accepted
+            .load(Ordering::Acquire)
+            >= 1));
+        accepting.store(false, Ordering::Release);
+        assert!(wait(Duration::from_secs(6), || rejected
+            .load(Ordering::Acquire)
+            >= 1));
+        accepting.store(true, Ordering::Release);
+        assert!(wait(Duration::from_secs(6), || accepted
+            .load(Ordering::Acquire)
+            >= 2));
+
+        // Clean shutdown must stop promptly without further reconnect attempts.
+        cancelled.store(true, Ordering::Release);
+        assert!(wait(Duration::from_secs(3), || handle.is_finished()));
+        assert_eq!(handle.join().unwrap(), TERMINAL_EXIT);
+        let before = accepted.load(Ordering::Acquire);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(accepted.load(Ordering::Acquire), before);
+
+        stop_server.store(true, Ordering::Release);
+        srv.join().unwrap();
     }
 }

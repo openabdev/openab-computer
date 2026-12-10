@@ -226,6 +226,9 @@ impl Client {
                 ended: None,
                 expires_at_epoch_secs: now_epoch_secs() + 60,
                 cancelled: cancelled.clone(),
+                reconnect_attempts: 0,
+                last_connected_at: None,
+                redial_in_secs: None,
                 secret: "s".to_string(),
             },
         );

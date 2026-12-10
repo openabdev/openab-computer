@@ -86,6 +86,9 @@ fn start(
             ended: None,
             expires_at_epoch_secs: deadline_epoch_secs,
             cancelled: cancelled.clone(),
+            reconnect_attempts: 0,
+            last_connected_at: None,
+            redial_in_secs: None,
             secret: "s".to_string(),
         },
     );
@@ -193,4 +196,141 @@ fn no_redial_after_the_grant_expires_even_when_the_runtime_pings() {
         .get(GRANT)
         .and_then(|g| g.ended.clone());
     assert_eq!(ended_reason.as_deref(), Some("deadline"));
+}
+
+#[test]
+fn network_outage_recovers_automatically_with_backoff_and_clean_shutdown() {
+    use serde_json::json;
+    use std::sync::atomic::AtomicBool;
+    use tungstenite::Message;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let accepting = Arc::new(AtomicBool::new(true));
+    let drop_active = Arc::new(AtomicBool::new(false));
+    let stop_server = Arc::new(AtomicBool::new(false));
+    let rejected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let echo_replies = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let srv_accepting = accepting.clone();
+    let srv_drop = drop_active.clone();
+    let srv_stop = stop_server.clone();
+    let srv_rejected = rejected.clone();
+    let srv_replies = echo_replies.clone();
+
+    let srv_handle = thread::spawn(move || {
+        let mut session_idx = 0usize;
+        while !srv_stop.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    if !srv_accepting.load(Ordering::Acquire) {
+                        srv_rejected.fetch_add(1, Ordering::AcqRel);
+                        drop(stream);
+                        continue;
+                    }
+                    stream.set_nonblocking(false).unwrap();
+                    let Ok(mut ws) = tungstenite::accept(stream) else {
+                        continue;
+                    };
+                    session_idx += 1;
+                    let idx = session_idx;
+                    let _ = ws.send(Message::Text(
+                        json!({"jsonrpc":"2.0","id":idx,"method":"initialize","params":{}})
+                            .to_string(),
+                    ));
+                    // Read the initialize reply for this session.
+                    let _ = ws.get_ref();
+                    let read_deadline = Instant::now() + Duration::from_secs(3);
+                    while Instant::now() < read_deadline {
+                        if let Ok(Message::Text(txt)) = ws.read() {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                                if v["id"].as_u64() == Some(idx as u64)
+                                    && v["result"]["protocolVersion"].is_string()
+                                {
+                                    srv_replies.lock().unwrap().push(format!("outage-s{idx}"));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // On session 1, wait until drop_active flips, then drop the socket abruptly.
+                    if idx == 1 {
+                        while !srv_drop.load(Ordering::Acquire) && !srv_stop.load(Ordering::Acquire)
+                        {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                    } else {
+                        while !srv_stop.load(Ordering::Acquire) {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                    drop(ws);
+                }
+                Err(_) => thread::sleep(Duration::from_millis(15)),
+            }
+        }
+    });
+
+    let (registry, cancelled, handle) = start(
+        port,
+        now_epoch_secs() + 60,
+        DialTuning {
+            keepalive: None,
+            inbound_idle: None,
+            ..DialTuning::default()
+        },
+    );
+
+    assert!(wait_until(Duration::from_secs(4), || {
+        echo_replies.lock().unwrap().as_slice() == ["outage-s1"]
+    }));
+    {
+        let map = registry.lock().unwrap();
+        let g = map.get(GRANT).unwrap();
+        assert_eq!(g.state, "attached");
+        assert_eq!(g.reconnect_attempts, 0);
+        assert!(g.last_connected_at.is_some());
+    }
+
+    // Trigger simulated network outage: drop active socket and refuse new connections.
+    accepting.store(false, Ordering::Release);
+    drop_active.store(true, Ordering::Release);
+    assert!(wait_until(Duration::from_secs(6), || {
+        rejected.load(Ordering::Acquire) >= 1
+    }));
+    {
+        let map = registry.lock().unwrap();
+        let g = map.get(GRANT).unwrap();
+        assert_eq!(g.state, "redialing");
+        assert!(g.reconnect_attempts >= 1);
+    }
+
+    // Restore network and verify automatic recovery without human intervention.
+    accepting.store(true, Ordering::Release);
+    assert!(wait_until(Duration::from_secs(8), || {
+        echo_replies
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "outage-s2")
+    }));
+    {
+        let map = registry.lock().unwrap();
+        let g = map.get(GRANT).unwrap();
+        assert_eq!(g.state, "attached");
+        assert_eq!(g.reconnect_attempts, 0);
+    }
+
+    // Normal shutdown must stop cleanly without spawning a reconnect loop.
+    let count_before_stop = echo_replies.lock().unwrap().len();
+    cancelled.store(true, Ordering::Release);
+    assert!(wait_until(Duration::from_secs(4), || handle.is_finished()));
+    handle.join().unwrap();
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(echo_replies.lock().unwrap().len(), count_before_stop);
+
+    stop_server.store(true, Ordering::Release);
+    srv_handle.join().unwrap();
 }

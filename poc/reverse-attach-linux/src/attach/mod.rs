@@ -37,6 +37,12 @@ pub(crate) struct GrantInfo {
     pub(crate) ended: Option<String>,
     pub(crate) expires_at_epoch_secs: u64,
     pub(crate) cancelled: Arc<AtomicBool>,
+    /// Number of reconnect attempts since the last healthy attach.
+    pub(crate) reconnect_attempts: u32,
+    /// Epoch seconds when the grant last attached, if ever.
+    pub(crate) last_connected_at: Option<u64>,
+    /// Delay until the next scheduled redial while in `redialing`, if any.
+    pub(crate) redial_in_secs: Option<u64>,
     /// The attach secret this grant dials with. Held so the grant can be
     /// persisted and resumed after a restart (#12); never in `grant_json`.
     pub(crate) secret: String,
@@ -66,6 +72,37 @@ pub(crate) fn set_state(registry: &Registry, grant_id: &str, state: &str) {
         if let Some(g) = map.get_mut(grant_id) {
             g.state = state.to_string();
             g.ended = None;
+            if state != "redialing" {
+                g.redial_in_secs = None;
+            }
+        }
+    }
+}
+
+pub(crate) fn set_attached(registry: &Registry, grant_id: &str, at_epoch_secs: u64) {
+    if let Ok(mut map) = registry.lock() {
+        if let Some(g) = map.get_mut(grant_id) {
+            g.state = "attached".to_string();
+            g.ended = None;
+            g.reconnect_attempts = 0;
+            g.last_connected_at = Some(at_epoch_secs);
+            g.redial_in_secs = None;
+        }
+    }
+}
+
+pub(crate) fn set_reconnecting(
+    registry: &Registry,
+    grant_id: &str,
+    attempts: u32,
+    redial_in_secs: u64,
+) {
+    if let Ok(mut map) = registry.lock() {
+        if let Some(g) = map.get_mut(grant_id) {
+            g.state = "redialing".to_string();
+            g.ended = None;
+            g.reconnect_attempts = attempts;
+            g.redial_in_secs = Some(redial_in_secs);
         }
     }
 }
@@ -75,6 +112,7 @@ pub(crate) fn set_ended(registry: &Registry, grant_id: &str, reason: &str) {
         if let Some(g) = map.get_mut(grant_id) {
             g.state = "ended".to_string();
             g.ended = Some(reason.to_string());
+            g.redial_in_secs = None;
         }
     }
     // A terminal grant must not be resumed after a restart.
@@ -100,6 +138,15 @@ pub(crate) fn grant_json(g: &GrantInfo) -> Value {
     }
     if let Some(ended) = &g.ended {
         out["ended"] = Value::String(ended.clone());
+    }
+    if g.reconnect_attempts > 0 {
+        out["reconnect_attempts"] = Value::Number(g.reconnect_attempts.into());
+    }
+    if let Some(last) = g.last_connected_at {
+        out["last_connected_at"] = Value::Number(last.into());
+    }
+    if let Some(delay) = g.redial_in_secs {
+        out["redial_in_secs"] = Value::Number(delay.into());
     }
     out
 }
