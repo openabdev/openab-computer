@@ -28,6 +28,8 @@ public final class DirectBindListener: @unchecked Sendable {
     private let whois: @Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ auditLabel: String, _ identity: WhoIsIdentity?) async -> String?
     private let onAuditDrop: (@Sendable (Int) -> Void)?
     private let retryDelay: TimeInterval
+    private var allowedHosts: Set<String>
+    private let allowLoopbackHosts: Bool
     private let queue = DispatchQueue(label: "oab-computer.direct-bind")
     private let addressQueue = DispatchQueue(label: "oab-computer.direct-bind.address")
     private var addressReadInFlight = false
@@ -48,7 +50,9 @@ public final class DirectBindListener: @unchecked Sendable {
                 identify: @escaping @Sendable (String) async -> WhoIsIdentity? = { _ in nil },
                 whois: @escaping @Sendable (String, UInt16, HTTPRequest, String, WhoIsIdentity?) async -> String?,
                 onAuditDrop: (@Sendable (Int) -> Void)? = nil,
-                retryDelay: TimeInterval = DirectBindListener.bindRetry) {
+                retryDelay: TimeInterval = DirectBindListener.bindRetry,
+                allowedHosts: Set<String> = MCPRequestGuard.loopbackHosts,
+                allowLoopbackHosts: Bool = true) {
         self.address = address
         self.port = port
         self.endpoint = endpoint
@@ -57,6 +61,17 @@ public final class DirectBindListener: @unchecked Sendable {
         self.whois = whois
         self.onAuditDrop = onAuditDrop
         self.retryDelay = retryDelay
+        self.allowedHosts = allowedHosts
+        self.allowLoopbackHosts = allowLoopbackHosts
+    }
+
+    /// Updates the Host allow-list for both any active listener and future rebinds.
+    public func setAllowedHosts(_ hosts: Set<String>) {
+        queue.async {
+            self.allowedHosts = hosts
+            self.serving?.server.setAllowedHosts(hosts)
+            self.starting?.server.setAllowedHosts(hosts)
+        }
     }
 
     /// Serves `identity`: starts a listener for it, replacing the serving one.
@@ -121,6 +136,8 @@ public final class DirectBindListener: @unchecked Sendable {
         serving = nil
         do {
             let server = try LoopbackHTTPServer(host: ip, port: port, endpoint: endpoint, log: log,
+                                                allowedHosts: allowedHosts, tailnetPort: String(port),
+                                                allowLoopbackHosts: allowLoopbackHosts,
                                                 identity: target.identity, identify: identify, whois: whois,
                                                 onAuditDrop: onAuditDrop,
                                                 connectionLimit: DirectBindListener.connectionLimit)

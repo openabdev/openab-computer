@@ -53,6 +53,46 @@ final class ConformanceVectorTests: XCTestCase {
         }
     }
 
+    /// The owner lifetime cap in `owner_runtime_vectors.json` (`owner_ttl_cap`) must equal
+    /// `AttachManager.ownerGrantMaxSeconds`, and the create path must refuse what the table refuses.
+    func testOwnerTTLCapVectors() throws {
+        let doc = try load("owner_runtime_vectors.json")
+        let cap = try XCTUnwrap(doc["owner_ttl_cap"] as? [String: Any])
+        let max = try XCTUnwrap(cap["max_seconds"] as? Int)
+        XCTAssertEqual(AttachManager.ownerGrantMaxSeconds, TimeInterval(max))
+        XCTAssertEqual(max, 31_536_000)
+        let cases = try XCTUnwrap(cap["cases"] as? [[String: Any]])
+        XCTAssertGreaterThanOrEqual(cases.count, 5)
+        for c in cases {
+            let ttl = try XCTUnwrap(c["ttl_secs"] as? Int)
+            let expect = try XCTUnwrap(c["expect"] as? String)
+            XCTAssertEqual(AttachManager.ttlAllowed(TimeInterval(ttl), for: .owner), expect == "allow",
+                           "owner ttl \(ttl)")
+        }
+        // Observe keeps its 24 h cap (Q3).
+        XCTAssertTrue(AttachManager.ttlAllowed(AttachManager.maxTTL, for: .observe))
+        XCTAssertFalse(AttachManager.ttlAllowed(AttachManager.maxTTL + 1, for: .observe))
+    }
+
+    /// A 366-day owner request is a 400 before the presence check and before any mint.
+    func testA366DayOwnerRequestIsRefusedBeforeTheGate() async throws {
+        let gate = FakeOwnerGate(.allowed)
+        let mint = MintCounter()
+        let mgr = AttachManager(server: fullServer(), ownerGate: gate, mint: mint.mint)
+        do {
+            _ = try await mgr.createOwner(
+                AttachManager.Request(runtime: URL(string: "wss://127.0.0.1:9")!, session: "cap366",
+                                      profile: .owner, ttl: 366 * 24 * 3600,
+                                      secret: nil, adminCredential: "fake-admin"),
+                principal: "a@b")
+            XCTFail("a 366-day owner grant must be refused")
+        } catch let f as AttachManager.Failure {
+            XCTAssertEqual(f, .badRequest("ttl_secs must be 1...31536000"))
+        }
+        XCTAssertEqual(gate.callCount, 0)
+        XCTAssertEqual(mint.count, 0)
+    }
+
     func testReverseAttachVectors() throws {
         let doc = try load("reverse_attach_vectors.json")
         let terminals: [String: ReverseAttachClient.Terminal] = [
@@ -125,6 +165,7 @@ final class ConformanceVectorTests: XCTestCase {
         XCTAssertEqual(doc["profiles"] as? [String], ToolProfile.allCases.map(\.rawValue))
         XCTAssertEqual(doc["default_profile"] as? String, ToolProfile.defaultProfile.rawValue)
         XCTAssertEqual(doc["rejection_message"] as? String, ToolProfile.rejectionMessage)
+        XCTAssertEqual(doc["owner_local_only_message"] as? String, AttachManager.ownerLocalOnlyMessage)
         let retired = try XCTUnwrap(doc["retired_warning"] as? String)
         XCTAssertEqual(retired, ToolProfile.retiredWarning)
 
@@ -162,10 +203,10 @@ final class ConformanceVectorTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(cases.count, 14)
         for (i, c) in cases.enumerated() {
             let name = c["name"] as? String ?? "?"
-            let mgr = AttachManager(server: fullServer())
+            let mgr = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate())
             let ep = MCPHTTPEndpoint(server: fullServer(), auth: AuthPolicy(allowedLogins: ["a@b"]), attach: mgr)
             var body = c["body"] as? [String: Any] ?? [:]
-            body["runtime"] = "ws://127.0.0.1:9"; body["session"] = "v\(i)"; body["secret"] = "s"
+            body["runtime"] = "wss://127.0.0.1:9"; body["session"] = "v\(i)"; body["secret"] = "s"
             let data = try JSONSerialization.data(withJSONObject: body)
             let r = await ep.handle(HTTPRequest(method: "POST", path: "/attach", query: nil,
                 headers: ["content-type": "application/json", "tailscale-user-login": "a@b", "x-forwarded-for": "100.1.1.1"],
@@ -175,6 +216,12 @@ final class ConformanceVectorTests: XCTestCase {
             let got = decodeJSON(r.body)
             if expect["status"] as? Int == 400 {
                 XCTAssertEqual(got["error"]?.stringValue, ToolProfile.rejectionMessage, name)
+                continue
+            }
+            if expect["status"] as? Int == 403 {
+                XCTAssertEqual(got["error"]?.stringValue, doc["owner_local_only_message"] as? String, name)
+                let listed = await mgr.list()
+                XCTAssertEqual(listed.count, 0, name)
                 continue
             }
             XCTAssertEqual(got["profile"]?.stringValue, expect["profile"] as? String, name)

@@ -22,7 +22,7 @@ final class GrantPersistenceTests: XCTestCase {
     }
 
     private func grant(_ id: String, expiresIn: TimeInterval) -> PersistedGrant {
-        PersistedGrant(id: id, runtime: URL(string: "ws://127.0.0.1:9")!, session: "s", profile: "owner",
+        PersistedGrant(id: id, runtime: URL(string: "ws://127.0.0.1:9")!, session: "s", profile: "observe",
                        principal: "a@b", createdAt: Date(), expiresAt: Date().addingTimeInterval(expiresIn),
                        secret: "secret-\(id)")
     }
@@ -47,6 +47,18 @@ final class GrantPersistenceTests: XCTestCase {
         let loaded = s.load()
         XCTAssertEqual(loaded.map(\.id), ["a", "b"])
         XCTAssertEqual(loaded.map(\.secret), ["secret-a", "secret-b"])
+    }
+
+    /// the store itself refuses an owner row, and its secret never reaches the secret store.
+    func testTheStoreRefusesAnOwnerRow() throws {
+        let secrets = InMemorySecretStore()
+        let s = store(secrets)
+        var owner = grant("owner-row", expiresIn: 600)
+        owner.profile = "owner"
+        s.save([owner, grant("obs", expiresIn: 600)])
+        XCTAssertEqual(s.load().map(\.id), ["obs"])
+        XCTAssertEqual(secrets.accounts, ["obs"])
+        XCTAssertFalse(try String(contentsOf: s.url, encoding: .utf8).contains("owner-row"))
     }
 
     func testRemovedGrantsLoseTheirSecrets() {
@@ -86,25 +98,28 @@ final class GrantPersistenceTests: XCTestCase {
 
     private func request(_ session: String, secret: String = "abc", ttl: TimeInterval = 60) -> AttachManager.Request {
         // Unreachable runtime: the grant exists and its client keeps redialling.
-        AttachManager.Request(runtime: "ws://127.0.0.1:9", session: session, profile: .owner,
+        AttachManager.Request(runtime: "wss://127.0.0.1:9", session: session, profile: .owner,
                               ttl: ttl, secret: secret, adminCredential: nil)
     }
 
     func testAGrantIsResumedUnderTheSameIdAfterARestart() async throws {
         let secrets = InMemorySecretStore()
-        let first = AttachManager(server: fullServer(), store: store(secrets))
-        let created = try await first.create(request("laptop", secret: "k1"), principal: "a@b")
+        let first = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate(), store: store(secrets))
+        let created = try await first.create(
+            AttachManager.Request(runtime: URL(string: "wss://127.0.0.1:9")!, session: "laptop", profile: .observe,
+                                  ttl: 60, secret: "k1", adminCredential: nil),
+            principal: "a@b")
         XCTAssertEqual(secrets.get(account: created.id), "k1")
 
         // "Restart": a fresh manager over the same store. The old one is simply
         // abandoned, as a killed process would be.
-        let second = AttachManager(server: fullServer(), store: store(secrets))
+        let second = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate(), store: store(secrets))
         let resumed = await second.resume()
         XCTAssertEqual(resumed, 1)
         let grants = await second.list()
         XCTAssertEqual(grants.map(\.id), [created.id])
         XCTAssertEqual(grants.first?.session, "laptop")
-        XCTAssertEqual(grants.first?.profile, .owner)
+        XCTAssertEqual(grants.first?.profile, .observe)
         XCTAssertEqual(grants.first?.principal, "a@b")
         XCTAssertEqual(grants.first?.expiresAt.timeIntervalSince1970 ?? 0,
                        created.expiresAt.timeIntervalSince1970, accuracy: 1)
@@ -115,25 +130,56 @@ final class GrantPersistenceTests: XCTestCase {
 
     func testARevokedGrantIsNotResumed() async throws {
         let secrets = InMemorySecretStore()
-        let mgr = AttachManager(server: fullServer(), store: store(secrets))
-        let g = try await mgr.create(request("laptop"), principal: "a@b")
+        let mgr = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate(), store: store(secrets))
+        let g = try await mgr.createOwner(request("laptop"), principal: "a@b")
         await mgr.revoke(g.id)
         XCTAssertTrue(secrets.accounts.isEmpty, "revoke deletes the Keychain secret")
-        let next = AttachManager(server: fullServer(), store: store(secrets))
+        let next = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate(), store: store(secrets))
         let resumed = await next.resume()
         XCTAssertEqual(resumed, 0)
         let remaining = await next.list()
         XCTAssertTrue(remaining.isEmpty)
     }
 
-    func testAReplacedGrantLeavesOnlyTheNewOnePersisted() async throws {
+    /// Owner grants are memory only: replacing one persists nothing.
+    func testAReplacedOwnerGrantIsNeverPersisted() async throws {
         let secrets = InMemorySecretStore()
-        let mgr = AttachManager(server: fullServer(), store: store(secrets))
-        let old = try await mgr.create(request("laptop", secret: "old"), principal: "a@b")
-        let new = try await mgr.create(request("laptop", secret: "new"), principal: "a@b")
-        XCTAssertEqual(secrets.accounts, [new.id])
+        let mgr = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate(), store: store(secrets))
+        let old = try await mgr.createOwner(request("laptop", secret: "old"), principal: "a@b")
+        let new = try await mgr.createOwner(request("laptop", secret: "new"), principal: "a@b")
+        XCTAssertTrue(secrets.accounts.isEmpty)
         XCTAssertNil(secrets.get(account: old.id))
+        XCTAssertNil(secrets.get(account: new.id))
         await mgr.revoke(new.id)
+    }
+
+    /// Restart clearing. Owner grants are never persisted: after
+    /// create, the store holds no owner row, and a fresh manager resumes no owner grant. Observe
+    /// grants in the same process still round-trip.
+    func testOwnerGrantIsNeverPersistedAndARestartStartsWithNoOwner() async throws {
+        let secrets = InMemorySecretStore()
+        let first = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate(), store: store(secrets))
+        let observe = try await first.create(
+            AttachManager.Request(runtime: URL(string: "wss://127.0.0.1:9")!, session: "lookout", profile: .observe,
+                                  ttl: 60, secret: "k-observe", adminCredential: nil),
+            principal: "a@b")
+        let owner = try await first.createOwner(request("laptop", secret: "k-owner"), principal: "a@b")
+        XCTAssertNil(secrets.get(account: owner.id), "owner secret never reaches the Keychain")
+        XCTAssertEqual(store(secrets).load().map(\.id), [observe.id], "only the observe row is on disk")
+
+        // "Restart": a fresh manager over the same store.
+        let second = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate(), store: store(secrets))
+        let resumed = await second.resume()
+        XCTAssertEqual(resumed, 1)
+        let grants = await second.list()
+        XCTAssertEqual(grants.map(\.id), [observe.id])
+        XCTAssertEqual(grants.first?.profile, .observe)
+        let ownerAfterRestart = await second.get(owner.id)
+        XCTAssertNil(ownerAfterRestart)
+
+        await second.revoke(observe.id)
+        await first.revoke(observe.id)
+        await first.revoke(owner.id)
     }
 
     /// instance-mcp#45: `sandbox` is refused, not aliased. A grant stored under it by an
@@ -144,7 +190,7 @@ final class GrantPersistenceTests: XCTestCase {
                                  profile: "sandbox", principal: "a@b", createdAt: Date(),
                                  expiresAt: Date().addingTimeInterval(600), secret: "secret-old")
         store(secrets).save([old])
-        let mgr = AttachManager(server: fullServer(), store: store(secrets))
+        let mgr = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate(), store: store(secrets))
         let resumed = await mgr.resume()
         XCTAssertEqual(resumed, 0)
         let remaining = await mgr.list()
@@ -166,7 +212,7 @@ final class GrantPersistenceTests: XCTestCase {
         _ = secrets.set("secret-old", account: "old-desktop")
 
         let audit = InMemoryAuditLog()
-        let mgr = AttachManager(server: fullServer(), store: s, audit: audit)
+        let mgr = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate(), store: s, audit: audit)
         let resumed = await mgr.resume()
         XCTAssertEqual(resumed, 1)
         let entry = try XCTUnwrap(audit.entries.first)
@@ -190,7 +236,7 @@ final class GrantPersistenceTests: XCTestCase {
         XCTAssertEqual(rewritten.map(\.requestedProfile), ["desktop"])
 
         // A second restart keeps it at observe, with the same report.
-        let again = AttachManager(server: fullServer(), store: store(secrets))
+        let again = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate(), store: store(secrets))
         _ = await again.resume()
         let g2 = await again.get("old-desktop")
         XCTAssertEqual(g2?.profile, .observe)
@@ -204,16 +250,16 @@ final class GrantPersistenceTests: XCTestCase {
     /// mapping is audited. An unmapped request writes no audit record.
     func testCreateNeverServesWiderThanTheRequestedName() async throws {
         let audit = InMemoryAuditLog()
-        let mgr = AttachManager(server: fullServer(), audit: audit)
+        let mgr = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate(), audit: audit)
         var r = request("mixed")
         r.requestedProfile = "desktop"
-        let g = try await mgr.create(r, principal: "a@b")
+        let g = try await mgr.createOwner(r, principal: "a@b")
         XCTAssertEqual(g.profile, .observe)
         XCTAssertEqual(g.warning, ToolProfile.retiredWarning)
         XCTAssertEqual(audit.entries.map { $0["source"]?.stringValue }, ["attach"])
         XCTAssertEqual(audit.entries.first?["grant"]?.stringValue, g.id)
         XCTAssertEqual(audit.entries.first?["session"]?.stringValue, "mixed")
-        let plain = try await mgr.create(request("plain"), principal: "a@b")
+        let plain = try await mgr.createOwner(request("plain"), principal: "a@b")
         XCTAssertEqual(plain.profile, .owner)
         XCTAssertEqual(audit.entries.count, 1)
         await mgr.revoke(g.id); await mgr.revoke(plain.id)
@@ -259,10 +305,44 @@ final class GrantPersistenceTests: XCTestCase {
     }
 
     func testWithoutAStoreNothingIsPersisted() async throws {
-        let mgr = AttachManager(server: fullServer())
-        let g = try await mgr.create(request("laptop"), principal: "a@b")
+        let mgr = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate())
+        let g = try await mgr.createOwner(request("laptop"), principal: "a@b")
         let resumed = await mgr.resume()
         XCTAssertEqual(resumed, 0)
         await mgr.revoke(g.id)
+    }
+
+    /// Upgrade path: a vulnerable build persisted an owner grant
+    /// in grants.json and its secret in the secret store. After the fix, resume() must
+    /// not dial it, must drop the row from the file, and must delete the stored secret.
+    func testAnOwnerGrantPersistedByAVulnerableBuildIsDroppedAndItsSecretDeletedAtResume() async throws {
+        let secrets = InMemorySecretStore()
+        let s = store(secrets)
+        var owner = grant("old-owner", expiresIn: 3600)
+        owner.secret = "fake-owner-secret"
+        // Seed as the old build did: owner row in the file, secret in the store. The store itself now
+        // refuses owner rows, so write the row as observe and rewrite its profile in the file.
+        s.save([owner, grant("keep", expiresIn: 3600)])
+        let seeded = try String(contentsOf: s.url, encoding: .utf8)
+        var obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(seeded.utf8)) as? [String: Any])
+        var rows = try XCTUnwrap(obj["grants"] as? [[String: Any]])
+        let i = try XCTUnwrap(rows.firstIndex { $0["id"] as? String == "old-owner" })
+        rows[i]["profile"] = "owner"
+        obj["grants"] = rows
+        try JSONSerialization.data(withJSONObject: obj).write(to: s.url)
+        XCTAssertEqual(secrets.accounts, ["keep", "old-owner"])
+        XCTAssertTrue(try String(contentsOf: s.url, encoding: .utf8).contains("old-owner"))
+
+        let mgr = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate(), store: s)
+        let resumed = await mgr.resume()
+
+        XCTAssertEqual(resumed, 1, "only the non-owner grant is resumed")
+        let ids = await mgr.list().map(\.id)
+        XCTAssertEqual(ids, ["keep"])
+        XCTAssertNil(secrets.get(account: "old-owner"), "the owner secret must be deleted")
+        XCTAssertEqual(secrets.accounts, ["keep"])
+        XCTAssertFalse(try String(contentsOf: s.url, encoding: .utf8).contains("old-owner"),
+                       "the owner row must be gone from grants.json")
+        await mgr.revoke("keep")
     }
 }

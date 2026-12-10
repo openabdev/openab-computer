@@ -187,7 +187,7 @@ final class ReverseAttachPolicyTests: XCTestCase {
 
 final class AttachEndpointTests: XCTestCase {
     func makeEndpoint(mint: (@Sendable (URL, String, String, TimeInterval) async throws -> (secret: String, expiresIn: TimeInterval))? = nil) -> (MCPHTTPEndpoint, AttachManager) {
-        let mgr = AttachManager(server: fullServer(), mint: mint)
+        let mgr = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate(), mint: mint)
         let ep = MCPHTTPEndpoint(server: fullServer(), auth: AuthPolicy(allowedLogins: ["a@b"]), attach: mgr)
         return (ep, mgr)
     }
@@ -266,7 +266,7 @@ final class AttachEndpointTests: XCTestCase {
     func testCreateListRevoke() async {
         let (ep, _) = makeEndpoint()
         // Unreachable runtime: the grant exists and the client is dialing/redialing.
-        let r = await ep.handle(req("POST", "/attach", body: ["runtime": "ws://127.0.0.1:9", "session": "laptop", "secret": "abc", "ttl_secs": 60]), remoteIsLoopback: true)
+        let r = await ep.handle(req("POST", "/attach", body: ["runtime": "wss://127.0.0.1:9", "session": "laptop", "secret": "abc", "ttl_secs": 60]), remoteIsLoopback: true)
         XCTAssertEqual(r.status, 202, String(decoding: r.body, as: UTF8.self))
         let g = decodeJSON(r.body)
         let id = g["id"]!.stringValue!
@@ -283,12 +283,12 @@ final class AttachEndpointTests: XCTestCase {
         XCTAssertEqual(one.status, 200)
 
         // Same target again replaces, not duplicates.
-        let again = await ep.handle(req("POST", "/attach", body: ["runtime": "ws://127.0.0.1:9", "session": "laptop", "secret": "def", "ttl_secs": 60, "profile": "owner"]), remoteIsLoopback: true)
+        let again = await ep.handle(req("POST", "/attach", body: ["runtime": "wss://127.0.0.1:9", "session": "laptop", "secret": "def", "ttl_secs": 60, "profile": "observe"]), remoteIsLoopback: true)
         XCTAssertEqual(again.status, 202)
         let list2 = await ep.handle(req("GET", "/attach"), remoteIsLoopback: true)
         let grants = decodeJSON(list2.body)["grants"]!.arrayValue!
         XCTAssertEqual(grants.count, 1)
-        XCTAssertEqual(grants[0]["profile"]?.stringValue, "owner")
+        XCTAssertEqual(grants[0]["profile"]?.stringValue, "observe")
         let id2 = grants[0]["id"]!.stringValue!
         XCTAssertNotEqual(id, id2)
 

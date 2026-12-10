@@ -136,9 +136,11 @@ extension MCPHTTPEndpoint {
         guard let attach else { return .text(404, "not found\n") }
         await attach.sweep()
         let sub = req.path.dropFirst("/attach".count)
+        // Only `/attach` and `/attach/{id}` exist. Anything deeper (`/attach/{id}/authorize` was removed) is 404.
+        if sub.dropFirst().contains("/") { return .text(404, "not found\n") }
         switch (req.method, sub.isEmpty) {
         case ("GET", true):
-            let grants = await attach.list()
+            let grants = await attach.liveGrants()
             return .json(200, JSONValue.object(["grants": .array(grants.map(\.json))]))
         case ("POST", true):
             guard req.header("content-type")?.lowercased().hasPrefix("application/json") == true,
@@ -167,12 +169,7 @@ extension MCPHTTPEndpoint {
                 let grant = try await attach.create(request, principal: principal)
                 return .json(202, grant.json)
             } catch let f as AttachManager.Failure {
-                switch f {
-                case .badRequest: return .json(400, JSONValue.object(["error": .string(f.description)]))
-                case .mintFailed: return .json(502, JSONValue.object(["error": .string(f.description)]))
-                case .mintResponseInvalid: return .json(502, JSONValue.object(["error": .string(f.description)]))
-                case .notFound: return .json(404, JSONValue.object(["error": .string(f.description)]))
-                }
+                return Self.attachFailure(f)
             } catch {
                 return .json(500, JSONValue.object(["error": .string("\(error)")]))
             }
@@ -192,8 +189,26 @@ extension MCPHTTPEndpoint {
 
 // MARK: - Network.framework listener
 
-/// Loopback HTTP/1.1 server driving an `MCPHTTPEndpoint`. One `NWConnection` per
-/// client; keep-alive honoured; requests on a connection are processed serially.
+extension MCPHTTPEndpoint {
+    /// HTTP status and body for an `AttachManager` failure. Never carries runtime bytes.
+    static func attachFailure(_ f: AttachManager.Failure) -> HTTPResponse {
+        switch f {
+        case .badRequest:
+            return .json(400, JSONValue.object(["error": .string(f.description)]))
+        case .notAuthorized, .ownerLocalOnly:
+            return .json(403, JSONValue.object(["error": .string(f.description)]))
+        case .mintFailed, .mintResponseInvalid:
+            return .json(502, JSONValue.object(["error": .string(f.description)]))
+        case .notFound:
+            return .json(404, JSONValue.object(["error": .string(f.description)]))
+        case .revokedDuringCreate:
+            return .json(409, JSONValue.object(["error": .string(f.description)]))
+        }
+    }
+}
+
+/// Network listener driving an `MCPHTTPEndpoint`. One `NWConnection` per client; keep-alive honoured;
+/// requests on a connection are processed serially.
 ///
 /// With `identity` set, the listener speaks TLS, treats every peer as not loopback, and drops the Tailscale identity
 /// headers from each request (direct-bind mode, openabdev/openab-computer#257). With `identify` set, each request gets
@@ -211,6 +226,10 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
     /// Bounds the audit lookups in flight (openabdev/openab-computer#257 step 2).
     private let auditQueue = DirectBindAuditQueue(limit: 32)
     private let onAuditDrop: (@Sendable (Int) -> Void)?
+    private let hostsLock = NSLock()
+    private var allowedHosts: Set<String>
+    private let guardTailnetPort: String
+    private let allowLoopbackHosts: Bool
     /// Direct connections open now, and the most that may be open at once. Touched only on `queue`. The loopback
     /// listener is not counted.
     private let connectionLimit: Int
@@ -228,6 +247,9 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
     }
 
     public init(host: String, port: UInt16, endpoint: MCPHTTPEndpoint, log: @escaping @Sendable (String) -> Void,
+                allowedHosts: Set<String> = MCPRequestGuard.loopbackHosts,
+                tailnetPort: String = "8443",
+                allowLoopbackHosts: Bool = true,
                 identity: SecIdentity? = nil,
                 identify: (@Sendable (_ peerIP: String) async -> WhoIsIdentity?)? = nil,
                 whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ auditLabel: String, _ identity: WhoIsIdentity?) async -> String?)? = nil,
@@ -236,6 +258,9 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
                 idleTimeout: TimeInterval = DirectBindListener.idleTimeout) throws {
         self.endpoint = endpoint
         self.log = log
+        self.allowedHosts = allowedHosts
+        self.guardTailnetPort = tailnetPort
+        self.allowLoopbackHosts = allowLoopbackHosts
         self.isTLS = identity != nil
         self.whois = whois
         self.identify = identify
@@ -243,6 +268,15 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
         self.connectionLimit = connectionLimit
         self.idleTimeout = idleTimeout
         self.listener = try LoopbackHTTPServer.makeListener(host: host, port: port, identity: identity)
+    }
+
+    /// Host names accepted by `MCPRequestGuard`. Updated when the tailnet FQDN is resolved or changes.
+    public func setAllowedHosts(_ hosts: Set<String>) {
+        hostsLock.withLock { allowedHosts = hosts }
+    }
+
+    func currentAllowedHosts() -> Set<String> {
+        hostsLock.withLock { allowedHosts }
     }
 
     /// Stops accepting connections. Open connections finish.
@@ -399,30 +433,43 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
                     // On the direct listener the client's identity headers are dropped, and the login is the one
                     // `tailscale whois` reports for the peer. Without it the request has no login, so an allow list refuses it.
                     let (req, identity) = self.isTLS ? await self.directRequest(parsed, peerIP: peer.ip) : (parsed, nil)
-                    // The audit runs for each request except a health check, with the policy result `auth`. Unknown
-                    // paths are audited too, before the auth check. A health check takes no audit slot. A refused audit reports the
-                    // running refusal total from the same locked update that counted it.
-                    let auditLabel: (@Sendable (String) -> Void)? = self.whois.map { hook in
-                        let log = self.log
-                        let queue = self.auditQueue
-                        let onDrop = self.onAuditDrop
-                        return { auth in
-                            switch queue.acquire() {
-                            case .acquired:
-                                Task {
-                                    defer { queue.release() }
-                                    if let line = await hook(peer.ip, peer.port, req, auth, identity) { log(line) }
+                    // Every route passes the Host/Origin transport guard before auth. GET /healthz stays open.
+                    let guardDenied = (req.path == "/healthz" && req.method == "GET")
+                        ? nil
+                        : MCPRequestGuard.rejection(for: req, allowedHosts: self.currentAllowedHosts(),
+                                                    tailnetPort: self.guardTailnetPort,
+                                                    allowLoopback: self.allowLoopbackHosts)
+                    let resp: HTTPResponse
+                    if let guardDenied {
+                        resp = guardDenied
+                    } else {
+                        // The audit runs for each request except a health check, with the policy result `auth`. Unknown
+                        // paths are audited too, before the auth check. A health check takes no audit slot. A refused audit reports the
+                        // running refusal total from the same locked update that counted it.
+                        let auditLabel: (@Sendable (String) -> Void)? = self.whois.map { hook in
+                            let log = self.log
+                            let queue = self.auditQueue
+                            let onDrop = self.onAuditDrop
+                            return { auth in
+                                switch queue.acquire() {
+                                case .acquired:
+                                    Task {
+                                        defer { queue.release() }
+                                        if let line = await hook(peer.ip, peer.port, req, auth, identity) { log(line) }
+                                    }
+                                case .refused(let total):
+                                    onDrop?(total)
                                 }
-                            case .refused(let total):
-                                onDrop?(total)
                             }
                         }
-                    }
-                    let resp = await self.endpoint.handle(req, remoteIsLoopback: peer.isLoopback, direct: self.isTLS,
+                        resp = await self.endpoint.handle(req, remoteIsLoopback: peer.isLoopback, direct: self.isTLS,
                                                           peerNode: identity?.node, auditLabel: auditLabel)
+                    }
+                    // A refused request closes its connection: nothing after it on the socket is trusted.
+                    let keepOpen = guardDenied == nil && keepAlive
                     self.queue.async {
-                        self.send(conn, resp.serialize(keepAlive: keepAlive), idle: idle) {
-                            if keepAlive && !isComplete {
+                        self.send(conn, resp.serialize(keepAlive: keepOpen), idle: idle) {
+                            if keepOpen && !isComplete {
                                 self.readLoop(conn, buffer: rest, peer: peer, idle: idle)
                             } else {
                                 conn.cancel()

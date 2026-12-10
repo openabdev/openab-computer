@@ -47,6 +47,8 @@ public enum HTTPParser {
             guard let colon = line.firstIndex(of: ":") else { return .invalid("bad header line") }
             let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
             let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            // Two Host headers could name different hosts to the guard and to the router. Refuse the request.
+            if k == "host", headers[k] != nil { return .invalid("duplicate Host header") }
             headers[k] = v
         }
 
