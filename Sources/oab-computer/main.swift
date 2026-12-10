@@ -4,7 +4,7 @@ import CoreGraphics
 import Foundation
 import InstanceMCPCore
 
-let version = "0.14.0"
+let version = "0.14.1"
 
 // Hidden child of the permission wizard (not in --help). Reads the Screen Recording preflight in this fresh process,
 // prints nothing, and exits 0 (granted) or 1. It runs before any other setup: no window, no log, no token, no port.
