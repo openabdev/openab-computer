@@ -86,9 +86,8 @@ final class GrantPersistenceTests: XCTestCase {
 
     private func request(_ session: String, secret: String = "abc", ttl: TimeInterval = 60) -> AttachManager.Request {
         // Unreachable runtime: the grant exists and its client keeps redialling.
-        AttachManager.Request(runtime: URL(string: "ws://127.0.0.1:9")!, session: session, profile: .owner,
-                              ttl: ttl, secret: secret, adminCredential: nil,
-                              runtimeText: "ws://127.0.0.1:9")
+        AttachManager.Request(runtime: "ws://127.0.0.1:9", session: session, profile: .owner,
+                              ttl: ttl, secret: secret, adminCredential: nil)
     }
 
     func testAGrantIsResumedUnderTheSameIdAfterARestart() async throws {

@@ -305,6 +305,9 @@ fn mint_inner(
         .and_then(|s| s.as_str())
         .ok_or_else(|| "mint response missing secret".to_string())?
         .to_string();
+    if secret.is_empty() {
+        return Err("mint response returned an empty attach secret; refused".to_string());
+    }
     // Checked on the decoded value: a JSON-escaped echo of the credential only shows up
     // here, and would otherwise be stored in grants.json as the attach secret.
     if !admin_credential.is_empty() && secret.contains(admin_credential) {

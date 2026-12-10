@@ -74,9 +74,8 @@ final class AttachSharedOperationTests: XCTestCase {
 
     func testLiveGrantsDropsAnExpiredGrant() async throws {
         let mgr = AttachManager(server: MCPServer(name: "t", version: "0", tools: []))
-        _ = try await mgr.create(.init(runtime: URL(string: "ws://127.0.0.1:1")!, session: "expiring",
-                                       profile: .observe, ttl: 1, secret: "s",
-                                       runtimeText: "ws://127.0.0.1:1"), principal: "test")
+        _ = try await mgr.create(.init(runtime: "ws://127.0.0.1:1", session: "expiring",
+                                       profile: .observe, ttl: 1, secret: "s"), principal: "test")
         try await Task.sleep(nanoseconds: 1_200_000_000)
 
         let live = await mgr.liveGrants()

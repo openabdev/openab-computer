@@ -108,7 +108,7 @@ extension MCPHTTPEndpoint {
                   let body = try? JSONCoding.decoder.decode(JSONValue.self, from: req.body) else {
                 return .json(400, JSONValue.object(["error": "body must be a JSON object"]))
             }
-            guard let runtimeStr = body["runtime"]?.stringValue, let runtime = URL(string: runtimeStr) else {
+            guard let runtimeStr = body["runtime"]?.stringValue else {
                 return .json(400, JSONValue.object(["error": "runtime (ws:// or wss:// URL) is required"]))
             }
             guard let session = body["session"]?.stringValue else {
@@ -122,11 +122,10 @@ extension MCPHTTPEndpoint {
                 return .json(400, JSONValue.object(["error": .string(ToolProfile.rejectionMessage)]))
             }
             let ttl = TimeInterval(body["ttl_secs"]?.intValue ?? Int(AttachManager.defaultTTL))
-            let request = AttachManager.Request(runtime: runtime, session: session, profile: resolved.profile, ttl: ttl,
+            let request = AttachManager.Request(runtime: runtimeStr, session: session, profile: resolved.profile, ttl: ttl,
                                                 secret: body["secret"]?.stringValue,
                                                 adminCredential: body["admin_credential"]?.stringValue,
-                                                requestedProfile: resolved.requested,
-                                                runtimeText: runtimeStr)
+                                                requestedProfile: resolved.requested)
             do {
                 let grant = try await attach.create(request, principal: principal)
                 return .json(202, grant.json)

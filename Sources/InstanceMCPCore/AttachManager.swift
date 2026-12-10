@@ -27,7 +27,10 @@ public actor AttachManager {
     }
 
     public struct Request: Sendable {
-        public var runtime: URL
+        /// The raw runtime string as supplied by the caller (`ws://...` or `wss://...`).
+        /// Parsed into a `URL` once inside `create` after validation so the validated
+        /// string is provably the URL that gets minted, dialed and persisted.
+        public var runtime: String
         public var session: String
         public var profile: ToolProfile
         public var ttl: TimeInterval
@@ -39,11 +42,6 @@ public actor AttachManager {
         /// The name the caller sent, when it differs from `profile` (`desktop`, #59).
         /// nil ⇒ `profile.rawValue`.
         public var requestedProfile: String? = nil
-        /// The runtime string exactly as the caller supplied it. Required: the
-        /// admin-credential checks run against this raw text, and `create`
-        /// requires `URL(string: runtimeText) == runtime`, so the validated
-        /// string is provably the URL that gets minted, dialed and persisted.
-        public var runtimeText: String
     }
 
     public enum Failure: Error, Equatable, CustomStringConvertible {
@@ -109,7 +107,13 @@ public actor AttachManager {
                 log: @escaping @Sendable (String) -> Void = { _ in }) {
         self.baseServer = server
         self.log = log
-        self.mint = mint ?? AttachManager.mintAtRuntime
+        self.mint = mint ?? { runtime, session, credential, ttl in
+            try await AttachManager.mintAtRuntime(
+                runtime: runtime,
+                session: session,
+                credential: credential,
+                ttl: ttl)
+        }
         self.store = store
         self.audit = audit
     }
@@ -172,14 +176,12 @@ public actor AttachManager {
 
     @discardableResult
     public func create(_ req: Request, principal: String) async throws -> Grant {
-        // One source of truth: the raw runtime string is what gets validated, and
-        // the URL used for minting, dialing and persistence must be exactly its
-        // parse. A caller cannot validate one representation and use another.
-        guard let rawRuntime = URL(string: req.runtimeText), rawRuntime == req.runtime else {
-            throw Failure.badRequest("runtime must match the supplied runtime URL")
-        }
-        guard let scheme = req.runtime.scheme?.lowercased(), scheme == "ws" || scheme == "wss",
-              req.runtime.host != nil else {
+        // One source of truth: the caller supplies the raw runtime string, and
+        // `create` parses it once here so validation, minting, dialing and
+        // persistence all operate on the same runtime.
+        guard let runtimeURL = URL(string: req.runtime),
+              let scheme = runtimeURL.scheme?.lowercased(), scheme == "ws" || scheme == "wss",
+              runtimeURL.host != nil else {
             throw Failure.badRequest("runtime must be a ws:// or wss:// URL")
         }
         guard !req.session.isEmpty, req.session.count <= 32,
@@ -202,12 +204,12 @@ public actor AttachManager {
             secret = s
         case (nil, let cred?) where !cred.isEmpty:
             try Self.validateMintInputs(
-                runtime: req.runtimeText,
+                runtime: req.runtime,
                 session: req.session,
                 credential: cred)
             let minted: (secret: String, expiresIn: TimeInterval)
             do {
-                minted = try await mint(req.runtime, req.session, cred, req.ttl)
+                minted = try await mint(runtimeURL, req.session, cred, req.ttl)
             } catch let f as Failure {
                 throw f
             } catch {
@@ -223,12 +225,12 @@ public actor AttachManager {
         }
 
         // Replace any grant for the same target.
-        for (id, g) in grants where g.runtime == req.runtime && g.session == req.session {
+        for (id, g) in grants where g.runtime == runtimeURL && g.session == req.session {
             await revoke(id, reason: "replaced by a new grant")
         }
 
         let id = UUID().uuidString.lowercased()
-        let grant = Grant(id: id, runtime: req.runtime, session: req.session, profile: profile,
+        let grant = Grant(id: id, runtime: runtimeURL, session: req.session, profile: profile,
                           requestedProfile: resolved.requested, warning: resolved.warning,
                           principal: principal, createdAt: Date(), expiresAt: expiresAt, state: .idle)
         if let warning = resolved.warning {
@@ -236,7 +238,7 @@ public actor AttachManager {
             audit?.append(ProfileAudit.mapped(source: "attach", requested: resolved.requested, profile: profile,
                                               grant: id, session: req.session, principal: principal))
         }
-        log("grant \(id.prefix(8)) by \(principal): \(profile.rawValue) → \(req.runtime.host ?? "?")/\(req.session) for \(Int(req.ttl))s")
+        log("grant \(id.prefix(8)) by \(principal): \(profile.rawValue) → \(runtimeURL.host ?? "?")/\(req.session) for \(Int(req.ttl))s")
         let started = await startClient(grant, secret: secret)
         persist()
         return started
@@ -454,7 +456,8 @@ public actor AttachManager {
         runtime: URL,
         session: String,
         credential: String,
-        ttl: TimeInterval
+        ttl: TimeInterval,
+        idleTimeout: TimeInterval = mintIdleTimeout
     ) -> URLRequest? {
         guard var c = URLComponents(url: runtime, resolvingAgainstBaseURL: false) else {
             return nil
@@ -474,10 +477,11 @@ public actor AttachManager {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         req.httpBody = body
-        req.timeoutInterval = 15
+        req.timeoutInterval = idleTimeout
         return req
     }
 
+    static let mintIdleTimeout: TimeInterval = 15
     /// Total wall-clock budget for the mint call, matching Linux's 30 s. The
     /// request's own 15 s timeout is an idle timeout; this bounds the whole
     /// exchange, so a runtime that dribbles bytes cannot hold the mint open.
@@ -486,12 +490,20 @@ public actor AttachManager {
     /// `POST {runtime as http(s)}/admin/sessions/{session}/tools-attach` with the
     /// admin credential and the lease requested by Connect/Remote. The credential
     /// is used for this request and discarded.
-    static let mintAtRuntime: @Sendable (URL, String, String, TimeInterval) async throws -> (secret: String, expiresIn: TimeInterval) = { runtime, session, credential, ttl in
+    static func mintAtRuntime(
+        runtime: URL,
+        session: String,
+        credential: String,
+        ttl: TimeInterval,
+        idleTimeout: TimeInterval = mintIdleTimeout,
+        totalTimeout: TimeInterval = mintTotalTimeout
+    ) async throws -> (secret: String, expiresIn: TimeInterval) {
         guard let req = runtimeMintRequest(
             runtime: runtime,
             session: session,
             credential: credential,
-            ttl: ttl
+            ttl: ttl,
+            idleTimeout: idleTimeout
         ) else {
             throw Failure.badRequest("runtime could not be converted into a mint request")
         }
@@ -499,10 +511,17 @@ public actor AttachManager {
         // follow redirects (a redirect could re-send the admin credential to a
         // different origin), and bound the whole exchange, not just idle gaps.
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForResource = mintTotalTimeout
+        cfg.timeoutIntervalForResource = totalTimeout
         cfg.connectionProxyDictionary = [:]
         let urlSession = URLSession(configuration: cfg, delegate: RefuseRedirects(), delegateQueue: nil)
-        defer { urlSession.finishTasksAndInvalidate() }
+        var completed = false
+        defer {
+            if completed {
+                urlSession.finishTasksAndInvalidate()
+            } else {
+                urlSession.invalidateAndCancel()
+            }
+        }
         let (bytes, resp) = try await urlSession.bytes(for: req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if (300...399).contains(status) {
@@ -512,7 +531,6 @@ public actor AttachManager {
             throw Failure.mintFailed(status: status)
         }
         var data = Data()
-        data.reserveCapacity(AttachManager.mintMaxBody)
         for try await byte in bytes {
             data.append(byte)
             if data.count > AttachManager.mintMaxBody {
@@ -524,12 +542,16 @@ public actor AttachManager {
               let secret = body["secret"]?.stringValue else {
             throw Failure.mintFailed(status: status)
         }
+        guard !secret.isEmpty else {
+            throw Failure.mintResponseInvalid("mint response returned an empty attach secret; refused")
+        }
         // Check the decoded value: a JSON-escaped echo only appears here, and it
         // must not turn the one-time admin credential into the stored attach secret.
         if !credential.isEmpty && AttachManager.containsByteSequence(secret, credential) {
             throw Failure.mintResponseInvalid(
                 "mint response carried the admin credential as the attach secret; refused")
         }
+        completed = true
         return (secret, TimeInterval(body["expires_in_secs"]?.intValue ?? 3600))
     }
 }

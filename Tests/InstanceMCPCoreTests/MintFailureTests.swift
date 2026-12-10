@@ -67,9 +67,8 @@ final class MintFailureTests: XCTestCase {
         defer { stub.stop() }
         let mgr = AttachManager(server: fullServer())
         do {
-            _ = try await mgr.create(.init(runtime: URL(string: "ws://127.0.0.1:\(stub.port)")!, session: "s",
-                                           profile: .observe, ttl: 60, secret: nil, adminCredential: credential,
-                                           runtimeText: "ws://127.0.0.1:\(stub.port)"),
+            _ = try await mgr.create(.init(runtime: "ws://127.0.0.1:\(stub.port)", session: "s",
+                                           profile: .observe, ttl: 60, secret: nil, adminCredential: credential),
                                      principal: "a@example.com")
             XCTFail("expected mint failure")
         } catch let f as AttachManager.Failure {
