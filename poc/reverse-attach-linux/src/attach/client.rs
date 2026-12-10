@@ -108,13 +108,22 @@ fn percent_decode(text: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out).into_owned())
 }
 
-pub(crate) fn mint(
+/// A failed mint: the redacted message, plus the runtime's own cap when its 400 named one.
+#[derive(Debug)]
+pub(crate) struct MintFailure {
+    pub(crate) message: String,
+    /// `max_ttl_secs` of a runtime 400: an unsigned integer in 1..=365 d and below the requested
+    /// lease. Nothing else from the runtime's body is read or echoed.
+    pub(crate) max_ttl_secs: Option<u64>,
+}
+
+pub(crate) fn mint_detailed(
     runtime: &str,
     session: &str,
     admin_credential: &str,
     ttl_secs: u64,
-) -> Result<(String, u64), String> {
-    mint_with(
+) -> Result<(String, u64), MintFailure> {
+    mint_detailed_with(
         &MintTrust::system(),
         runtime,
         session,
@@ -123,6 +132,7 @@ pub(crate) fn mint(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn mint_with(
     trust: &MintTrust,
     runtime: &str,
@@ -130,10 +140,54 @@ pub(crate) fn mint_with(
     admin_credential: &str,
     ttl_secs: u64,
 ) -> Result<(String, u64), String> {
+    mint_detailed_with(trust, runtime, session, admin_credential, ttl_secs).map_err(|f| f.message)
+}
+
+pub(crate) fn mint_detailed_with(
+    trust: &MintTrust,
+    runtime: &str,
+    session: &str,
+    admin_credential: &str,
+    ttl_secs: u64,
+) -> Result<(String, u64), MintFailure> {
     // Every error is redacted once more after all caller-derived text (the runtime authority
     // included) is interpolated, so no path can echo the credential.
-    mint_inner(trust, runtime, session, admin_credential, ttl_secs)
-        .map_err(|e| redact(&e, admin_credential))
+    let mut cap = None;
+    mint_inner(
+        trust,
+        runtime,
+        session,
+        admin_credential,
+        ttl_secs,
+        &mut cap,
+    )
+    .map_err(|e| MintFailure {
+        message: redact(&e, admin_credential),
+        max_ttl_secs: cap,
+    })
+}
+
+/// A JSON number that is a whole non-negative integer, as the macOS daemon reads it
+/// (`JSONValue.intValue`): `86400.0` counts, `86400.5` and `"-1"` do not.
+fn whole_u64(v: &Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    let n = v.as_f64()?;
+    if n.fract() == 0.0 && (0.0..=u64::MAX as f64).contains(&n) {
+        Some(n as u64)
+    } else {
+        None
+    }
+}
+
+/// The runtime's `max_ttl_secs` from a 400 body, only a whole number in 1..=365 d.
+fn runtime_cap(body: &str) -> Option<u64> {
+    let n = serde_json::from_str::<Value>(body.trim())
+        .ok()?
+        .get("max_ttl_secs")
+        .and_then(whole_u64)?;
+    (1..=crate::lease_cap::MAX_SECS).contains(&n).then_some(n)
 }
 
 struct MintTarget {
@@ -222,6 +276,7 @@ fn mint_inner(
     session: &str,
     admin_credential: &str,
     ttl_secs: u64,
+    cap_out: &mut Option<u64>,
 ) -> Result<(String, u64), String> {
     let MintTarget { https, rest } = mint_target(runtime, session, admin_credential)?;
     let authority = rest.split('/').next().unwrap_or(&rest).to_string();
@@ -295,6 +350,10 @@ fn mint_inner(
         ));
     }
     if !(200..=299).contains(&status) {
+        if status == 400 {
+            // Only a cap below the lease asked for is a cap the caller can act on.
+            *cap_out = runtime_cap(&resp_body).filter(|n| *n < ttl_secs);
+        }
         return Err(format!("mint HTTP {status}: {}", mint_error_hint(status)));
     }
 
@@ -317,12 +376,13 @@ fn mint_inner(
         );
     }
 
+    // Without a positive `expires_in_secs` the lease asked for is kept, but never more than 24 h, so a
+    // reply without the field cannot leave a long grant stored here (same rule as the macOS daemon).
     let expires_in = v
         .get("expires_in_secs")
-        .or_else(|| v.get("expires_in"))
-        .or_else(|| v.get("expiresIn"))
-        .and_then(|e| e.as_u64())
-        .unwrap_or(ttl_secs);
+        .and_then(whole_u64)
+        .filter(|e| *e > 0)
+        .unwrap_or(ttl_secs.min(crate::lease_cap::DEFAULT_SECS));
 
     Ok((secret, expires_in))
 }

@@ -113,6 +113,21 @@ final class GrantPersistenceTests: XCTestCase {
         await first.revoke(created.id)
     }
 
+    func testALoweredCeilingDoesNotShortenAResumedGrant() async throws {
+        let secrets = InMemorySecretStore()
+        let s = store(secrets)
+        // Persisted under an earlier, higher ceiling: 30 days left, above the 24 h default.
+        let thirtyDays: TimeInterval = 30 * 86_400
+        s.save([grant("long", expiresIn: thirtyDays)])
+        let mgr = AttachManager(server: fullServer(), store: s)   // default 24 h ceiling
+        XCTAssertEqual(mgr.maxLease, AttachManager.defaultMaxLease)
+        let resumed = await mgr.resume()
+        XCTAssertEqual(resumed, 1)
+        let grants = await mgr.list()
+        XCTAssertEqual(grants.first?.expiresAt.timeIntervalSinceNow ?? 0, thirtyDays, accuracy: 5)
+        await mgr.revoke("long")
+    }
+
     func testARevokedGrantIsNotResumed() async throws {
         let secrets = InMemorySecretStore()
         let mgr = AttachManager(server: fullServer(), store: store(secrets))

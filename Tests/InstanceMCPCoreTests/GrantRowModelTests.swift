@@ -60,6 +60,11 @@ final class GrantRowModelTests: XCTestCase {
         XCTAssertEqual(GrantRowModel.expiresText(now.addingTimeInterval(14 * 60), now: now), "expires in 14 min")
         XCTAssertEqual(GrantRowModel.expiresText(now.addingTimeInterval(7_200), now: now), "expires in 2 h")
         XCTAssertEqual(GrantRowModel.expiresText(now.addingTimeInterval(5_400), now: now), "expires in 1 h 30 min")
+        // Up to 48 h stays hours and minutes; above it days and hours.
+        XCTAssertEqual(GrantRowModel.expiresText(now.addingTimeInterval(48 * 3600), now: now), "expires in 48 h")
+        XCTAssertEqual(GrantRowModel.expiresText(now.addingTimeInterval(48 * 3600 + 60), now: now), "expires in 2 d")
+        XCTAssertEqual(GrantRowModel.expiresText(now.addingTimeInterval(365 * 86_400 - 60), now: now), "expires in 364 d 23 h")
+        XCTAssertEqual(GrantRowModel.expiresText(now.addingTimeInterval(7 * 86_400), now: now), "expires in 7 d")
     }
 }
 

@@ -13,7 +13,7 @@ use std::time::Duration;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose, SanType};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
-use super::{mint_error_hint, mint_with, MintTrust};
+use super::{mint_detailed_with, mint_error_hint, mint_with, runtime_cap, MintTrust};
 
 const CRED: &str = "adm-9f3c-SECRET-credential";
 
@@ -547,7 +547,7 @@ fn plain_http_behaviour_is_unchanged() {
     .unwrap_err();
     assert_eq!(err, "mint response missing secret");
 
-    // expires_in_secs defaults to the requested ttl.
+    // expires_in_secs defaults to the requested ttl, at most 24h.
     let bare = fake(None, |_| http("200 OK", "", br#"{"secret":"z"}"#));
     let got = mint_with(
         &trust_for(&p),
@@ -558,6 +558,32 @@ fn plain_http_behaviour_is_unchanged() {
     )
     .unwrap();
     assert_eq!(got, ("z".to_string(), 77));
+    let got = mint_with(
+        &trust_for(&p),
+        &format!("ws://127.0.0.1:{}", bare.port),
+        "s",
+        CRED,
+        604_800,
+    )
+    .unwrap();
+    assert_eq!(got, ("z".to_string(), 86_400));
+
+    // Only `expires_in_secs` is read, as on the macOS daemon: other spellings are ignored.
+    for body in [
+        br#"{"secret":"z","expires_in":3600}"#.as_slice(),
+        br#"{"secret":"z","expiresIn":3600}"#.as_slice(),
+    ] {
+        let alias = fake(None, move |_| http("200 OK", "", body));
+        let got = mint_with(
+            &trust_for(&p),
+            &format!("ws://127.0.0.1:{}", alias.port),
+            "s",
+            CRED,
+            77,
+        )
+        .unwrap();
+        assert_eq!(got, ("z".to_string(), 77));
+    }
 }
 
 #[test]
@@ -690,6 +716,89 @@ fn a_non_2xx_body_never_reaches_the_error() {
         "{err}"
     );
     assert_no_credential(&err);
+}
+
+// ---------------------------------------------------------------------------
+// The runtime's own cap on a 400 (`max_ttl_secs`), for the lease-cap work.
+// ---------------------------------------------------------------------------
+
+fn detailed_400(body: &str, ttl: u64) -> super::MintFailure {
+    let p = pki();
+    let body = body.to_string();
+    let fake = fake(None, move |_| http("400 Bad Request", "", body.as_bytes()));
+    mint_detailed_with(
+        &trust_for(&p),
+        &format!("ws://127.0.0.1:{}", fake.port),
+        "s",
+        CRED,
+        ttl,
+    )
+    .unwrap_err()
+}
+
+#[test]
+fn a_runtime_400_cap_below_the_lease_is_extracted() {
+    let f = detailed_400(r#"{"error":"x","max_ttl_secs":86400}"#, 604_800);
+    assert_eq!(f.max_ttl_secs, Some(86_400));
+    assert_eq!(
+        f.message,
+        format!("mint HTTP 400: {}", mint_error_hint(400))
+    );
+}
+
+#[test]
+fn an_unusable_runtime_cap_is_absent_and_the_message_is_unchanged() {
+    for body in [
+        r#"{"max_ttl_secs":"86400"}"#,
+        r#"{"max_ttl_secs":-5}"#,
+        r#"{"max_ttl_secs":0}"#,
+        r#"{"max_ttl_secs":3.5}"#,
+        r#"{"max_ttl_secs":18446744073709551616}"#,
+        r#"{"max_ttl_secs":31536001}"#,
+        r#"{"max_ttl_secs":604800}"#,
+        r#"{"max_ttl_secs":999999}"#,
+        "not json",
+        "",
+    ] {
+        let f = detailed_400(body, 604_800);
+        assert_eq!(f.max_ttl_secs, None, "{body}");
+        assert_eq!(
+            f.message,
+            format!("mint HTTP 400: {}", mint_error_hint(400)),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn only_a_400_carries_a_cap() {
+    let p = pki();
+    let fake = fake(None, |_| {
+        http("403 Forbidden", "", br#"{"max_ttl_secs":86400}"#)
+    });
+    let f = mint_detailed_with(
+        &trust_for(&p),
+        &format!("ws://127.0.0.1:{}", fake.port),
+        "s",
+        CRED,
+        604_800,
+    )
+    .unwrap_err();
+    assert_eq!(f.max_ttl_secs, None);
+}
+
+#[test]
+fn runtime_cap_takes_whole_seconds_in_range_only() {
+    assert_eq!(runtime_cap(r#"{"max_ttl_secs":1}"#), Some(1));
+    assert_eq!(
+        runtime_cap(r#"{"max_ttl_secs":31536000}"#),
+        Some(31_536_000)
+    );
+    assert_eq!(runtime_cap(r#"{"max_ttl_secs":31536001}"#), None);
+    assert_eq!(runtime_cap("[1]"), None);
+    // Integral floats count (the macOS daemon's intValue accepts them); fractions do not.
+    assert_eq!(runtime_cap(r#"{"max_ttl_secs":86400.0}"#), Some(86_400));
+    assert_eq!(runtime_cap(r#"{"max_ttl_secs":86400.5}"#), None);
 }
 
 #[test]
