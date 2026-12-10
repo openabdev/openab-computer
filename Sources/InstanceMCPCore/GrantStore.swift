@@ -126,6 +126,8 @@ public final class FileGrantStore: GrantStore, @unchecked Sendable {
 
     public func save(_ grants: [PersistedGrant]) {
         lock.lock(); defer { lock.unlock() }
+        // Owner grants are memory only: the store refuses an owner row and its secret.
+        let grants = grants.filter { $0.profile != ToolProfile.owner.rawValue }
         let previous = Set(readRecords().map(\.id))
         let current = Set(grants.map(\.id))
         for g in grants where !secrets.set(g.secret, account: g.id) {

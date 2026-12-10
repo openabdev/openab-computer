@@ -1,5 +1,7 @@
 //! Outbound half of reverse attach: mint an attach secret at the runtime, dial `/tools/attach/{session}` over WebSocket, serve MCP on it with the grant's profile, redial/stop per the disposition table.
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::io::Read;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,6 +16,7 @@ use tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
+use super::owner_table::{Binding, OwnerTable};
 use super::*;
 use crate::mcp::{answer_attached, error_response, parse_request};
 
@@ -401,6 +404,19 @@ pub(crate) struct DialGrant {
     pub(crate) grant_id: String,
     pub(crate) cancelled: Arc<AtomicBool>,
     pub(crate) tuning: DialTuning,
+    /// Set for an owner grant: every dial binds this row first and attaches only while the binding is current.
+    pub(crate) owner: Option<OwnerDial>,
+}
+
+/// The owner-table row one dial is bound to. Observe grants have none. The
+/// owner socket passes one for every row it creates (`http::start_owner_dial`).
+pub(crate) struct OwnerDial {
+    pub(crate) table: Arc<OwnerTable>,
+    /// The row id in `table`.
+    pub(crate) id: String,
+    /// Test gate, run on the dial thread between the bind and the connect.
+    #[cfg(test)]
+    pub(crate) after_bind: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Timers of one attached socket. Production uses `Default`; tests change them.
@@ -454,9 +470,11 @@ pub(crate) fn dial_loop(config: DialGrant) {
         grant_id,
         cancelled,
         tuning,
+        owner,
     } = config;
     let mut backoff: u64 = 1;
     let cap: u64 = 30;
+    let mut last_binding: Option<Binding> = None;
 
     loop {
         if cancelled.load(Ordering::Acquire) {
@@ -467,6 +485,31 @@ pub(crate) fn dial_loop(config: DialGrant) {
         }
 
         set_state(&registry, &grant_id, "dialing");
+        // An owner dial binds its row under the table lock before every dial, so each redial takes the same path.
+        // A refused bind (unknown row, wrong or empty secret, expired or revoked) ends the grant without a dial.
+        let binding = match owner.as_ref() {
+            None => None,
+            Some(o) => match o.table.bind(&o.id, &secret, now_epoch_secs()) {
+                Some(b) => Some(b),
+                None => {
+                    // A refused secret leaves the row alone; a row past its expiry goes now.
+                    if let Some(o) = owner.as_ref() {
+                        o.table.remove_if_expired(&o.id, now_epoch_secs());
+                    }
+                    set_ended(&registry, &grant_id, "owner bind refused");
+                    return;
+                }
+            },
+        };
+        last_binding = binding.clone();
+        #[cfg(test)]
+        run_after_bind(owner.as_ref());
+        let current = || attach_current(owner.as_ref(), binding.as_ref());
+        if !current() {
+            retire_owner(owner.as_ref(), binding.as_ref());
+            set_ended(&registry, &grant_id, "owner no longer current");
+            return;
+        }
         let url = attach_url(&runtime, &session);
 
         let req = match build_ws_request(&url, &secret) {
@@ -483,9 +526,17 @@ pub(crate) fn dial_loop(config: DialGrant) {
 
         match tungstenite::connect(req) {
             Ok((mut socket, _resp)) => {
+                // A revoke or a newer bind during the handshake: close without attaching.
+                if !current() {
+                    let _ = socket.close(None);
+                    let _ = socket.flush();
+                    retire_owner(owner.as_ref(), binding.as_ref());
+                    set_ended(&registry, &grant_id, "owner no longer current");
+                    return;
+                }
                 let connected_at = Instant::now();
                 set_state(&registry, &grant_id, "attached");
-                let end = serve_socket(
+                let end = serve_socket_while(
                     &mut socket,
                     &profile,
                     cancelled.as_ref(),
@@ -493,6 +544,7 @@ pub(crate) fn dial_loop(config: DialGrant) {
                     disposition_close,
                     None,
                     None,
+                    &current,
                 );
                 // Only a connection that stayed up resets the backoff, so a
                 // runtime that accepts and drops at once is not redialled every
@@ -501,8 +553,17 @@ pub(crate) fn dial_loop(config: DialGrant) {
                     backoff = 1;
                 }
                 match end {
-                    SocketEnd::Cancelled => return,
+                    SocketEnd::Cancelled => {
+                        // A revoke sets `cancelled` and owns the state. A row that stopped being current without it
+                        // (expiry, or a newer bind) is recorded here.
+                        if !cancelled.load(Ordering::Acquire) {
+                            retire_owner(owner.as_ref(), binding.as_ref());
+                            set_ended(&registry, &grant_id, "owner no longer current");
+                        }
+                        return;
+                    }
                     SocketEnd::Stop(reason) => {
+                        retire_owner(owner.as_ref(), binding.as_ref());
                         set_ended(&registry, &grant_id, &reason);
                         return;
                     }
@@ -513,6 +574,7 @@ pub(crate) fn dial_loop(config: DialGrant) {
                 if let Some(status) = handshake_status(&error) {
                     match disposition_handshake(status) {
                         Disposition::Stop(reason) => {
+                            retire_owner(owner.as_ref(), binding.as_ref());
                             set_ended(&registry, &grant_id, &reason);
                             return;
                         }
@@ -529,13 +591,38 @@ pub(crate) fn dial_loop(config: DialGrant) {
     }
 
     if !cancelled.load(Ordering::Acquire) {
+        retire_owner(owner.as_ref(), last_binding.as_ref());
         set_ended(&registry, &grant_id, "deadline");
+    }
+}
+
+/// Drops the owner row when this dial ends for good, so a finished grant leaves no row
+/// and no secret behind. A dial that a newer bind has superseded leaves the row to the newer one.
+fn retire_owner(owner: Option<&OwnerDial>, binding: Option<&Binding>) {
+    if let Some(o) = owner {
+        o.table.retire(&o.id, binding);
+    }
+}
+
+/// Whether this dial may attach now. An owner dial must still hold the newest live generation of its row, and a
+/// missing binding fails closed. An observe dial has no row and always may.
+fn attach_current(owner: Option<&OwnerDial>, binding: Option<&Binding>) -> bool {
+    match owner {
+        None => true,
+        Some(o) => binding.is_some_and(|b| o.table.is_current(b, now_epoch_secs())),
+    }
+}
+
+#[cfg(test)]
+fn run_after_bind(owner: Option<&OwnerDial>) {
+    if let Some(gate) = owner.and_then(|o| o.after_bind.clone()) {
+        gate();
     }
 }
 
 /// How one attached socket ended.
 pub(crate) enum SocketEnd {
-    /// DELETE: the grant was revoked locally.
+    /// DELETE, or an owner row that stopped being current (revoke, expiry or a newer bind).
     Cancelled,
     /// A terminal close code (§9.2): end the grant with this reason.
     Stop(String),
@@ -565,6 +652,9 @@ impl Drop for CancelOnDrop {
 /// every `tuning.keepalive`. A read blocks for `READ_POLL` while a call runs and
 /// up to `IDLE_READ_POLL` (or the next keepalive) when none does, so an idle
 /// attach wakes a few times a second rather than fifty.
+///
+/// `serve_socket` is the Switchboard entry point and has no owner binding to check. Grant dials call
+/// `serve_socket_while` with the check that tells whether their owner row is still the current one.
 pub(crate) fn serve_socket(
     socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
     profile: &str,
@@ -573,6 +663,32 @@ pub(crate) fn serve_socket(
     close_disposition: fn(u16) -> Disposition,
     on_terminal: Option<fn()>,
     in_flight: Option<&Arc<AtomicUsize>>,
+) -> SocketEnd {
+    serve_socket_while(
+        socket,
+        profile,
+        cancelled,
+        tuning,
+        close_disposition,
+        on_terminal,
+        in_flight,
+        &|| true,
+    )
+}
+
+/// `serve_socket` for a dial that may stop being current: the socket is closed and served
+/// no further as soon as `cancelled` is set or `current()` turns false, whether that shows up at the top of the
+/// loop, before a reply is sent, or after a read that blocked past it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn serve_socket_while(
+    socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
+    profile: &str,
+    cancelled: &AtomicBool,
+    tuning: &DialTuning,
+    close_disposition: fn(u16) -> Disposition,
+    on_terminal: Option<fn()>,
+    in_flight: Option<&Arc<AtomicUsize>>,
+    current: &dyn Fn() -> bool,
 ) -> SocketEnd {
     let (replies, outbox) = mpsc::channel::<String>();
     let calls_cancelled = Arc::new(AtomicBool::new(false));
@@ -583,7 +699,7 @@ pub(crate) fn serve_socket(
     let mut last_inbound = Instant::now();
 
     loop {
-        if cancelled.load(Ordering::Acquire) {
+        if cancelled.load(Ordering::Acquire) || !current() {
             let _ = socket.close(None);
             let _ = socket.flush();
             drain_terminal_calls(on_terminal, &calls_cancelled, &in_flight);
@@ -600,6 +716,13 @@ pub(crate) fn serve_socket(
         // stops counting, so a count of zero means its reply is already queued.
         let busy = in_flight.load(Ordering::Acquire) > 0;
         while let Ok(reply) = outbox.try_recv() {
+            // A revoke that lands after the check at the top of this loop still stops the reply.
+            if cancelled.load(Ordering::Acquire) || !current() {
+                let _ = socket.close(None);
+                let _ = socket.flush();
+                drain_terminal_calls(on_terminal, &calls_cancelled, &in_flight);
+                return SocketEnd::Cancelled;
+            }
             if socket.send(Message::Text(reply)).is_err() {
                 return SocketEnd::Redial;
             }
@@ -639,6 +762,16 @@ pub(crate) fn serve_socket(
         let message = socket.read();
         if message.is_ok() {
             last_inbound = Instant::now();
+        }
+        // The read may have blocked past a revoke, an expiry or a newer bind: a frame that arrives
+        // now is dropped, not served.
+        if matches!(message, Ok(Message::Text(_) | Message::Binary(_)))
+            && (cancelled.load(Ordering::Acquire) || !current())
+        {
+            let _ = socket.close(None);
+            let _ = socket.flush();
+            drain_terminal_calls(on_terminal, &calls_cancelled, &in_flight);
+            return SocketEnd::Cancelled;
         }
         match message {
             Ok(Message::Text(t)) => {
@@ -803,8 +936,9 @@ fn set_read_timeout(socket: &mut WebSocket<MaybeTlsStream<TcpStream>>, timeout: 
     let _ = stream.set_read_timeout(Some(timeout));
 }
 
-// Sleep min(backoff, remaining_to_deadline), checking DELETE cancellation every
-// 100 ms; grow backoff. Returns false at deadline or cancellation.
+// Sleep a jittered share of the backoff (see `redial_delay`), checking DELETE
+// cancellation every 100 ms; grow backoff. Returns false if the grant expires
+// before the redial would land, or on cancellation: no dial follows.
 fn sleep_until_backoff(
     deadline_epoch_secs: u64,
     backoff: &mut u64,
@@ -815,16 +949,37 @@ fn sleep_until_backoff(
     if now >= deadline_epoch_secs || cancelled.load(Ordering::Acquire) {
         return false;
     }
-    let remaining = deadline_epoch_secs - now;
-    let nap = (*backoff).min(remaining);
-    for _ in 0..nap.saturating_mul(10) {
+    let wait = redial_delay(Duration::from_secs(*backoff), jitter_unit());
+    *backoff = (*backoff * 2).min(cap);
+    // The grant expires at a whole second, so compare in whole seconds.
+    if wait >= Duration::from_secs(deadline_epoch_secs - now) {
+        return false;
+    }
+    let until = Instant::now() + wait;
+    loop {
         if cancelled.load(Ordering::Acquire) {
             return false;
         }
-        thread::sleep(Duration::from_millis(100));
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        thread::sleep(left.min(Duration::from_millis(100)));
     }
-    *backoff = (*backoff * 2).min(cap);
     now_epoch_secs() < deadline_epoch_secs && !cancelled.load(Ordering::Acquire)
+}
+
+/// The redial wait for one backoff step: a point in [backoff / 2, backoff], so
+/// clients that lost one runtime together do not redial in lockstep. `unit` is
+/// in [0, 1].
+fn redial_delay(backoff: Duration, unit: f64) -> Duration {
+    backoff.mul_f64(0.5 + 0.5 * unit.clamp(0.0, 1.0))
+}
+
+/// A uniform draw in [0, 1]. Each `RandomState` is seeded at random, so this
+/// needs no RNG crate.
+fn jitter_unit() -> f64 {
+    RandomState::new().build_hasher().finish() as f64 / u64::MAX as f64
 }
 
 pub(crate) fn build_ws_request(url: &str, secret: &str) -> Result<Request<()>, String> {
@@ -877,5 +1032,17 @@ mod mint_tests;
 #[cfg(test)]
 #[path = "liveness_tests.rs"]
 mod liveness_tests;
+
+#[cfg(test)]
+#[path = "client_race_tests.rs"]
+mod client_race_tests;
+
+#[cfg(test)]
+#[path = "redial_tests.rs"]
+mod redial_tests;
+
+#[cfg(test)]
+#[path = "owner_dial_tests.rs"]
+mod owner_dial_tests;
 
 // ---------------------------------------------------------------------------

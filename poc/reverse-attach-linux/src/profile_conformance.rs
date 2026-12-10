@@ -120,12 +120,22 @@ fn membership_matches_the_vectors() {
 fn attach_requests_match_the_vectors() {
     let cases = doc()["attach_requests"].as_array().unwrap().clone();
     assert!(cases.len() >= 14);
+    assert_eq!(
+        doc()["owner_local_only_message"].as_str(),
+        Some(crate::attach::owner_auth::OWNER_LOCAL_ONLY_MESSAGE)
+    );
     for c in cases {
         let name = c["name"].as_str().unwrap();
         let expect = &c["expect"];
         let got = crate::http::resolve_attach_profile(&c["body"]);
         if expect["status"] == 400 {
             assert_eq!(got, Err(PROFILE_REJECTION), "{name}");
+            continue;
+        }
+        if expect["status"] == 403 {
+            // The profile still resolves to owner. The 403 itself is asserted over the socket in
+            // `owner_grant_socket_tests::owner_attach_is_refused_before_any_mint_or_grant`.
+            assert_eq!(got.unwrap().profile.to_string(), "owner", "{name}");
             continue;
         }
         assert_eq!(expect["status"], 202, "{name}");

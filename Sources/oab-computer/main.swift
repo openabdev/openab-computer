@@ -361,6 +361,8 @@ let server = MCPServer(
 let auditLog = FileAuditLog(url: StatePaths.auditURL(stateDirectory: opts.stateDirectory), log: log)
 let attachManager: AttachManager? = opts.attach
     ? makeAttachManager(options: serveOptions, server: server,
+                        ownerGate: LocalAuthOwnerGate(),
+                        notifier: UserNotificationGrantNotifier(log: log),
                         store: opts.persistGrants ? FileGrantStore(url: StatePaths.grantsURL(stateDirectory: opts.stateDirectory, home: firstRunHome),
                                                                      log: log) : nil,
                         audit: auditLog,
@@ -384,12 +386,18 @@ if !tailnetDisabledForTests {
     } else if let cli = FirstRunSetup.tailscaleCandidates().first {
         let whoisCache = DirectBindWhoIsCache(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner)
         let audit = DirectBindAudit(allowLogins: opts.allowLogins, auditLog: auditLog, log: log)
+        var initialAllowedHosts: Set<String> = []
+        if let pub = opts.publicURL, let host = URL(string: pub)?.host?.lowercased() {
+            initialAllowedHosts.insert(host)
+        }
         let directListener = DirectBindListener(
             address: { try DirectBindCertificate.tailnetIPv4(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner) },
             port: opts.directBindPort, endpoint: endpoint, log: log,
             identify: { ip in await whoisCache.lookup(ip: ip) },
             whois: { ip, port, req, auth, id in audit.record(peerIP: ip, peerPort: port, request: req, auth: auth, identity: id) },
-            onAuditDrop: { audit.recordDrop(dropped: $0) })
+            onAuditDrop: { audit.recordDrop(dropped: $0) },
+            allowedHosts: initialAllowedHosts,
+            allowLoopbackHosts: false)
         let directPort = opts.directBindPort
         let mcpPath = opts.path
         directBindRenewal = DirectBindRenewal(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner,
@@ -397,6 +405,7 @@ if !tailnetDisabledForTests {
                                               cliStaging: DirectBindCertificate.cliStagingDirectory(), log: log,
                                               onIdentity: { directListener.install(identity: $0) },
                                               onFQDN: { fqdn in
+                                                  directListener.setAllowedHosts([fqdn.lowercased()])
                                                   let url = "https://\(fqdn):\(directPort)\(mcpPath)"
                                                   DispatchQueue.main.async {
                                                       MainActor.assumeIsolated {
@@ -428,6 +437,13 @@ if let attachManager {
     Task {
         let n = await attachManager.resume()
         if n > 0 { log("resumed \(n) reverse-attach grant(s) from the previous run") }
+    }
+    // Retire ended and expired grants and owner rows without waiting for an HTTP request.
+    Task {
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            await attachManager.sweep()
+        }
     }
 }
 

@@ -6,14 +6,16 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::Duration;
 
 use rustls::{ServerConnection, StreamOwned};
 use serde_json::{json, Value};
 
-use crate::attach::client::{dial_loop, mint_detailed, DialGrant, DialTuning};
+use crate::attach::client::{dial_loop, mint_detailed, DialGrant, DialTuning, OwnerDial};
+use crate::attach::owner_auth;
+use crate::attach::owner_table::OwnerTable;
 use crate::attach::store;
 use crate::attach::{
     grant_json, new_grant_id, now_epoch_secs, valid_session, GrantInfo, Registry, GRANT_COUNTER,
@@ -48,6 +50,15 @@ pub fn serve() {
         Some(path) => eprintln!("audit: profile mappings recorded at {}", path.display()),
         None => eprintln!("audit: off (MCP_AUDIT_FILE=off)"),
     }
+    let mut hosts: Vec<String> = LOOPBACK_HOSTS.iter().map(|h| h.to_string()).collect();
+    match tailnet_host() {
+        Some(name) => {
+            hosts.push(normalize_host(&name));
+            eprintln!("mcp: Host allow-list: loopback names and this machine's tailnet name");
+        }
+        None => eprintln!("mcp: Host allow-list: loopback names only (no tailnet name)"),
+    }
+    let _ = MCP_HOSTS.set(hosts);
     let policy: Arc<AuthPolicy> = match AuthPolicy::from_env() {
         Ok(p) => Arc::new(p),
         Err(e) => {
@@ -77,10 +88,26 @@ pub fn serve() {
         }
     };
     eprintln!("reverse-attach control server listening on {bind}");
+    // The owner route: a local Unix socket for the node CLI (`oab-computer owner create`). It is not on
+    // the TCP listener, so `/attach` cannot reach it. A failure here leaves observe grants working.
+    // The same table is used by the socket (insert), the dial loop (bind) and `DELETE /attach/{id}` (revoke).
+    match crate::owner_socket::socket_path() {
+        Some(path) => match crate::owner_socket::serve_at_dialing(
+            &path,
+            owner_table(),
+            Some(registry.clone()),
+        ) {
+            Ok(()) => eprintln!("owner: socket at {}", path.display()),
+            Err(e) => eprintln!("owner: socket not served at {}: {e}", path.display()),
+        },
+        None => eprintln!("owner: socket off (no HOME or XDG_STATE_HOME)"),
+    }
+    spawn_owner_sweeper(owner_table(), OWNER_SWEEP_INTERVAL);
     resume_grants(&registry);
     let sessions = Arc::new(McpSessions::default());
+    let table = owner_table();
     if let Some(cfg) = direct {
-        start_direct(cfg, &registry, &policy, &sessions, lease);
+        start_direct(cfg, &registry, &policy, &sessions, lease, table.clone());
     }
 
     for stream in listener.incoming() {
@@ -91,8 +118,11 @@ pub fn serve() {
                 let ses = sessions.clone();
                 let peer_is_loopback = s.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
                 let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+                let tbl = table.clone();
                 thread::spawn(move || {
-                    if let Err(e) = handle_conn(s, reg, pol, &ses, peer_is_loopback, None, lease) {
+                    if let Err(e) =
+                        handle_conn(s, reg, pol, &ses, peer_is_loopback, None, lease, &tbl)
+                    {
                         eprintln!("connection error: {e}");
                     }
                 });
@@ -108,14 +138,17 @@ struct DirectCtx {
     cfg: direct_bind::Config,
     whois: Arc<WhoIs>,
     audit_path: Option<PathBuf>,
+    allowed_hosts: Option<Vec<String>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_direct(
     cfg: direct_bind::Config,
     registry: &Registry,
     policy: &Arc<AuthPolicy>,
     sessions: &Arc<McpSessions>,
     lease: crate::lease_cap::Config,
+    table: Arc<OwnerTable>,
 ) {
     let holder: TlsHolder = Arc::new(RwLock::new(None));
     let cli: Arc<CliFn> = Arc::new(direct_bind::tailscale_cli);
@@ -145,9 +178,22 @@ fn start_direct(
     let sessions = sessions.clone();
     thread::spawn(move || {
         accept_direct(
-            cfg, holder, whois, audit_path, registry, policy, sessions, lease,
+            cfg, holder, whois, audit_path, registry, policy, sessions, lease, table,
         )
     });
+}
+
+fn direct_allowed_hosts(ip: std::net::IpAddr) -> Vec<String> {
+    let mut hosts = vec![ip.to_string()];
+    if let Some(name) = tailnet_host()
+        .map(|s| normalize_host(&s))
+        .filter(|s| !s.is_empty())
+    {
+        if !hosts.contains(&name) {
+            hosts.push(name);
+        }
+    }
+    hosts
 }
 
 fn direct_audit_path() -> Option<PathBuf> {
@@ -187,6 +233,7 @@ fn accept_direct(
     policy: Arc<AuthPolicy>,
     sessions: Arc<McpSessions>,
     lease: crate::lease_cap::Config,
+    table: Arc<OwnerTable>,
 ) {
     let cli: Arc<CliFn> = Arc::new(direct_bind::tailscale_cli);
     loop {
@@ -203,6 +250,7 @@ fn accept_direct(
                 continue;
             }
         };
+        let allowed_hosts = Some(direct_allowed_hosts(std::net::IpAddr::V4(ip)));
         let listener = match TcpListener::bind((ip, cfg.port)) {
             Ok(l) => l,
             Err(e) => {
@@ -253,12 +301,15 @@ fn accept_direct(
                         cfg: cfg.clone(),
                         whois: whois.clone(),
                         audit_path: audit_path.clone(),
+                        allowed_hosts: allowed_hosts.clone(),
                     });
                     let reg = registry.clone();
                     let pol = policy.clone();
                     let ses = sessions.clone();
+                    let tbl = table.clone();
                     thread::spawn(move || {
-                        if let Err(e) = handle_conn(stream, reg, pol, &ses, false, Some(ctx), lease)
+                        if let Err(e) =
+                            handle_conn(stream, reg, pol, &ses, false, Some(ctx), lease, &tbl)
                         {
                             eprintln!("direct connection error: {e}");
                         }
@@ -268,6 +319,27 @@ fn accept_direct(
             }
         }
     }
+}
+
+/// How often the daemon drops expired owner rows. `lookup` and `bind` already refuse an expired row, so this
+/// only bounds how long a dead row and its secret stay in memory.
+const OWNER_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Runs `OwnerTable::sweep` every `interval` on a detached thread, for the life of the process.
+pub(crate) fn spawn_owner_sweeper(table: Arc<OwnerTable>, interval: Duration) {
+    thread::spawn(move || loop {
+        thread::sleep(interval);
+        table.sweep(crate::attach::now_epoch_secs());
+    });
+}
+
+/// The one in-memory owner table of this daemon.
+static OWNER_TABLE: OnceLock<Arc<OwnerTable>> = OnceLock::new();
+
+pub(crate) fn owner_table() -> Arc<OwnerTable> {
+    OWNER_TABLE
+        .get_or_init(|| Arc::new(OwnerTable::default()))
+        .clone()
 }
 
 pub(crate) struct HttpRequest {
@@ -285,6 +357,146 @@ pub(crate) struct HttpRequest {
     pub(crate) peer_is_loopback: bool,
     pub(crate) content_type: Option<String>,
     pub(crate) mcp_session_id: Option<String>,
+    /// The `Host` header, as sent.
+    pub(crate) host: Option<String>,
+    /// The `Origin` header, as sent. Its presence alone is refused on `/mcp`.
+    pub(crate) origin: Option<String>,
+}
+
+/// Loopback names `/mcp` always accepts as `Host`.
+const LOOPBACK_HOSTS: [&str; 2] = ["127.0.0.1", "localhost"];
+
+/// The port the tailnet name is accepted on as `Host`: the port `tailscale serve` maps for this app.
+const TAILNET_PORT: &str = "8444";
+
+/// The `Host` names `/mcp` accepts: the loopback names plus this machine's tailnet name.
+/// Set once at startup. Unset (unit tests), it is the loopback names only.
+static MCP_HOSTS: OnceLock<Vec<String>> = OnceLock::new();
+
+fn mcp_hosts() -> Vec<String> {
+    match MCP_HOSTS.get() {
+        Some(hosts) => hosts.clone(),
+        None => LOOPBACK_HOSTS.iter().map(|h| h.to_string()).collect(),
+    }
+}
+
+/// How long startup waits for `tailscale status` before it binds the listener without a tailnet name.
+const TAILSCALE_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Runs `program` and returns its stdout if it exits successfully within `limit`. A spawn failure, a non-zero
+/// exit or a timeout (the child is killed) all give `None`, so a hung command cannot hold up startup.
+fn run_bounded(program: &str, args: &[&str], limit: Duration) -> Option<Vec<u8>> {
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut pipe = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let out = reader.join().ok()?;
+    status.success().then_some(out)
+}
+
+/// This machine's tailnet DNS name: `MCP_TAILNET_HOST` if set, else `Self.DNSName` from
+/// `tailscale status --self --json`. `None` when neither is available.
+fn tailnet_host() -> Option<String> {
+    if let Ok(name) = std::env::var("MCP_TAILNET_HOST") {
+        let name = name.trim().to_string();
+        return (!name.is_empty()).then_some(name);
+    }
+    let stdout = run_bounded(
+        "tailscale",
+        &["status", "--self", "--json"],
+        TAILSCALE_STATUS_TIMEOUT,
+    )?;
+    let doc: Value = serde_json::from_slice(&stdout).ok()?;
+    doc["Self"]["DNSName"]
+        .as_str()
+        .map(str::to_string)
+        .filter(|s| !normalize_host(s).is_empty())
+}
+
+/// A `Host` value reduced to a name for comparison: port removed, lowercased, trailing dot removed.
+pub(crate) fn normalize_host(raw: &str) -> String {
+    let name = match raw.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => raw.split(':').next().unwrap_or(""),
+    };
+    name.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// The transport check, applied to every route after `GET /healthz`: `Origin` is refused
+/// whatever its value, and `Host` must name an allowed name. Returns the 403 body, or `None` to pass.
+pub(crate) fn mcp_request_rejection(req: &HttpRequest, allowed: &[String]) -> Option<&'static str> {
+    if req.origin.is_some() {
+        return Some("origin not allowed\n");
+    }
+    let Some(host) = req.host.as_deref() else {
+        return Some("missing Host\n");
+    };
+    // Loopback names pass on any port. The tailnet name passes with no port or on TAILNET_PORT only.
+    let name = normalize_host(host);
+    let tailnet_port_ok = matches!(host_port(host), None | Some(TAILNET_PORT));
+    if LOOPBACK_HOSTS.contains(&name.as_str()) || (tailnet_port_ok && allowed.contains(&name)) {
+        None
+    } else {
+        Some("host not allowed\n")
+    }
+}
+
+/// Transport check for the direct-bind listener: refuses any `Origin`, and when allowed hosts are
+/// configured refuses missing, foreign, or loopback `Host` values and mismatched ports.
+pub(crate) fn direct_request_rejection(
+    req: &HttpRequest,
+    allowed: Option<&[String]>,
+    port: u16,
+) -> Option<&'static str> {
+    if req.origin.is_some() {
+        return Some("origin not allowed\n");
+    }
+    let hosts = allowed?;
+    let Some(host) = req.host.as_deref() else {
+        return Some("missing Host\n");
+    };
+    let name = normalize_host(host);
+    let port_str = port.to_string();
+    let port_ok = match host_port(host) {
+        None => true,
+        Some(p) => p == port_str,
+    };
+    if port_ok && hosts.contains(&name) {
+        None
+    } else {
+        Some("host not allowed\n")
+    }
+}
+
+/// The port text of a `Host` value, if it has one: `127.0.0.1:9` gives `9`, `[::1]:9` gives `9`, `localhost` gives None.
+fn host_port(raw: &str) -> Option<&str> {
+    match raw.strip_prefix('[') {
+        Some(rest) => rest.split_once(']')?.1.strip_prefix(':'),
+        None => raw.split_once(':').map(|(_, port)| port),
+    }
 }
 
 fn read_http_request(
@@ -326,6 +538,8 @@ fn read_http_request(
     let mut forwarded_for = None;
     let mut content_type = None;
     let mut mcp_session_id = None;
+    let mut host = None;
+    let mut origin = None;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
             let name = name.trim();
@@ -342,6 +556,14 @@ fn read_http_request(
                 content_type = Some(value.to_string());
             } else if name.eq_ignore_ascii_case("mcp-session-id") {
                 mcp_session_id = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("host") {
+                // Two Host headers could name different hosts to the guard and to the router. Refuse the request.
+                if host.is_some() {
+                    return Err("duplicate Host header".to_string());
+                }
+                host = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("origin") {
+                origin = Some(value.to_string());
             }
         }
     }
@@ -381,6 +603,8 @@ fn read_http_request(
         peer_is_loopback,
         content_type,
         mcp_session_id,
+        host,
+        origin,
     })
 }
 
@@ -644,18 +868,111 @@ fn spawn_dial(
             grant_id,
             cancelled,
             tuning: DialTuning::default(),
+            owner: None,
         });
     });
+}
+
+/// Register a freshly created owner row (`created` is the 201 body from the owner socket) in the registry
+/// and dial it through the owner table, the same bind path as any owner dial. An incumbent grant for the same
+/// (runtime, session) is cancelled and removed, as for `/attach`. The secret stays in the table only.
+pub(crate) fn start_owner_dial(
+    registry: &Registry,
+    table: &Arc<OwnerTable>,
+    created: &Value,
+    now: u64,
+) -> Result<(), String> {
+    let text = |k: &str| created.get(k).and_then(Value::as_str).unwrap_or("");
+    let (id, runtime, session) = (text("id"), text("runtime"), text("session"));
+    let Some(row) = table.lookup(id, now) else {
+        return Err("owner row is gone".to_string());
+    };
+    let cancelled = Arc::new(AtomicBool::new(false));
+    {
+        // Fail closed: a grant the registry cannot list or revoke is never dialled,
+        // and its row leaves the table.
+        let Ok(mut map) = registry.lock() else {
+            table.remove(id);
+            return Err("registry poisoned".to_string());
+        };
+        let replaced: Vec<String> = map
+            .iter()
+            .filter(|(_, g)| g.runtime == runtime && g.session == session)
+            .map(|(old, _)| old.clone())
+            .collect();
+        for old in replaced {
+            if let Some(g) = map.remove(&old) {
+                if g.profile == "owner" {
+                    crate::attach::owner_table::revoke_owner(table, &old, &g.cancelled);
+                } else {
+                    g.cancelled.store(true, Ordering::Release);
+                }
+            }
+        }
+        map.insert(
+            id.to_string(),
+            GrantInfo {
+                id: id.to_string(),
+                runtime: runtime.to_string(),
+                session: session.to_string(),
+                profile: "owner".to_string(),
+                requested_profile: "owner".to_string(),
+                warning: None,
+                principal: "local owner socket".to_string(),
+                state: "idle".to_string(),
+                ended: None,
+                expires_at_epoch_secs: row.expires_at_epoch_secs,
+                cancelled: cancelled.clone(),
+                secret: String::new(),
+            },
+        );
+    }
+    let grant = DialGrant {
+        runtime: runtime.to_string(),
+        session: session.to_string(),
+        secret: row.secret,
+        profile: "owner".to_string(),
+        deadline_epoch_secs: row.expires_at_epoch_secs,
+        registry: registry.clone(),
+        grant_id: id.to_string(),
+        cancelled,
+        tuning: DialTuning::default(),
+        owner: Some(OwnerDial {
+            table: table.clone(),
+            id: id.to_string(),
+            #[cfg(test)]
+            after_bind: None,
+        }),
+    };
+    thread::spawn(move || dial_loop(grant));
+    Ok(())
 }
 
 /// Re-dial every persisted grant still inside its deadline, under its original
 /// id (#12). A runtime that has since forgotten the grant (pod replaced) answers
 /// the handshake with 401 and the grant ends through the normal disposition.
 fn resume_grants(registry: &Registry) {
-    let grants = store::load();
+    resume_grants_from(registry, store::load());
+}
+
+/// Owner grants are not resumed: each one is created again after a restart. Observe grants resume as before.
+fn resume_grants_from(registry: &Registry, grants: Vec<store::Persisted>) {
     if grants.is_empty() {
         return;
     }
+    let grants: Vec<store::Persisted> = grants
+        .into_iter()
+        .filter(|g| {
+            if g.profile == "owner" {
+                eprintln!(
+                    "grants: owner grant {} is not resumed after a restart",
+                    g.id
+                );
+                return false;
+            }
+            true
+        })
+        .collect();
     if let Ok(mut map) = registry.lock() {
         for g in &grants {
             map.insert(
@@ -715,10 +1032,11 @@ fn resume_grants(registry: &Registry) {
             cancelled,
         );
     }
-    // Rewrite without whatever expired while we were down.
+    // Rewrite without whatever expired or was refused while we were down.
     store::save(registry);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_conn(
     mut stream: impl Read + Write,
     registry: Registry,
@@ -727,6 +1045,7 @@ fn handle_conn(
     peer_is_loopback: bool,
     direct: Option<Arc<DirectCtx>>,
     lease: crate::lease_cap::Config,
+    table: &Arc<OwnerTable>,
 ) -> Result<(), String> {
     let mut req = read_http_request(&mut stream, peer_is_loopback)?;
     if direct.is_some() {
@@ -741,6 +1060,25 @@ fn handle_conn(
 
     if req.method == "GET" && route == "/healthz" {
         write_raw(&mut stream, 200, "OK", "text/plain", b"ok", &[]);
+        return Ok(());
+    }
+
+    // The transport check runs on every route after GET /healthz, before auth, so a DNS-rebound or
+    // cross-site request is refused whatever token it carries.
+    let guard_rejection = if let Some(ctx) = direct.as_deref() {
+        direct_request_rejection(&req, ctx.allowed_hosts.as_deref(), ctx.cfg.port)
+    } else {
+        mcp_request_rejection(&req, &mcp_hosts())
+    };
+    if let Some(reason) = guard_rejection {
+        write_raw(
+            &mut stream,
+            403,
+            "Forbidden",
+            "text/plain",
+            reason.as_bytes(),
+            &[],
+        );
         return Ok(());
     }
 
@@ -807,13 +1145,21 @@ fn handle_conn(
             handle_mcp(&mut stream, &req, sessions);
             Ok(())
         }
-        ("POST", "/attach") => handle_attach(&mut stream, &req.body, registry, &principal, lease),
+        ("POST", "/attach") => {
+            handle_attach(&mut stream, &req.body, registry, &principal, lease, table)
+        }
         ("GET", "/attach") => handle_attachments(&mut stream, registry, lease),
         _ if route.starts_with("/attach/") => {
             let grant_id = route.trim_start_matches("/attach/");
+            // Only `/attach/{id}` exists. `/attach/{id}/authorize` was removed with the passphrase.
+            if grant_id.contains('/') {
+                let body = json!({ "error": "not found" }).to_string();
+                write_response(&mut stream, 404, "Not Found", &body);
+                return Ok(());
+            }
             match req.method.as_str() {
                 "GET" => handle_attachment(&mut stream, registry, grant_id),
-                "DELETE" => handle_delete_attachment(&mut stream, registry, grant_id),
+                "DELETE" => handle_delete_attachment(&mut stream, registry, table, grant_id),
                 _ => {
                     write_response(
                         &mut stream,
@@ -882,6 +1228,7 @@ fn handle_attach(
     registry: Registry,
     principal: &str,
     lease: crate::lease_cap::Config,
+    table: &Arc<OwnerTable>,
 ) -> Result<(), String> {
     let parsed: Value = match serde_json::from_str(body) {
         Ok(v) => v,
@@ -914,6 +1261,17 @@ fn handle_attach(
         Err(message) => return bad_request(stream, message),
     };
     let profile = resolved.profile.to_string();
+    // Owner grants are created only on the machine they control (the local Unix owner socket),
+    // never over /attach. Refused before TTL validation, minting, registration, or dialling.
+    if profile == "owner" {
+        write_response(
+            stream,
+            403,
+            "Forbidden",
+            &json!({ "error": owner_auth::OWNER_LOCAL_ONLY_MESSAGE }).to_string(),
+        );
+        return Ok(());
+    }
     let max_lease = crate::lease_cap::ceiling(&profile, lease.max_lease_secs);
     if !(1..=max_lease).contains(&ttl_secs) {
         return bad_request_with(
@@ -931,7 +1289,6 @@ fn handle_attach(
             "exactly one of secret / admin_credential must be provided",
         );
     }
-
     // Resolve secret + deadline.
     let (effective_secret, expires_in_secs): (String, u64) = if has_admin {
         match mint_detailed(runtime, session, admin_credential, ttl_secs) {
@@ -956,7 +1313,7 @@ fn handle_attach(
         (secret.to_string(), ttl_secs)
     };
 
-    let deadline = now_epoch_secs() + expires_in_secs;
+    let deadline = now_epoch_secs().saturating_add(expires_in_secs);
     let grant_id = new_grant_id();
     let cancelled = Arc::new(AtomicBool::new(false));
 
@@ -973,7 +1330,12 @@ fn handle_attach(
             .collect();
         for id in replaced {
             if let Some(old) = map.remove(&id) {
-                old.cancelled.store(true, Ordering::Release);
+                if old.profile == "owner" {
+                    // Row out of the owner table first, then the cancel flag.
+                    crate::attach::owner_table::revoke_owner(table, &id, &old.cancelled);
+                } else {
+                    old.cancelled.store(true, Ordering::Release);
+                }
             }
         }
         map.insert(
@@ -1081,6 +1443,7 @@ fn handle_attachment(
 fn handle_delete_attachment(
     stream: &mut impl Write,
     registry: Registry,
+    table: &Arc<OwnerTable>,
     grant_id: &str,
 ) -> Result<(), String> {
     let removed = registry
@@ -1089,7 +1452,12 @@ fn handle_delete_attachment(
         .remove(grant_id);
     match removed {
         Some(grant) => {
-            grant.cancelled.store(true, Ordering::Release);
+            if grant.profile == "owner" {
+                // Row out under the table lock first, then the cancel flag.
+                crate::attach::owner_table::revoke_owner(table, grant_id, &grant.cancelled);
+            } else {
+                grant.cancelled.store(true, Ordering::Release);
+            }
             store::save(&registry);
             write_raw(stream, 204, "No Content", "text/plain", b"", &[]);
         }
@@ -1153,10 +1521,11 @@ mod mcp_socket_tests {
                     true,
                     None,
                     crate::lease_cap::Config::DEFAULT,
+                    &owner_table(),
                 );
             }
         });
-        let post = "POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json";
+        let post = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json";
         let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#;
         let ping = r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#;
 
@@ -1181,9 +1550,9 @@ mod mcp_socket_tests {
         let unknown = format!("{post}\r\nMcp-Session-Id: no-such-session");
         assert_eq!(exchange(addr, &unknown, ping).0, 404);
 
-        let text = "POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain";
+        let text = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain";
         assert_eq!(exchange(addr, text, ping).0, 415);
-        let none = "POST /mcp HTTP/1.1\r\nHost: x";
+        let none = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1";
         assert_eq!(exchange(addr, none, ping).0, 415);
 
         let (status, _, body) = exchange(addr, post, "{nope");
@@ -1204,9 +1573,12 @@ mod mcp_socket_tests {
         assert_eq!(v["error"]["code"], -32700, "{v}");
         assert_eq!(v["id"], Value::Null, "{v}");
 
-        assert_eq!(exchange(addr, "GET /mcp HTTP/1.1\r\nHost: x", "").0, 405);
+        assert_eq!(
+            exchange(addr, "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1", "").0,
+            405
+        );
 
-        let delete = format!("DELETE /mcp HTTP/1.1\r\nHost: x\r\nMcp-Session-Id: {sid}");
+        let delete = format!("DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nMcp-Session-Id: {sid}");
         assert_eq!(exchange(addr, &delete, "").0, 204);
         assert_eq!(exchange(addr, &with_sid, ping).0, 404);
     }
@@ -1222,6 +1594,651 @@ mod mcp_socket_tests {
         sessions.close(&ids[0]);
         assert!(!sessions.contains(&ids[0]));
         assert_eq!(sessions.inner.lock().unwrap().1.len(), MAX_MCP_SESSIONS - 1);
+    }
+}
+
+#[cfg(test)]
+mod run_bounded_tests {
+    //! The bound on the startup `tailscale status` call.
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn run_bounded_gives_up_on_a_command_that_outlives_the_limit() {
+        let started = Instant::now();
+        let out = run_bounded("sleep", &["30"], Duration::from_millis(300));
+        assert!(out.is_none());
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn run_bounded_returns_stdout_of_a_command_that_finishes() {
+        let out = run_bounded("echo", &["hello"], Duration::from_secs(10)).unwrap();
+        assert_eq!(out, b"hello\n");
+    }
+
+    #[test]
+    fn run_bounded_treats_failure_and_a_missing_program_as_none() {
+        assert!(run_bounded("false", &[], Duration::from_secs(10)).is_none());
+        assert!(run_bounded("oab-no-such-program", &[], Duration::from_secs(10)).is_none());
+    }
+}
+
+#[cfg(test)]
+mod mcp_guard_tests {
+    //! The `/mcp` Host and Origin rule, as a table.
+    use super::*;
+
+    fn req(host: Option<&str>, origin: Option<&str>) -> HttpRequest {
+        HttpRequest {
+            method: "POST".into(),
+            path: "/mcp".into(),
+            body: String::new(),
+            body_bytes: vec![],
+            authorization: None,
+            ts_login: None,
+            forwarded_for: None,
+            peer_is_loopback: true,
+            content_type: None,
+            mcp_session_id: None,
+            host: host.map(str::to_string),
+            origin: origin.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn host_and_origin_table() {
+        let allowed: Vec<String> = ["127.0.0.1", "localhost", "box.example.ts.net"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let accept = [
+            "127.0.0.1",
+            "127.0.0.1:9095",
+            "localhost",
+            "LOCALHOST:9090",
+            "localhost.",
+            "box.example.ts.net",
+            "BOX.example.ts.net.:8444",
+            "box.example.ts.net:8444",
+        ];
+        for h in accept {
+            assert_eq!(
+                mcp_request_rejection(&req(Some(h), None), &allowed),
+                None,
+                "{h}"
+            );
+        }
+        let refuse = [
+            "evil.test",
+            "127.0.0.1.evil.test",
+            "localhost.evil.test",
+            "box.example.ts.net.evil.test",
+            "box.example.ts.net:9444",
+            "box.example.ts.net:80",
+            "box.example.ts.net:",
+            "[::1]:9090",
+            "",
+        ];
+        for h in refuse {
+            assert_eq!(
+                mcp_request_rejection(&req(Some(h), None), &allowed),
+                Some("host not allowed\n"),
+                "{h}"
+            );
+        }
+        assert_eq!(
+            mcp_request_rejection(&req(None, None), &allowed),
+            Some("missing Host\n")
+        );
+        // Any Origin is refused, even with an allowed Host.
+        for o in ["null", "https://example.test", ""] {
+            assert_eq!(
+                mcp_request_rejection(&req(Some("127.0.0.1"), Some(o)), &allowed),
+                Some("origin not allowed\n"),
+                "{o:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod owner_grant_socket_tests {
+    //! Owner grants and `/mcp` over a real socket through `handle_conn`: the runtime allow-list,
+    //! resume, and the Host and Origin rule. Each test uses 127.0.0.1:0.
+    use super::*;
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Instant;
+
+    const ATTACH: &str =
+        "POST /attach HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json";
+    const CONTENT_TYPE: &str = "Content-Type: application/json";
+
+    fn registry() -> Registry {
+        Arc::new(Mutex::new(HashMap::new()))
+    }
+
+    fn serve(registry: Registry) -> SocketAddr {
+        serve_with_table(registry, owner_table())
+    }
+
+    fn serve_with_table(registry: Registry, table: Arc<OwnerTable>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let policy = Arc::new(AuthPolicy::new(None, vec![], true).unwrap());
+        let sessions = Arc::new(McpSessions::default());
+        thread::spawn(move || {
+            for s in listener.incoming().flatten() {
+                let _ = handle_conn(
+                    s,
+                    registry.clone(),
+                    policy.clone(),
+                    &sessions,
+                    true,
+                    None,
+                    crate::lease_cap::Config::DEFAULT,
+                    &table,
+                );
+            }
+        });
+        addr
+    }
+
+    /// One request on a fresh connection. `head` is the request line and headers, without the
+    /// Content-Length and Connection lines, which are added here.
+    fn send(addr: SocketAddr, head: &str, body: &str) -> (u16, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let req = format!(
+            "{head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).unwrap();
+        let status = raw.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let body = raw
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        (status, body)
+    }
+
+    fn owner_body() -> Value {
+        json!({
+            "runtime": "wss://127.0.0.1:9", "session": "s1", "secret": "attach-secret",
+            "profile": "owner",
+        })
+    }
+
+    /// An owner grant already in the registry. No client is started for it.
+    fn owner_grant(id: &str) -> GrantInfo {
+        GrantInfo {
+            id: id.into(),
+            runtime: "wss://127.0.0.1:9".into(),
+            session: "s1".into(),
+            profile: "owner".into(),
+            requested_profile: "owner".into(),
+            warning: None,
+            principal: "a@b".into(),
+            state: "idle".into(),
+            ended: None,
+            expires_at_epoch_secs: now_epoch_secs() + 600,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            secret: "attach-secret".into(),
+        }
+    }
+
+    /// A listener that never blocks, so a test can ask whether anything dialed it.
+    fn dial_probe() -> (TcpListener, u16) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
+    }
+
+    #[test]
+    fn created_owner_row_is_dialled_listed_and_revocable_through_the_shared_table() {
+        let (probe, port) = dial_probe();
+        let registry = registry();
+        let addr = serve(registry.clone());
+        let table = owner_table();
+
+        let body = json!({
+            "runtime": format!("wss://127.0.0.1:{port}"), "session": "s-own",
+            "secret": "fake-owner-passphrase", "ttl_secs": 600,
+        });
+        let now = now_epoch_secs();
+        let (status, _, created) =
+            crate::owner_socket::create_grant(&table, body.to_string().as_bytes(), now);
+        assert_eq!(status, 201, "{created}");
+        let id = created["id"].as_str().unwrap().to_string();
+        start_owner_dial(&registry, &table, &created, now).unwrap();
+
+        // Dialled: the dial loop bound the row and connected to the runtime address.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while probe.accept().is_err() {
+            assert!(Instant::now() < deadline, "the owner row was never dialled");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Listed through GET /attach.
+        let (status, text) = send(addr, "GET /attach HTTP/1.1\r\nHost: 127.0.0.1", "");
+        assert_eq!(status, 200, "{text}");
+        assert!(text.contains(&id) && text.contains("\"owner\""), "{text}");
+        assert!(!text.contains("fake-owner-passphrase"), "{text}");
+
+        // Revocable through DELETE /attach/{id}: the row leaves the table and the dial is cancelled.
+        let cancelled = registry.lock().unwrap()[&id].cancelled.clone();
+        let (status, text) = send(
+            addr,
+            &format!("DELETE /attach/{id} HTTP/1.1\r\nHost: 127.0.0.1"),
+            "",
+        );
+        assert_eq!(status, 204, "{text}");
+        assert!(table.lookup(&id, now_epoch_secs()).is_none());
+        assert!(table
+            .bind(&id, "fake-owner-passphrase", now_epoch_secs())
+            .is_none());
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(!registry.lock().unwrap().contains_key(&id));
+    }
+
+    #[test]
+    fn owner_attach_is_refused_before_any_mint_or_grant() {
+        let (probe, port) = dial_probe();
+        let registry = registry();
+        let addr = serve(registry.clone());
+
+        let mut body = owner_body();
+        body["runtime"] = json!(format!("wss://127.0.0.1:{port}"));
+        body["admin_credential"] = json!("fake-admin");
+        body.as_object_mut().unwrap().remove("secret");
+        let (status, text) = send(addr, ATTACH, &body.to_string());
+        assert_eq!(status, 403, "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            v["error"].as_str(),
+            Some(owner_auth::OWNER_LOCAL_ONLY_MESSAGE)
+        );
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            probe.accept().is_err(),
+            "a refused owner POST reached the runtime"
+        );
+        assert!(registry.lock().unwrap().is_empty());
+
+        // The secret form is refused the same way.
+        assert_eq!(send(addr, ATTACH, &owner_body().to_string()).0, 403);
+        assert!(registry.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn owner_attach_cap_is_365_days_over_the_socket() {
+        let registry = registry();
+        let addr = serve(registry.clone());
+        let table = Arc::new(OwnerTable::default());
+
+        // Over /attach, owner requests are always refused with 403 regardless of ttl_secs.
+        let mut body = owner_body();
+        body["ttl_secs"] = json!(366u64 * 24 * 3600);
+        assert_eq!(send(addr, ATTACH, &body.to_string()).0, 403);
+        body["ttl_secs"] = json!(365u64 * 24 * 3600);
+        assert_eq!(send(addr, ATTACH, &body.to_string()).0, 403);
+        assert!(registry.lock().unwrap().is_empty());
+
+        // Local memory-only owner creation via the Unix socket enforces the 365-day cap.
+        let now = now_epoch_secs();
+        let too_long = json!({
+            "runtime": "wss://127.0.0.1:9", "session": "s-cap",
+            "secret": "fake-owner-passphrase", "ttl_secs": 366u64 * 24 * 3600,
+        });
+        let (status, _, err_body) =
+            crate::owner_socket::create_grant(&table, too_long.to_string().as_bytes(), now);
+        assert_eq!(status, 400, "{err_body}");
+        assert!(err_body.to_string().contains("31536000"), "{err_body}");
+
+        let ok_long = json!({
+            "runtime": "wss://127.0.0.1:9", "session": "s-cap",
+            "secret": "fake-owner-passphrase", "ttl_secs": 365u64 * 24 * 3600,
+        });
+        let (status, _, ok_body) =
+            crate::owner_socket::create_grant(&table, ok_long.to_string().as_bytes(), now);
+        assert_eq!(status, 201, "{ok_body}");
+    }
+
+    #[test]
+    fn owner_attach_on_a_ws_runtime_is_refused_too() {
+        let registry = registry();
+        let addr = serve(registry.clone());
+
+        let mut body = owner_body();
+        body["runtime"] = json!("ws://127.0.0.1:9");
+        let (status, text) = send(addr, ATTACH, &body.to_string());
+        assert_eq!(status, 403, "{text}");
+        assert!(registry.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn owner_sweeper_removes_an_expired_row_and_keeps_a_live_one() {
+        use crate::attach::owner_table::OwnerRow;
+        let table = Arc::new(OwnerTable::default());
+        let now = crate::attach::now_epoch_secs();
+        for (id, expires) in [
+            ("sweep-dead", now.saturating_sub(1)),
+            ("sweep-live", now + 3600),
+        ] {
+            assert!(table.insert(OwnerRow {
+                id: id.to_string(),
+                session: "s1".to_string(),
+                secret: "fake-sweep-secret-01".to_string(),
+                expires_at_epoch_secs: expires,
+            }));
+        }
+        let dead_expiry = now.saturating_sub(1);
+        // `lookup` at an instant before the expiry shows whether the row is still in the table.
+        let present = |id: &str, at: u64| table.lookup(id, at).is_some();
+        assert!(present("sweep-dead", dead_expiry.saturating_sub(1)));
+        spawn_owner_sweeper(table.clone(), Duration::from_millis(20));
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while present("sweep-dead", dead_expiry.saturating_sub(1))
+            && std::time::Instant::now() < until
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !present("sweep-dead", dead_expiry.saturating_sub(1)),
+            "the sweeper left the expired row"
+        );
+        assert!(present("sweep-live", now), "the sweeper removed a live row");
+    }
+
+    #[test]
+    fn delete_revokes_through_the_table_handle_the_create_path_used() {
+        // A table that is not the process-global one: DELETE must act on the handle it was given.
+        let table = Arc::new(OwnerTable::default());
+        let registry = registry();
+        let addr = serve_with_table(registry.clone(), table.clone());
+        let now = now_epoch_secs();
+        let body = json!({
+            "runtime": "wss://127.0.0.1:9", "session": "s-handle",
+            "secret": "fake-owner-passphrase", "ttl_secs": 600,
+        });
+        let (status, _, created) =
+            crate::owner_socket::create_grant(&table, body.to_string().as_bytes(), now);
+        assert_eq!(status, 201, "{created}");
+        let id = created["id"].as_str().unwrap().to_string();
+        start_owner_dial(&registry, &table, &created, now).unwrap();
+        let cancelled = registry.lock().unwrap()[&id].cancelled.clone();
+        assert!(
+            owner_table().lookup(&id, now).is_none(),
+            "global table was used by create"
+        );
+
+        let (status, text) = send(
+            addr,
+            &format!("DELETE /attach/{id} HTTP/1.1\r\nHost: 127.0.0.1"),
+            "",
+        );
+        assert_eq!(status, 204, "{text}");
+        assert!(
+            table.lookup(&id, now_epoch_secs()).is_none(),
+            "row survived DELETE"
+        );
+        assert!(table
+            .bind(&id, "fake-owner-passphrase", now_epoch_secs())
+            .is_none());
+        assert!(cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn start_owner_dial_fails_closed_on_a_poisoned_registry() {
+        let table = Arc::new(OwnerTable::default());
+        let registry = registry();
+        let poisoner = registry.clone();
+        let _ = thread::spawn(move || {
+            let _guard = poisoner.lock().unwrap();
+            panic!("poison the registry on purpose");
+        })
+        .join();
+        assert!(registry.lock().is_err(), "registry was not poisoned");
+
+        let now = now_epoch_secs();
+        let body = json!({
+            "runtime": "wss://127.0.0.1:9", "session": "s-poison",
+            "secret": "fake-owner-passphrase", "ttl_secs": 600,
+        });
+        let (status, _, created) =
+            crate::owner_socket::create_grant(&table, body.to_string().as_bytes(), now);
+        assert_eq!(status, 201, "{created}");
+        let id = created["id"].as_str().unwrap().to_string();
+
+        let result = start_owner_dial(&registry, &table, &created, now);
+        assert!(result.is_err(), "a poisoned registry must refuse the dial");
+        assert!(table.lookup(&id, now).is_none(), "the row survived");
+        assert!(table.bind(&id, "fake-owner-passphrase", now).is_none());
+    }
+
+    #[test]
+    fn observe_attach_replacing_an_owner_grant_revokes_the_owner_row() {
+        let registry = registry();
+        let addr = serve(registry.clone());
+        let table = owner_table();
+        let now = now_epoch_secs();
+        let body = json!({
+            "runtime": "wss://127.0.0.1:9", "session": "s-repl",
+            "secret": "fake-owner-passphrase", "ttl_secs": 600,
+        });
+        let (status, _, created) =
+            crate::owner_socket::create_grant(&table, body.to_string().as_bytes(), now);
+        assert_eq!(status, 201, "{created}");
+        let id = created["id"].as_str().unwrap().to_string();
+        start_owner_dial(&registry, &table, &created, now).unwrap();
+        let cancelled = registry.lock().unwrap()[&id].cancelled.clone();
+
+        let observe = json!({"runtime": "wss://127.0.0.1:9", "session": "s-repl", "secret": "k", "profile": "observe"});
+        assert_eq!(send(addr, ATTACH, &observe.to_string()).0, 202);
+
+        assert!(
+            table.lookup(&id, now_epoch_secs()).is_none(),
+            "owner row stranded"
+        );
+        assert!(table
+            .bind(&id, "fake-owner-passphrase", now_epoch_secs())
+            .is_none());
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(!registry.lock().unwrap().contains_key(&id));
+    }
+
+    #[test]
+    fn observe_attach_is_not_checked_by_the_owner_rules() {
+        let registry = registry();
+        let addr = serve(registry.clone());
+
+        let body = json!({"runtime": "ws://127.0.0.1:9", "session": "s1", "secret": "k", "profile": "observe"});
+        assert_eq!(send(addr, ATTACH, &body.to_string()).0, 202);
+        let map = registry.lock().unwrap();
+        assert_eq!(map.len(), 1);
+        assert!(map.values().all(|g| g.profile == "observe"));
+    }
+
+    #[test]
+    fn resume_drops_owner_grants_and_keeps_observe_running() {
+        let (probe, port) = dial_probe();
+        let registry = registry();
+        let deadline = now_epoch_secs() + 600;
+        let persisted = |id: &str, profile: &str, runtime: String| store::Persisted {
+            id: id.into(),
+            runtime,
+            session: "s1".into(),
+            profile: profile.into(),
+            requested_profile: profile.into(),
+            principal: "a@b".into(),
+            expires_at_epoch_secs: deadline,
+            secret: "k".into(),
+        };
+        resume_grants_from(
+            &registry,
+            vec![
+                persisted("owner-1", "owner", format!("wss://127.0.0.1:{port}")),
+                persisted("observe-1", "observe", "ws://127.0.0.1:9".into()),
+            ],
+        );
+        {
+            let map = registry.lock().unwrap();
+            assert!(!map.contains_key("owner-1"), "an owner grant was resumed");
+            assert_eq!(map["observe-1"].state, "idle");
+        }
+        thread::sleep(Duration::from_millis(400));
+        assert!(probe.accept().is_err(), "an owner grant dialed");
+    }
+
+    #[test]
+    fn mcp_refuses_a_foreign_host_and_any_origin_over_the_socket() {
+        let addr = serve(registry());
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#;
+
+        let (status, body) = send(
+            addr,
+            &format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:9095\r\n{CONTENT_TYPE}"),
+            init,
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("protocolVersion"), "{body}");
+        assert_eq!(
+            send(
+                addr,
+                &format!("POST /mcp HTTP/1.1\r\nHost: localhost:9090\r\n{CONTENT_TYPE}"),
+                init
+            )
+            .0,
+            200
+        );
+        let refused = [
+            format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1.evil.test\r\n{CONTENT_TYPE}"),
+            format!("POST /mcp HTTP/1.1\r\n{CONTENT_TYPE}"),
+            format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: null\r\n{CONTENT_TYPE}"),
+            format!("POST /mcp HTTP/1.1\r\nHost: localhost\r\nOrigin: https://example.test\r\n{CONTENT_TYPE}"),
+        ];
+        for head in refused {
+            assert_eq!(send(addr, &head, init).0, 403, "{head}");
+        }
+    }
+
+    /// The transport rule covers `/attach` too: a foreign Host or any Origin is refused before auth and before the
+    /// handler. A good Host with no Origin still reaches the handler's own checks.
+    #[test]
+    fn attach_refuses_a_foreign_host_and_any_origin_before_the_handler() {
+        let registry = registry();
+        let addr = serve(registry.clone());
+        let body = json!({"runtime": "ws://127.0.0.1:9", "session": "s1", "secret": "k", "profile": "observe"}).to_string();
+        let bad_host = format!("POST /attach HTTP/1.1\r\nHost: evil.test\r\n{CONTENT_TYPE}");
+        let (status, text) = send(addr, &bad_host, &body);
+        assert_eq!((status, text.as_str()), (403, "host not allowed\n"));
+        let with_origin = format!(
+            "POST /attach HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://example.test\r\n{CONTENT_TYPE}"
+        );
+        let (status, text) = send(addr, &with_origin, &body);
+        assert_eq!((status, text.as_str()), (403, "origin not allowed\n"));
+        assert!(
+            registry.lock().unwrap().is_empty(),
+            "a refused POST created a grant"
+        );
+
+        // Good Host, no Origin: the request reaches the handler and is accepted.
+        assert_eq!(send(addr, ATTACH, &body).0, 202);
+        assert_eq!(registry.lock().unwrap().len(), 1);
+    }
+
+    /// `GET /attach`, `GET` and `DELETE /attach/{id}`, and `POST /attach/{id}/authorize` are refused on a foreign
+    /// Host or an Origin, and the grant is left as it was. The same requests with a good Host reach the handler.
+    #[test]
+    fn attach_get_and_delete_are_refused_on_a_foreign_host_or_origin() {
+        let registry = registry();
+        registry
+            .lock()
+            .unwrap()
+            .insert("grant-guard".into(), owner_grant("grant-guard"));
+        let addr = serve(registry.clone());
+        let evil = "Host: evil.test";
+        let origin = "Host: 127.0.0.1\r\nOrigin: null";
+
+        for head in [
+            format!("GET /attach HTTP/1.1\r\n{evil}"),
+            format!("GET /attach/grant-guard HTTP/1.1\r\n{origin}"),
+            format!("DELETE /attach/grant-guard HTTP/1.1\r\n{evil}"),
+            format!("DELETE /attach/grant-guard HTTP/1.1\r\n{origin}"),
+            format!("POST /attach/grant-guard/authorize HTTP/1.1\r\n{evil}\r\n{CONTENT_TYPE}"),
+        ] {
+            assert_eq!(send(addr, &head, "").0, 403, "{head}");
+        }
+        assert_eq!(registry.lock().unwrap()["grant-guard"].state, "idle");
+
+        let (status, text) = send(addr, "GET /attach HTTP/1.1\r\nHost: 127.0.0.1", "");
+        assert_eq!(status, 200, "{text}");
+        assert!(text.contains("grant-guard"), "{text}");
+        assert_eq!(
+            send(
+                addr,
+                "GET /attach/grant-guard HTTP/1.1\r\nHost: 127.0.0.1",
+                ""
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            send(
+                addr,
+                "DELETE /attach/grant-guard HTTP/1.1\r\nHost: 127.0.0.1",
+                ""
+            )
+            .0,
+            204
+        );
+        assert!(registry.lock().unwrap().is_empty());
+        // The removed `/attach/{id}/authorize` route answers 404 to a good Host.
+        assert_eq!(
+            send(
+                addr,
+                "POST /attach/grant-guard/authorize HTTP/1.1\r\nHost: 127.0.0.1",
+                "{}"
+            )
+            .0,
+            404
+        );
+        // /healthz stays open to any Host, as before, with or without a query string.
+        assert_eq!(
+            send(addr, "GET /healthz HTTP/1.1\r\nHost: evil.test", "").0,
+            200
+        );
+        assert_eq!(
+            send(addr, "GET /healthz?x=1 HTTP/1.1\r\nHost: evil.test", "").0,
+            200
+        );
+    }
+
+    /// Two `Host` headers, the first foreign and the second good, are refused before auth and the handler. The
+    /// request is dropped without a reply, so no grant is created.
+    #[test]
+    fn a_request_with_two_host_headers_creates_no_grant() {
+        let registry = registry();
+        let addr = serve(registry.clone());
+        let body = owner_body().to_string();
+        let head = format!(
+            "POST /attach HTTP/1.1\r\nHost: evil.test\r\nHost: 127.0.0.1\r\n{CONTENT_TYPE}"
+        );
+        let req = format!(
+            "{head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = String::new();
+        let _ = s.read_to_string(&mut raw);
+        assert!(!raw.starts_with("HTTP/1.1 2"), "{raw}");
+        assert!(
+            registry.lock().unwrap().is_empty(),
+            "a duplicate-Host POST created a grant"
+        );
     }
 }
 
@@ -1297,6 +2314,7 @@ mod lease_cap_handler_tests {
         let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
         let policy = Arc::new(AuthPolicy::new(None, vec![], true).unwrap());
         let sessions = Arc::new(McpSessions::default());
+        let table = owner_table();
         thread::spawn(move || {
             for s in listener.incoming().flatten() {
                 let _ = handle_conn(
@@ -1307,6 +2325,7 @@ mod lease_cap_handler_tests {
                     true,
                     None,
                     Config { max_lease_secs },
+                    &table,
                 );
             }
         });
@@ -1316,7 +2335,7 @@ mod lease_cap_handler_tests {
     fn call(addr: std::net::SocketAddr, method: &str, body: &str) -> (u16, Value) {
         let mut s = TcpStream::connect(addr).unwrap();
         let req = format!(
-            "{method} /attach HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "{method} /attach HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         s.write_all(req.as_bytes()).unwrap();
@@ -1377,11 +2396,14 @@ mod lease_cap_handler_tests {
         let owner = |ttl: u64| {
             json!({"runtime": "ws://127.0.0.1:9", "session": "s", "secret": "x", "ttl_secs": ttl, "profile": "owner"}).to_string()
         };
-        let (status, v) = call(addr, "POST", &owner(2_592_001));
-        assert_eq!(status, 400, "{v}");
-        assert_eq!(v["error"], "ttl_secs must be in 1..=2592000");
-        assert_eq!(v["max_ttl_secs"], 2_592_000);
-        assert_eq!(call(addr, "POST", &owner(2_592_000)).0, 202);
+        assert_eq!(
+            crate::lease_cap::ceiling("owner", crate::lease_cap::MAX_SECS),
+            crate::lease_cap::OWNER_MAX_SECS
+        );
+        // Remote /attach refuses owner grants before lease evaluation.
+        let (status, v) = call(addr, "POST", &owner(2_592_000));
+        assert_eq!(status, 403, "{v}");
+        assert_eq!(v["error"], owner_auth::OWNER_LOCAL_ONLY_MESSAGE);
         assert_eq!(
             call(addr, "POST", &secret_body(crate::lease_cap::MAX_SECS)).0,
             202
@@ -1411,24 +2433,31 @@ mod lease_cap_handler_tests {
     fn a_rejection_names_the_profile_whose_ceiling_it_reports() {
         let addr = daemon(crate::lease_cap::MAX_SECS);
         let (status, v) = call(addr, "POST", &owner_body(2_592_001));
-        assert_eq!(status, 400, "{v}");
-        assert_eq!(v["max_ttl_profile"], "owner", "{v}");
+        assert_eq!(status, 403, "{v}");
         let (status, v) = call(addr, "POST", &secret_body(crate::lease_cap::MAX_SECS + 1));
         assert_eq!(status, 400, "{v}");
         assert_eq!(v["max_ttl_secs"], crate::lease_cap::MAX_SECS, "{v}");
         assert_eq!(v["max_ttl_profile"], "observe", "{v}");
     }
 
-    fn owner_admin_body(port: u16, ttl: u64) -> String {
+    fn observe_admin_body(port: u16, ttl: u64) -> String {
         json!({"runtime": format!("ws://127.0.0.1:{port}"), "session": "s",
-               "admin_credential": "adm-cred-1", "ttl_secs": ttl, "profile": "owner"})
+               "admin_credential": "adm-cred-1", "ttl_secs": ttl, "profile": "observe"})
         .to_string()
     }
 
     #[test]
     fn owner_admin_mint_stores_the_runtime_lease_or_twenty_four_hours() {
         let addr = daemon(crate::lease_cap::MAX_SECS);
-        // (runtime body, lowest and highest expires_in_secs the 202 may report) for a 30-day request.
+        // Owner requests with admin_credential over POST /attach are refused with 403 before mint.
+        let owner_req = json!({
+            "runtime": "wss://127.0.0.1:9", "session": "s",
+            "admin_credential": "adm-cred-1", "ttl_secs": 86_400, "profile": "owner"
+        })
+        .to_string();
+        assert_eq!(call(addr, "POST", &owner_req).0, 403);
+
+        // Runtime-returned expires_in_secs clamping applies to observe grants over POST /attach.
         let cases: [(Value, u64, u64); 5] = [
             (
                 json!({"secret": "o-1", "expires_in_secs": 604_799}),
@@ -1442,8 +2471,8 @@ mod lease_cap_handler_tests {
             ),
             (
                 json!({"secret": "o-3", "expires_in_secs": 2_700_000}),
-                2_591_995,
-                2_592_000,
+                2_699_995,
+                2_700_000,
             ),
             (json!({"secret": "o-4"}), 86_395, 86_400),
             (
@@ -1454,7 +2483,7 @@ mod lease_cap_handler_tests {
         ];
         for (body, lo, hi) in cases {
             let port = runtime("201 Created", body.to_string());
-            let (status, v) = call(addr, "POST", &owner_admin_body(port, 2_592_000));
+            let (status, v) = call(addr, "POST", &observe_admin_body(port, 2_700_000));
             assert_eq!(status, 202, "{body}: {v}");
             let left = v["expires_in_secs"].as_u64().unwrap();
             assert!((lo..=hi).contains(&left), "{body}: {left}");
@@ -1475,17 +2504,21 @@ mod lease_cap_handler_tests {
 
     #[test]
     fn owner_follows_a_daemon_ceiling_below_thirty_days() {
-        // A 7-day and a 24-hour daemon: owner gets the daemon ceiling, never the 30-day bound.
+        // Non-local owner ceiling follows the daemon ceiling up to 30d, and remote POST /attach refuses owner.
+        assert_eq!(crate::lease_cap::ceiling("owner", 604_800), 604_800);
+        assert_eq!(crate::lease_cap::ceiling("owner", 86_400), 86_400);
         let addr = daemon(604_800);
-        let (status, v) = call(addr, "POST", &owner_body(604_801));
+        assert_eq!(call(addr, "POST", &owner_body(604_800)).0, 403);
+        let (status, v) = call(addr, "POST", &secret_body(604_801));
         assert_eq!(status, 400, "{v}");
         assert_eq!(v["max_ttl_secs"], 604_800);
-        assert_eq!(call(addr, "POST", &owner_body(604_800)).0, 202);
+        assert_eq!(call(addr, "POST", &secret_body(604_800)).0, 202);
         let addr = daemon(86_400);
-        let (status, v) = call(addr, "POST", &owner_body(86_401));
+        assert_eq!(call(addr, "POST", &owner_body(86_400)).0, 403);
+        let (status, v) = call(addr, "POST", &secret_body(86_401));
         assert_eq!(status, 400, "{v}");
         assert_eq!(v["max_ttl_secs"], 86_400);
-        assert_eq!(v["max_ttl_profile"], "owner");
+        assert_eq!(v["max_ttl_profile"], "observe");
     }
 
     #[test]
@@ -1503,14 +2536,23 @@ mod lease_cap_handler_tests {
             let status = c["status"].as_u64().unwrap() as u16;
             let effective = c["effective_max_secs"].as_u64().unwrap();
             let label = format!("{profile} on {daemon_secs}s, requested {requested}s");
+            assert_eq!(
+                crate::lease_cap::ceiling(profile, daemon_secs),
+                effective,
+                "{label}"
+            );
             let body = json!({"runtime": "ws://127.0.0.1:9", "session": "s", "secret": "x",
                               "ttl_secs": requested, "profile": profile})
             .to_string();
             let (got, v) = call(daemon(daemon_secs), "POST", &body);
-            assert_eq!(got, status, "{label}: {v}");
-            if status == 400 {
-                assert_eq!(v["max_ttl_secs"], effective, "{label}");
-                assert_eq!(v["max_ttl_profile"], profile, "{label}");
+            if profile == "owner" {
+                assert_eq!(got, 403, "{label}: {v}");
+            } else {
+                assert_eq!(got, status, "{label}: {v}");
+                if status == 400 {
+                    assert_eq!(v["max_ttl_secs"], effective, "{label}");
+                    assert_eq!(v["max_ttl_profile"], profile, "{label}");
+                }
             }
         }
     }
@@ -1521,7 +2563,7 @@ mod lease_cap_handler_tests {
     fn a_grant_over_the_default_is_audited_from_the_attach_handler() {
         let addr = daemon(crate::lease_cap::MAX_SECS);
         let grant = |session: &str, ttl: u64| {
-            json!({"runtime": "ws://127.0.0.1:9", "session": session, "secret": "x", "ttl_secs": ttl, "profile": "owner"})
+            json!({"runtime": "ws://127.0.0.1:9", "session": session, "secret": "x", "ttl_secs": ttl, "profile": "observe"})
                 .to_string()
         };
         let before = now_epoch_secs();
@@ -1534,8 +2576,8 @@ mod lease_cap_handler_tests {
             .collect();
         assert_eq!(long.len(), 1, "{records:?}");
         assert_eq!(long[0]["event"], "lease_over_default");
-        assert_eq!(long[0]["profile"], "owner");
-        assert_eq!(long[0]["cap_secs"], 2_592_000);
+        assert_eq!(long[0]["profile"], "observe");
+        assert_eq!(long[0]["cap_secs"], crate::lease_cap::MAX_SECS);
         let deadline = long[0]["expires_at_epoch_secs"].as_u64().unwrap();
         assert!(deadline >= before + 2_592_000 - 5, "{deadline}");
         assert!(deadline <= before + 2_592_000 + 5, "{deadline}");
@@ -1682,6 +2724,7 @@ mod direct_tests {
             },
             whois: Arc::new(WhoIs::new(whois_cli())),
             audit_path: None,
+            allowed_hosts: None,
         })
     }
 
@@ -1701,8 +2744,68 @@ mod direct_tests {
                 false,
                 Some(ctx),
                 crate::lease_cap::Config::DEFAULT,
+                &owner_table(),
             );
         })
+    }
+
+    #[test]
+    fn direct_bind_guard_rejects_origin_and_loopback_host_and_allows_tailnet_port() {
+        let make = |host: Option<&str>, origin: Option<&str>| HttpRequest {
+            method: "GET".into(),
+            path: "/attach".into(),
+            body: String::new(),
+            body_bytes: Vec::new(),
+            authorization: None,
+            ts_login: None,
+            forwarded_for: None,
+            peer_is_loopback: false,
+            content_type: None,
+            mcp_session_id: None,
+            host: host.map(str::to_string),
+            origin: origin.map(str::to_string),
+        };
+        let allowed = vec!["node.tail.ts.net".to_string(), "100.64.0.1".to_string()];
+        assert_eq!(
+            direct_request_rejection(
+                &make(Some("node.tail.ts.net:8443"), None),
+                Some(&allowed),
+                8443
+            ),
+            None
+        );
+        assert_eq!(
+            direct_request_rejection(&make(Some("node.tail.ts.net"), None), Some(&allowed), 8443),
+            None
+        );
+        assert_eq!(
+            direct_request_rejection(&make(Some("100.64.0.1:8443"), None), Some(&allowed), 8443),
+            None
+        );
+        assert_eq!(
+            direct_request_rejection(&make(Some("127.0.0.1:8443"), None), Some(&allowed), 8443),
+            Some("host not allowed\n")
+        );
+        assert_eq!(
+            direct_request_rejection(
+                &make(Some("node.tail.ts.net:8444"), None),
+                Some(&allowed),
+                8443
+            ),
+            Some("host not allowed\n")
+        );
+        assert_eq!(
+            direct_request_rejection(&make(None, None), Some(&allowed), 8443),
+            Some("missing Host\n")
+        );
+        assert_eq!(
+            direct_request_rejection(
+                &make(Some("node.tail.ts.net:8443"), Some("https://evil.test")),
+                Some(&allowed),
+                8443,
+            ),
+            Some("origin not allowed\n")
+        );
     }
 
     fn request(stream: &mut impl Write, auth: bool) {
@@ -1864,6 +2967,7 @@ mod direct_tests {
                     false,
                     Some(ctx),
                     crate::lease_cap::Config::DEFAULT,
+                    &owner_table(),
                 );
             })
             .join()

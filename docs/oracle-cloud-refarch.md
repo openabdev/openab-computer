@@ -558,10 +558,12 @@ computer**.
 | Field | Choice |
 |---|---|
 | Computer | `<oracle-host>` |
-| Profile | `observe` for any session that reads untrusted content. Use `owner` only for trusted tasks (section 5). |
-| Lease | 1 to 24 hours |
+| Profile | `observe` (the only profile Connect can lend over `/attach`) |
+| Lease | 1 to 24 hours (`observe` grants) |
 
-Connect calls `POST /attach` on the node. The grant shows `idle` until the runtime dials back, then
+Connect calls `POST /attach` on the node for `observe` grants. Owner grants are not created this way:
+create one on the node with `oab-computer owner create` (or the macOS menu action), for trusted
+tasks only (section 5); the cap is 365 days. The grant shows `idle` until the runtime dials back, then
 `attached`.
 
 **Check inside the session.** The agent's tool list should show the computer tools for the profile

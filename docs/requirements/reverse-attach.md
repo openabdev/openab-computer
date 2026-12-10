@@ -148,8 +148,15 @@ Notes on the grant model:
   request only, keeps nothing; the runtime's returned expiry wins) or `secret` (the client
   minted at the pod itself and hands the Mac the result). Connect/Remote offer 1/2/4/12/24h;
   instance-mcp and the default runtime ceiling allow 24h by default; an operator can raise the
-  daemon ceiling to at most 365d (`--max-lease` / `MCP_MAX_LEASE`, see the README). An `owner` grant is capped at 30d either way. A lower runtime
-  ceiling rejects with 400 rather than silently shortening the lease. The grant record stores neither secret.
+  daemon `observe` ceiling to at most 365d (`--max-lease` / `MCP_MAX_LEASE`, see the README;
+  `owner_max_lease_secs` stays within 30d). A lower runtime ceiling rejects with 400 rather than
+  silently shortening the lease. The grant record stores neither secret.
+  > **Amendment (2026-12).** The `/attach` mint path, remote renewal and `--max-lease` /
+  > `MCP_MAX_LEASE` above apply to `observe` grants only (`POST /attach` refuses `owner` with 403).
+  > Memory-only `owner` grants are created locally only (macOS menu action **Create owner grant…**,
+  > Linux `oab-computer owner create`), are cleared by a restart, and are capped at 365 days. On the
+  > macOS mint path the runtime-returned expiry shortens the lease when it is earlier than the
+  > requested one; the daemon does not answer 400 for it. The text above is kept as history.
 
 Alternative rendezvous (both sides dial `openab-cp`) is viable and aligns with the openab-pty
 → CP-runtime direction, but adds a third component; not needed for the first cut.
@@ -180,8 +187,8 @@ node over that socket.
 the *hub* is long-lived with a fixed address and the *nodes* are ephemeral, so a node always
 knows where to dial. Here the hub (the pod) is ephemeral and the node (the Mac) is the
 long-lived one. That is why the Mac must be *told* which pod to dial (`POST /attach` from
-Connect) and why retry/reconnect ownership sits on the Mac, the dialer: when a pod is
-recreated the verifier is gone with it, Connect re-mints, and the Mac keeps redialling for the
+Connect, `observe` only; owner grants are created locally, see the 2026-12 amendment above) and why retry/reconnect ownership sits on the Mac, the dialer: when a pod is
+recreated the verifier is gone with it, Connect re-mints (`observe`; an owner grant is recreated locally), and the Mac keeps redialling for the
 remainder of the grant TTL.
 
 ### Other dial-out designs with the same reasoning
@@ -211,7 +218,7 @@ remainder of the grant TTL.
 | Side | Change |
 |---|---|
 | `openabdev/openab-pty` | `WS /tools/attach` inbound endpoint with sha256-verifier auth (reuse admin-plane pattern); loopback MCP listener (`127.0.0.1` only, enforced) that multiplexes to the attached socket; admin op to mint/revoke an attach verifier for a session; deploy manifests unchanged (sidecar stays inbound-only) |
-| `oab-instance-mcp` (this repo) | reverse-attach client (WSS dial, reconnect, teardown when the pod disappears); per-connection **tool profiles** in `MCPServer` (`owner` = everything, `sandbox` = no `exec*`); admin endpoint `POST /attach` for Connect (human-credentialed, existing `AuthPolicy`); optional `exec` approval hop via Connect |
+| `oab-instance-mcp` (this repo) | reverse-attach client (WSS dial, reconnect, teardown when the pod disappears); per-connection **tool profiles** in `MCPServer` (`owner` = everything, `sandbox` = no `exec*`); admin endpoint `POST /attach` for Connect (original plan; today `observe` only, `owner` is created locally and `/attach` answers 403; human-credentialed, existing `AuthPolicy`); optional `exec` approval hop via Connect |
 | OpenAB Connect **and** OpenAB Remote | "lend my Mac to this session" action → `POST /attach`; list/revoke grants; approval prompt for gated tools. Both are clients of the same endpoint |
 
 ## Phasing

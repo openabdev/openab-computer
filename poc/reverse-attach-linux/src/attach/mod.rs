@@ -10,6 +10,12 @@ use serde_json::{json, Value};
 pub mod client;
 #[cfg(test)]
 mod grant_secrecy_tests;
+pub mod owner_auth;
+#[cfg(test)]
+mod owner_auth_tests;
+pub(crate) mod owner_table;
+#[cfg(test)]
+mod owner_table_tests;
 pub mod store;
 
 // Shared grant registry
@@ -40,11 +46,14 @@ pub(crate) type Registry = Arc<Mutex<HashMap<String, GrantInfo>>>;
 
 pub(crate) static GRANT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Seconds since the epoch. A clock before the epoch fails closed: `u64::MAX` makes every expiry check
+/// read "expired" and every bind refuse, where 0 would keep every row alive.
 pub(crate) fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    epoch_secs_or_expired(SystemTime::now().duration_since(UNIX_EPOCH))
+}
+
+fn epoch_secs_or_expired<E>(since_epoch: Result<std::time::Duration, E>) -> u64 {
+    since_epoch.map(|d| d.as_secs()).unwrap_or(u64::MAX)
 }
 
 pub(crate) fn new_grant_id() -> String {
@@ -250,5 +259,32 @@ mod conformance {
             "drift from Swift oracle:\n{}",
             failures.join("\n")
         );
+    }
+}
+
+#[cfg(test)]
+mod pre_epoch_clock_tests {
+    use super::epoch_secs_or_expired;
+    use crate::attach::owner_table::{OwnerRow, OwnerTable};
+    use std::time::Duration;
+
+    #[test]
+    fn pre_epoch_clock_fails_closed() {
+        let now = epoch_secs_or_expired(Err::<Duration, ()>(()));
+        assert_eq!(now, u64::MAX);
+        assert_eq!(
+            epoch_secs_or_expired(Ok::<_, ()>(Duration::from_secs(7))),
+            7
+        );
+        let table = OwnerTable::default();
+        assert!(table.insert(OwnerRow {
+            id: "r".into(),
+            session: "s1".into(),
+            secret: "fake-secret".into(),
+            expires_at_epoch_secs: 4_000_000_000,
+        }));
+        assert!(table.bind("r", "fake-secret", now).is_none());
+        assert!(table.lookup("r", now).is_none());
+        assert_eq!(table.sweep(now), vec!["r".to_string()]);
     }
 }
