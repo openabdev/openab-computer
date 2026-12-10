@@ -334,3 +334,97 @@ fn network_outage_recovers_automatically_with_backoff_and_clean_shutdown() {
     stop_server.store(true, Ordering::Release);
     srv_handle.join().unwrap();
 }
+
+#[test]
+fn blackholed_half_open_socket_recovers_via_idle_redial() {
+    use serde_json::json;
+    use std::sync::atomic::AtomicBool;
+    use tungstenite::Message;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let stop_server = Arc::new(AtomicBool::new(false));
+    let echo_replies = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let srv_stop = stop_server.clone();
+    let srv_replies = echo_replies.clone();
+
+    let srv_handle = thread::spawn(move || {
+        let mut session_idx = 0usize;
+        // Holds half-open session sockets without closing or sending FIN/RST until test teardown.
+        let mut held_sockets = Vec::new();
+        while !srv_stop.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let Ok(mut ws) = tungstenite::accept(stream) else {
+                        continue;
+                    };
+                    session_idx += 1;
+                    let idx = session_idx;
+                    let _ = ws.send(Message::Text(
+                        json!({"jsonrpc":"2.0","id":idx,"method":"initialize","params":{}})
+                            .to_string(),
+                    ));
+                    let read_deadline = Instant::now() + Duration::from_secs(3);
+                    while Instant::now() < read_deadline {
+                        if let Ok(Message::Text(txt)) = ws.read() {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                                if v["id"].as_u64() == Some(idx as u64)
+                                    && v["result"]["protocolVersion"].is_string()
+                                {
+                                    srv_replies
+                                        .lock()
+                                        .unwrap()
+                                        .push(format!("blackhole-s{idx}"));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // On session 1, silently blackhole the socket without closing or responding to pings.
+                    held_sockets.push(ws);
+                }
+                Err(_) => thread::sleep(Duration::from_millis(15)),
+            }
+        }
+    });
+
+    let (registry, cancelled, handle) = start(
+        port,
+        now_epoch_secs() + 60,
+        DialTuning {
+            keepalive: Some(Duration::from_millis(80)),
+            inbound_idle: Some(Duration::from_millis(350)),
+            ..DialTuning::default()
+        },
+    );
+
+    assert!(wait_until(Duration::from_secs(4), || {
+        echo_replies.lock().unwrap().as_slice() == ["blackhole-s1"]
+    }));
+    // Never closes session 1's socket; client must detect silence via inbound_idle and redial.
+    assert!(wait_until(Duration::from_secs(6), || {
+        echo_replies
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "blackhole-s2")
+    }));
+    {
+        let map = registry.lock().unwrap();
+        let g = map.get(GRANT).unwrap();
+        assert_eq!(g.state, "attached");
+        assert_eq!(g.reconnect_attempts, 0);
+        assert!(g.last_connected_at.is_some());
+    }
+
+    cancelled.store(true, Ordering::Release);
+    assert!(wait_until(Duration::from_secs(4), || handle.is_finished()));
+    handle.join().unwrap();
+
+    stop_server.store(true, Ordering::Release);
+    srv_handle.join().unwrap();
+}

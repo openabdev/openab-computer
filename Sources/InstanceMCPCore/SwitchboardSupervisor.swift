@@ -115,13 +115,22 @@ public struct SwitchboardStatus: Equatable, Sendable {
 public protocol SwitchboardDialer: Sendable {
     func start() async
     func cancel() async
-    func snapshot() async -> (state: ReverseAttachClient.State, lastClose: ReverseAttachClient.CloseRecord?)
-    func reconnectMetrics() async -> (attempts: Int, lastConnectedAt: Date?)
+    func snapshot() async -> (
+        state: ReverseAttachClient.State,
+        lastClose: ReverseAttachClient.CloseRecord?,
+        reconnectAttempts: Int,
+        lastConnectedAt: Date?
+    )
 }
 
 extension ReverseAttachClient: SwitchboardDialer {
-    public func snapshot() -> (state: ReverseAttachClient.State, lastClose: ReverseAttachClient.CloseRecord?) {
-        (state, lastClose)
+    public func snapshot() -> (
+        state: ReverseAttachClient.State,
+        lastClose: ReverseAttachClient.CloseRecord?,
+        reconnectAttempts: Int,
+        lastConnectedAt: Date?
+    ) {
+        (state, lastClose, reconnectAttempts, lastConnectedAt)
     }
 }
 
@@ -276,12 +285,6 @@ public actor SwitchboardSupervisor {
         notify()
     }
 
-    /// Stop any active dialer during daemon shutdown without scheduling reconnects.
-    public func stop() async {
-        await stopDialer()
-        notify()
-    }
-
     private func stopDialer() async {
         generation += 1
         let old = dialer
@@ -297,11 +300,11 @@ public actor SwitchboardSupervisor {
     private func receive(_ gen: Int) async {
         guard gen == generation, let d = dialer else { return }
         let snap = await d.snapshot()
-        let metrics = await d.reconnectMetrics()
+        guard gen == generation else { return }
         state = snap.state
         lastClose = snap.lastClose ?? lastClose
-        reconnectAttempts = metrics.attempts
-        if let t = metrics.lastConnectedAt { lastConnectedAt = t }
+        reconnectAttempts = snap.reconnectAttempts
+        if let t = snap.lastConnectedAt { lastConnectedAt = t }
         if case .waitingToRedial(let seconds) = snap.state {
             redialAt = Date().addingTimeInterval(seconds)
         } else {

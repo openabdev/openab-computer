@@ -20,12 +20,13 @@ actor FakeDialer: SwitchboardDialer {
     func start() { started += 1 }
     func cancel() { cancelled = true }
 
-    func snapshot() -> (state: ReverseAttachClient.State, lastClose: ReverseAttachClient.CloseRecord?) {
-        (state, lastClose)
-    }
-
-    func reconnectMetrics() -> (attempts: Int, lastConnectedAt: Date?) {
-        (attempts, lastConnectedAt)
+    func snapshot() -> (
+        state: ReverseAttachClient.State,
+        lastClose: ReverseAttachClient.CloseRecord?,
+        reconnectAttempts: Int,
+        lastConnectedAt: Date?
+    ) {
+        (state, lastClose, attempts, lastConnectedAt)
     }
 
     func emit(_ s: ReverseAttachClient.State, close: ReverseAttachClient.CloseRecord? = nil,

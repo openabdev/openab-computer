@@ -2,7 +2,7 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
-use std::io::{Error as IoError, ErrorKind, Read};
+use std::io::{ErrorKind, Read};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use tungstenite::http::Request;
 use tungstenite::protocol::{frame::coding::CloseCode, CloseFrame, WebSocketConfig};
 use tungstenite::stream::MaybeTlsStream;
-use tungstenite::{HandshakeError, Message, WebSocket};
+use tungstenite::{Error, HandshakeError, Message, WebSocket};
 
 use super::owner_table::{Binding, OwnerTable};
 use super::*;
@@ -519,7 +519,12 @@ pub(crate) fn dial_loop(config: DialGrant) {
 
         let disconnect_reason: String;
         if let Ok(req) = build_ws_request(&url, &secret) {
-            match dial_with_timeout(req, DIAL_CONNECT_TIMEOUT, DIAL_HANDSHAKE_TIMEOUT) {
+            match dial_with_timeout(
+                req,
+                DIAL_CONNECT_TIMEOUT,
+                DIAL_HANDSHAKE_TIMEOUT,
+                16 * 1024 * 1024,
+            ) {
                 Ok(mut socket) => {
                     // A revoke or a newer bind during the handshake: close without attaching.
                     if !current() {
@@ -532,15 +537,17 @@ pub(crate) fn dial_loop(config: DialGrant) {
                     let connected_at = Instant::now();
                     let attached_epoch = now_epoch_secs();
                     if reconnect_attempts > 0 {
+                        let stamp = format_iso8601_utc(attached_epoch);
                         eprintln!(
-                            "attach {session}: reconnected after {reconnect_attempts} attempt(s) at {attached_epoch}"
+                            "attach {session}: reconnected after {reconnect_attempts} attempt(s) at {stamp}"
                         );
                     } else {
                         eprintln!("attach {session}: attached");
                     }
                     reconnect_attempts = 0;
                     set_attached(&registry, &grant_id, attached_epoch);
-                    let end = serve_socket_while(
+                    let log_prefix = format!("attach {session}");
+                    let end = serve_socket_logged(
                         &mut socket,
                         &profile,
                         cancelled.as_ref(),
@@ -548,6 +555,7 @@ pub(crate) fn dial_loop(config: DialGrant) {
                         disposition_close,
                         None,
                         None,
+                        &log_prefix,
                         &current,
                     );
                     // Only a connection that stayed up resets the backoff, so a
@@ -580,7 +588,10 @@ pub(crate) fn dial_loop(config: DialGrant) {
                         }
                     }
                 }
-                Err(error) => {
+                Err(DialError::Network(_)) => {
+                    disconnect_reason = String::from("dial failed");
+                }
+                Err(DialError::Handshake(error)) => {
                     if let Some(status) = handshake_status(&error) {
                         match disposition_handshake(status) {
                             Disposition::Stop(reason) => {
@@ -631,18 +642,21 @@ pub(crate) fn dial_loop(config: DialGrant) {
     }
 }
 
+pub(crate) enum DialError {
+    Network(&'static str),
+    Handshake(Box<Error>),
+}
+
 pub(crate) fn dial_with_timeout(
     request: Request<()>,
     connect_timeout: Duration,
     handshake_timeout: Duration,
-) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, Box<tungstenite::Error>> {
-    let io_err = |kind: ErrorKind, msg: &'static str| {
-        Box::new(tungstenite::Error::Io(IoError::new(kind, msg)))
-    };
+    max_frame_bytes: usize,
+) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, DialError> {
     let host = request
         .uri()
         .host()
-        .ok_or_else(|| io_err(ErrorKind::InvalidInput, "missing host"))?;
+        .ok_or(DialError::Network("missing host"))?;
     let port = request.uri().port_u16().unwrap_or_else(|| {
         if request.uri().scheme_str() == Some("wss") {
             443
@@ -652,37 +666,45 @@ pub(crate) fn dial_with_timeout(
     });
     let addresses = (host.trim_matches(['[', ']']), port)
         .to_socket_addrs()
-        .map_err(|_| io_err(ErrorKind::NotFound, "DNS resolution failed"))?;
+        .map_err(|_| DialError::Network("DNS resolution failed"))?;
     let deadline = Instant::now() + connect_timeout;
     let mut stream = None;
-    let mut last_err = io_err(ErrorKind::AddrNotAvailable, "no usable address");
+    let mut failure = "no usable address";
     for addr in addresses {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            last_err = io_err(ErrorKind::TimedOut, "TCP connect timed out");
+            failure = "TCP connect timed out";
             break;
         }
+        // Divide attempts so an unreachable first address does not starve
+        // the other addresses returned by DNS.
         match TcpStream::connect_timeout(&addr, left.min(Duration::from_secs(4))) {
             Ok(connected) => {
                 stream = Some(connected);
                 break;
             }
-            Err(e) => {
-                last_err = Box::new(tungstenite::Error::Io(e));
+            Err(error) => {
+                failure = match error.kind() {
+                    ErrorKind::TimedOut => "TCP connect timed out",
+                    ErrorKind::ConnectionRefused => "TCP connection refused",
+                    _ => "TCP connection failed",
+                };
             }
         }
     }
-    let stream = stream.ok_or(last_err)?;
+    let stream = stream.ok_or(DialError::Network(failure))?;
     stream
         .set_read_timeout(Some(handshake_timeout))
         .and_then(|()| stream.set_write_timeout(Some(handshake_timeout)))
-        .map_err(|e| Box::new(tungstenite::Error::Io(e)))?;
+        .map_err(|_| DialError::Network("cannot set handshake timeouts"))?;
+    // Per-operation timeouts alone don't bound a slowly trickling handshake.
+    // Stop the underlying socket at a wall-clock deadline as well.
     let watchdog_stream = stream
         .try_clone()
-        .map_err(|e| Box::new(tungstenite::Error::Io(e)))?;
+        .map_err(|_| DialError::Network("cannot duplicate socket"))?;
     let (done, waiting) = mpsc::channel::<()>();
     let watchdog = thread::Builder::new()
-        .name("attach-handshake".into())
+        .name("ws-handshake-watchdog".into())
         .spawn(move || {
             if waiting
                 .recv_timeout(handshake_timeout)
@@ -694,23 +716,26 @@ pub(crate) fn dial_with_timeout(
                 false
             }
         })
-        .map_err(|e| Box::new(tungstenite::Error::Io(e)))?;
+        .map_err(|_| DialError::Network("cannot start handshake watchdog"))?;
     let limits = WebSocketConfig {
-        max_message_size: Some(16 * 1024 * 1024),
-        max_frame_size: Some(16 * 1024 * 1024),
+        max_message_size: Some(max_frame_bytes),
+        max_frame_size: Some(max_frame_bytes),
         ..WebSocketConfig::default()
     };
     let result = tungstenite::client_tls_with_config(request, stream, Some(limits), None);
     let _ = done.send(());
     if watchdog.join().unwrap_or(true) {
-        return Err(io_err(ErrorKind::TimedOut, "handshake timed out"));
+        return Err(DialError::Network("handshake timed out"));
     }
     match result {
         Ok((socket, _)) => Ok(socket),
-        Err(HandshakeError::Interrupted(_)) => {
-            Err(io_err(ErrorKind::TimedOut, "handshake timed out"))
+        Err(HandshakeError::Interrupted(_)) => Err(DialError::Network("handshake timed out")),
+        Err(HandshakeError::Failure(Error::Io(error)))
+            if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+        {
+            Err(DialError::Network("handshake timed out"))
         }
-        Err(HandshakeError::Failure(error)) => Err(Box::new(error)),
+        Err(HandshakeError::Failure(error)) => Err(DialError::Handshake(Box::new(error))),
     }
 }
 
@@ -782,7 +807,7 @@ pub(crate) fn serve_socket(
     on_terminal: Option<fn()>,
     in_flight: Option<&Arc<AtomicUsize>>,
 ) -> SocketEnd {
-    serve_socket_while(
+    serve_socket_logged(
         socket,
         profile,
         cancelled,
@@ -790,6 +815,7 @@ pub(crate) fn serve_socket(
         close_disposition,
         on_terminal,
         in_flight,
+        "switchboard",
         &|| true,
     )
 }
@@ -797,6 +823,7 @@ pub(crate) fn serve_socket(
 /// `serve_socket` for a dial that may stop being current: the socket is closed and served
 /// no further as soon as `cancelled` is set or `current()` turns false, whether that shows up at the top of the
 /// loop, before a reply is sent, or after a read that blocked past it.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn serve_socket_while(
     socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
@@ -806,6 +833,31 @@ pub(crate) fn serve_socket_while(
     close_disposition: fn(u16) -> Disposition,
     on_terminal: Option<fn()>,
     in_flight: Option<&Arc<AtomicUsize>>,
+    current: &dyn Fn() -> bool,
+) -> SocketEnd {
+    serve_socket_logged(
+        socket,
+        profile,
+        cancelled,
+        tuning,
+        close_disposition,
+        on_terminal,
+        in_flight,
+        "attach",
+        current,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_socket_logged(
+    socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
+    profile: &str,
+    cancelled: &AtomicBool,
+    tuning: &DialTuning,
+    close_disposition: fn(u16) -> Disposition,
+    on_terminal: Option<fn()>,
+    in_flight: Option<&Arc<AtomicUsize>>,
+    log_prefix: &str,
     current: &dyn Fn() -> bool,
 ) -> SocketEnd {
     let (replies, outbox) = mpsc::channel::<String>();
@@ -820,14 +872,14 @@ pub(crate) fn serve_socket_while(
         if cancelled.load(Ordering::Acquire) || !current() {
             let _ = socket.close(None);
             let _ = socket.flush();
-            drain_terminal_calls(on_terminal, &calls_cancelled, &in_flight);
+            drain_terminal_calls(on_terminal, &calls_cancelled, &in_flight, log_prefix);
             return SocketEnd::Cancelled;
         }
         if tuning
             .inbound_idle
             .is_some_and(|limit| last_inbound.elapsed() >= limit)
         {
-            eprintln!("switchboard: peer idle; redialing");
+            eprintln!("{log_prefix}: peer idle; redialing");
             return SocketEnd::Redial;
         }
         // Read before draining the outbox: a call sends its reply before it
@@ -838,7 +890,7 @@ pub(crate) fn serve_socket_while(
             if cancelled.load(Ordering::Acquire) || !current() {
                 let _ = socket.close(None);
                 let _ = socket.flush();
-                drain_terminal_calls(on_terminal, &calls_cancelled, &in_flight);
+                drain_terminal_calls(on_terminal, &calls_cancelled, &in_flight, log_prefix);
                 return SocketEnd::Cancelled;
             }
             if socket.send(Message::Text(reply)).is_err() {
@@ -888,7 +940,7 @@ pub(crate) fn serve_socket_while(
         {
             let _ = socket.close(None);
             let _ = socket.flush();
-            drain_terminal_calls(on_terminal, &calls_cancelled, &in_flight);
+            drain_terminal_calls(on_terminal, &calls_cancelled, &in_flight, log_prefix);
             return SocketEnd::Cancelled;
         }
         match message {
@@ -924,7 +976,7 @@ pub(crate) fn serve_socket_while(
                 let code = frame.as_ref().map(|f| u16::from(f.code)).unwrap_or(1000);
                 return match close_disposition(code) {
                     Disposition::Stop(reason) => {
-                        drain_terminal_calls(on_terminal, &calls_cancelled, &in_flight);
+                        drain_terminal_calls(on_terminal, &calls_cancelled, &in_flight, log_prefix);
                         SocketEnd::Stop(reason)
                     }
                     Disposition::Redial => SocketEnd::Redial,
@@ -952,6 +1004,7 @@ fn drain_terminal_calls(
     on_terminal: Option<impl FnOnce()>,
     cancel: &AtomicBool,
     in_flight: &AtomicUsize,
+    log_prefix: &str,
 ) {
     let Some(stop_managed) = on_terminal else {
         return;
@@ -963,7 +1016,7 @@ fn drain_terminal_calls(
         thread::sleep(Duration::from_millis(10));
     }
     if in_flight.load(Ordering::Acquire) > 0 {
-        eprintln!("switchboard: timed out waiting for tool calls to finish cancelling");
+        eprintln!("{log_prefix}: timed out waiting for tool calls to finish cancelling");
     }
 }
 

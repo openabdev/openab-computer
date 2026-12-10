@@ -239,10 +239,6 @@ public actor ReverseAttachClient {
     private var onDroppedReply: (@Sendable () -> Void)?
     private var generation = DialGeneration()
 
-    public func reconnectMetrics() -> (attempts: Int, lastConnectedAt: Date?) {
-        (reconnectAttempts, lastConnectedAt)
-    }
-
     /// `server` should already be `scoped(to: config.profile)`; this type does
     /// not re-scope so a caller can pass a pre-built, instruction-tailored server.
     public init(config: Config, server: MCPServer,

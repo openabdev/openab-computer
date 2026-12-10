@@ -11,6 +11,8 @@ final class OutageRelayRuntime: @unchecked Sendable {
     private let queue = DispatchQueue(label: "outage-relay-runtime")
     private var accepting = true
     private var conn: NWConnection?
+    private var heldBlackholedConns: [NWConnection] = []
+    private var blackholedSession: Int?
     private var _acceptedSessions = 0
     private var _rejectedAttempts = 0
     private var _echoReplies: [String] = []
@@ -20,10 +22,10 @@ final class OutageRelayRuntime: @unchecked Sendable {
     var rejectedAttempts: Int { queue.sync { _rejectedAttempts } }
     var echoReplies: [String] { queue.sync { _echoReplies } }
 
-    init() throws {
+    init(autoReplyPing: Bool = true) throws {
         let params = NWParameters.tcp
         let ws = NWProtocolWebSocket.Options()
-        ws.autoReplyPing = true
+        ws.autoReplyPing = autoReplyPing
         params.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
         listener = try NWListener(using: params, on: .any)
         let sem = DispatchSemaphore(value: 0)
@@ -41,6 +43,8 @@ final class OutageRelayRuntime: @unchecked Sendable {
             accepting = false
             conn?.cancel()
             conn = nil
+            for c in heldBlackholedConns { c.cancel() }
+            heldBlackholedConns.removeAll()
         }
         listener.cancel()
     }
@@ -50,6 +54,18 @@ final class OutageRelayRuntime: @unchecked Sendable {
             accepting = false
             conn?.cancel()
             conn = nil
+        }
+    }
+
+    /// Holds the active server-side socket open indefinitely without sending FIN/RST or pong frames,
+    /// forcing the client to recover solely via its half-open keepalive / dead-peer detection.
+    func simulateBlackhole() {
+        queue.sync {
+            if let c = conn {
+                heldBlackholedConns.append(c)
+                conn = nil
+            }
+            blackholedSession = _acceptedSessions
         }
     }
 
@@ -88,8 +104,10 @@ final class OutageRelayRuntime: @unchecked Sendable {
     }
 
     private func receiveLoop(_ c: NWConnection, sessionIndex: Int) {
+        if blackholedSession == sessionIndex { return }
         c.receiveMessage { [weak self] data, _, _, error in
             guard let self, error == nil, let data else { return }
+            if self.blackholedSession == sessionIndex { return }
             if let v = try? JSONCoding.decoder.decode(JSONValue.self, from: data),
                let id = v["id"]?.intValue {
                 if id == 1 {
@@ -248,9 +266,9 @@ final class ReverseAttachRedialTests: XCTestCase {
         }
         XCTAssertTrue(deadlineReached, "missing reconnect log: \(logs.all)")
 
-        let metrics = await client.reconnectMetrics()
-        XCTAssertEqual(metrics.attempts, 0, "reconnectAttempts should reset after successful attach")
-        XCTAssertNotNil(metrics.lastConnectedAt)
+        let snap = await client.snapshot()
+        XCTAssertEqual(snap.reconnectAttempts, 0, "reconnectAttempts should reset after successful attach")
+        XCTAssertNotNil(snap.lastConnectedAt)
         let lines = logs.all
         XCTAssertTrue(lines.contains(where: { $0.contains("redial attempt #1") }), "\(lines)")
         XCTAssertTrue(lines.contains(where: { $0.contains("redial attempt #2") }), "\(lines)")
@@ -325,5 +343,45 @@ final class ReverseAttachRedialTests: XCTestCase {
         XCTAssertEqual(relay.acceptedSessions, 1)
         XCTAssertFalse(logs.all.contains(where: { $0.contains("redial attempt") }), "\(logs.all)")
         XCTAssertTrue(logs.all.contains(where: { $0.contains("shutting down; stopping reconnect loop") }), "\(logs.all)")
+    }
+
+    func testBlackholedHalfOpenSocketAutoReconnectsWithoutFINOrRST() async throws {
+        let relay = try OutageRelayRuntime(autoReplyPing: false)
+        defer { relay.stop() }
+        let logs = LogSink()
+        var cfg = ReverseAttachClient.Config(
+            runtime: URL(string: "ws://127.0.0.1:\(relay.port)")!,
+            session: "blackhole-drop",
+            secret: "s",
+            profile: .owner,
+            deadline: Date().addingTimeInterval(30)
+        )
+        cfg.initialBackoff = 0.08
+        cfg.maxBackoff = 0.25
+        cfg.keepaliveInterval = 0.12
+        cfg.deadPeerAfter = 0.40
+        let client = ReverseAttachClient(
+            config: cfg,
+            server: MCPServer(name: "t", version: "0", tools: [EchoTool()]),
+            log: { logs.append($0) }
+        )
+        await client.start()
+        let firstReady = await pollUntil(5) { relay.echoReplies == ["session-1"] }
+        XCTAssertTrue(firstReady, "initial attach failed: \(logs.all)")
+
+        // Blackhole session 1 without sending FIN, RST, or pong replies.
+        relay.simulateBlackhole()
+        let recovered = await pollUntil(6) { relay.echoReplies.contains("session-2") }
+        XCTAssertTrue(recovered, "did not detect silent half-open socket and reconnect: \(logs.all)")
+        let logged = await pollUntil(2) { logs.all.contains(where: { $0.contains("reconnected after ") }) }
+        XCTAssertTrue(logged, "missing reconnect log: \(logs.all)")
+
+        let snap = await client.snapshot()
+        XCTAssertEqual(snap.reconnectAttempts, 0)
+        XCTAssertNotNil(snap.lastConnectedAt)
+        let lines = logs.all
+        XCTAssertTrue(lines.contains(where: { $0.contains("silent for ") || $0.contains("keepalive ping failed") }), "\(lines)")
+        XCTAssertTrue(lines.contains(where: { $0.contains("redial attempt #1") }), "\(lines)")
+        await client.cancel()
     }
 }

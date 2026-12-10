@@ -426,17 +426,6 @@ public actor AttachManager {
         return started
     }
 
-    /// Stop every active client on daemon shutdown without tearing down persisted state.
-    public func cancelAll() async {
-        for (_, c) in clients {
-            await c.cancel()
-        }
-        clients.removeAll()
-        grants.removeAll()
-        secrets.removeAll()
-        ownerTable.sweep(now: .distantFuture)
-    }
-
     /// Revoke, in this order. The owner row is removed under the table lock first, so a
     /// reconnect that takes the lock afterwards finds nothing, and a mint still running for `id` finds nothing when it
     /// commits. Only then do we drop the grant and close its socket and calls, which the lock does not cover.
@@ -476,13 +465,23 @@ public actor AttachManager {
     }
 
     func update(_ id: String, state: ReverseAttachClient.State) async {
-        grants[id]?.state = state
+        let effectiveState: ReverseAttachClient.State
         if let c = clients[id] {
-            let metrics = await c.reconnectMetrics()
-            grants[id]?.reconnectAttempts = metrics.attempts
-            grants[id]?.lastConnectedAt = metrics.lastConnectedAt
+            let snap = await c.snapshot()
+            guard clients[id] === c else { return }
+            if case .ended = state {
+                effectiveState = state
+            } else {
+                effectiveState = snap.state
+            }
+            grants[id]?.state = effectiveState
+            grants[id]?.reconnectAttempts = snap.reconnectAttempts
+            grants[id]?.lastConnectedAt = snap.lastConnectedAt
+        } else {
+            grants[id]?.state = state
+            effectiveState = state
         }
-        if case .ended = state {
+        if case .ended = effectiveState {
             // an ended owner grant is retired through the revoke path at once, so its row and
             // minted secret do not wait for a sweep.
             if let g = grants[id], g.profile == .owner { await revoke(id, reason: "ended"); return }

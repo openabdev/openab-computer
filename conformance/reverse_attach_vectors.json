@@ -65,5 +65,10 @@
     {"name": "unsupported scheme", "runtime": "https://runtime.example/base", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
     {"name": "empty authority", "runtime": "ws://", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
     {"name": "leading slash after authority", "runtime": "ws:///path", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"}
+  ],
+  "grant_status_timestamps": [
+    {"epoch_secs": 0, "iso8601": "1970-01-01T00:00:00Z"},
+    {"epoch_secs": 1709208000, "iso8601": "2024-02-29T12:00:00Z"},
+    {"epoch_secs": 1796921538, "iso8601": "2026-12-10T16:52:18Z"}
   ]
 }

@@ -641,6 +641,7 @@ fn terminal_cleanup_cancels_then_stops_managed_tools_before_waiting() {
             }),
             &cancelled,
             in_flight,
+            "switchboard",
         );
         assert_eq!(in_flight.load(Ordering::Acquire), 0);
     });
