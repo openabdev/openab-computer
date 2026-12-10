@@ -250,4 +250,33 @@ final class ConformanceVectorTests: XCTestCase {
             XCTAssertEqual(got.warning, expect["warning"] as? Bool == true ? retired : nil, name)
         }
     }
+
+    func testReverseAttachGrantStatusTimestampsVector() throws {
+        let doc = try load("reverse_attach_vectors.json")
+        let cases = try XCTUnwrap(doc["grant_status_timestamps"] as? [[String: Any]])
+        XCTAssertGreaterThanOrEqual(cases.count, 3)
+        let now = Date()
+        for c in cases {
+            let epoch = try XCTUnwrap(c["epoch_secs"] as? TimeInterval)
+            let wantISO = try XCTUnwrap(c["iso8601"] as? String)
+            let grant = AttachManager.Grant(
+                id: "grant-test",
+                runtime: URL(string: "wss://127.0.0.1:9")!,
+                session: "s1",
+                profile: .observe,
+                requestedProfile: "observe",
+                warning: nil,
+                principal: "a@b",
+                createdAt: now,
+                expiresAt: now.addingTimeInterval(60),
+                state: .waitingToRedial(seconds: 5),
+                reconnectAttempts: 2,
+                lastConnectedAt: Date(timeIntervalSince1970: epoch)
+            )
+            let json = grant.json
+            XCTAssertEqual(json["last_connected_at"]?.stringValue, wantISO)
+            XCTAssertEqual(json["reconnect_attempts"]?.intValue, 2)
+            XCTAssertEqual(json["redial_in_secs"]?.intValue, 5)
+        }
+    }
 }

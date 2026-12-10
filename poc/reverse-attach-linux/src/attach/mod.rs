@@ -37,6 +37,12 @@ pub(crate) struct GrantInfo {
     pub(crate) ended: Option<String>,
     pub(crate) expires_at_epoch_secs: u64,
     pub(crate) cancelled: Arc<AtomicBool>,
+    /// Number of reconnect attempts since the last healthy attach.
+    pub(crate) reconnect_attempts: u32,
+    /// Epoch seconds when the grant last attached, if ever.
+    pub(crate) last_connected_at: Option<u64>,
+    /// Delay until the next scheduled redial while in `redialing`, if any.
+    pub(crate) redial_in_secs: Option<u64>,
     /// The attach secret this grant dials with. Held so the grant can be
     /// persisted and resumed after a restart (#12); never in `grant_json`.
     pub(crate) secret: String,
@@ -56,6 +62,28 @@ fn epoch_secs_or_expired<E>(since_epoch: Result<std::time::Duration, E>) -> u64 
     since_epoch.map(|d| d.as_secs()).unwrap_or(u64::MAX)
 }
 
+/// Formats UNIX epoch seconds as `YYYY-MM-DDTHH:MM:SSZ`, matching Swift's `ISO8601DateFormatter`.
+pub(crate) fn format_iso8601_utc(epoch_secs: u64) -> String {
+    let secs = epoch_secs % 86_400;
+    let days = (epoch_secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!(
+        "{year:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        secs / 3_600,
+        (secs % 3_600) / 60,
+        secs % 60
+    )
+}
+
 pub(crate) fn new_grant_id() -> String {
     let n = GRANT_COUNTER.fetch_add(1, Ordering::SeqCst);
     format!("grant-{}-{}", now_epoch_secs(), n)
@@ -66,6 +94,37 @@ pub(crate) fn set_state(registry: &Registry, grant_id: &str, state: &str) {
         if let Some(g) = map.get_mut(grant_id) {
             g.state = state.to_string();
             g.ended = None;
+            if state != "redialing" {
+                g.redial_in_secs = None;
+            }
+        }
+    }
+}
+
+pub(crate) fn set_attached(registry: &Registry, grant_id: &str, at_epoch_secs: u64) {
+    if let Ok(mut map) = registry.lock() {
+        if let Some(g) = map.get_mut(grant_id) {
+            g.state = "attached".to_string();
+            g.ended = None;
+            g.reconnect_attempts = 0;
+            g.last_connected_at = Some(at_epoch_secs);
+            g.redial_in_secs = None;
+        }
+    }
+}
+
+pub(crate) fn set_reconnecting(
+    registry: &Registry,
+    grant_id: &str,
+    attempts: u32,
+    redial_in_secs: u64,
+) {
+    if let Ok(mut map) = registry.lock() {
+        if let Some(g) = map.get_mut(grant_id) {
+            g.state = "redialing".to_string();
+            g.ended = None;
+            g.reconnect_attempts = attempts;
+            g.redial_in_secs = Some(redial_in_secs);
         }
     }
 }
@@ -75,6 +134,7 @@ pub(crate) fn set_ended(registry: &Registry, grant_id: &str, reason: &str) {
         if let Some(g) = map.get_mut(grant_id) {
             g.state = "ended".to_string();
             g.ended = Some(reason.to_string());
+            g.redial_in_secs = None;
         }
     }
     // A terminal grant must not be resumed after a restart.
@@ -100,6 +160,15 @@ pub(crate) fn grant_json(g: &GrantInfo) -> Value {
     }
     if let Some(ended) = &g.ended {
         out["ended"] = Value::String(ended.clone());
+    }
+    if g.reconnect_attempts > 0 {
+        out["reconnect_attempts"] = Value::Number(g.reconnect_attempts.into());
+    }
+    if let Some(last) = g.last_connected_at {
+        out["last_connected_at"] = Value::String(format_iso8601_utc(last));
+    }
+    if let Some(delay) = g.redial_in_secs {
+        out["redial_in_secs"] = Value::Number(delay.into());
     }
     out
 }
@@ -251,6 +320,38 @@ mod conformance {
                     failures.push(format!("{name}: expected reject, got accept"));
                 }
                 (other, _) => failures.push(format!("{name}: bad expectation {other:?}")),
+            }
+        }
+        for c in doc["grant_status_timestamps"].as_array().unwrap() {
+            n += 1;
+            let epoch = c["epoch_secs"].as_u64().unwrap();
+            let want_iso = c["iso8601"].as_str().unwrap();
+            let grant = GrantInfo {
+                id: "grant-test".into(),
+                runtime: "wss://127.0.0.1:9".into(),
+                session: "s1".into(),
+                profile: "observe".into(),
+                requested_profile: "observe".into(),
+                warning: None,
+                principal: "a@b".into(),
+                state: "redialing".into(),
+                ended: None,
+                expires_at_epoch_secs: u64::MAX,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                reconnect_attempts: 2,
+                last_connected_at: Some(epoch),
+                redial_in_secs: Some(5),
+                secret: "s".into(),
+            };
+            let v = grant_json(&grant);
+            if v["last_connected_at"] != Value::String(want_iso.to_string()) {
+                failures.push(format!(
+                    "grant_status_timestamps {epoch}: got {}, want {want_iso}",
+                    v["last_connected_at"]
+                ));
+            }
+            if v["reconnect_attempts"] != json!(2) || v["redial_in_secs"] != json!(5) {
+                failures.push(format!("grant_status_timestamps {epoch}: bad metrics {v}"));
             }
         }
         assert!(n >= 45, "vector file shrank: {n}");

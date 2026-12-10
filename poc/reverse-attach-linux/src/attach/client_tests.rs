@@ -186,6 +186,9 @@ fn dial_loop_against_refusing_runtime(
             ended: None,
             expires_at_epoch_secs: now_epoch_secs() + 600,
             cancelled: Arc::new(AtomicBool::new(false)),
+            reconnect_attempts: 0,
+            last_connected_at: None,
+            redial_in_secs: None,
             secret: secret.to_string(),
         },
     );
@@ -383,6 +386,9 @@ fn wss_tls_failure_in_dial_loop_redials_and_ends_at_deadline() {
             ended: None,
             expires_at_epoch_secs: now_epoch_secs() + 600,
             cancelled: Arc::new(AtomicBool::new(false)),
+            reconnect_attempts: 0,
+            last_connected_at: None,
+            redial_in_secs: None,
             secret: "s3cret".to_string(),
         },
     );

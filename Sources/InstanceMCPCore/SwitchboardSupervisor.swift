@@ -25,6 +25,10 @@ public struct SwitchboardStatus: Equatable, Sendable {
     public let redialAt: Date?
     /// False when this process dials from its launch flags, so the menu cannot edit the saved files.
     public let managesSaved: Bool
+    /// Reconnect retries attempted since the last healthy connection (0 when attached).
+    public let reconnectAttempts: Int
+    /// Time of the latest successful attach on this supervisor, if any.
+    public let lastConnectedAt: Date?
 
     /// Whether a config exists to reconnect or forget. Off at startup with a disabled
     /// switchboard, there is nothing to act on.
@@ -33,10 +37,12 @@ public struct SwitchboardStatus: Equatable, Sendable {
     public static func make(state: ReverseAttachClient.State?, lastClose: ReverseAttachClient.CloseRecord?,
                             configured: Bool, profile: ToolProfile?, computer: String,
                             disabledReason: String? = nil, note: String? = nil,
-                            redialAt: Date? = nil, managesSaved: Bool = true) -> SwitchboardStatus {
+                            redialAt: Date? = nil, managesSaved: Bool = true,
+                            reconnectAttempts: Int = 0, lastConnectedAt: Date? = nil) -> SwitchboardStatus {
         func status(_ kind: Kind, _ reason: String? = nil, redialAt: Date? = nil) -> SwitchboardStatus {
             SwitchboardStatus(kind: kind, profile: profile, lastClose: lastClose, reason: reason,
-                              computer: computer, note: note, redialAt: redialAt, managesSaved: managesSaved)
+                              computer: computer, note: note, redialAt: redialAt, managesSaved: managesSaved,
+                              reconnectAttempts: reconnectAttempts, lastConnectedAt: lastConnectedAt)
         }
         guard configured else {
             if let disabledReason { return status(.disabled, disabledReason) }
@@ -88,7 +94,9 @@ public struct SwitchboardStatus: Equatable, Sendable {
         case .connected: head = "Switchboard: connected as \(profile?.rawValue ?? "?")"
         case .backingOff(let s):
             let left = redialAt.map { max(0, Int(ceil($0.timeIntervalSince(now)))) } ?? s
-            head = "Switchboard: backing off, retry in \(left) s"
+            head = reconnectAttempts > 0
+                ? "Switchboard: backing off, retry attempt #\(reconnectAttempts) in \(left) s"
+                : "Switchboard: backing off, retry in \(left) s"
         case .stopped: head = "Switchboard: stopped"
         }
         var parts = [head]
@@ -107,12 +115,22 @@ public struct SwitchboardStatus: Equatable, Sendable {
 public protocol SwitchboardDialer: Sendable {
     func start() async
     func cancel() async
-    func snapshot() async -> (state: ReverseAttachClient.State, lastClose: ReverseAttachClient.CloseRecord?)
+    func snapshot() async -> (
+        state: ReverseAttachClient.State,
+        lastClose: ReverseAttachClient.CloseRecord?,
+        reconnectAttempts: Int,
+        lastConnectedAt: Date?
+    )
 }
 
 extension ReverseAttachClient: SwitchboardDialer {
-    public func snapshot() -> (state: ReverseAttachClient.State, lastClose: ReverseAttachClient.CloseRecord?) {
-        (state, lastClose)
+    public func snapshot() -> (
+        state: ReverseAttachClient.State,
+        lastClose: ReverseAttachClient.CloseRecord?,
+        reconnectAttempts: Int,
+        lastConnectedAt: Date?
+    ) {
+        (state, lastClose, reconnectAttempts, lastConnectedAt)
     }
 }
 
@@ -145,6 +163,8 @@ public actor SwitchboardSupervisor {
     private var disabledReason: String?
     private var note: String?
     private var redialAt: Date?
+    private var reconnectAttempts: Int = 0
+    private var lastConnectedAt: Date?
 
     /// False for a process given explicit switchboard flags for another file: it dials from
     /// those flags, so Configure and Forget (which edit the saved files) are refused.
@@ -174,7 +194,9 @@ public actor SwitchboardSupervisor {
                                       profile: config?.profile, computer: computer,
                                       disabledReason: disabledReason,
                                       note: parts.isEmpty ? nil : parts.joined(separator: " "),
-                                      redialAt: redialAt, managesSaved: managesSaved)
+                                      redialAt: redialAt, managesSaved: managesSaved,
+                                      reconnectAttempts: reconnectAttempts,
+                                      lastConnectedAt: lastConnectedAt)
     }
 
     /// Record what startup decided, so the menu can show it. Called once at launch.
@@ -269,6 +291,7 @@ public actor SwitchboardSupervisor {
         dialer = nil
         state = nil
         redialAt = nil
+        reconnectAttempts = 0
         if let old { await old.cancel() }
     }
 
@@ -277,8 +300,11 @@ public actor SwitchboardSupervisor {
     private func receive(_ gen: Int) async {
         guard gen == generation, let d = dialer else { return }
         let snap = await d.snapshot()
+        guard gen == generation else { return }
         state = snap.state
         lastClose = snap.lastClose ?? lastClose
+        reconnectAttempts = snap.reconnectAttempts
+        if let t = snap.lastConnectedAt { lastConnectedAt = t }
         if case .waitingToRedial(let seconds) = snap.state {
             redialAt = Date().addingTimeInterval(seconds)
         } else {

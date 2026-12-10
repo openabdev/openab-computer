@@ -159,6 +159,9 @@ fn registry_with(grant_ids: &[&str]) -> Registry {
                     ended: None,
                     expires_at_epoch_secs: 0,
                     cancelled: Arc::new(AtomicBool::new(false)),
+                    reconnect_attempts: 0,
+                    last_connected_at: None,
+                    redial_in_secs: None,
                     secret: String::new(),
                 },
             );

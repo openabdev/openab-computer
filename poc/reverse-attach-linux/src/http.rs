@@ -923,6 +923,9 @@ pub(crate) fn start_owner_dial(
                 ended: None,
                 expires_at_epoch_secs: row.expires_at_epoch_secs,
                 cancelled: cancelled.clone(),
+                reconnect_attempts: 0,
+                last_connected_at: None,
+                redial_in_secs: None,
                 secret: String::new(),
             },
         );
@@ -989,6 +992,9 @@ fn resume_grants_from(registry: &Registry, grants: Vec<store::Persisted>) {
                     ended: None,
                     expires_at_epoch_secs: g.expires_at_epoch_secs,
                     cancelled: Arc::new(AtomicBool::new(false)),
+                    reconnect_attempts: 0,
+                    last_connected_at: None,
+                    redial_in_secs: None,
                     secret: g.secret.clone(),
                 },
             );
@@ -1352,6 +1358,9 @@ fn handle_attach(
                 ended: None,
                 expires_at_epoch_secs: deadline,
                 cancelled: cancelled.clone(),
+                reconnect_attempts: 0,
+                last_connected_at: None,
+                redial_in_secs: None,
                 secret: effective_secret.clone(),
             },
         );
@@ -1784,6 +1793,9 @@ mod owner_grant_socket_tests {
             ended: None,
             expires_at_epoch_secs: now_epoch_secs() + 600,
             cancelled: Arc::new(AtomicBool::new(false)),
+            reconnect_attempts: 0,
+            last_connected_at: None,
+            redial_in_secs: None,
             secret: "attach-secret".into(),
         }
     }

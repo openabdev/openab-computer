@@ -22,6 +22,9 @@ fn grant_json_never_carries_the_attach_secret() {
             ended,
             expires_at_epoch_secs: now_epoch_secs() + 600,
             cancelled: Arc::new(AtomicBool::new(false)),
+            reconnect_attempts: 0,
+            last_connected_at: None,
+            redial_in_secs: None,
             secret: CANARY.to_string(),
         };
         let body = grant_json(&g);

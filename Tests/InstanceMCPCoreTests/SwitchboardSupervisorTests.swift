@@ -9,6 +9,8 @@ actor FakeDialer: SwitchboardDialer {
     private(set) var cancelled = false
     private var state: ReverseAttachClient.State = .idle
     private var lastClose: ReverseAttachClient.CloseRecord?
+    private var attempts: Int = 0
+    private var lastConnectedAt: Date?
     private let onState: @Sendable (ReverseAttachClient.State) -> Void
 
     init(onState: @escaping @Sendable (ReverseAttachClient.State) -> Void) {
@@ -18,13 +20,21 @@ actor FakeDialer: SwitchboardDialer {
     func start() { started += 1 }
     func cancel() { cancelled = true }
 
-    func snapshot() -> (state: ReverseAttachClient.State, lastClose: ReverseAttachClient.CloseRecord?) {
-        (state, lastClose)
+    func snapshot() -> (
+        state: ReverseAttachClient.State,
+        lastClose: ReverseAttachClient.CloseRecord?,
+        reconnectAttempts: Int,
+        lastConnectedAt: Date?
+    ) {
+        (state, lastClose, attempts, lastConnectedAt)
     }
 
-    func emit(_ s: ReverseAttachClient.State, close: ReverseAttachClient.CloseRecord? = nil) {
+    func emit(_ s: ReverseAttachClient.State, close: ReverseAttachClient.CloseRecord? = nil,
+              attempts: Int? = nil, lastConnectedAt: Date? = nil) {
         state = s
         if let close { lastClose = close }
+        if let attempts { self.attempts = attempts }
+        if let lastConnectedAt { self.lastConnectedAt = lastConnectedAt }
         onState(s)
     }
 }
@@ -270,10 +280,12 @@ final class SwitchboardSupervisorTests: XCTestCase {
         XCTAssertEqual(status.computer, "Test Mac")
 
         let close = ReverseAttachClient.CloseRecord(code: 4005, handshakeStatus: nil, at: Date())
-        await fakes.made[0].emit(.waitingToRedial(seconds: 6), close: close)
+        await fakes.made[0].emit(.waitingToRedial(seconds: 6), close: close, attempts: 2)
         try await waitFor(sup) { $0.kind == .backingOff(seconds: 6) }
-        let code = await sup.status.lastClose?.code
-        XCTAssertEqual(code, 4005)
+        let updated = await sup.status
+        XCTAssertEqual(updated.lastClose?.code, 4005)
+        XCTAssertEqual(updated.reconnectAttempts, 2)
+        XCTAssertTrue(updated.title { _ in "t" }.contains("retry attempt #2"), updated.title { _ in "t" })
     }
 
     func testNoLogLineStatusTitleOrNoteCarriesTheSecret() async throws {

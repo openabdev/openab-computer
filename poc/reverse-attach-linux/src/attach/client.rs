@@ -2,8 +2,8 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
-use std::io::Read;
-use std::net::TcpStream;
+use std::io::{ErrorKind, Read};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tungstenite::http::Request;
-use tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+use tungstenite::protocol::{frame::coding::CloseCode, CloseFrame, WebSocketConfig};
 use tungstenite::stream::MaybeTlsStream;
-use tungstenite::{Message, WebSocket};
+use tungstenite::{Error, HandshakeError, Message, WebSocket};
 
 use super::owner_table::{Binding, OwnerTable};
 use super::*;
@@ -430,8 +430,8 @@ pub(crate) struct DialTuning {
     pub(crate) stable_after: Duration,
     /// How long one read may block while no call runs (`IDLE_READ_POLL`).
     pub(crate) idle_read_poll: Duration,
-    /// Switchboard standing attaches must redial silent peers; grants keep
-    /// relying on their existing runtime liveness and grant deadline.
+    /// Redial a silent peer past this limit so a half-open socket recovers cleanly
+    /// (above the runtime's 20 s ping interval × 3).
     pub(crate) inbound_idle: Option<Duration>,
     pub(crate) max_calls: Option<usize>,
 }
@@ -442,11 +442,14 @@ impl Default for DialTuning {
             keepalive: Some(Duration::from_secs(15)),
             stable_after: Duration::from_secs(60),
             idle_read_poll: IDLE_READ_POLL,
-            inbound_idle: None,
+            inbound_idle: Some(Duration::from_secs(75)),
             max_calls: None,
         }
     }
 }
+
+const DIAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DIAL_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// How long one `read` may block while a call is running. The attached loop is
 /// also the socket's only writer, so this bounds how long a finished call's reply
@@ -474,10 +477,12 @@ pub(crate) fn dial_loop(config: DialGrant) {
     } = config;
     let mut backoff: u64 = 1;
     let cap: u64 = 30;
+    let mut reconnect_attempts: u32 = 0;
     let mut last_binding: Option<Binding> = None;
 
     loop {
         if cancelled.load(Ordering::Acquire) {
+            eprintln!("attach {session}: shutting down; stopping reconnect loop");
             return;
         }
         if now_epoch_secs() >= deadline_epoch_secs {
@@ -512,87 +517,225 @@ pub(crate) fn dial_loop(config: DialGrant) {
         }
         let url = attach_url(&runtime, &session);
 
-        let req = match build_ws_request(&url, &secret) {
-            Ok(r) => r,
-            Err(_) => {
-                set_state(&registry, &grant_id, "redialing");
-                if !sleep_until_backoff(deadline_epoch_secs, &mut backoff, cap, cancelled.as_ref())
-                {
-                    break;
-                }
-                continue;
-            }
-        };
-
-        match tungstenite::connect(req) {
-            Ok((mut socket, _resp)) => {
-                // A revoke or a newer bind during the handshake: close without attaching.
-                if !current() {
-                    let _ = socket.close(None);
-                    let _ = socket.flush();
-                    retire_owner(owner.as_ref(), binding.as_ref());
-                    set_ended(&registry, &grant_id, "owner no longer current");
-                    return;
-                }
-                let connected_at = Instant::now();
-                set_state(&registry, &grant_id, "attached");
-                let end = serve_socket_while(
-                    &mut socket,
-                    &profile,
-                    cancelled.as_ref(),
-                    &tuning,
-                    disposition_close,
-                    None,
-                    None,
-                    &current,
-                );
-                // Only a connection that stayed up resets the backoff, so a
-                // runtime that accepts and drops at once is not redialled every
-                // second.
-                if connected_at.elapsed() >= tuning.stable_after {
-                    backoff = 1;
-                }
-                match end {
-                    SocketEnd::Cancelled => {
-                        // A revoke sets `cancelled` and owns the state. A row that stopped being current without it
-                        // (expiry, or a newer bind) is recorded here.
-                        if !cancelled.load(Ordering::Acquire) {
-                            retire_owner(owner.as_ref(), binding.as_ref());
-                            set_ended(&registry, &grant_id, "owner no longer current");
-                        }
-                        return;
-                    }
-                    SocketEnd::Stop(reason) => {
+        let disconnect_reason: String;
+        if let Ok(req) = build_ws_request(&url, &secret) {
+            match dial_with_timeout(
+                req,
+                DIAL_CONNECT_TIMEOUT,
+                DIAL_HANDSHAKE_TIMEOUT,
+                16 * 1024 * 1024,
+            ) {
+                Ok(mut socket) => {
+                    // A revoke or a newer bind during the handshake: close without attaching.
+                    if !current() {
+                        let _ = socket.close(None);
+                        let _ = socket.flush();
                         retire_owner(owner.as_ref(), binding.as_ref());
-                        set_ended(&registry, &grant_id, &reason);
+                        set_ended(&registry, &grant_id, "owner no longer current");
                         return;
                     }
-                    SocketEnd::Redial => {}
-                }
-            }
-            Err(error) => {
-                if let Some(status) = handshake_status(&error) {
-                    match disposition_handshake(status) {
-                        Disposition::Stop(reason) => {
+                    let connected_at = Instant::now();
+                    let attached_epoch = now_epoch_secs();
+                    if reconnect_attempts > 0 {
+                        let stamp = format_iso8601_utc(attached_epoch);
+                        eprintln!(
+                            "attach {session}: reconnected after {reconnect_attempts} attempt(s) at {stamp}"
+                        );
+                    } else {
+                        eprintln!("attach {session}: attached");
+                    }
+                    reconnect_attempts = 0;
+                    set_attached(&registry, &grant_id, attached_epoch);
+                    let log_prefix = format!("attach {session}");
+                    let end = serve_socket_logged(
+                        &mut socket,
+                        &profile,
+                        cancelled.as_ref(),
+                        &tuning,
+                        disposition_close,
+                        None,
+                        None,
+                        &log_prefix,
+                        &current,
+                    );
+                    // Only a connection that stayed up resets the backoff, so a
+                    // runtime that accepts and drops at once is not redialled every
+                    // second.
+                    if connected_at.elapsed() >= tuning.stable_after {
+                        backoff = 1;
+                    }
+                    match end {
+                        SocketEnd::Cancelled => {
+                            // A revoke sets `cancelled` and owns the state. A row that stopped being current without it
+                            // (expiry, or a newer bind) is recorded here.
+                            if !cancelled.load(Ordering::Acquire) {
+                                retire_owner(owner.as_ref(), binding.as_ref());
+                                set_ended(&registry, &grant_id, "owner no longer current");
+                            } else {
+                                eprintln!(
+                                    "attach {session}: shutting down; stopping reconnect loop"
+                                );
+                            }
+                            return;
+                        }
+                        SocketEnd::Stop(reason) => {
                             retire_owner(owner.as_ref(), binding.as_ref());
                             set_ended(&registry, &grant_id, &reason);
                             return;
                         }
-                        Disposition::Redial => {}
+                        SocketEnd::Redial => {
+                            disconnect_reason = String::from("connection interrupted");
+                        }
+                    }
+                }
+                Err(DialError::Network(_)) => {
+                    disconnect_reason = String::from("dial failed");
+                }
+                Err(DialError::Handshake(error)) => {
+                    if let Some(status) = handshake_status(&error) {
+                        match disposition_handshake(status) {
+                            Disposition::Stop(reason) => {
+                                retire_owner(owner.as_ref(), binding.as_ref());
+                                set_ended(&registry, &grant_id, &reason);
+                                return;
+                            }
+                            Disposition::Redial => {
+                                disconnect_reason = format!("handshake HTTP {status}");
+                            }
+                        }
+                    } else {
+                        disconnect_reason = String::from("dial failed");
                     }
                 }
             }
+        } else {
+            disconnect_reason = String::from("invalid attach request");
         }
 
-        set_state(&registry, &grant_id, "redialing");
-        if !sleep_until_backoff(deadline_epoch_secs, &mut backoff, cap, cancelled.as_ref()) {
+        let prev_backoff = backoff;
+        let Some(wait) =
+            next_redial_wait(deadline_epoch_secs, &mut backoff, cap, cancelled.as_ref())
+        else {
+            break;
+        };
+        reconnect_attempts = reconnect_attempts.saturating_add(1);
+        set_reconnecting(
+            &registry,
+            &grant_id,
+            reconnect_attempts,
+            wait.as_secs_f64().round() as u64,
+        );
+        eprintln!(
+            "attach {session}: {disconnect_reason}; redial attempt #{reconnect_attempts} in {:.1}s (backoff {prev_backoff}s, max {cap}s)",
+            wait.as_secs_f64()
+        );
+        if !sleep_wait(wait, deadline_epoch_secs, cancelled.as_ref()) {
             break;
         }
     }
 
-    if !cancelled.load(Ordering::Acquire) {
+    if cancelled.load(Ordering::Acquire) {
+        eprintln!("attach {session}: shutting down; stopping reconnect loop");
+    } else {
         retire_owner(owner.as_ref(), last_binding.as_ref());
         set_ended(&registry, &grant_id, "deadline");
+    }
+}
+
+pub(crate) enum DialError {
+    Network(&'static str),
+    Handshake(Box<Error>),
+}
+
+pub(crate) fn dial_with_timeout(
+    request: Request<()>,
+    connect_timeout: Duration,
+    handshake_timeout: Duration,
+    max_frame_bytes: usize,
+) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, DialError> {
+    let host = request
+        .uri()
+        .host()
+        .ok_or(DialError::Network("missing host"))?;
+    let port = request.uri().port_u16().unwrap_or_else(|| {
+        if request.uri().scheme_str() == Some("wss") {
+            443
+        } else {
+            80
+        }
+    });
+    let addresses = (host.trim_matches(['[', ']']), port)
+        .to_socket_addrs()
+        .map_err(|_| DialError::Network("DNS resolution failed"))?;
+    let deadline = Instant::now() + connect_timeout;
+    let mut stream = None;
+    let mut failure = "no usable address";
+    for addr in addresses {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            failure = "TCP connect timed out";
+            break;
+        }
+        // Divide attempts so an unreachable first address does not starve
+        // the other addresses returned by DNS.
+        match TcpStream::connect_timeout(&addr, left.min(Duration::from_secs(4))) {
+            Ok(connected) => {
+                stream = Some(connected);
+                break;
+            }
+            Err(error) => {
+                failure = match error.kind() {
+                    ErrorKind::TimedOut => "TCP connect timed out",
+                    ErrorKind::ConnectionRefused => "TCP connection refused",
+                    _ => "TCP connection failed",
+                };
+            }
+        }
+    }
+    let stream = stream.ok_or(DialError::Network(failure))?;
+    stream
+        .set_read_timeout(Some(handshake_timeout))
+        .and_then(|()| stream.set_write_timeout(Some(handshake_timeout)))
+        .map_err(|_| DialError::Network("cannot set handshake timeouts"))?;
+    // Per-operation timeouts alone don't bound a slowly trickling handshake.
+    // Stop the underlying socket at a wall-clock deadline as well.
+    let watchdog_stream = stream
+        .try_clone()
+        .map_err(|_| DialError::Network("cannot duplicate socket"))?;
+    let (done, waiting) = mpsc::channel::<()>();
+    let watchdog = thread::Builder::new()
+        .name("ws-handshake-watchdog".into())
+        .spawn(move || {
+            if waiting
+                .recv_timeout(handshake_timeout)
+                .is_err_and(|e| e == mpsc::RecvTimeoutError::Timeout)
+            {
+                let _ = watchdog_stream.shutdown(Shutdown::Both);
+                true
+            } else {
+                false
+            }
+        })
+        .map_err(|_| DialError::Network("cannot start handshake watchdog"))?;
+    let limits = WebSocketConfig {
+        max_message_size: Some(max_frame_bytes),
+        max_frame_size: Some(max_frame_bytes),
+        ..WebSocketConfig::default()
+    };
+    let result = tungstenite::client_tls_with_config(request, stream, Some(limits), None);
+    let _ = done.send(());
+    if watchdog.join().unwrap_or(true) {
+        return Err(DialError::Network("handshake timed out"));
+    }
+    match result {
+        Ok((socket, _)) => Ok(socket),
+        Err(HandshakeError::Interrupted(_)) => Err(DialError::Network("handshake timed out")),
+        Err(HandshakeError::Failure(Error::Io(error)))
+            if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+        {
+            Err(DialError::Network("handshake timed out"))
+        }
+        Err(HandshakeError::Failure(error)) => Err(DialError::Handshake(Box::new(error))),
     }
 }
 
@@ -664,7 +807,7 @@ pub(crate) fn serve_socket(
     on_terminal: Option<fn()>,
     in_flight: Option<&Arc<AtomicUsize>>,
 ) -> SocketEnd {
-    serve_socket_while(
+    serve_socket_logged(
         socket,
         profile,
         cancelled,
@@ -672,6 +815,7 @@ pub(crate) fn serve_socket(
         close_disposition,
         on_terminal,
         in_flight,
+        "switchboard",
         &|| true,
     )
 }
@@ -679,6 +823,7 @@ pub(crate) fn serve_socket(
 /// `serve_socket` for a dial that may stop being current: the socket is closed and served
 /// no further as soon as `cancelled` is set or `current()` turns false, whether that shows up at the top of the
 /// loop, before a reply is sent, or after a read that blocked past it.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn serve_socket_while(
     socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
@@ -688,6 +833,31 @@ pub(crate) fn serve_socket_while(
     close_disposition: fn(u16) -> Disposition,
     on_terminal: Option<fn()>,
     in_flight: Option<&Arc<AtomicUsize>>,
+    current: &dyn Fn() -> bool,
+) -> SocketEnd {
+    serve_socket_logged(
+        socket,
+        profile,
+        cancelled,
+        tuning,
+        close_disposition,
+        on_terminal,
+        in_flight,
+        "attach",
+        current,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_socket_logged(
+    socket: &mut WebSocket<MaybeTlsStream<TcpStream>>,
+    profile: &str,
+    cancelled: &AtomicBool,
+    tuning: &DialTuning,
+    close_disposition: fn(u16) -> Disposition,
+    on_terminal: Option<fn()>,
+    in_flight: Option<&Arc<AtomicUsize>>,
+    log_prefix: &str,
     current: &dyn Fn() -> bool,
 ) -> SocketEnd {
     let (replies, outbox) = mpsc::channel::<String>();
@@ -702,14 +872,14 @@ pub(crate) fn serve_socket_while(
         if cancelled.load(Ordering::Acquire) || !current() {
             let _ = socket.close(None);
             let _ = socket.flush();
-            drain_terminal_calls(on_terminal, &calls_cancelled, &in_flight);
+            drain_terminal_calls(on_terminal, &calls_cancelled, &in_flight, log_prefix);
             return SocketEnd::Cancelled;
         }
         if tuning
             .inbound_idle
             .is_some_and(|limit| last_inbound.elapsed() >= limit)
         {
-            eprintln!("switchboard: peer idle; redialing");
+            eprintln!("{log_prefix}: peer idle; redialing");
             return SocketEnd::Redial;
         }
         // Read before draining the outbox: a call sends its reply before it
@@ -720,7 +890,7 @@ pub(crate) fn serve_socket_while(
             if cancelled.load(Ordering::Acquire) || !current() {
                 let _ = socket.close(None);
                 let _ = socket.flush();
-                drain_terminal_calls(on_terminal, &calls_cancelled, &in_flight);
+                drain_terminal_calls(on_terminal, &calls_cancelled, &in_flight, log_prefix);
                 return SocketEnd::Cancelled;
             }
             if socket.send(Message::Text(reply)).is_err() {
@@ -770,7 +940,7 @@ pub(crate) fn serve_socket_while(
         {
             let _ = socket.close(None);
             let _ = socket.flush();
-            drain_terminal_calls(on_terminal, &calls_cancelled, &in_flight);
+            drain_terminal_calls(on_terminal, &calls_cancelled, &in_flight, log_prefix);
             return SocketEnd::Cancelled;
         }
         match message {
@@ -806,7 +976,7 @@ pub(crate) fn serve_socket_while(
                 let code = frame.as_ref().map(|f| u16::from(f.code)).unwrap_or(1000);
                 return match close_disposition(code) {
                     Disposition::Stop(reason) => {
-                        drain_terminal_calls(on_terminal, &calls_cancelled, &in_flight);
+                        drain_terminal_calls(on_terminal, &calls_cancelled, &in_flight, log_prefix);
                         SocketEnd::Stop(reason)
                     }
                     Disposition::Redial => SocketEnd::Redial,
@@ -834,6 +1004,7 @@ fn drain_terminal_calls(
     on_terminal: Option<impl FnOnce()>,
     cancel: &AtomicBool,
     in_flight: &AtomicUsize,
+    log_prefix: &str,
 ) {
     let Some(stop_managed) = on_terminal else {
         return;
@@ -845,7 +1016,7 @@ fn drain_terminal_calls(
         thread::sleep(Duration::from_millis(10));
     }
     if in_flight.load(Ordering::Acquire) > 0 {
-        eprintln!("switchboard: timed out waiting for tool calls to finish cancelling");
+        eprintln!("{log_prefix}: timed out waiting for tool calls to finish cancelling");
     }
 }
 
@@ -936,25 +1107,28 @@ fn set_read_timeout(socket: &mut WebSocket<MaybeTlsStream<TcpStream>>, timeout: 
     let _ = stream.set_read_timeout(Some(timeout));
 }
 
-// Sleep a jittered share of the backoff (see `redial_delay`), checking DELETE
-// cancellation every 100 ms; grow backoff. Returns false if the grant expires
-// before the redial would land, or on cancellation: no dial follows.
-fn sleep_until_backoff(
+// Compute the next jittered redial wait (see `redial_delay`) and advance backoff.
+// Returns `None` if the grant expires before the redial would land or on cancellation.
+fn next_redial_wait(
     deadline_epoch_secs: u64,
     backoff: &mut u64,
     cap: u64,
     cancelled: &AtomicBool,
-) -> bool {
+) -> Option<Duration> {
     let now = now_epoch_secs();
     if now >= deadline_epoch_secs || cancelled.load(Ordering::Acquire) {
-        return false;
+        return None;
     }
     let wait = redial_delay(Duration::from_secs(*backoff), jitter_unit());
     *backoff = (*backoff * 2).min(cap);
     // The grant expires at a whole second, so compare in whole seconds.
     if wait >= Duration::from_secs(deadline_epoch_secs - now) {
-        return false;
+        return None;
     }
+    Some(wait)
+}
+
+fn sleep_wait(wait: Duration, deadline_epoch_secs: u64, cancelled: &AtomicBool) -> bool {
     let until = Instant::now() + wait;
     loop {
         if cancelled.load(Ordering::Acquire) {

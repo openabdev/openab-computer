@@ -24,6 +24,8 @@ public actor AttachManager {
         public let createdAt: Date
         public let expiresAt: Date
         public var state: ReverseAttachClient.State
+        public var reconnectAttempts: Int = 0
+        public var lastConnectedAt: Date? = nil
     }
 
     public struct Request: Sendable {
@@ -463,8 +465,23 @@ public actor AttachManager {
     }
 
     func update(_ id: String, state: ReverseAttachClient.State) async {
-        grants[id]?.state = state
-        if case .ended = state {
+        let effectiveState: ReverseAttachClient.State
+        if let c = clients[id] {
+            let snap = await c.snapshot()
+            guard clients[id] === c else { return }
+            if case .ended = state {
+                effectiveState = state
+            } else {
+                effectiveState = snap.state
+            }
+            grants[id]?.state = effectiveState
+            grants[id]?.reconnectAttempts = snap.reconnectAttempts
+            grants[id]?.lastConnectedAt = snap.lastConnectedAt
+        } else {
+            grants[id]?.state = state
+            effectiveState = state
+        }
+        if case .ended = effectiveState {
             // an ended owner grant is retired through the revoke path at once, so its row and
             // minted secret do not wait for a sweep.
             if let g = grants[id], g.profile == .owner { await revoke(id, reason: "ended"); return }
@@ -772,6 +789,10 @@ extension AttachManager.Grant {
             "expires_in_secs": .number(max(0, expiresAt.timeIntervalSinceNow).rounded()),
         ]
         if let warning { o["warning"] = .string(warning) }
+        if reconnectAttempts > 0 { o["reconnect_attempts"] = .number(Double(reconnectAttempts)) }
+        if let lastConnectedAt {
+            o["last_connected_at"] = .string(ISO8601DateFormatter().string(from: lastConnectedAt))
+        }
         switch state {
         case .idle: o["state"] = "idle"
         case .dialing: o["state"] = "dialing"

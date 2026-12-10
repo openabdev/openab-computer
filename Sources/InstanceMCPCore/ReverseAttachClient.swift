@@ -225,11 +225,14 @@ public actor ReverseAttachClient {
     private let server: MCPServer
     private let log: @Sendable (String) -> Void
     private var task: URLSessionWebSocketTask?
+    private var activeSession: URLSession?
     private var runLoopTask: Task<Void, Never>?
     private let onStateChange: @Sendable (State) -> Void
     /// Frames answered on the current socket; surfaced for status.
     public private(set) var callsServed: Int = 0
     public private(set) var attachedSince: Date?
+    public private(set) var reconnectAttempts: Int = 0
+    public private(set) var lastConnectedAt: Date?
     /// Calls still running, so our own cancellation can reach them.
     private var inflight: [UUID: Task<Void, Never>] = [:]
     private var onDroppedReply: (@Sendable () -> Void)?
@@ -251,14 +254,26 @@ public actor ReverseAttachClient {
     }
 
     public func cancel() {
+        let wasActive: Bool
+        switch state {
+        case .idle, .ended: wasActive = false
+        default: wasActive = true
+        }
         runLoopTask?.cancel()
         runLoopTask = nil
         generation.supersede()
         task?.cancel(with: .normalClosure, reason: nil)
         task = nil
+        activeSession?.invalidateAndCancel()
+        activeSession = nil
+        attachedSince = nil
+        callsServed = 0
         // Directly, not via the receive loop: during a redial backoff there is
         // no loop left to do it.
         cancelInflight()
+        if wasActive {
+            log("attach \(config.session): shutting down; stopping reconnect loop")
+        }
         set(.ended(.cancelled))
     }
 
@@ -268,15 +283,20 @@ public actor ReverseAttachClient {
         onStateChange(s)
     }
 
+    static func formatDelay(_ seconds: TimeInterval) -> String {
+        seconds < 10 ? String(format: "%.1fs", seconds) : "\(Int(seconds.rounded()))s"
+    }
+
     private func run() async {
         var backoff = config.initialBackoff
         while !Task.isCancelled {
             if Date() >= config.deadline { set(.ended(.deadline)); return }
             set(.dialing)
-            let started = Date()
-            let outcome = await dialOnce()
+            let (outcome, attachedDuration) = await dialOnce()
             if Task.isCancelled { return }
-            if Date().timeIntervalSince(started) >= config.stableAfter {
+            // Reset backoff only when the socket actually attached and stayed healthy long enough,
+            // never because a stalled dial attempt timed out after `stableAfter`.
+            if let attachedDuration, attachedDuration >= config.stableAfter {
                 backoff = config.initialBackoff
             }
             let base: TimeInterval
@@ -297,8 +317,9 @@ public actor ReverseAttachClient {
                 : Self.redialDelay(base, unit: Double.random(in: 0...1))
             // The grant expires before the redial would happen: no redial.
             guard scheduled < remaining else { set(.ended(.deadline)); return }
+            reconnectAttempts += 1
             set(.waitingToRedial(seconds: scheduled))
-            log("attach \(config.session): redial in \(Int(scheduled))s")
+            log("attach \(config.session): redial attempt #\(reconnectAttempts) in \(Self.formatDelay(scheduled)) (backoff \(Self.formatDelay(base)), max \(Self.formatDelay(config.maxBackoff)))")
             try? await Task.sleep(nanoseconds: UInt64(scheduled * 1_000_000_000))
         }
     }
@@ -345,27 +366,35 @@ public actor ReverseAttachClient {
     /// The receive loop never waits on a tool: each frame is answered in its own
     /// task and the reply is queued to a single writer, so a `receive()` is
     /// always outstanding and URLSession keeps answering the runtime's pings.
-    private func dialOnce() async -> Disposition {
+    private func dialOnce() async -> (Disposition, TimeInterval?) {
         let gen = generation.next()
         // Owner grants: bind the presented secret under the table lock before dialling. A refused bind never opens a socket.
         let secret = currentSecret()
         var binding: OwnerTable.Binding?
         if let link = config.owner {
             guard let bound = link.table.bind(link.id, secret: secret, now: config.now()) else {
-                return ownerRefusal(link, otherwise: .handshakeRejected(401))
+                return (ownerRefusal(link, otherwise: .handshakeRejected(401)), nil)
             }
             binding = bound
         }
         let req = attachRequest(secret: secret)
-        let session = URLSession(configuration: .ephemeral)
-        defer { session.finishTasksAndInvalidate() }
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.waitsForConnectivity = false
+        sessionConfig.timeoutIntervalForRequest = 15
+        let session = URLSession(configuration: sessionConfig)
+        activeSession = session
+        defer {
+            if activeSession === session { activeSession = nil }
+            session.invalidateAndCancel()
+        }
         let ws = session.webSocketTask(with: req)
         ws.maximumMessageSize = 16 * 1024 * 1024
         task = ws
         ws.resume()
         let clock = PeerClock(Date())
         let deadPeer = LockedFlag()
-        let watchdog = watchDeadPeer(ws, clock: clock, deadPeer: deadPeer)
+        let watchdog = watchDeadPeer(ws, session: session, clock: clock, deadPeer: deadPeer)
+        let pingFailed = LockedFlag()
         let ownerGone = LockedFlag()
         let ownerWatch = watchOwnerBinding(ws, binding: binding, gone: ownerGone)
 
@@ -378,12 +407,14 @@ public actor ReverseAttachClient {
                     // The socket is broken; wake the receive loop so it redials.
                     _ = sendFailed.trySet()
                     ws.cancel()
+                    session.invalidateAndCancel()
                     return
                 }
                 await self?.noteServed()
             }
         }
         var keepalive: Task<Void, Never>?
+        var attachedAt: Date?
         defer {
             // Every exit (stop code, retryable close, send failure, our own
             // cancel) ends this socket's calls. The runtime has already failed
@@ -407,34 +438,41 @@ public actor ReverseAttachClient {
             do {
                 message = try await ws.receive()
             } catch {
-                if Task.isCancelled { return .stop(.cancelled) }
+                let upDuration = attachedAt.map { Date().timeIntervalSince($0) }
+                if Task.isCancelled { return (.stop(.cancelled), upDuration) }
                 if ownerGone.isSet, let link = config.owner {
                     log("attach \(config.session): owner grant is no longer current (expired, revoked or superseded); closed")
                     finishAttached(ws)
-                    return ownerRefusal(link, otherwise: .replaced)
+                    return (ownerRefusal(link, otherwise: .replaced), upDuration)
                 }
                 if deadPeer.isSet {
-                    log("attach \(config.session): silent for \(Int(config.deadPeerAfter)) s, redialing")
+                    log("attach \(config.session): silent for \(Int(config.deadPeerAfter))s, aborting socket to redial")
                     lastClose = CloseRecord(code: nil, handshakeStatus: nil, at: Date())
                     finishAttached(ws)
-                    return .redial
+                    return (.redial, upDuration)
+                }
+                if pingFailed.isSet {
+                    log("attach \(config.session): keepalive ping failed, aborting socket to redial")
+                    lastClose = CloseRecord(code: nil, handshakeStatus: nil, at: Date())
+                    finishAttached(ws)
+                    return (.redial, upDuration)
                 }
                 if let http = ws.response as? HTTPURLResponse, http.statusCode != 101, firstFrame {
-                    log("attach \(config.session): handshake rejected \(http.statusCode)")
+                    log("attach \(config.session): handshake rejected HTTP \(http.statusCode)")
                     lastClose = CloseRecord(code: nil, handshakeStatus: http.statusCode, at: Date())
-                    return Self.disposition(handshakeStatus: http.statusCode, kind: config.kind)
+                    return (Self.disposition(handshakeStatus: http.statusCode, kind: config.kind), upDuration)
                 }
                 let code = ws.closeCode.rawValue
                 if code != 0, !sendFailed.isSet {
                     log("attach \(config.session): closed \(code) after \(callsServed) calls")
                     lastClose = CloseRecord(code: code, handshakeStatus: nil, at: Date())
                     finishAttached(ws)
-                    return Self.disposition(closeCode: code, kind: config.kind)
+                    return (Self.disposition(closeCode: code, kind: config.kind), upDuration)
                 }
                 log("attach \(config.session): socket error \(error.localizedDescription)")
                 lastClose = CloseRecord(code: nil, handshakeStatus: nil, at: Date())
                 finishAttached(ws)
-                return .redial
+                return (.redial, upDuration)
             }
             clock.heard(at: Date())
             if firstFrame {
@@ -442,27 +480,37 @@ public actor ReverseAttachClient {
                 guard generation.accepts(gen), !Task.isCancelled else {
                     log("attach \(config.session): stale dial closed")
                     ws.cancel(with: .goingAway, reason: nil)
-                    return .stop(.cancelled)
+                    return (.stop(.cancelled), nil)
                 }
                 // Owner grants: attach only while this dial's binding is still the newest and the row is live.
                 // A revoke or a newer bind during the handshake makes it stale.
                 if let link = config.owner, let bound = binding, !link.table.isCurrent(bound, now: config.now()) {
                     log("attach \(config.session): owner grant is no longer current; not attaching")
                     ws.cancel(with: .goingAway, reason: nil)
-                    return ownerRefusal(link, otherwise: .replaced)
+                    return (ownerRefusal(link, otherwise: .replaced), nil)
                 }
                 firstFrame = false
-                attachedSince = Date()
+                let now = Date()
+                attachedAt = now
+                let recoveredAfter = reconnectAttempts
+                reconnectAttempts = 0
+                attachedSince = now
+                lastConnectedAt = now
                 callsServed = 0
                 set(.attached)
-                log("attach \(config.session): attached as \(config.profile.rawValue) to \(config.runtime.host ?? "?")")
-                keepalive = startKeepalive(ws, clock: clock)
+                if recoveredAfter > 0 {
+                    let stamp = ISO8601DateFormatter().string(from: now)
+                    log("attach \(config.session): reconnected after \(recoveredAfter) attempt(s) as \(config.profile.rawValue) to \(config.runtime.host ?? "?") at \(stamp)")
+                } else {
+                    log("attach \(config.session): attached as \(config.profile.rawValue) to \(config.runtime.host ?? "?")")
+                }
+                keepalive = startKeepalive(ws, session: session, clock: clock, pingFailed: pingFailed)
             } else if let link = config.owner, let bound = binding, !link.table.isCurrent(bound, now: config.now()) {
                 // Every later frame: an expired, revoked or superseded row ends the socket.
                 log("attach \(config.session): owner grant is no longer current; closing")
                 ws.cancel(with: .goingAway, reason: nil)
                 finishAttached(ws)
-                return ownerRefusal(link, otherwise: .replaced)
+                return (ownerRefusal(link, otherwise: .replaced), attachedAt.map { Date().timeIntervalSince($0) })
             }
             let text: String
             switch message {
@@ -513,7 +561,7 @@ public actor ReverseAttachClient {
 
     /// Cancels the socket once the peer has been silent for `deadPeerAfter`. The
     /// receive loop then ends with `deadPeer` set, and the dial redials.
-    private func watchDeadPeer(_ ws: URLSessionWebSocketTask, clock: PeerClock,
+    private func watchDeadPeer(_ ws: URLSessionWebSocketTask, session: URLSession, clock: PeerClock,
                                deadPeer: LockedFlag) -> Task<Void, Never> {
         let after = config.deadPeerAfter
         let poll = min(0.25, after / 4)
@@ -523,7 +571,8 @@ public actor ReverseAttachClient {
                 if Task.isCancelled { return }
                 if Self.isDeadPeer(lastHeard: clock.lastHeard, now: Date(), after: after) {
                     _ = deadPeer.trySet()
-                    ws.cancel(with: .goingAway, reason: nil)
+                    ws.cancel()
+                    session.invalidateAndCancel()
                     return
                 }
             }
@@ -531,11 +580,13 @@ public actor ReverseAttachClient {
     }
 
     /// Our own ping, so the runtime hears from us even if nothing else is sent.
-    /// A pong to it is proof of life for the dead-peer watch.
-    private func startKeepalive(_ ws: URLSessionWebSocketTask, clock: PeerClock) -> Task<Void, Never>? {
+    /// A pong to it is proof of life for the dead-peer watch; a failed ping aborts
+    /// the socket immediately instead of waiting out the full dead-peer timeout.
+    private func startKeepalive(_ ws: URLSessionWebSocketTask, session: URLSession, clock: PeerClock,
+                                pingFailed: LockedFlag) -> Task<Void, Never>? {
         let interval = config.keepaliveInterval
         guard interval > 0 else { return nil }
-        let session = config.session
+        let sessionName = config.session
         let log = self.log
         return Task {
             while !Task.isCancelled {
@@ -543,7 +594,11 @@ public actor ReverseAttachClient {
                 if Task.isCancelled { return }
                 ws.sendPing { error in
                     if let error {
-                        log("attach \(session): keepalive ping failed: \(error.localizedDescription)")
+                        log("attach \(sessionName): keepalive ping failed: \(error.localizedDescription)")
+                        if pingFailed.trySet() {
+                            ws.cancel()
+                            session.invalidateAndCancel()
+                        }
                     } else {
                         clock.heard(at: Date())
                     }
@@ -589,6 +644,7 @@ public actor ReverseAttachClient {
         // A dial that a newer one replaced must not clear that dial's state.
         guard task === ws else { return }
         attachedSince = nil
+        callsServed = 0
         task = nil
     }
 

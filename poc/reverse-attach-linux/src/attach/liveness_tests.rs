@@ -226,6 +226,9 @@ impl Client {
                 ended: None,
                 expires_at_epoch_secs: now_epoch_secs() + 60,
                 cancelled: cancelled.clone(),
+                reconnect_attempts: 0,
+                last_connected_at: None,
+                redial_in_secs: None,
                 secret: "s".to_string(),
             },
         );
@@ -638,6 +641,7 @@ fn terminal_cleanup_cancels_then_stops_managed_tools_before_waiting() {
             }),
             &cancelled,
             in_flight,
+            "switchboard",
         );
         assert_eq!(in_flight.load(Ordering::Acquire), 0);
     });

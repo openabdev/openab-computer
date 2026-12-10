@@ -5,7 +5,7 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::Read;
-use std::net::{IpAddr, Shutdown, TcpStream, ToSocketAddrs};
+use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -13,13 +13,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tungstenite::http::{Request, Uri};
-use tungstenite::protocol::WebSocketConfig;
-use tungstenite::stream::MaybeTlsStream;
-use tungstenite::{Error, HandshakeError, WebSocket};
+use tungstenite::http::Uri;
+use tungstenite::Error;
 
 use crate::attach::client::{
-    build_ws_request, handshake_status, serve_socket, DialTuning, SocketEnd,
+    build_ws_request, dial_with_timeout, handshake_status, serve_socket, DialError, DialTuning,
+    SocketEnd,
 };
 use crate::attach::Disposition;
 use crate::mcp::{resolve_requested_profile, DEFAULT_PROFILE, PROFILE_REJECTION, UPSTREAMS};
@@ -190,14 +189,14 @@ fn switchboard_close(code: u16) -> Disposition {
     }
 }
 
-fn wait_for_retry(backoff: &mut u64) {
+fn next_retry_wait(backoff: &mut u64) -> Duration {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .subsec_nanos();
     let (delay, next) = next_delay(*backoff, nanos % 401);
-    thread::sleep(delay);
     *backoff = next;
+    delay
 }
 
 fn next_delay(seconds: u64, jitter: u32) -> (Duration, u64) {
@@ -205,105 +204,6 @@ fn next_delay(seconds: u64, jitter: u32) -> (Duration, u64) {
         Duration::from_millis(seconds * (800 + u64::from(jitter))),
         (seconds * 2).min(60),
     )
-}
-
-type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
-
-enum DialError {
-    Network(&'static str),
-    Handshake(Box<Error>),
-}
-
-fn dial(request: Request<()>, handshake_timeout: Duration) -> Result<Socket, DialError> {
-    let host = request
-        .uri()
-        .host()
-        .ok_or(DialError::Network("missing host"))?;
-    let port = request.uri().port_u16().unwrap_or_else(|| {
-        if request.uri().scheme_str() == Some("wss") {
-            443
-        } else {
-            80
-        }
-    });
-    let addresses = (host.trim_matches(['[', ']']), port)
-        .to_socket_addrs()
-        .map_err(|_| DialError::Network("DNS resolution failed"))?;
-    let deadline = Instant::now() + CONNECT_TIMEOUT;
-    let mut stream = None;
-    let mut failure = "no usable address";
-    for addr in addresses {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            failure = "TCP connect timed out";
-            break;
-        }
-        // Divide attempts so an unreachable first address does not starve
-        // the other addresses returned by DNS.
-        match TcpStream::connect_timeout(&addr, left.min(Duration::from_secs(4))) {
-            Ok(connected) => {
-                stream = Some(connected);
-                break;
-            }
-            Err(error) => {
-                failure = match error.kind() {
-                    std::io::ErrorKind::TimedOut => "TCP connect timed out",
-                    std::io::ErrorKind::ConnectionRefused => "TCP connection refused",
-                    _ => "TCP connection failed",
-                }
-            }
-        }
-    }
-    let stream = stream.ok_or(DialError::Network(failure))?;
-    stream
-        .set_read_timeout(Some(handshake_timeout))
-        .and_then(|()| stream.set_write_timeout(Some(handshake_timeout)))
-        .map_err(|_| DialError::Network("cannot set handshake timeouts"))?;
-
-    // Per-operation timeouts alone don't bound a slowly trickling handshake.
-    // Stop the underlying socket at a wall-clock deadline as well.
-    let watchdog_stream = stream
-        .try_clone()
-        .map_err(|_| DialError::Network("cannot duplicate socket"))?;
-    let (done, waiting) = std::sync::mpsc::channel::<()>();
-    let watchdog = thread::Builder::new()
-        .name("switchboard-handshake".into())
-        .spawn(move || {
-            if waiting
-                .recv_timeout(handshake_timeout)
-                .is_err_and(|e| e == std::sync::mpsc::RecvTimeoutError::Timeout)
-            {
-                let _ = watchdog_stream.shutdown(Shutdown::Both);
-                true
-            } else {
-                false
-            }
-        })
-        .map_err(|_| DialError::Network("cannot start handshake watchdog"))?;
-    let limits = WebSocketConfig {
-        max_message_size: Some(2 * 1024 * 1024),
-        max_frame_size: Some(2 * 1024 * 1024),
-        ..WebSocketConfig::default()
-    };
-    // This single-address TLS client verifies system roots and never follows redirects.
-    let result = tungstenite::client_tls_with_config(request, stream, Some(limits), None);
-    let _ = done.send(());
-    if watchdog.join().unwrap_or(true) {
-        return Err(DialError::Network("handshake timed out"));
-    }
-    match result {
-        Ok((socket, _)) => Ok(socket),
-        Err(HandshakeError::Interrupted(_)) => Err(DialError::Network("handshake timed out")),
-        Err(HandshakeError::Failure(Error::Io(error)))
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-            ) =>
-        {
-            Err(DialError::Network("handshake timed out"))
-        }
-        Err(HandshakeError::Failure(error)) => Err(DialError::Handshake(Box::new(error))),
-    }
 }
 
 fn terminal_cleanup() {
@@ -325,7 +225,7 @@ fn run_with_retry_policy(config: Config, retry: RetryPolicy) -> i32 {
             *store = ups;
         }
     }
-    let cancelled = AtomicBool::new(false);
+    let never_cancelled = AtomicBool::new(false);
     let tuning = DialTuning {
         inbound_idle: Some(Duration::from_secs(75)),
         max_calls: Some(16),
@@ -334,6 +234,7 @@ fn run_with_retry_policy(config: Config, retry: RetryPolicy) -> i32 {
     // Calls that are still unwinding after a redial count against the limit too.
     let in_flight = Arc::new(AtomicUsize::new(0));
     let mut backoff = 1;
+    let mut reconnect_attempts: u32 = 0;
     eprintln!(
         "switchboard: outbound-only; serving profile {}",
         config.profile
@@ -342,8 +243,14 @@ fn run_with_retry_policy(config: Config, retry: RetryPolicy) -> i32 {
         let secret = match read_secret(&config.secret_file) {
             Ok(secret) => secret,
             Err(error) => {
-                eprintln!("{error}; retrying");
-                wait_for_retry(&mut backoff);
+                reconnect_attempts = reconnect_attempts.saturating_add(1);
+                let prev_backoff = backoff;
+                let delay = next_retry_wait(&mut backoff);
+                eprintln!(
+                    "{error}; retrying (attempt #{reconnect_attempts} in {:.1}s, backoff {prev_backoff}s, max 60s)",
+                    delay.as_secs_f64()
+                );
+                thread::sleep(delay);
                 continue;
             }
         };
@@ -354,14 +261,23 @@ fn run_with_retry_policy(config: Config, retry: RetryPolicy) -> i32 {
                 return 2;
             }
         };
-        match dial(request, HANDSHAKE_TIMEOUT) {
+        let failure_reason: String;
+        match dial_with_timeout(request, CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, 2 * 1024 * 1024) {
             Ok(mut socket) => {
                 let connected_at = Instant::now();
-                eprintln!("switchboard: attached");
+                if reconnect_attempts > 0 {
+                    let stamp = crate::attach::format_iso8601_utc(crate::attach::now_epoch_secs());
+                    eprintln!(
+                        "switchboard: reconnected after {reconnect_attempts} attempt(s) at {stamp}"
+                    );
+                } else {
+                    eprintln!("switchboard: attached");
+                }
+                reconnect_attempts = 0;
                 let end = serve_socket(
                     &mut socket,
                     config.profile,
-                    &cancelled,
+                    &never_cancelled,
                     &tuning,
                     switchboard_close,
                     Some(terminal_cleanup),
@@ -369,43 +285,55 @@ fn run_with_retry_policy(config: Config, retry: RetryPolicy) -> i32 {
                 );
                 backoff = retry.after_attachment(backoff, connected_at.elapsed());
                 match end {
-                    SocketEnd::Cancelled => return TERMINAL_EXIT,
+                    SocketEnd::Cancelled => {
+                        eprintln!("switchboard: stopped (cancelled)");
+                        return TERMINAL_EXIT;
+                    }
                     SocketEnd::Stop(reason) => {
                         eprintln!("switchboard: stopped ({reason})");
                         return TERMINAL_EXIT;
                     }
-                    SocketEnd::Redial => eprintln!("switchboard: disconnected; retrying"),
+                    SocketEnd::Redial => failure_reason = String::from("disconnected"),
                 }
             }
-            Err(DialError::Network(class)) => eprintln!("switchboard: {class}; retrying"),
-            Err(DialError::Handshake(error)) => {
-                match handshake_status(&error) {
-                    Some(status) if retry.auth_delay_for(status).is_some() => {
-                        let delay = retry.auth_delay_for(status).expect("401 or 403");
-                        eprintln!("switchboard: credential refused (HTTP {status}); retrying in {} seconds", delay.as_secs());
-                        thread::sleep(delay);
-                        continue;
-                    }
-                    Some(status) => eprintln!("switchboard: attach HTTP {status}; retrying"),
-                    None => {
-                        let class = match *error {
-                            Error::Tls(_) => "TLS verification or negotiation failed",
-                            Error::Io(ref error)
-                                if error
-                                    .get_ref()
-                                    .is_some_and(|source| source.is::<rustls::Error>()) =>
-                            {
-                                "TLS verification or negotiation failed"
-                            }
-                            Error::Io(_) => "handshake I/O failed",
-                            _ => "WebSocket handshake rejected",
-                        };
-                        eprintln!("switchboard: {class}; retrying");
-                    }
+            Err(DialError::Network(class)) => failure_reason = String::from(class),
+            Err(DialError::Handshake(error)) => match handshake_status(&error) {
+                Some(status) if retry.auth_delay_for(status).is_some() => {
+                    let delay = retry.auth_delay_for(status).expect("401 or 403");
+                    reconnect_attempts = reconnect_attempts.saturating_add(1);
+                    eprintln!(
+                        "switchboard: credential refused (HTTP {status}); redial attempt #{reconnect_attempts} in {} seconds",
+                        delay.as_secs()
+                    );
+                    thread::sleep(delay);
+                    continue;
                 }
-            }
+                Some(status) => failure_reason = format!("attach HTTP {status}"),
+                None => {
+                    let class = match *error {
+                        Error::Tls(_) => "TLS verification or negotiation failed",
+                        Error::Io(ref error)
+                            if error
+                                .get_ref()
+                                .is_some_and(|source| source.is::<rustls::Error>()) =>
+                        {
+                            "TLS verification or negotiation failed"
+                        }
+                        Error::Io(_) => "handshake I/O failed",
+                        _ => "WebSocket handshake rejected",
+                    };
+                    failure_reason = String::from(class);
+                }
+            },
         }
-        wait_for_retry(&mut backoff);
+        reconnect_attempts = reconnect_attempts.saturating_add(1);
+        let prev_backoff = backoff;
+        let delay = next_retry_wait(&mut backoff);
+        eprintln!(
+            "switchboard: {failure_reason}; retrying (attempt #{reconnect_attempts} in {:.1}s, backoff {prev_backoff}s, max 60s)",
+            delay.as_secs_f64()
+        );
+        thread::sleep(delay);
     }
 }
 
@@ -540,9 +468,11 @@ mod tests {
         crate::install_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("ws://{}/vm/attach", listener.local_addr().unwrap());
-        let stalled = dial(
+        let stalled = dial_with_timeout(
             build_ws_request(&url, "synthetic-test").unwrap(),
+            CONNECT_TIMEOUT,
             Duration::from_millis(100),
+            2 * 1024 * 1024,
         );
         assert!(matches!(
             stalled,
@@ -554,9 +484,11 @@ mod tests {
             let (stream, _) = listener.accept().unwrap();
             tungstenite::accept(stream).unwrap()
         });
-        assert!(dial(
+        assert!(dial_with_timeout(
             build_ws_request(&url, "synthetic-test").unwrap(),
-            Duration::from_secs(3)
+            CONNECT_TIMEOUT,
+            Duration::from_secs(3),
+            2 * 1024 * 1024,
         )
         .is_ok());
         drop(peer.join().unwrap());
@@ -573,7 +505,12 @@ mod tests {
             tungstenite::accept(stream).unwrap()
         });
         let request = build_ws_request(&url, "synthetic-test").unwrap();
-        let Ok(mut socket) = dial(request, Duration::from_secs(3)) else {
+        let Ok(mut socket) = dial_with_timeout(
+            request,
+            CONNECT_TIMEOUT,
+            Duration::from_secs(3),
+            2 * 1024 * 1024,
+        ) else {
             panic!("fixture could not attach");
         };
         let _silent_peer = peer.join().unwrap();
@@ -595,5 +532,110 @@ mod tests {
         assert!(matches!(end, SocketEnd::Redial));
         assert!(start.elapsed() >= Duration::from_millis(120));
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn switchboard_outage_reconnects_and_stops_on_terminal_close() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+        crate::install_crypto_provider();
+        let scratch = TempDir::new();
+        let path = scratch.path.join("secret");
+        fs::write(&path, "synthetic-test\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let accepting = Arc::new(AtomicBool::new(true));
+        let stop_session2 = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let rejected = Arc::new(AtomicUsize::new(0));
+
+        let srv_accept = accepting.clone();
+        let srv_stop2 = stop_session2.clone();
+        let srv_stop = stop_server.clone();
+        let srv_acc_count = accepted.clone();
+        let srv_rej_count = rejected.clone();
+        let srv = thread::spawn(move || {
+            while !srv_stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if !srv_accept.load(Ordering::Acquire) {
+                            srv_rej_count.fetch_add(1, Ordering::AcqRel);
+                            drop(stream);
+                            continue;
+                        }
+                        stream.set_nonblocking(false).unwrap();
+                        let Ok(mut ws) = tungstenite::accept(stream) else {
+                            continue;
+                        };
+                        let n = srv_acc_count.fetch_add(1, Ordering::AcqRel) + 1;
+                        if n == 1 {
+                            // Drop first session after a brief moment to simulate network drop.
+                            thread::sleep(Duration::from_millis(60));
+                            drop(ws);
+                        } else {
+                            while !srv_stop2.load(Ordering::Acquire)
+                                && !srv_stop.load(Ordering::Acquire)
+                            {
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                            let _ = ws.close(Some(CloseFrame {
+                                code: CloseCode::from(4002),
+                                reason: "replaced".into(),
+                            }));
+                            let _ = ws.flush();
+                            let _ = ws.read();
+                        }
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(15)),
+                }
+            }
+        });
+
+        let config = Config {
+            url: format!("ws://127.0.0.1:{port}/vm/attach"),
+            secret_file: path,
+            profile: "observe",
+        };
+        let handle = thread::spawn(move || run_with_retry_policy(config, RetryPolicy::default()));
+
+        fn wait(limit: Duration, mut pred: impl FnMut() -> bool) -> bool {
+            let until = Instant::now() + limit;
+            while Instant::now() < until {
+                if pred() {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            pred()
+        }
+
+        assert!(wait(Duration::from_secs(4), || accepted
+            .load(Ordering::Acquire)
+            >= 1));
+        accepting.store(false, Ordering::Release);
+        assert!(wait(Duration::from_secs(6), || rejected
+            .load(Ordering::Acquire)
+            >= 1));
+        accepting.store(true, Ordering::Release);
+        assert!(wait(Duration::from_secs(6), || accepted
+            .load(Ordering::Acquire)
+            >= 2));
+
+        // Terminal close (4002) ends the loop with TERMINAL_EXIT without further reconnects.
+        stop_session2.store(true, Ordering::Release);
+        assert!(wait(Duration::from_secs(3), || handle.is_finished()));
+        assert_eq!(handle.join().unwrap(), TERMINAL_EXIT);
+        let before = accepted.load(Ordering::Acquire);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(accepted.load(Ordering::Acquire), before);
+
+        stop_server.store(true, Ordering::Release);
+        srv.join().unwrap();
     }
 }
