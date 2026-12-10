@@ -122,7 +122,7 @@ AFTER=$(sudo -n /usr/bin/stat -f '%u %Lp %i' "$ASIDE/token" "$ASIDE/switchboard.
 [ "$(sudo -n /bin/cat "$ASIDE/switchboard.secret")" = "secret-value-readable" ] && ok "readable: original content untouched" || fail "readable: original content changed"
 grep -q -- '--switchboard' "$H/Library/LaunchAgents/dev.openab.computer.plist" && ok "readable: plist keeps --switchboard" || fail "readable: plist lost --switchboard"
 ! grep -q 'NOT carried over' "$T/readable.log" && ok "readable: no loss warning" || fail "readable: unexpected loss warning"
-grep -F WARNING "$T/readable.log" | grep -qF "$ASIDE" && grep -F WARNING "$T/readable.log" | grep -q 'sudo rm -rf' && ok "readable: warning names the old path and says to delete it with sudo" || fail "readable: leftover warning missing or lacks path/sudo"
+grep -qF "$ASIDE" < <(grep -F WARNING "$T/readable.log") && grep -q 'sudo rm -rf' < <(grep -F WARNING "$T/readable.log") && ok "readable: warning names the old path and says to delete it with sudo" || fail "readable: leftover warning missing or lacks path/sudo"
 [ -d "$ASIDE" ] && ok "readable: old directory not deleted by the installer" || fail "readable: old directory was deleted"
 
 # --- case 2: an unreadable file is reported by name and not carried over
@@ -132,7 +132,7 @@ runit unreadable
 [ "$RC" = 0 ] && ok "unreadable: installer exit 0" || fail "unreadable: installer exit $RC"
 grep -q 'WARNING.*NOT carried over: switchboard.secret$' "$T/unreadable.log" && ok "unreadable: warning lists exactly switchboard.secret" || { cat "$T/unreadable.log" >&2; fail "unreadable: warning does not list exactly switchboard.secret"; }
 [ ! -e "$H/.config/oab-computer/switchboard.secret" ] && ok "unreadable: nothing created for the unreadable file" || fail "unreadable: file was created"
-[ -n "$ASIDE" ] && grep -F WARNING "$T/unreadable.log" | grep -qF "$ASIDE" && ok "unreadable: warning names the moved-aside path" || fail "unreadable: warning lacks the path"
+[ -n "$ASIDE" ] && grep -qF "$ASIDE" < <(grep -F WARNING "$T/unreadable.log") && ok "unreadable: warning names the moved-aside path" || fail "unreadable: warning lacks the path"
 check_user_0600 "$H/.config/oab-computer/token" && ok "unreadable: readable token still carried" || fail "unreadable: token not carried"
 ! grep -q -- '--switchboard' "$H/Library/LaunchAgents/dev.openab.computer.plist" && ok "unreadable: plist has no --switchboard (secret missing)" || fail "unreadable: plist has --switchboard"
 
@@ -174,10 +174,10 @@ PL="$H/Library/LaunchAgents/dev.openab.computer.plist"
 grep -q -- '--switchboard' "$PL" && ok "privflags: plist keeps --switchboard" || fail "privflags: plist lost --switchboard"
 ! grep -q -- 'owner' "$PL" && ok "privflags: no owner profile in the plist" || fail "privflags: owner profile in the plist"
 ! grep -q -- 'allow-secure-set-value' "$PL" && ok "privflags: no secure set_value flag in the plist" || fail "privflags: secure flag in the plist"
-grep -A1 -- '--switchboard-profile' "$PL" | grep -q observe && ok "privflags: profile is observe" || fail "privflags: profile is not observe"
+grep -q observe < <(grep -A1 -- '--switchboard-profile' "$PL") && ok "privflags: profile is observe" || fail "privflags: profile is not observe"
 [ ! -e "$H/.config/oab-computer/switchboard.secure-set-value" ] && ok "privflags: secure-set-value not copied" || fail "privflags: secure-set-value copied"
 [ "$(cat "$H/.config/oab-computer/switchboard.profile")" = observe ] && ok "privflags: carried profile file says observe" || fail "privflags: profile file wrong"
-[ -n "$ASIDE" ] && grep -F WARNING "$T/privflags.log" | grep -qF "$ASIDE" && ok "privflags: warning names the old path" || fail "privflags: warning lacks the old path"
+[ -n "$ASIDE" ] && grep -qF "$ASIDE" < <(grep -F WARNING "$T/privflags.log") && ok "privflags: warning names the old path" || fail "privflags: warning lacks the old path"
 check_user_0600 "$H/.config/oab-computer/token" && ok "privflags: token carried as user-owned 0600" || fail "privflags: token not carried"
 fi
 
