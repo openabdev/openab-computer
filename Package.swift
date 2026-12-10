@@ -19,6 +19,7 @@ let package = Package(
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("Network"),
                 .linkedFramework("Security"),
+                .linkedFramework("SystemConfiguration"),
             ]
         ),
         // Thin CLI: flag parsing + wiring. No logic worth testing lives here.

@@ -1,6 +1,7 @@
 import Foundation
 import CoreGraphics
 import ScreenCaptureKit
+import SystemConfiguration
 
 /// Cheap orientation call for a model that just connected: what machine is this, what
 /// can I see, which permissions are missing. No side effects.
@@ -17,8 +18,14 @@ public struct SysInfoTool: Tool {
     /// Browser tier state (R1.6). Non-sensitive: states, fixed classes and a managed/external mode,
     /// never a URL, tab title or page text, so `sys_info` can stay visible to `observe`.
     public let browser: (@Sendable () async -> BrowserReport)?
-    public init(agentVersion: String, browser: (@Sendable () async -> BrowserReport)? = nil) {
-        self.agentVersion = agentVersion; self.browser = browser
+    /// Resolves the active Aqua console user; defaults to SystemConfiguration's dynamic store.
+    public let consoleUserProvider: @Sendable () -> String?
+    public init(agentVersion: String,
+                browser: (@Sendable () async -> BrowserReport)? = nil,
+                consoleUserProvider: @escaping @Sendable () -> String? = { SysInfoTool.dynamicStoreConsoleUser() }) {
+        self.agentVersion = agentVersion
+        self.browser = browser
+        self.consoleUserProvider = consoleUserProvider
     }
 
     public func call(arguments: JSONValue) async throws -> ToolResult {
@@ -61,6 +68,7 @@ public struct SysInfoTool: Tool {
         }
 
         let console = consoleUser()
+        let inGUISession = Self.isHumanConsoleUser(console) && console == NSUserName()
         let tail = tailnetAddresses()
 
         let browserReport = await browser?()
@@ -71,7 +79,7 @@ public struct SysInfoTool: Tool {
             "hardware": .object(hw),
             "user": .string(NSUserName()),
             "console_user": .string(console ?? "none"),
-            "gui_session": .bool(console != nil && console == NSUserName()),
+            "gui_session": .bool(inGUISession),
             "displays": .array(displays),
             "tailscale_ips": .array(tail.map { .string($0) }),
             "permissions": [
@@ -90,7 +98,7 @@ public struct SysInfoTool: Tool {
 
         var lines: [String] = []
         lines.append("\(host) — macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion), \(hw["model"]?.stringValue ?? "?"), \(hw["chip"]?.stringValue ?? "?"), \(Int(hw["memory_gb"]?.doubleValue ?? 0)) GB")
-        lines.append("user \(NSUserName()); console user \(console ?? "none")\(console == NSUserName() ? " (agent is in the GUI session)" : " (agent NOT in GUI session — screenshot/input will fail)")")
+        lines.append("user \(NSUserName()); console user \(console ?? "none")\(inGUISession ? " (agent is in the GUI session)" : " (agent NOT in GUI session — screenshot/input will fail)")")
         lines.append("displays: " + displays.map { d in
             "\(Int(d["points"]?["width"]?.doubleValue ?? 0))×\(Int(d["points"]?["height"]?.doubleValue ?? 0))pt\(d["main"]?.boolValue == true ? " (main)" : "")"
         }.joined(separator: ", "))
@@ -112,10 +120,24 @@ public struct SysInfoTool: Tool {
         return String(cString: buf)
     }
 
+    static let nonHumanConsoleUsers: Set<String> = ["", "root", "loginwindow", "_mbsetupuser"]
+
+    /// Reads the console user from SystemConfiguration's dynamic store rather than `/dev/console` ownership.
+    public static func dynamicStoreConsoleUser() -> String? {
+        var uid: uid_t = 0
+        var gid: gid_t = 0
+        guard let cfName = SCDynamicStoreCopyConsoleUser(nil, &uid, &gid) else { return nil }
+        let name = cfName as String
+        return name.isEmpty ? nil : name
+    }
+
+    static func isHumanConsoleUser(_ user: String?) -> Bool {
+        guard let user else { return false }
+        return !nonHumanConsoleUsers.contains(user)
+    }
+
     func consoleUser() -> String? {
-        var st = stat()
-        guard stat("/dev/console", &st) == 0, let pw = getpwuid(st.st_uid) else { return nil }
-        return String(cString: pw.pointee.pw_name)
+        consoleUserProvider()
     }
 
     /// Interfaces with a CGNAT (100.64/10) v4 or fd7a:115c:a1e0::/48 v6 address — Tailscale's ranges.

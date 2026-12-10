@@ -4,9 +4,10 @@
 # mode, mtime, size, inode), so any write the root phase makes under it shows up, whatever command or redirection made
 # it. A mutant with one injected root-phase write must be detected, which shows the snapshot check can fail.
 #
-# The copy of postinstall that runs has four absolute paths replaced by stubs (stat, dscl, launchctl) and its payload
-# path pointed under the temp directory. Its own logic is otherwise unchanged. The helper is a stub that records its uid
-# and HOME; the real sudo -H -u drops to the current user, so the helper's uid shows the credential change.
+# The copy of postinstall that runs has its external lookup/launch binaries replaced by stubs (scutil, stat, dscl,
+# launchctl) and its payload path pointed under the temp directory. Its own logic is otherwise unchanged. The helper is a
+# stub that records its uid and HOME; the real sudo -H -u drops to the current user, so the helper's uid shows the
+# credential change.
 #
 #   scripts/test-postinstall.sh     exit 0 = all cases pass, 1 = any case failed
 set -uo pipefail
@@ -45,10 +46,27 @@ printf '<plist/>\n' >"$FH/Library/LaunchAgents/dev.openab.computer.plist"
 : >"$CALLS"
 
 # Stubs. Each records its own uid, so the log shows which context ran it.
+# Simulate `/dev/console` owned by root even when a desktop user is logged in in DynamicStore.
 cat >"$S/stat" <<SH
 #!/bin/bash
 echo "uid=\$(/usr/bin/id -u) stat \$*" >>"$CALLS"
-cat "$T/console-user"
+echo "root"
+SH
+cat >"$S/scutil" <<SH
+#!/bin/bash
+echo "uid=\$(/usr/bin/id -u) scutil \$*" >>"$CALLS"
+U=\$(cat "$T/console-user")
+cat <<EOF
+<dictionary> {
+  GID : 20
+EOF
+if [ -n "\$U" ]; then
+  printf '  Name : %s\n' "\$U"
+fi
+cat <<EOF
+  UID : 501
+}
+EOF
 SH
 cat >"$S/dscl" <<SH
 #!/bin/bash
@@ -66,14 +84,14 @@ cat >"$T/pkg/install-prebuilt.sh" <<SH
 #!/bin/bash
 echo "uid=\$(/usr/bin/id -u) home=\$HOME args=\$*" >>"$HELPER_LOG"
 SH
-chmod 755 "$S/stat" "$S/dscl" "$S/launchctl" "$T/pkg/install-prebuilt.sh"
+chmod 755 "$S/stat" "$S/scutil" "$S/dscl" "$S/launchctl" "$T/pkg/install-prebuilt.sh"
 
-# The copy of postinstall that runs: the four absolute paths become stubs, and the payload path moves under $T.
-sed -e "s|/usr/bin/stat |$S/stat |" -e "s|/usr/bin/dscl |$S/dscl |" -e "s|/bin/launchctl |$S/launchctl |" \
+# The copy of postinstall that runs: the external binary paths become stubs, and the payload path moves under $T.
+sed -e "s|/usr/bin/stat |$S/stat |" -e "s|/usr/sbin/scutil|$S/scutil|" -e "s|/usr/bin/dscl |$S/dscl |" -e "s|/bin/launchctl |$S/launchctl |" \
   -e "s|^SOURCE=\"/Library/Application Support/OpenAB/computer/oab-computer.app\"|SOURCE=\"$T/payload/oab-computer.app\"|" \
   "$POST" >"$T/pkg/postinstall"
 chmod 755 "$T/pkg/postinstall"
-if ! grep -q "^SOURCE=\"$T/payload" "$T/pkg/postinstall" || ! grep -q "$S/dscl ." "$T/pkg/postinstall"; then
+if ! grep -q "^SOURCE=\"$T/payload" "$T/pkg/postinstall" || ! grep -q "$S/scutil" "$T/pkg/postinstall" || ! grep -q "$S/dscl ." "$T/pkg/postinstall"; then
   echo "FAIL: the stub substitution did not apply to postinstall" >&2; exit 1
 fi
 
@@ -103,15 +121,20 @@ run_phase() {
   echo $? >"$T/$2.rc"
 }
 
-# ---------------------------------------------------------------- case A: a normal console user
-echo "case A: console user $ME, root phase runs, helper started as that user"
+# ---------------------------------------------------------------- case A: a normal console user (even when /dev/console stat is root)
+echo "case A: console user $ME via dynamic store, root phase runs, helper started as that user"
 printf '%s\n' "$ME" >"$T/console-user"
 snap "$FH" >"$T/A.before"
 run_phase "$T/pkg/postinstall" A
 RC=$(cat "$T/A.rc")
 [ "$RC" = 0 ] && ok "case A: postinstall exit 0" || { cat "$T/A.out" >&2; fail "case A: postinstall exit $RC"; }
-grep -q '^uid=0 stat' "$CALLS" && grep -q '^uid=0 dscl' "$CALLS" \
-  && ok "case A: the console-user lookup ran as root (uid 0)" || fail "case A: the console-user lookup did not run as root"
+grep -q '^uid=0 scutil' "$CALLS" && grep -q '^uid=0 dscl' "$CALLS" \
+  && ok "case A: the console-user lookup ran as root (uid 0) via scutil" || fail "case A: the scutil console-user lookup did not run as root"
+if grep -q 'stat ' "$CALLS"; then
+  fail "case A: postinstall still invoked stat instead of scutil"
+else
+  ok "case A: postinstall ignores /dev/console owner (stat not called)"
+fi
 grep -qx "uid=$MEUID home=$FH args=$T/payload/oab-computer.app --allow-login auto" "$HELPER_LOG" 2>/dev/null \
   && ok "case A: the helper ran as uid $MEUID (not root) with HOME set to the fake home" \
   || { cat "$HELPER_LOG" 2>/dev/null >&2; fail "case A: the helper did not run as uid $MEUID with the expected HOME and arguments"; }
@@ -130,15 +153,19 @@ else
 fi
 
 # ---------------------------------------------------------------- case B: no real console user
-for U in root loginwindow; do
-  echo "case B ($U): console user is $U, postinstall refuses before anything else"
-  printf '%s\n' "$U" >"$T/console-user"
+for U in root loginwindow _mbsetupuser ""; do
+  LABEL="${U:-empty}"
+  echo "case B ($LABEL): console user is $LABEL, postinstall refuses before anything else"
+  printf '%s' "$U" >"$T/console-user"
+  [ -n "$U" ] && printf '\n' >>"$T/console-user"
   snap "$FH" >"$T/B.before"
   run_phase "$T/pkg/postinstall" B
-  [ "$(cat "$T/B.rc")" = 1 ] && ok "case B ($U): exit 1" || { cat "$T/B.out" >&2; fail "case B ($U): exit $(cat "$T/B.rc"), want 1"; }
-  [ ! -e "$HELPER_LOG" ] && ok "case B ($U): the helper was not started" || fail "case B ($U): the helper was started"
+  [ "$(cat "$T/B.rc")" = 1 ] && ok "case B ($LABEL): exit 1" || { cat "$T/B.out" >&2; fail "case B ($LABEL): exit $(cat "$T/B.rc"), want 1"; }
+  grep -q 'oab-computer: no logged-in desktop user; sign in, then run the package again' "$T/B.out" \
+    && ok "case B ($LABEL): original error message preserved" || fail "case B ($LABEL): expected error message missing"
+  [ ! -e "$HELPER_LOG" ] && ok "case B ($LABEL): the helper was not started" || fail "case B ($LABEL): the helper was started"
   snap "$FH" >"$T/B.after"
-  cmp -s "$T/B.before" "$T/B.after" && ok "case B ($U): the fake home is unchanged" || fail "case B ($U): the fake home changed"
+  cmp -s "$T/B.before" "$T/B.after" && ok "case B ($LABEL): the fake home is unchanged" || fail "case B ($LABEL): the fake home changed"
 done
 
 # ---------------------------------------------------------------- case C: the check fails on a root-phase write (mutant)

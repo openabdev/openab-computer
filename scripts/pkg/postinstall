@@ -4,7 +4,8 @@
 # the menu bar require that session, and the token belongs in that user's home.
 set -euo pipefail
 
-CONSOLE_USER=$(/usr/bin/stat -f '%Su' /dev/console)
+CONSOLE_USER=$(/usr/sbin/scutil <<< "show State:/Users/ConsoleUser" | \
+  /usr/bin/awk 'user == "" && /^[[:space:]]*Name : / { user = $3 } END { print user }')
 case "$CONSOLE_USER" in
   ''|root|loginwindow|_mbsetupuser)
     echo "oab-computer: no logged-in desktop user; sign in, then run the package again" >&2
