@@ -5,6 +5,7 @@ name: Installer ownership and postinstall checks
 # `sudo -n` and run on every push and pull request, on a GitHub-hosted macOS runner. They use no secrets.
 on:
   push:
+    branches: [main]
   pull_request:
 
 # Least privilege: read-only token.
@@ -17,6 +18,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install ShellCheck if missing
+        run: command -v shellcheck >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install shellcheck
       - name: ShellCheck (installer, package postinstall and every security suite)
         run: shellcheck -S warning scripts/install-prebuilt.sh scripts/pkg/postinstall scripts/test-move-aside.sh scripts/test-postinstall.sh scripts/test-rollback.sh scripts/test-config-aside-warning.sh scripts/test-ci-wiring.sh
       - name: Every security suite is wired into this workflow
