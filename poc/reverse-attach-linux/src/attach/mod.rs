@@ -311,8 +311,15 @@ mod conformance {
                 c["session"].as_str().unwrap(),
                 c["credential"].as_str().unwrap(),
             );
-            if let (Some("accept"), Err(e)) = (c["expect"].as_str(), got) {
-                failures.push(format!("{name}: expected accept, got {e}"));
+            match (c["expect"].as_str(), got) {
+                (Some("accept"), Ok(())) | (Some("reject"), Err(_)) => {}
+                (Some("accept"), Err(e)) => {
+                    failures.push(format!("{name}: expected accept, got {e}"));
+                }
+                (Some("reject"), Ok(())) => {
+                    failures.push(format!("{name}: expected reject, got accept"));
+                }
+                (other, _) => failures.push(format!("{name}: bad expectation {other:?}")),
             }
         }
         for c in doc["grant_status_timestamps"].as_array().unwrap() {

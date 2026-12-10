@@ -233,7 +233,6 @@ public actor ReverseAttachClient {
     public private(set) var attachedSince: Date?
     public private(set) var reconnectAttempts: Int = 0
     public private(set) var lastConnectedAt: Date?
-    public private(set) var lastBackoffSeconds: Double?
     /// Calls still running, so our own cancellation can reach them.
     private var inflight: [UUID: Task<Void, Never>] = [:]
     private var onDroppedReply: (@Sendable () -> Void)?
@@ -319,7 +318,6 @@ public actor ReverseAttachClient {
             // The grant expires before the redial would happen: no redial.
             guard scheduled < remaining else { set(.ended(.deadline)); return }
             reconnectAttempts += 1
-            lastBackoffSeconds = scheduled
             set(.waitingToRedial(seconds: scheduled))
             log("attach \(config.session): redial attempt #\(reconnectAttempts) in \(Self.formatDelay(scheduled)) (backoff \(Self.formatDelay(base)), max \(Self.formatDelay(config.maxBackoff)))")
             try? await Task.sleep(nanoseconds: UInt64(scheduled * 1_000_000_000))
@@ -496,7 +494,6 @@ public actor ReverseAttachClient {
                 attachedAt = now
                 let recoveredAfter = reconnectAttempts
                 reconnectAttempts = 0
-                lastBackoffSeconds = nil
                 attachedSince = now
                 lastConnectedAt = now
                 callsServed = 0
