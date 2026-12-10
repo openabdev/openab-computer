@@ -17,7 +17,7 @@ and earlier ran Playwright as a separate unit on loopback `8794`; that path is d
 Read the trust warning at the top of the [README](../README.md) first. On Linux it is stricter,
 not looser: `bash`, `mouse`, `key`, the background-job tools (`exec_start` and friends, see
 [Background jobs](#background-jobs)) and every browser tool are in the `owner` profile, so anyone
-who can attach this node under `owner` gets a shell as the user running the daemon. `observe`
+who can create an owner grant on this node gets a shell as the user running the daemon. `observe`
 (the default for an attach that names no profile) serves only `sys_info` and `screenshot`. Those
 are the only two profiles (#59); the retired `desktop` runs as `observe`.
 
@@ -325,8 +325,11 @@ To verify a migration, stop the previous direct-mode daemon and disable only
 its Tailscale Serve mapping. Confirm the node has no HTTP listener, then check
 the switchboard's `/readyz/<computer>` and call `sys_info` through the
 switchboard's `/mcp/<computer>` with a restricted caller token. To roll back,
-restore the old unit and mapping. Without `--switchboard`, direct HTTP and
-reverse-attach grants use the same configuration and authentication as before.
+restore the old unit and mapping. Without `--switchboard`, direct HTTP uses the
+same configuration and authentication as before, and `POST /attach` creates
+`observe` grants as before; it returns 403 for `profile=owner`. Owner grants are
+created only with `oab-computer owner create` on the machine, as described
+in the owner-grant section below.
 
 ## 4. Browser tools (`@playwright/mcp`)
 
@@ -618,7 +621,8 @@ To change it, edit that file and run `OAB_UPDATE_DOCS=1 cargo test --release doc
 | `MCP_INSECURE_LOCAL` | daemon | `1` or `true` lets the daemon start with no token and no login set. It is for loopback debugging only; never set it on a node reachable through `tailscale serve`. |
 | `MCP_AUDIT_FILE` | daemon | Where the audit log is written. Default: `$XDG_STATE_HOME` or `~/.local/state`. |
 | `MCP_GRANTS_FILE` | daemon | Where lend grants are stored. Same default directory. |
-| `MCP_MAX_LEASE` | daemon | Longest lease `POST /attach` accepts, a whole number plus `s`, `m`, `h` or `d` from `1h` to `365d` (for example `7d`). Default `24h`. `owner` grants are capped at `30d`. Anything else stops the daemon with exit 64. `GET /attach` reports it as `max_lease_secs`, and `owner_max_lease_secs` for `owner`. |
+| `MCP_MAX_LEASE` | daemon | Longest lease `POST /attach` accepts for `observe`, a whole number plus `s`, `m`, `h` or `d` from `1h` to `365d` (for example `7d`). Default `24h`. Remote `owner` requests are refused over `/attach` (`owner_max_lease_secs` ceiling is `30d`); local memory-only `owner` grants created via `oab-computer owner create` allow up to `365d`. Anything else stops the daemon with exit 64. `GET /attach` reports it as `max_lease_secs`, and `owner_max_lease_secs` for `owner`. |
+| `MCP_TAILNET_HOST` | daemon | This machine's tailnet name, accepted as a `Host` on `/mcp` next to `127.0.0.1` and `localhost`. Unset: read from `tailscale status --self --json`. |
 | `MCP_UPSTREAM` | daemon | `name=url` entries of tool servers the daemon forwards to. Every entry the daemon uses must be a literal loopback address, `http://127.0.0.1:PORT` or `http://[::1]:PORT`; any other host stops the daemon with exit 64. A `browser=` entry that a managed install ignores is not checked. The installer no longer writes it. Used only for the old external browser. |
 | `MCP_BROWSER_BACKEND` | daemon | `external` is the explicit decision to use the `browser=` entry of `MCP_UPSTREAM` even when a managed install exists. Unset: a managed install wins. |
 | `OAB_BROWSER` | daemon | `off` switches the managed tier off. With a managed install the result is no `browser_*` tools at all, and a stale `MCP_UPSTREAM` line is ignored. With nothing installed, a lone `MCP_UPSTREAM browser=` line still serves as external. |
@@ -763,7 +767,7 @@ sequenceDiagram
     participant N as hands node port 8444 (direct: 8443)
     participant R as openab-pty runtime port 8090
     participant A as agent in the session
-    H->>N: POST /attach with runtime, session, profile, ttl_secs, admin_credential
+    H->>N: POST /attach with runtime, session, ttl_secs, admin_credential (observe only)
     N->>R: POST /admin/sessions/SESSION/tools-attach with ttl_secs
     R-->>N: secret and expires_in_secs
     N-->>H: 202 grant with id, state idle
@@ -771,22 +775,75 @@ sequenceDiagram
     R-->>N: 101, state attached
     A->>R: tools/list via OPENAB_TOOLS_MCP_URL
     R->>N: tools/list over the WebSocket
-    N-->>R: owner gets 9 local tools and 32 browser tools, observe gets sys_info and screenshot
+    N-->>R: sys_info and screenshot (observe)
     A->>R: tools/call screenshot
     R->>N: tools/call screenshot
     N-->>R: image/jpeg
     Note over N,R: close 4010 or DELETE /attach/ID stops it, close 1000 redials with backoff
 ```
 
+An owner grant is created on the node, from a terminal. `/attach` does not create one.
+
+```mermaid
+sequenceDiagram
+    participant O as Operator on the node
+    participant N as hands node, owner socket
+    participant R as openab-pty runtime port 8090
+    O->>N: oab-computer owner create, secret minted at the pod
+    N-->>O: owner grant, memory only, at most 365 days
+    N->>R: WebSocket GET /tools/attach/SESSION with Bearer secret
+    R-->>N: 101, owner gets 9 local tools and 32 browser tools
+    Note over N,R: a daemon restart clears it, create it again locally
+```
+
+```sh
+oab-computer owner init-passphrase   # once per node: prints the owner passphrase a single time
+oab-computer owner create --runtime wss://<pod-tailnet-ip>:8090 --session <name> [--ttl-secs 3600]
+# Owner passphrase (typed without echo): …
+# Attach secret minted at the pod (typed without echo):
+# owner grant created: id grant-… session <name> runtime wss://… expires in 3600 s
+```
+
+The CLI first asks for the owner passphrase, the second factor. `owner init-passphrase` generates it, stores only
+its salted SHA-256 hash in `owner.passphrase` beside the owner socket (mode 0600), and prints the passphrase
+once. Write it down. The daemon refuses owner creation with 403 when the file is missing, is readable by
+others, does not parse, or the typed passphrase does not match. Running `init-passphrase` again refuses while the
+file exists. Remove the file and run it again to make a new passphrase.
+
+Then the CLI asks for an attach secret that was already minted at the pod. It is not a passphrase you choose:
+the runtime accepts only a secret it issued, so a value typed from memory creates a grant that is refused at
+the WebSocket upgrade (the dial ends as `handshake_rejected_401`). Mint one first, on the pod, with the
+runtime's admin endpoint `POST /admin/sessions/<name>/tools-attach` and the same `ttl_secs` you will pass to
+`--ttl-secs`; the response carries `secret` and `expires_in_secs`. That call is described in
+[docs/requirements/reverse-attach.md](requirements/reverse-attach.md) ("Mint path for the verifier"), which is
+the only place in this repo that names it. TODO: no copy-paste command (admin credential and curl form) is
+documented in this repo; take it from the openab-pty runtime's admin documentation. Paste the returned
+`secret` at the prompt. The CLI reads it with echo off and refuses input that is not a terminal. The secret
+becomes the grant's bearer, the value the runtime must accept. It is not a credential for creating the
+grant. It does not identify the person, and it does not prove that a person typed it: the daemon never
+checks the secret against anything, so any process running as the daemon's user can write the same
+request to the socket without the CLI. The daemon reads the connecting process's uid with `SO_PEERCRED` and refuses any peer whose uid is not
+the daemon's uid. That excludes other users and nothing else. The CLI sends the secret to the daemon's owner socket,
+`$XDG_STATE_HOME/oab-computer/owner.sock` (else `~/.local/state/oab-computer/owner.sock`). The socket
+is chmod 0600 after it is bound. The daemon creates the state directory with mode 0700 only when it does
+not exist; an existing directory keeps its mode. The only file written is the owner passphrase verifier
+described above. The grant itself is never written to disk, and there is no key file and no environment variable.
+Owner grants live in memory only, so a daemon restart or a reboot clears them and
+each one must be created again. `--ttl-secs` defaults to 3600 in the CLI; the daemon enforces the cap and refuses more than 31536000 (365 days).
+The runtime must be `wss://` and its host `localhost`, a loopback literal or a tailnet (100.64.0.0/10)
+IPv4 literal; the daemon refuses `ws://` and any other host, and the CLI sends whatever `--runtime` says.
+
+`POST /attach` with `"profile":"owner"` returns 403 and creates nothing. Observe grants still use `/attach`:
+
 ```sh
 curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' $U/attach \
-  -d '{"runtime":"ws://<pod-tailnet-ip>:8090","session":"<name>","profile":"owner",
+  -d '{"runtime":"ws://<pod-tailnet-ip>:8090","session":"<name>","profile":"observe",
        "ttl_secs":3600,"admin_credential":"<openab-pty admin credential>"}'
-# → 202 {"id":"grant-…","profile":"owner","requested_profile":"owner","state":"idle",…}
+# → 202 {"id":"grant-…","profile":"observe","requested_profile":"observe","state":"idle",…}
 #   GET $U/attach lists, DELETE $U/attach/<id> revokes
 ```
 
-The runtime may be `ws://` or `wss://`. With `wss://` the daemon mints over `https` and checks the
+For observe grants the runtime may be `ws://` or `wss://`. With `wss://` the daemon mints over `https` and checks the
 runtime's certificate against the system root store (bundled Mozilla roots if the host has none;
 the WebSocket dial itself still needs system roots); there is no switch to skip that check. The
 admin credential goes into one request header, is never written to a log, a file or an error
@@ -794,7 +851,7 @@ message, and a redirect from the runtime is refused rather than followed. A bad 
 `mint failed: mint to HOST failed: … invalid peer certificate …`: serve the runtime with a
 certificate for the name you dial, or add its CA to the node's system roots.
 
-`"profile"` is `owner` (full control) or `observe` (look only). A request without it gets
+`"profile"` is `observe` (look only) or `owner` (full control; create it with `oab-computer owner create`, see above). A request without it gets
 `observe`; up to 0.8.2 it got `owner`. Any other name is a 400
 `profile must be one of [owner, observe]`. A request for the retired `desktop` gets `observe`,
 and the grant shows `requested_profile: desktop` and a `warning`; a grant stored as `desktop`
@@ -818,11 +875,12 @@ systemctl --user stop oab-computer                    # stop the daemon and the 
 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/user/$(id -u) wlr-randr    # outputs the tools see
 ```
 
-Grants survive a daemon restart (#12): live grants are kept in
+`observe` grants survive a daemon restart (#12): they are kept in
 `~/.local/state/oab-computer/grants.json` (mode 600; override with `MCP_GRANTS_FILE`, or
-`MCP_GRANTS_FILE=off` to disable), and on start every grant still inside its deadline is re-dialled
+`MCP_GRANTS_FILE=off` to disable), and on start every one still inside its deadline is re-dialled
 under its original id — `journalctl --user -u oab-computer` shows `grants: resuming <id>`. The
-file holds the attach secrets, at the same trust level as the bearer token file. A grant whose
+file holds those attach secrets, at the same trust level as the bearer token file. `owner` grants
+are memory only: they are never written to the file and a restart ends them. A grant whose
 runtime has forgotten it (pod replaced) ends with `handshake_rejected_401`; lend again.
 
 Leases are capped at 24 hours unless you raise the ceiling: `MCP_MAX_LEASE=7d` (a whole number plus `s`,
@@ -1041,3 +1099,15 @@ and no pinned downloads; it is only for a host that has not moved, or for
 environment, default `/usr/bin/chromium`), a persistent profile under
 `~/.local/oab-computer/pw-profile`, and `--allowed-hosts` in both `host` and `host:port` forms.
 Nothing here is written by the current installer.
+
+Owner grants are now listed and revocable. On Linux the owner passphrase is the second factor. The residual
+risk is that any process running as the same uid, including a holder of the `/mcp` bearer token, can read or
+replace `owner.passphrase`. A replacement file with the hash of a value that process chose lets it create owner
+grants through the owner socket. Nothing on Linux stops that, because there is no system prompt, so it is a
+documented residual risk.
+
+A switchboard that serves the `owner` profile (the `--switchboard-profile owner` path, on macOS and on
+Linux) is also outside the owner grant model: it runs from an on-disk secret and skips the owner table,
+the local-only creation gate, the 365-day cap and the per-frame currency check. The Linux outbound-only
+mode described under "Outbound-only switchboard" does not start the owner socket either. It is a
+documented residual risk, tracked as follow-up work.
