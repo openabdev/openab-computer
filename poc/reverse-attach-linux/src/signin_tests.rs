@@ -138,6 +138,7 @@ fn the_signin_vector_is_headed_with_the_password_store_and_none_of_the_forbidden
     let args = std::fs::read_to_string(version_dir(&fx).join("args.txt")).unwrap();
     for bad in [
         "--headless",
+        "--shared-browser-context",
         "--no-sandbox",
         "--port",
         "--host",
