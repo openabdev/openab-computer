@@ -144,10 +144,10 @@ if grep -q 'instance-mcp\|oab-pw-mcp' "$T/lin-clean.err" "$T/lin-clean.out"; the
 linux_case active "oab-instance-mcp.service" 1
 e="$T/lin-active.err"
 home="$T/lin-active/home"
-has "$e" "WARNING" && has "$e" "port 8795" \
+has "$e" "WARNING" && has "$e" "oab-instance-mcp.service" \
   && has "$e" "systemctl --user disable --now oab-instance-mcp.service" \
   && ! grep -qE '(^|[[:space:]])rm ' "$e" \
-  && ok "linux: active old unit warns with the port and the disable --now command, and no rm line" \
+  && ok "linux: active old unit warns with the disable --now command, and no rm line" \
   || { cat "$e" >&2; fail "linux active: warning text incomplete"; }
 
 if grep -q 'daemon: ok' "$T/lin-active.out" || ! grep -q 'daemon: not started and not checked' "$e"; then fail "linux active: the installer vouched for the daemon while the old unit may hold the port"; else ok "linux: no 'daemon: ok' while the old unit is present"; fi

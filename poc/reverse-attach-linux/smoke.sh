@@ -23,43 +23,90 @@ PORT=18090 ADMIN=admin-secret CLOSES=1000,4010 SECRETS=pre=preminted-xyz,bare=ba
   python3 mock_runtime.py > /tmp/mock-runtime.out 2>&1 &
 MOCK=$!
 # Job logs go under XDG_STATE_HOME: keep them in the scratch dir too.
-XDG_STATE_HOME=$GRANTS_DIR BIND=127.0.0.1:8790 MCP_INSECURE_LOCAL=1 MCP_UPSTREAM=browser=http://127.0.0.1:1/mcp $BIN > "$RA_LOG" 2>&1 &
-RA=$!
-sleep 0.5
-trap 'kill $MOCK $RA 2>/dev/null; rm -rf "$GRANTS_DIR"' EXIT
+mkdir -p "$GRANTS_DIR/bin" "$GRANTS_DIR/cfg"
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$GRANTS_DIR/smoke.key" -out "$GRANTS_DIR/smoke.crt" -days 1 -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:100.64.0.1" >/dev/null 2>&1
+cat > "$GRANTS_DIR/bin/tailscale" <<'TS'
+#!/bin/sh
+case "$1" in
+  status)
+    echo '{"Self":{"DNSName":"localhost.","TailscaleIPs":["100.64.0.1"]}}'
+    ;;
+  cert)
+    crt=""; key=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --cert-file) crt="$2"; shift 2;;
+        --key-file) key="$2"; shift 2;;
+        *) shift;;
+      esac
+    done
+    cp "$SMOKE_CRT" "$crt"
+    cp "$SMOKE_KEY" "$key"
+    ;;
+  ip)
+    echo "100.64.0.1"
+    ;;
+  whois)
+    echo '{"UserProfile":{"LoginName":"smoke@example.com"},"Node":{"Name":"localhost.","StableID":"n1","Tags":[]}}'
+    ;;
+esac
+TS
+chmod +x "$GRANTS_DIR/bin/tailscale"
+export SMOKE_CRT="$GRANTS_DIR/smoke.crt" SMOKE_KEY="$GRANTS_DIR/smoke.key"
+ADDED_LO=0
+if ! ip addr show dev lo 2>/dev/null | grep -q "100\.64\.0\.1"; then
+  sudo -n ip addr add 100.64.0.1/32 dev lo && ADDED_LO=1
+fi
+wait_direct() {
+  for _ in $(seq 1 40); do
+    curl -fsS --cacert "$GRANTS_DIR/smoke.crt" https://100.64.0.1:18443/healthz >/dev/null 2>&1 && return 0
+    sleep 0.25
+  done
+  return 1
+}
+start_smoke_ra() {
+  local extra="${1:-}"
+  env PATH="$GRANTS_DIR/bin:$PATH" XDG_CONFIG_HOME="$GRANTS_DIR/cfg" XDG_STATE_HOME="$GRANTS_DIR" \
+    MCP_DIRECT_BIND_PORT=18443 MCP_TOKEN=smoke-token MCP_DIRECT_AUDIT_FILE=off ${extra:+$extra} \
+    $BIN >> "$RA_LOG" 2>&1 &
+  RA=$!
+  wait_direct
+}
+start_smoke_ra "MCP_UPSTREAM=browser=http://127.0.0.1:1/mcp"
+trap 'kill $MOCK $RA 2>/dev/null; [ "$ADDED_LO" = 1 ] && sudo -n ip addr del 100.64.0.1/32 dev lo 2>/dev/null || true; rm -rf "$GRANTS_DIR"' EXIT
 
-C="curl -s -m 5"
+c() { curl -s -m 5 --cacert "$GRANTS_DIR/smoke.crt" -H "Authorization: Bearer smoke-token" "$@"; }
 state_of() { python3 -c 'import sys,json;print([g["state"] for g in json.load(sys.stdin)["grants"] if g["session"]==sys.argv[1]][0])' "$1"; }
 ended_of() { python3 -c 'import sys,json;print([g.get("ended","") for g in json.load(sys.stdin)["grants"] if g["session"]==sys.argv[1]][0])' "$1"; }
 
 echo "== validation =="
-r=$($C -X POST 127.0.0.1:8790/attach -d '{"runtime":"http://x","session":"a","secret":"s"}')
+r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"http://x","session":"a","secret":"s"}')
 check "reject non-ws runtime" "[[ '$r' == *'ws://'* ]]"
-r=$($C -X POST 127.0.0.1:8790/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"Bad_Session","secret":"s"}')
+r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"Bad_Session","secret":"s"}')
 check "reject bad session" "[[ '$r' == *'session must match'* ]]"
-r=$($C -X POST 127.0.0.1:8790/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"a","secret":"s","admin_credential":"c"}')
+r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"a","secret":"s","admin_credential":"c"}')
 check "reject both secret+admin" "[[ '$r' == *'exactly one'* ]]"
-r=$($C -X POST 127.0.0.1:8790/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"a"}')
+r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"a"}')
 check "reject neither secret nor admin" "[[ '$r' == *'exactly one'* ]]"
-r=$($C -X POST 127.0.0.1:8790/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"a","secret":"s","profile":"Sandbox"}')
+r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"a","secret":"s","profile":"Sandbox"}')
 check "reject unknown profile (no silent widening)" "[[ '$r' == *'profile must be one of [owner, observe]'* ]]"
-r=$($C -X POST 127.0.0.1:8790/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"a","secret":"s","profile":"sandbox"}')
+r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"a","secret":"s","profile":"sandbox"}')
 check "reject the old sandbox profile name (#45)" "[[ '$r' == *'profile must be one of [owner, observe]'* ]]"
 for p in Desktop OWNER browser; do
-  r=$($C -X POST 127.0.0.1:8790/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"a","secret":"s","profile":"'$p'"}')
+  r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"a","secret":"s","profile":"'$p'"}')
   check "reject profile $p with the shared message (#59)" "[[ '$r' == '{\"error\":\"profile must be one of [owner, observe]\"}' ]]"
 done
-r=$($C -o /dev/null -w '%{http_code}' -X POST 127.0.0.1:8790/attach -H 'Content-Length: 99999999' -d '{}')
+r=$(c -o /dev/null -w '%{http_code}' -X POST https://100.64.0.1:18443/attach -H 'Content-Length: 99999999' -d '{}')
 check "oversized Content-Length refused before auth" "[[ '$r' == 000 || '$r' == 4* ]]"
-r=$($C -X POST 127.0.0.1:8790/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"a","secret":"s","ttl_secs":0}')
+r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"a","secret":"s","ttl_secs":0}')
 check "reject ttl 0" "[[ '$r' == *'ttl_secs'* ]]"
-r=$($C -X POST 127.0.0.1:8790/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"a","admin_credential":"WRONG"}')
+r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"a","admin_credential":"WRONG"}')
 check "mint with wrong admin → 400 mint failed 401" "[[ '$r' == *'mint failed: mint HTTP 401'* ]]"
-r=$($C -o /dev/null -w '%{http_code}' 127.0.0.1:8790/nope)
+r=$(c -o /dev/null -w '%{http_code}' https://100.64.0.1:18443/nope)
 check "404 on unknown route" "[[ '$r' == 404 ]]"
 
 echo "== admin_credential mint path (session laptop) =="
-raw=$($C -w '\n%{http_code}' -X POST 127.0.0.1:8790/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"laptop","profile":"observe","ttl_secs":60,"admin_credential":"admin-secret"}')
+raw=$(c -w '\n%{http_code}' -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"laptop","profile":"observe","ttl_secs":60,"admin_credential":"admin-secret"}')
 code=$(echo "$raw" | tail -1); r=$(echo "$raw" | sed '$d')
 echo "$r"
 check "POST /attach → 202" "[[ '$code' == 202 ]]"
@@ -72,15 +119,15 @@ check "mint saw ttl_secs=60" "grep -q '\"ev\": \"mint\", \"session\": \"laptop\"
 
 # wait: attach#1 → MCP script → close 1000 → redial after 1s → attach#2 → close 4010 → stop
 for i in $(seq 1 30); do grep -q '"code": 4010, "nth": 2' $LOG 2>/dev/null && break; sleep 0.5; done
-st=$($C 127.0.0.1:8790/attach)
+st=$(c https://100.64.0.1:18443/attach)
 echo "$st"
 check "GET /attach wraps grants" "echo '$st' | python3 -c 'import sys,json; assert isinstance(json.load(sys.stdin)[\"grants\"], list)'"
-check "GET /attach/{id}" "[[ \$($C -o /dev/null -w '%{http_code}' 127.0.0.1:8790/attach/$GID) == 200 ]]"
+check "GET /attach/{id}" "[[ \$(c -o /dev/null -w '%{http_code}' https://100.64.0.1:18443/attach/$GID) == 200 ]]"
 check "two attaches happened (1000 redialed)" "grep -q '\"nth\": 2' $LOG"
 check "state ended/revoked after 4010" "[[ \$(echo '$st' | state_of laptop) == ended && \$(echo '$st' | ended_of laptop) == revoked ]]"
-code=$($C -o /dev/null -w '%{http_code}' -X DELETE 127.0.0.1:8790/attach/$GID)
+code=$(c -o /dev/null -w '%{http_code}' -X DELETE https://100.64.0.1:18443/attach/$GID)
 check "DELETE /attach/{id} → 204" "[[ '$code' == 204 ]]"
-check "deleted grant GET → 404" "[[ \$($C -o /dev/null -w '%{http_code}' 127.0.0.1:8790/attach/$GID) == 404 ]]"
+check "deleted grant GET → 404" "[[ \$(c -o /dev/null -w '%{http_code}' https://100.64.0.1:18443/attach/$GID) == 404 ]]"
 
 check "close frame echoed by client (both attaches)" "[[ \$(grep -c '\"ev\": \"close_echo\"' $LOG) == 2 ]]"
 
@@ -136,48 +183,48 @@ check "ping → pong" "[[ \$(py pong) == True ]]"
 
 echo "== pre-minted secret path + observe profile (session pre) =="
 : > $LOG
-r=$($C -X POST 127.0.0.1:8790/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"pre","profile":"observe","ttl_secs":30,"secret":"preminted-xyz"}')
+r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"pre","profile":"observe","ttl_secs":30,"secret":"preminted-xyz"}')
 echo "$r"
 check "grant reports profile observe" "[[ '$r' == *'\"profile\":\"observe\"'* && '$r' == *'\"requested_profile\":\"observe\"'* && '$r' != *'warning'* ]]"
 for i in $(seq 1 20); do grep -q '"ev": "closed"' $LOG 2>/dev/null && break; sleep 0.5; done
 check "no mint call for secret path" "! grep -q '\"ev\": \"mint\"' $LOG"
 check "observe tools/list on the secret path = sys_info,screenshot" "[[ \$(py tools) == sys_info,screenshot ]]"
 check "close frame echoed (observe attach)" "grep -q '\"ev\": \"close_echo\"' $LOG"
-st=$($C 127.0.0.1:8790/attach); echo "$st"
+st=$(c https://100.64.0.1:18443/attach); echo "$st"
 check "observe grant ended/revoked (CLOSES tail=4010)" "[[ \$(echo '$st' | state_of pre) == ended && \$(echo '$st' | ended_of pre) == revoked ]]"
 
 echo "== owner over /attach is refused, nothing is persisted =="
 : > $LOG
 OWNER_MSG='{"error":"owner grants are not created over /attach; create one on the machine it will control"}'
 for body in '"secret":"preminted-xyz"' '"admin_credential":"admin-secret"'; do
-  raw=$($C -w '\n%{http_code}' -X POST 127.0.0.1:8790/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"ownrefused","profile":"owner","ttl_secs":60,'"$body"'}')
+  raw=$(c -w '\n%{http_code}' -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"ownrefused","profile":"owner","ttl_secs":60,'"$body"'}')
   code=$(echo "$raw" | tail -1); r=$(echo "$raw" | sed '$d')
   check "owner over /attach → 403 ($body)" "[[ '$code' == 403 ]]"
   check "owner refusal carries the local-only message ($body)" "[[ '$r' == '$OWNER_MSG' ]]"
 done
 sleep 1
 check "refused owner attach neither minted nor dialled" "! grep -q ownrefused $LOG && ! grep -q '\"ev\": \"mint\"' $LOG && ! grep -q '\"ev\": \"attach\"' $LOG"
-check "refused owner attach is not listed" "! $C 127.0.0.1:8790/attach | grep -q ownrefused"
+check "refused owner attach is not listed" "! c https://100.64.0.1:18443/attach | grep -q ownrefused"
 check "grants file holds no owner row" "[[ -s \"$MCP_GRANTS_FILE\" ]] && ! grep -q '\"owner\"' \"$MCP_GRANTS_FILE\""
 
 echo "== owner grant through the local owner socket =="
 OSOCK="$GRANTS_DIR/oab-computer/owner.sock"
-code_no_pass=$($C --unix-socket "$OSOCK" -o /dev/null -w '%{http_code}' -X POST http://localhost/owner/grant -d '{"runtime":"wss://127.0.0.1:9","session":"ownrefuse2","secret":"owner-secret-s1","ttl_secs":120}')
+code_no_pass=$(c --unix-socket "$OSOCK" -o /dev/null -w '%{http_code}' -X POST http://localhost/owner/grant -d '{"runtime":"wss://127.0.0.1:9","session":"ownrefuse2","secret":"owner-secret-s1","ttl_secs":120}')
 check "owner socket without passphrase → 403" "[[ '$code_no_pass' == 403 ]]"
 OWNER_PASS=$(XDG_STATE_HOME=$GRANTS_DIR $BIN owner init-passphrase | awk -F': ' '{print $NF}')
-raw=$($C --unix-socket "$OSOCK" -w '\n%{http_code}' -X POST http://localhost/owner/grant -d '{"runtime":"wss://127.0.0.1:9","session":"ownsock","secret":"owner-secret-s1","passphrase":"'"$OWNER_PASS"'","ttl_secs":120}')
+raw=$(c --unix-socket "$OSOCK" -w '\n%{http_code}' -X POST http://localhost/owner/grant -d '{"runtime":"wss://127.0.0.1:9","session":"ownsock","secret":"owner-secret-s1","passphrase":"'"$OWNER_PASS"'","ttl_secs":120}')
 code=$(echo "$raw" | tail -1); r=$(echo "$raw" | sed '$d')
 check "owner socket → 201" "[[ '$code' == 201 ]]"
 OID=$(echo "$r" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
 check "owner socket grant is profile owner" "[[ '$r' == *'\"profile\":\"owner\"'* && -n '$OID' ]]"
-check "owner grant is listed and revocable over /attach" "[[ \$($C -o /dev/null -w '%{http_code}' 127.0.0.1:8790/attach/$OID) == 200 ]]"
-check "owner secret never appears in GET /attach" "! $C 127.0.0.1:8790/attach | grep -q owner-secret-s1"
+check "owner grant is listed and revocable over /attach" "[[ \$(c -o /dev/null -w '%{http_code}' https://100.64.0.1:18443/attach/$OID) == 200 ]]"
+check "owner secret never appears in GET /attach" "! c https://100.64.0.1:18443/attach | grep -q owner-secret-s1"
 check "owner grant is not written to the grants file" "! grep -q \"$OID\" \"$MCP_GRANTS_FILE\" && ! grep -q owner-secret-s1 \"$MCP_GRANTS_FILE\""
-check "DELETE /attach/{id} revokes the owner grant → 204" "[[ \$($C -o /dev/null -w '%{http_code}' -X DELETE 127.0.0.1:8790/attach/$OID) == 204 ]]"
+check "DELETE /attach/{id} revokes the owner grant → 204" "[[ \$(c -o /dev/null -w '%{http_code}' -X DELETE https://100.64.0.1:18443/attach/$OID) == 204 ]]"
 
 echo "== bare attach (no profile) → observe surface (#59) =="
 : > $LOG
-r=$($C -X POST 127.0.0.1:8790/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"bare","ttl_secs":30,"secret":"bare-xyz"}')
+r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"bare","ttl_secs":30,"secret":"bare-xyz"}')
 echo "$r"
 check "bare grant reports profile observe" "[[ '$r' == *'\"profile\":\"observe\"'* && '$r' == *'\"requested_profile\":\"observe\"'* && '$r' != *'warning'* ]]"
 for i in $(seq 1 20); do grep -q '"ev": "closed"' $LOG 2>/dev/null && break; sleep 0.5; done
@@ -185,7 +232,7 @@ check "bare tools/list = sys_info,screenshot" "[[ \$(py tools) == sys_info,scree
 
 echo "== desktop request → observe with a warning (#59) =="
 : > $LOG
-r=$($C -X POST 127.0.0.1:8790/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"dsk","profile":"desktop","ttl_secs":30,"secret":"dsk-xyz"}')
+r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"dsk","profile":"desktop","ttl_secs":30,"secret":"dsk-xyz"}')
 echo "$r"
 check "desktop grant runs as observe, never owner" "[[ '$r' == *'\"profile\":\"observe\"'* && '$r' != *'\"profile\":\"owner\"'* ]]"
 check "desktop grant reports requested_profile desktop" "[[ '$r' == *'\"requested_profile\":\"desktop\"'* ]]"
@@ -199,16 +246,16 @@ check "audit file is mode 600" "[[ \$(stat -c %a \"$MCP_AUDIT_FILE\" 2>/dev/null
 
 echo "== wrong secret → handshake 401 → stop =="
 : > $LOG
-r=$($C -X POST 127.0.0.1:8790/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"pre","ttl_secs":30,"secret":"WRONG"}')
+r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"pre","ttl_secs":30,"secret":"WRONG"}')
 sleep 1.5
-st=$($C 127.0.0.1:8790/attach)
+st=$(c https://100.64.0.1:18443/attach)
 check "401 handshake → ended/handshake_rejected_401" "[[ \$(echo '$st' | state_of pre) == ended && \$(echo '$st' | ended_of pre) == handshake_rejected_401 ]]"
 check "no redial storm on 401 (exactly one attach attempt)" "[[ \$(grep -c '\"ev\": \"attach\", \"session\": \"pre\", \"status\": 401' $LOG) == 1 ]]"
 
 echo "== runtime unreachable → redial with backoff until deadline =="
-r=$($C -X POST 127.0.0.1:8790/attach -d '{"runtime":"ws://127.0.0.1:1","session":"dead","ttl_secs":4,"secret":"s"}')
+r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:1","session":"dead","ttl_secs":4,"secret":"s"}')
 sleep 5.5
-st=$($C 127.0.0.1:8790/attach)
+st=$(c https://100.64.0.1:18443/attach)
 check "unreachable runtime ends at deadline" "[[ \$(echo '$st' | state_of dead) == ended && \$(echo '$st' | ended_of dead) == deadline ]]"
 
 
@@ -220,18 +267,18 @@ rm -f "$MCP_GRANTS_FILE" "$LOG"
 PORT=18090 ADMIN=admin-secret CLOSES=1000 SECRETS=keep=k1 LOG=$LOG \
   python3 mock_runtime.py > /tmp/mock-runtime.out 2>&1 &
 MOCK=$!
-start_ra() { XDG_STATE_HOME=$GRANTS_DIR BIND=127.0.0.1:8790 MCP_INSECURE_LOCAL=1 $BIN >> "$RA_LOG" 2>&1 & RA=$!; sleep 0.5; }
+start_ra() { start_smoke_ra; }
 attaches() { grep -c '"ev": "attach", "session": "keep", "status": 101' $LOG 2>/dev/null || echo 0; }
 start_ra
-r=$($C -X POST 127.0.0.1:8790/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"keep","profile":"observe","ttl_secs":120,"secret":"k1"}')
+r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"keep","profile":"observe","ttl_secs":120,"secret":"k1"}')
 GID=$(echo "$r" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
 for i in $(seq 1 20); do [[ $(attaches) -ge 1 ]] && break; sleep 0.3; done
 check "grants file written with mode 600" "[[ \$(stat -c %a \"$MCP_GRANTS_FILE\" 2>/dev/null || stat -f %Lp \"$MCP_GRANTS_FILE\") == 600 ]]"
 check "grants file holds the grant" "grep -q \"$GID\" \"$MCP_GRANTS_FILE\""
-check "secret never appears in GET /attach" "! $C 127.0.0.1:8790/attach | grep -q k1"
+check "secret never appears in GET /attach" "! c https://100.64.0.1:18443/attach | grep -q k1"
 # An owner grant made through the owner socket lives in memory only: it must not reach the file.
-$C --unix-socket "$OSOCK" -o /dev/null -X POST http://localhost/owner/grant -d '{"runtime":"wss://127.0.0.1:9","session":"okeep","secret":"owner-secret-k2","passphrase":"'"$OWNER_PASS"'","ttl_secs":120}'
-check "an owner grant is live before the restart" "$C 127.0.0.1:8790/attach | grep -q okeep"
+c --unix-socket "$OSOCK" -o /dev/null -X POST http://localhost/owner/grant -d '{"runtime":"wss://127.0.0.1:9","session":"okeep","secret":"owner-secret-k2","passphrase":"'"$OWNER_PASS"'","ttl_secs":120}'
+check "an owner grant is live before the restart" "c https://100.64.0.1:18443/attach | grep -q okeep"
 check "the owner grant is not in the grants file" "! grep -q okeep \"$MCP_GRANTS_FILE\" && ! grep -q owner-secret-k2 \"$MCP_GRANTS_FILE\""
 before=$(attaches)
 kill -9 $RA 2>/dev/null; wait $RA 2>/dev/null
@@ -248,18 +295,18 @@ PY
 start_ra
 for i in $(seq 1 30); do [[ $(attaches) -gt $before ]] && break; sleep 0.3; done
 check "after kill -9 + restart the node redialled on its own" "[[ \$(attaches) -gt $before ]]"
-check "resumed under the same grant id" "$C 127.0.0.1:8790/attach | grep -q \"$GID\""
-check "the owner grant is not resumed after the restart" "! $C 127.0.0.1:8790/attach | grep -q okeep"
+check "resumed under the same grant id" "c https://100.64.0.1:18443/attach | grep -q \"$GID\""
+check "the owner grant is not resumed after the restart" "! c https://100.64.0.1:18443/attach | grep -q okeep"
 check "restart logged the resume" "grep -q \"grants: resuming $GID\" $RA_LOG"
-g=$($C 127.0.0.1:8790/attach/$GID)
+g=$(c https://100.64.0.1:18443/attach/$GID)
 check "a stored desktop grant resumes as observe (#59)" "[[ '$g' == *'\"profile\":\"observe\"'* && '$g' == *'\"requested_profile\":\"desktop\"'* && '$g' == *'\"warning\"'* ]]"
 check "the resumed mapping is in the audit file (#59)" "grep '\"source\":\"resume\"' \"$MCP_AUDIT_FILE\" | grep -q \"$GID\""
 check "the grants file now says observe + requested desktop" "python3 -c 'import json,sys;g=json.load(open(sys.argv[1]))[\"grants\"][0];sys.exit(0 if (g[\"profile\"],g[\"requested_profile\"])==(\"observe\",\"desktop\") else 1)' \"$MCP_GRANTS_FILE\""
-$C -o /dev/null -X DELETE 127.0.0.1:8790/attach/$GID
+c -o /dev/null -X DELETE https://100.64.0.1:18443/attach/$GID
 check "DELETE removes it from the file" "! grep -q \"$GID\" \"$MCP_GRANTS_FILE\""
 kill $RA 2>/dev/null; wait $RA 2>/dev/null
 start_ra
-check "a revoked grant is not resumed" "[[ \$($C 127.0.0.1:8790/attach | python3 -c 'import sys,json;print(len(json.load(sys.stdin)[\"grants\"]))') == 0 ]]"
+check "a revoked grant is not resumed" "[[ \$(c https://100.64.0.1:18443/attach | python3 -c 'import sys,json;print(len(json.load(sys.stdin)[\"grants\"]))') == 0 ]]"
 
 echo
 echo "oab-computer stderr:"; sed 's/^/  /' $RA_LOG
