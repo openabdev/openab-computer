@@ -149,85 +149,97 @@ impl Drop for ChildGuard {
 /// Runs only as an isolated single-threaded child process for
 /// `a_stub_that_binds_tcp_udp_and_unix_is_reported_as_each`, so its `/proc/<pid>/fd` is not
 /// churned by parallel test threads opening and closing descriptors.
+///
+/// `OAB_PROCNET_STUB_MODE` selects `"bind"` (binds TCP/UDP/Unix sockets) or `"empty"` (binds no
+/// sockets); unset returns immediately so `--ignored` sweeps stay no-ops.
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "helper process of procnet stub socket test"]
 fn socket_stub_helper() {
     use std::io::{Read, Write};
-    let Some(sock) = std::env::var_os("OAB_PROCNET_STUB_SOCK") else {
+    let Some(mode) = std::env::var_os("OAB_PROCNET_STUB_MODE") else {
         return;
     };
-    let _tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let _udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let _unix = std::os::unix::net::UnixListener::bind(sock).unwrap();
-    println!("READY");
+    let mode = mode.to_string_lossy();
+    let _sockets = match mode.as_ref() {
+        "bind" => {
+            let sock = std::env::var_os("OAB_PROCNET_STUB_SOCK")
+                .expect("OAB_PROCNET_STUB_SOCK must be set in bind mode");
+            Some((
+                std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+                std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+                std::os::unix::net::UnixListener::bind(sock).unwrap(),
+            ))
+        }
+        "empty" => None,
+        other => panic!("unexpected OAB_PROCNET_STUB_MODE: {other}"),
+    };
+    println!("READY {mode}");
     let _ = std::io::stdout().flush();
-    // Hold the sockets open until the parent closes stdin or kills the helper.
+    // Hold the fd table steady until the parent closes stdin or kills the helper.
     let mut buf = [0u8; 1];
     let _ = std::io::stdin().read(&mut buf);
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn a_stub_that_binds_tcp_udp_and_unix_is_reported_as_each() {
+fn spawn_stub_helper(sock: Option<&std::path::Path>) -> ChildGuard {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
 
-    let t = crate::state::tests::TempDir::new();
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            SOCKET_STUB_HELPER,
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env("OAB_PROCNET_STUB_SOCK", t.path.join("s"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
+    let mode = if sock.is_some() { "bind" } else { "empty" };
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        SOCKET_STUB_HELPER,
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+    ])
+    .env("OAB_PROCNET_STUB_MODE", mode)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::inherit());
+    if let Some(path) = sock {
+        cmd.env("OAB_PROCNET_STUB_SOCK", path);
+    }
+    let mut child = cmd.spawn().unwrap();
     let stdin = child.stdin.take();
     let stdout = child.stdout.take().unwrap();
-    let stub = ChildGuard {
+    let guard = ChildGuard {
         child,
         _stdin: stdin,
     };
 
+    let expected = format!("READY {mode}");
     let mut out = BufReader::new(stdout);
     let mut line = String::new();
     loop {
         line.clear();
         assert!(
             out.read_line(&mut line).unwrap() > 0,
-            "socket stub helper ended before READY"
+            "socket stub helper ({mode}) ended before {expected}"
         );
-        if line.contains("READY") {
+        if line.contains(&expected) {
+            eprintln!("procnet stub handshake: {}", line.trim());
             break;
         }
     }
+    guard
+}
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stub_that_binds_tcp_udp_and_unix_is_reported_as_each() {
+    let t = crate::state::tests::TempDir::new();
+    let stub = spawn_stub_helper(Some(&t.path.join("s")));
     let l = listeners_of_tree(&Proc, &[stub.child.id()]).unwrap();
     assert_eq!((l.tcp, l.udp, l.unix), (1, 1, 1), "{l:?}");
     drop(stub);
 
     // A process that holds no socket is reported as holding none.
-    // Wait until `execve` finishes so `/proc/<pid>/fd` no longer has pre-exec parent descriptors.
-    let sleeper = Command::new("sleep").arg("5").spawn().unwrap();
-    let sleeper_guard = ChildGuard {
-        child: sleeper,
-        _stdin: None,
-    };
-    let exe_path = format!("/proc/{}/exe", sleeper_guard.child.id());
-    for _ in 0..200 {
-        if std::fs::read_link(&exe_path).is_ok_and(|p| p.ends_with("sleep")) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    let empty = spawn_stub_helper(None);
     assert_eq!(
-        listeners_of_tree(&Proc, &[sleeper_guard.child.id()])
+        listeners_of_tree(&Proc, &[empty.child.id()])
             .unwrap()
             .total(),
         0
