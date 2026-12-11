@@ -163,12 +163,26 @@ pub(crate) fn captured_lease_over_default() -> Vec<Value> {
 fn capture(_record: &Value) {}
 
 pub(crate) fn append(path: &Path, record: &Value) -> std::io::Result<()> {
+    append_bounded(path, record, 0)
+}
+
+/// Append a JSON line, rotating `path` to `<path>.1` once it reaches `max_bytes` (`0` = unbounded).
+pub(crate) fn append_bounded(path: &Path, record: &Value, max_bytes: u64) -> std::io::Result<()> {
     let _guard = WRITE.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(dir) = path.parent() {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(dir)?;
+    }
+    if max_bytes > 0 {
+        if let Ok(meta) = fs::metadata(path) {
+            if meta.len() >= max_bytes {
+                let mut bak = path.as_os_str().to_os_string();
+                bak.push(".1");
+                fs::rename(path, PathBuf::from(bak))?;
+            }
+        }
     }
     let mut f = fs::OpenOptions::new()
         .append(true)
@@ -231,6 +245,32 @@ mod tests {
         assert_eq!(lines[0]["event"], "profile_mapped");
         assert_eq!(lines[1]["source"], "resume");
         assert_eq!(lines[1]["ts_epoch_secs"], 1_701);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_bounded_rotates_and_caps_disk_usage() {
+        let dir = std::env::temp_dir().join(format!("audit-bounded-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("direct-whois.jsonl");
+        let rec = profile_mapped_record("attach", "g1", "s", "p", "desktop", "observe", 1_700);
+        let max_bytes = 256;
+        for _ in 0..40 {
+            append_bounded(&path, &rec, max_bytes).unwrap();
+        }
+        let bak = PathBuf::from(format!("{}.1", path.display()));
+        let active_len = fs::metadata(&path).unwrap().len();
+        let bak_len = fs::metadata(&bak).unwrap().len();
+        assert!(active_len <= max_bytes + 256, "active_len={active_len}");
+        assert!(bak_len <= max_bytes + 256, "bak_len={bak_len}");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&bak).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
