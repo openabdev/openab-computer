@@ -20,14 +20,17 @@ if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "rotate-token
         let flag = rotArgs.removeFirst()
         switch flag {
         case "--token-file":
-            guard !rotArgs.isEmpty else { fputs("missing value for --token-file\n", stderr); exit(64) }
+            guard !rotArgs.isEmpty else {
+                fputs("rotate-token: missing value for --token-file\n", stderr)
+                exit(2)
+            }
             targetPath = (rotArgs.removeFirst() as NSString).expandingTildeInPath
         case "-h", "--help":
             print("USAGE: oab-computer rotate-token [--token-file <path>]")
             exit(0)
         default:
-            fputs("unknown rotate-token argument: \(flag)\n", stderr)
-            exit(64)
+            fputs("rotate-token: unknown argument \(flag)\n", stderr)
+            exit(2)
         }
     }
     let resolved = targetPath ?? FirstRunSetup.tokenPath(home: FirstRunSetup.homeDirectory())
@@ -36,8 +39,8 @@ if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "rotate-token
         print("rotated token at \(resolved)")
         exit(0)
     } catch {
-        fputs("rotate-token failed for \(resolved): \(error)\n", stderr)
-        exit(66)
+        fputs("rotate-token: \(error)\n", stderr)
+        exit(1)
     }
 }
 
@@ -275,6 +278,10 @@ if firstRunLaunch {
     }
 }
 
+if opts.token != nil && opts.tokenFile != nil {
+    fputs("set only one of --token or --token-file\n", stderr); exit(64)
+}
+
 if let f = opts.tokenFile {
     guard let s = try? String(contentsOfFile: (f as NSString).expandingTildeInPath, encoding: .utf8) else {
         fputs("cannot read --token-file \(f)\n", stderr); exit(66)
@@ -405,8 +412,10 @@ let tailnetDisabledForTests = ProcessInfo.processInfo.environment["OAB_COMPUTER_
 let tailnetDisabledForTests = false
 #endif
 let expandedTokenFile = opts.tokenFile.map { ($0 as NSString).expandingTildeInPath }
+let tokenMonitor = expandedTokenFile.map { TokenFileMonitor(path: $0) }
+let liveTokenProvider = LiveTokenProvider(monitor: tokenMonitor, fallback: opts.token)
 let endpoint = MCPHTTPEndpoint(path: opts.path, server: server, auth: auth, attach: attachManager,
-                               tokenFile: expandedTokenFile, log: log)
+                               tokenFile: expandedTokenFile, tokenMonitor: tokenMonitor, log: log)
 
 // Tailnet direct-bind (openabdev/openab-computer#288) is the sole network listener.
 // If no tailnet address or CLI is available, no network listener is started (no loopback fallback).
@@ -559,6 +568,7 @@ if opts.menuBar {
             url: StatePaths.migrationNotesURL(stateDirectory: opts.stateDirectory),
             log: log)
         let ctrl = StatusItemController(version: version, url: publicURL, logPath: logPath, token: opts.token,
+                                        tokenProvider: { liveTokenProvider.currentToken(log: log) },
                                         attach: attachManager, switchboard: switchboardSupervisor, notice: firstRunNotice,
                                         upstreams: opts.upstreams.map { NetworkUpstream(name: $0.0, url: $0.1) },
                                         attachEnabled: opts.attach, browserReport: { await browserRouter.report() },

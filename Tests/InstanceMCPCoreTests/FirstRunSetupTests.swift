@@ -37,18 +37,18 @@ final class FirstRunSetupTests: XCTestCase {
     }
 
     func testPortInUseIsDetectedWhileAnotherProcessListens() throws {
-        let port = UInt16(40_000 + Int.random(in: 0..<20_000))
-        XCTAssertFalse(FirstRunSetup.isPortInUse(host: "127.0.0.1", port: port), "a free port is reported free")
-
         let listener = socket(AF_INET, SOCK_STREAM, 0)
         XCTAssertGreaterThanOrEqual(listener, 0)
-        defer { close(listener) }
+        var listenerClosed = false
+        defer {
+            if !listenerClosed { close(listener) }
+        }
         var on: Int32 = 1
         setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &on, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = port.bigEndian
+        addr.sin_port = 0
         XCTAssertEqual(inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr), 1)
         let bound = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -58,8 +58,23 @@ final class FirstRunSetupTests: XCTestCase {
         XCTAssertEqual(bound, 0)
         XCTAssertEqual(listen(listener, 1), 0)
 
+        var boundAddr = sockaddr_in()
+        var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let gotName = withUnsafeMutablePointer(to: &boundAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(listener, $0, &addrLen)
+            }
+        }
+        XCTAssertEqual(gotName, 0)
+        let port = UInt16(bigEndian: boundAddr.sin_port)
+        XCTAssertGreaterThan(port, 0)
+
         XCTAssertTrue(FirstRunSetup.isPortInUse(host: "127.0.0.1", port: port), "a listening port is reported in use")
         XCTAssertTrue(FirstRunSetup.portInUseMessage(host: "127.0.0.1", port: port).contains("\(port)"))
+
+        close(listener)
+        listenerClosed = true
+        XCTAssertFalse(FirstRunSetup.isPortInUse(host: "127.0.0.1", port: port), "a closed port is reported free")
     }
 
     // MARK: no-flag startup (the same `prepare` call main.swift makes)
@@ -648,5 +663,57 @@ final class FirstRunSetupTests: XCTestCase {
         XCTAssertTrue(stdout.contains("rotated token at \(path)"))
         XCTAssertFalse(stdout.contains(rotated), "rotate-token CLI must never print the secret")
         XCTAssertEqual(try mode(of: path), 0o600)
+
+        // F8 unified exit codes: bad flag -> 2, I/O error -> 1.
+        let badFlag = Process()
+        let badFlagErr = Pipe()
+        badFlag.executableURL = binary
+        badFlag.arguments = ["rotate-token", "--bogus"]
+        badFlag.standardError = badFlagErr
+        try badFlag.run()
+        badFlag.waitUntilExit()
+        XCTAssertEqual(badFlag.terminationStatus, 2)
+        XCTAssertTrue(String(decoding: badFlagErr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .contains("rotate-token: unknown argument --bogus"))
+
+        let ioErr = Process()
+        let ioErrPipe = Pipe()
+        ioErr.executableURL = binary
+        ioErr.arguments = ["rotate-token", "--token-file", "/dev/null/sub/token"]
+        ioErr.standardError = ioErrPipe
+        try ioErr.run()
+        ioErr.waitUntilExit()
+        XCTAssertEqual(ioErr.terminationStatus, 1)
+    }
+
+    func testRotateTokenUsesFlockAndIgnoresStaleLockDirectory() throws {
+        let path = FirstRunSetup.tokenPath(home: home)
+        let dir = (path as NSString).deletingLastPathComponent
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        // Simulate a leftover legacy .lock directory from a killed process + existing .flock file.
+        try FileManager.default.createDirectory(atPath: FirstRunSetup.lockPath(for: path), withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: path + ".flock", contents: Data())
+
+        let rotated = try FirstRunSetup.rotateToken(at: path)
+        XCTAssertEqual(rotated.count, 64)
+        XCTAssertEqual(try mode(of: path), 0o600)
+        XCTAssertEqual(try mode(of: path + ".flock"), 0o600)
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: dir).filter { $0.hasPrefix(".token.tmp.") }
+        XCTAssertTrue(leftovers.isEmpty, "staging temp files must be cleaned up: \(leftovers)")
+    }
+
+    func testLiveTokenProviderReflectsRotatedTokenForMenuAndCopy() throws {
+        let path = FirstRunSetup.tokenPath(home: home)
+        let first = try FirstRunSetup.loadOrCreateToken(at: path).token
+        let monitor = TokenFileMonitor(path: path)
+        let provider = LiveTokenProvider(monitor: monitor, fallback: first)
+        XCTAssertEqual(provider.currentToken(), first)
+        XCTAssertEqual(provider.menuLabel(), "Token: \(LiveTokenProvider.mask(first))")
+
+        Thread.sleep(forTimeInterval: 0.02)
+        let second = try FirstRunSetup.rotateToken(at: path)
+        XCTAssertNotEqual(first, second)
+        XCTAssertEqual(provider.currentToken(), second)
+        XCTAssertEqual(provider.menuLabel(), "Token: \(LiveTokenProvider.mask(second))")
     }
 }

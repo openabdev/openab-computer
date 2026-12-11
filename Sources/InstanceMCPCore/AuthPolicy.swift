@@ -197,3 +197,29 @@ public final class TokenFileMonitor: @unchecked Sendable {
         return trimmed
     }
 }
+
+/// Shared live bearer-token provider used by the menu bar ("Copy Token") and HTTP endpoint so UI copy
+/// stays synchronized with `rotate-token` without restarting the app.
+public struct LiveTokenProvider: Sendable {
+    public let monitor: TokenFileMonitor?
+    public let fallback: String?
+
+    public init(monitor: TokenFileMonitor?, fallback: String?) {
+        self.monitor = monitor
+        self.fallback = fallback
+    }
+
+    public func currentToken(log: ((String) -> Void)? = nil) -> String? {
+        monitor?.currentToken(fallback: fallback, log: log) ?? fallback
+    }
+
+    public static func mask(_ token: String) -> String {
+        guard token.count > 12 else { return String(repeating: "•", count: token.count) }
+        return token.prefix(6) + "…" + token.suffix(4)
+    }
+
+    public func menuLabel(log: ((String) -> Void)? = nil) -> String? {
+        guard let token = currentToken(log: log), !token.isEmpty else { return nil }
+        return "Token: \(Self.mask(token))"
+    }
+}

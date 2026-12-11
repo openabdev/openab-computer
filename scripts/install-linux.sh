@@ -260,7 +260,7 @@ if [ ! -s "$CFG/token" ] && [ -s "$OLD_TOKEN" ]; then
   echo "copied the bearer token from $OLD_TOKEN to $CFG/token"
 fi
 if [ ! -s "$CFG/token" ]; then
-  head -c 32 /dev/urandom | base64 | tr -d '=+/\n' | head -c 40 > "$CFG/token"; chmod 600 "$CFG/token"
+  od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$CFG/token"; printf '\n' >> "$CFG/token"; chmod 600 "$CFG/token"
   echo "generated bearer token at $CFG/token"
 fi
 

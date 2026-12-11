@@ -20,9 +20,10 @@ public actor MCPHTTPEndpoint {
     private let attach: AttachManager?
 
     public init(path: String = "/mcp", server: MCPServer, auth: AuthPolicy, attach: AttachManager? = nil,
-                tokenFile: String? = nil, log: @escaping @Sendable (String) -> Void = { _ in }) {
+                tokenFile: String? = nil, tokenMonitor: TokenFileMonitor? = nil,
+                log: @escaping @Sendable (String) -> Void = { _ in }) {
         self.path = path; self.server = server; self.auth = auth; self.attach = attach
-        self.tokenFile = tokenFile.map { TokenFileMonitor(path: $0) }
+        self.tokenFile = tokenMonitor ?? tokenFile.map { TokenFileMonitor(path: $0) }
         self.log = log
     }
 

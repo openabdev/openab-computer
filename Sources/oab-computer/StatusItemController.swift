@@ -22,7 +22,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private let launchdJobLabel: String?
     private var underLaunchd: Bool { launchdJobLabel != nil }
     private let logPath: String
-    private let token: String?
+    private let tokenProvider: () -> String?
     /// Shown in the menu when the no-flag launch found no Tailscale login (token-only auth).
     private let notice: String?
     private let defaults: UserDefaults
@@ -96,6 +96,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private var flashWork: DispatchWorkItem?
 
     init(version: String, url: String, logPath: String, token: String? = nil,
+         tokenProvider: (() -> String?)? = nil,
          defaults: UserDefaults = .standard, attach: AttachManager? = nil,
          switchboard: SwitchboardSupervisor? = nil, notice: String? = nil,
          upstreams: [NetworkUpstream] = [], attachEnabled: Bool = true,
@@ -114,7 +115,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         self.version = version
         self.url = url
         self.logPath = logPath
-        self.token = token
+        self.tokenProvider = tokenProvider ?? { token }
         self.notice = notice
         self.defaults = defaults
         self.store = SetupWizardStore(defaults: defaults)
@@ -318,8 +319,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         } else {
             menu.addItem(label("Not listening (waiting for tailnet address)"))
         }
-        if let token, !token.isEmpty {
-            menu.addItem(label("Token: \(Self.mask(token))", action: #selector(copyToken), tip: "Click to copy the bearer token"))
+        if let token = tokenProvider(), !token.isEmpty {
+            menu.addItem(label("Token: \(LiveTokenProvider.mask(token))", action: #selector(copyToken), tip: "Click to copy the bearer token"))
         }
         if let notice {
             menu.addItem(label(notice))
@@ -826,14 +827,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         NSPasteboard.general.setString(value, forType: .string)
     }
     @objc private func copyToken() {
-        guard let token else { return }
+        guard let token = tokenProvider(), !token.isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(token, forType: .string)
-    }
-    /// Show only the ends so the menu confirms which token is loaded without exposing it.
-    private static func mask(_ t: String) -> String {
-        guard t.count > 12 else { return String(repeating: "•", count: t.count) }
-        return t.prefix(6) + "…" + t.suffix(4)
     }
     @objc private func openScreenPane() {
         NSWorkspace.shared.open(PermissionKind.screenRecording.settingsURL)

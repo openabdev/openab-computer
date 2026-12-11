@@ -5,20 +5,39 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use crate::http::HttpRequest;
 
 struct TokenFileWatcher {
     path: PathBuf,
     last_stamp: Mutex<Option<(u64, SystemTime, u64)>>,
+    warned_stat_failure: Mutex<bool>,
 }
 
-struct LockDirGuard(PathBuf);
+impl TokenFileWatcher {
+    fn from_path(path: PathBuf) -> Self {
+        let stamp = fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok().map(|mt| (m.ino(), mt, m.len())));
+        Self {
+            path,
+            last_stamp: Mutex::new(stamp),
+            warned_stat_failure: Mutex::new(false),
+        }
+    }
+}
 
-impl Drop for LockDirGuard {
+struct TempFileGuard {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if !self.committed {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -51,39 +70,49 @@ pub(crate) fn rotate_token_file(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("create {}: {e}", parent.display()))?;
     let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
 
-    let mut lock_os = path.as_os_str().to_os_string();
-    lock_os.push(".lock");
-    let lock = PathBuf::from(lock_os);
-    let mut acquired = false;
-    for _ in 0..50 {
-        match fs::DirBuilder::new().mode(0o700).create(&lock) {
-            Ok(()) => {
-                acquired = true;
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(e) => return Err(format!("create lock {}: {e}", lock.display())),
+    let mut flock_os = path.as_os_str().to_os_string();
+    flock_os.push(".flock");
+    let flock_path = PathBuf::from(flock_os);
+    let flock_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&flock_path)
+        .map_err(|e| format!("open token flock {}: {e}", flock_path.display()))?;
+    fs::set_permissions(&flock_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod 600 {}: {e}", flock_path.display()))?;
+    loop {
+        match rustix::fs::flock(&flock_file, rustix::fs::FlockOperation::LockExclusive) {
+            Ok(()) => break,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(format!("lock token flock {}: {e}", flock_path.display())),
         }
     }
-    if !acquired {
-        return Err(format!("timed out waiting for lock {}", lock.display()));
-    }
-    let _guard = LockDirGuard(lock.clone());
 
-    let mut bytes = [0u8; 32];
+    // 32 bytes for the 256-bit bearer token + 8 bytes nonce for the O_EXCL staging filename.
+    let mut rnd = [0u8; 40];
     fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
+        .and_then(|mut f| f.read_exact(&mut rnd))
         .map_err(|e| format!("read /dev/urandom: {e}"))?;
     let mut line = String::with_capacity(65);
-    for b in bytes {
+    for b in &rnd[..32] {
         use std::fmt::Write as _;
         let _ = write!(&mut line, "{b:02x}");
     }
     line.push('\n');
+    let mut nonce = String::with_capacity(16);
+    for b in &rnd[32..] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut nonce, "{b:02x}");
+    }
 
-    let tmp = lock.join("token");
+    let tmp = parent.join(format!(".token.tmp.{}.{nonce}", std::process::id()));
+    let mut guard = TempFileGuard {
+        path: tmp.clone(),
+        committed: false,
+    };
     {
         let mut f = fs::OpenOptions::new()
             .write(true)
@@ -97,8 +126,13 @@ pub(crate) fn rotate_token_file(path: &Path) -> Result<(), String> {
             .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
     }
     fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {e}", path.display()))?;
+    guard.committed = true;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("chmod 600 {}: {e}", path.display()))?;
+    fs::File::open(parent)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("sync {}: {e}", parent.display()))?;
+    drop(flock_file);
     Ok(())
 }
 
@@ -134,44 +168,62 @@ fn serve_identity_enabled(value: Option<&str>) -> bool {
 
 impl AuthPolicy {
     pub(crate) fn from_env() -> Result<AuthPolicy, String> {
-        let mut token = std::env::var("MCP_TOKEN").ok().filter(|s| !s.is_empty());
+        let env_token = std::env::var("MCP_TOKEN").ok();
+        let env_token_file = std::env::var("MCP_TOKEN_FILE").ok();
+        let env_allow = std::env::var("MCP_ALLOW_LOGIN").ok();
+        let env_insecure = std::env::var("MCP_INSECURE_LOCAL").ok();
+        let env_serve_id = std::env::var("MCP_SERVE_IDENTITY").ok();
+        let env_direct = std::env::var("MCP_DIRECT_BIND").ok();
+        Self::from_env_values(
+            env_token.as_deref(),
+            env_token_file.as_deref(),
+            env_allow.as_deref(),
+            env_insecure.as_deref(),
+            env_serve_id.as_deref(),
+            env_direct.as_deref(),
+        )
+    }
+
+    fn from_env_values(
+        env_token: Option<&str>,
+        env_token_file: Option<&str>,
+        env_allow: Option<&str>,
+        env_insecure: Option<&str>,
+        env_serve_id: Option<&str>,
+        env_direct: Option<&str>,
+    ) -> Result<AuthPolicy, String> {
+        let inline = env_token.map(str::trim).filter(|s| !s.is_empty());
+        let file_path = env_token_file.map(str::trim).filter(|s| !s.is_empty());
+        if inline.is_some() && file_path.is_some() {
+            return Err(
+                "set only one of MCP_TOKEN or MCP_TOKEN_FILE (inline MCP_TOKEN disables live token-file reload)"
+                    .to_string(),
+            );
+        }
+        let mut token = inline.map(str::to_string);
         let mut token_file = None;
         if token.is_none() {
-            if let Ok(path) = std::env::var("MCP_TOKEN_FILE") {
+            if let Some(path) = file_path {
                 let t =
-                    fs::read_to_string(&path).map_err(|e| format!("MCP_TOKEN_FILE {path}: {e}"))?;
+                    fs::read_to_string(path).map_err(|e| format!("MCP_TOKEN_FILE {path}: {e}"))?;
                 let t = t.trim().to_string();
                 if !t.is_empty() {
                     token = Some(t);
-                    let path_buf = PathBuf::from(&path);
-                    let stamp = fs::metadata(&path_buf)
-                        .ok()
-                        .and_then(|m| m.modified().ok().map(|mt| (m.ino(), mt, m.len())));
-                    token_file = Some(TokenFileWatcher {
-                        path: path_buf,
-                        last_stamp: Mutex::new(stamp),
-                    });
+                    token_file = Some(TokenFileWatcher::from_path(PathBuf::from(path)));
                 }
             }
         }
-        let allow_logins: Vec<String> = std::env::var("MCP_ALLOW_LOGIN")
+        let allow_logins: Vec<String> = env_allow
             .unwrap_or_default()
             .split(',')
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
-        let insecure_local = matches!(
-            std::env::var("MCP_INSECURE_LOCAL").as_deref(),
-            Ok("1") | Ok("true")
-        );
-        let serve_identity =
-            serve_identity_enabled(std::env::var("MCP_SERVE_IDENTITY").ok().as_deref());
+        let insecure_local = matches!(env_insecure, Some("1") | Some("true"));
+        let serve_identity = serve_identity_enabled(env_serve_id);
         // Dual mode: direct requests carry no forwarded login, so a login allow-list would refuse
         // every direct caller. Refuse the combination at startup instead.
-        let direct_bind = matches!(
-            std::env::var("MCP_DIRECT_BIND").as_deref(),
-            Ok("1") | Ok("true")
-        );
+        let direct_bind = matches!(env_direct, Some("1") | Some("true"));
         if direct_serve_login_conflict(direct_bind, serve_identity, &allow_logins) {
             return Err(
                 "MCP_SERVE_IDENTITY=on with MCP_DIRECT_BIND and MCP_ALLOW_LOGIN is not supported"
@@ -235,45 +287,66 @@ impl AuthPolicy {
 
     fn current_token(&self) -> Option<String> {
         if let Some(watcher) = &self.token_file {
-            if let Ok(meta) = fs::metadata(&watcher.path) {
-                if let Ok(mt) = meta.modified() {
-                    let stamp = (meta.ino(), mt, meta.len());
-                    let unchanged = watcher
-                        .last_stamp
+            match fs::metadata(&watcher.path) {
+                Ok(meta) => {
+                    *watcher
+                        .warned_stat_failure
                         .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .as_ref()
-                        .is_some_and(|s| *s == stamp);
-                    if !unchanged {
-                        match fs::read_to_string(&watcher.path) {
-                            Ok(raw) => {
-                                let trimmed = raw.trim().to_string();
-                                if trimmed.is_empty() {
-                                    eprintln!(
-                                        "auth: token file {} is empty; keeping previous token",
-                                        watcher.path.display()
-                                    );
-                                } else {
-                                    let mut guard =
-                                        self.token.write().unwrap_or_else(|p| p.into_inner());
-                                    if guard.as_deref() != Some(trimmed.as_str()) {
+                        .unwrap_or_else(|p| p.into_inner()) = false;
+                    if let Ok(mt) = meta.modified() {
+                        let stamp = (meta.ino(), mt, meta.len());
+                        let unchanged = watcher
+                            .last_stamp
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                            .is_some_and(|s| *s == stamp);
+                        if !unchanged {
+                            match fs::read_to_string(&watcher.path) {
+                                Ok(raw) => {
+                                    let trimmed = raw.trim().to_string();
+                                    if trimmed.is_empty() {
                                         eprintln!(
-                                            "auth: reloaded rotated token from {}",
+                                            "auth: token file {} is empty; keeping previous token",
                                             watcher.path.display()
                                         );
+                                    } else {
+                                        let mut guard =
+                                            self.token.write().unwrap_or_else(|p| p.into_inner());
+                                        if guard.as_deref() != Some(trimmed.as_str()) {
+                                            eprintln!(
+                                                "auth: reloaded rotated token from {}",
+                                                watcher.path.display()
+                                            );
+                                        }
+                                        *guard = Some(trimmed);
+                                        *watcher
+                                            .last_stamp
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner()) = Some(stamp);
                                     }
-                                    *guard = Some(trimmed);
-                                    *watcher.last_stamp.lock().unwrap_or_else(|p| p.into_inner()) =
-                                        Some(stamp);
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "auth: cannot read rotated token file {}: {e}; keeping previous token",
+                                        watcher.path.display()
+                                    );
                                 }
                             }
-                            Err(e) => {
-                                eprintln!(
-                                    "auth: cannot read rotated token file {}: {e}; keeping previous token",
-                                    watcher.path.display()
-                                );
-                            }
                         }
+                    }
+                }
+                Err(e) => {
+                    let mut warned = watcher
+                        .warned_stat_failure
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if !*warned {
+                        *warned = true;
+                        eprintln!(
+                            "auth: cannot stat token file {}: {e}; keeping previous token",
+                            watcher.path.display()
+                        );
                     }
                 }
             }
@@ -496,6 +569,7 @@ mod conformance {
 #[cfg(test)]
 mod serve_identity_tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn serve_identity_off_makes_the_loopback_path_bearer_or_local_only() {
@@ -600,15 +674,9 @@ mod serve_identity_tests {
         let path = root.join("token");
         rotate_token_file(&path).unwrap();
         let first = fs::read_to_string(&path).unwrap().trim().to_string();
-        let stamp = fs::metadata(&path)
-            .ok()
-            .and_then(|m| m.modified().ok().map(|mt| (m.ino(), mt, m.len())));
         let policy = AuthPolicy::new_with_token_file(
             Some(first.clone()),
-            Some(TokenFileWatcher {
-                path: path.clone(),
-                last_stamp: Mutex::new(stamp),
-            }),
+            Some(TokenFileWatcher::from_path(path.clone())),
             vec![],
             false,
             false,
@@ -642,5 +710,100 @@ mod serve_identity_tests {
             Decision::Allow(_)
         ));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rotate_token_uses_flock_ignores_stale_lock_dir_and_cleans_staging() {
+        let root = std::env::temp_dir().join(format!("auth-flock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("token");
+        // Simulate a crashed prior .lock directory and pre-existing .flock file.
+        fs::create_dir_all(root.join("token.lock")).unwrap();
+        fs::write(root.join("token.flock"), b"").unwrap();
+
+        rotate_token_file(&path).unwrap();
+        let tok = fs::read_to_string(&path).unwrap();
+        assert_eq!(tok.trim().len(), 64);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(root.join("token.flock"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(".token.tmp."))
+            })
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn watcher_keeps_token_on_stat_failure_and_legacy_40_char_token_rotates_live() {
+        let root = std::env::temp_dir().join(format!("auth-stat-legacy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("token");
+        let legacy_40 = "aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789ABCD";
+        assert_eq!(legacy_40.len(), 40);
+        fs::write(&path, format!("{legacy_40}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let policy =
+            AuthPolicy::from_env_values(None, Some(path.to_str().unwrap()), None, None, None, None)
+                .unwrap();
+        assert!(matches!(
+            policy.decide(Some(&format!("Bearer {legacy_40}")), None, false, false),
+            Decision::Allow(_)
+        ));
+
+        // Missing file (stat failure) keeps the previous valid token.
+        fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            policy.decide(Some(&format!("Bearer {legacy_40}")), None, false, false),
+            Decision::Allow(_)
+        ));
+
+        // Rotating creates a 64-hex token and supersedes the 40-char token live without restart.
+        rotate_token_file(&path).unwrap();
+        let rotated = fs::read_to_string(&path).unwrap().trim().to_string();
+        assert_eq!(rotated.len(), 64);
+        assert!(rotated.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(matches!(
+            policy.decide(Some(&format!("Bearer {legacy_40}")), None, false, false),
+            Decision::Deny(_)
+        ));
+        assert!(matches!(
+            policy.decide(Some(&format!("Bearer {rotated}")), None, false, false),
+            Decision::Allow(_)
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_token_and_mcp_token_file_both_set_is_refused() {
+        let Err(err) = AuthPolicy::from_env_values(
+            Some("inline-secret"),
+            Some("/tmp/nonexistent-token"),
+            None,
+            None,
+            None,
+            None,
+        ) else {
+            panic!("expected startup refusal when both MCP_TOKEN and MCP_TOKEN_FILE are set");
+        };
+        assert!(err.contains("set only one of MCP_TOKEN or MCP_TOKEN_FILE"));
     }
 }

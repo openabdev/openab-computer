@@ -200,23 +200,52 @@ public enum FirstRunSetup {
         }
     }
 
-    /// Generates a new 256-bit token and atomically replaces `path` under its lock directory (mode 600).
-    /// Safe to run while an `oab-computer` daemon is live: `--token-file` reloads on change without restart.
+    private static let rotateInProcessLock = NSLock()
+
+    /// Generates a new 256-bit token under an in-process mutex + kernel-released `fcntl(F_SETLKW)`
+    /// advisory lock on `<path>.flock`, writes it to a unique `O_EXCL` mode-0600 staging file,
+    /// calls `fsync` before `rename(2)`, enforces mode 600, and calls `fsync` on the parent directory
+    /// so crashes or power loss cannot resurrect a prior token.
+    /// Also avoids stale `<token>.lock` directories left behind by a killed process.
     @discardableResult
     public static func rotateToken(at path: String) throws -> String {
         let dir = (path as NSString).deletingLastPathComponent
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let _ = mkdir(dir, 0o700)
         try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir)
-        let lock = lockPath(for: path)
-        var acquired = false
-        for _ in 0..<50 {
-            if mkdir(lock, 0o700) == 0 { acquired = true; break }
-            usleep(100_000)
+
+        rotateInProcessLock.lock()
+        defer { rotateInProcessLock.unlock() }
+
+        let flockPath = path + ".flock"
+        let lockFd = open(flockPath, O_CREAT | O_RDWR, 0o600)
+        guard lockFd >= 0 else {
+            throw FirstRunError.io("cannot open token lock \(flockPath): errno \(errno)")
         }
-        guard acquired else { throw FirstRunError.io("timed out waiting for the token lock at \(lock)") }
-        defer { try? FileManager.default.removeItem(atPath: lock) }
-        return try generateAndInstallToken(to: path, lock: lock)
+        defer { close(lockFd) }
+        try setMode600(flockPath)
+
+        var lockStruct = Darwin.flock(
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+            l_type: Int16(F_WRLCK),
+            l_whence: Int16(SEEK_SET)
+        )
+        while fcntl(lockFd, F_SETLKW, &lockStruct) != 0 {
+            if errno == EINTR { continue }
+            throw FirstRunError.io("cannot acquire token lock \(flockPath): errno \(errno)")
+        }
+
+        var bytes = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            throw FirstRunError.randomUnavailable
+        }
+        let token = bytes.map { String(format: "%02x", $0) }.joined()
+        let content = Array((token + "\n").utf8)
+        let staged = (dir as NSString).appendingPathComponent(".token.tmp.\(getpid()).\(UUID().uuidString)")
+        try installStagedToken(content: content, stagedPath: staged, to: path, parentDir: dir)
+        return token
     }
 
     private static func generateAndInstallToken(to path: String, lock: String) throws -> String {
@@ -232,16 +261,42 @@ public enum FirstRunSetup {
 
     private static func atomicInstallToken(content: [UInt8], to path: String, lock: String) throws {
         let tmp = lock + "/token"
+        let dir = (path as NSString).deletingLastPathComponent
+        try installStagedToken(content: content, stagedPath: tmp, to: path, parentDir: dir)
+    }
+
+    private static func installStagedToken(content: [UInt8], stagedPath tmp: String, to path: String, parentDir: String) throws {
         let fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0o600)
-        guard fd >= 0 else { throw FirstRunError.io("cannot create the temp token in \(lock): errno \(errno)") }
+        guard fd >= 0 else { throw FirstRunError.io("cannot create the temp token \(tmp): errno \(errno)") }
+        var needsClose = true
+        var removeStaged = true
+        defer {
+            if needsClose { close(fd) }
+            if removeStaged { unlink(tmp) }
+        }
         let written = content.withUnsafeBufferPointer { write(fd, $0.baseAddress, $0.count) }
-        close(fd)
         guard written == content.count else { throw FirstRunError.io("short write to \(tmp)") }
+        guard fsync(fd) == 0 else { throw FirstRunError.io("cannot fsync \(tmp): errno \(errno)") }
+        close(fd)
+        needsClose = false
         stagedTokenObserver?(tmp)
         guard rename(tmp, path) == 0 else {
             throw FirstRunError.io("cannot move the token into place at \(path): errno \(errno)")
         }
+        removeStaged = false
         try setMode600(path)
+        try syncDirectory(at: parentDir)
+    }
+
+    private static func syncDirectory(at path: String) throws {
+        let dirFd = open(path, O_RDONLY)
+        guard dirFd >= 0 else {
+            throw FirstRunError.io("cannot open directory \(path) for fsync: errno \(errno)")
+        }
+        defer { close(dirFd) }
+        guard fsync(dirFd) == 0 else {
+            throw FirstRunError.io("cannot fsync directory \(path): errno \(errno)")
+        }
     }
 
     /// The lock directory the installer uses for the token file: "$TOKEN_FILE.lock".
