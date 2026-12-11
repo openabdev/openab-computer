@@ -11,12 +11,13 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
@@ -227,11 +228,20 @@ pub(crate) fn valid_fqdn(s: &str) -> bool {
         })
 }
 
-pub(crate) fn cert_paths(dir: &Path, fqdn: &str) -> (PathBuf, PathBuf) {
+fn pair_paths(base: &Path, fqdn: &str) -> (PathBuf, PathBuf) {
     (
-        dir.join(format!("{fqdn}.crt")),
-        dir.join(format!("{fqdn}.key")),
+        base.join(format!("{fqdn}.crt")),
+        base.join(format!("{fqdn}.key")),
     )
+}
+
+pub(crate) fn cert_paths(dir: &Path, fqdn: &str) -> (PathBuf, PathBuf) {
+    let current = dir.join("current");
+    if fs::symlink_metadata(&current).is_ok() {
+        pair_paths(&current, fqdn)
+    } else {
+        pair_paths(dir, fqdn)
+    }
 }
 
 /// `$XDG_CONFIG_HOME/oab-computer/direct-bind`, or the same below `~/.config`.
@@ -285,31 +295,109 @@ fn load_pem(
     Ok((certs, key))
 }
 
-/// Runs `tailscale cert` into `.staging`, validates the pair, then renames it over the live pair.
-/// Returns whether the bytes changed. Known gap (follow-up): the two files are renamed one after
-/// the other and the pair is checked only after both are live, so a crash between the renames or a
-/// mismatched pair can sit on disk until the next renewal. The in-memory config keeps serving.
+static GEN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_generation_name() -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = GEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("gen-{millis}-{}-{seq}", std::process::id())
+}
+
+fn sync_dir_best_effort(path: &Path) {
+    if let Ok(d) = fs::File::open(path) {
+        let _ = d.sync_all();
+    }
+}
+
+fn build_server_config(crt: &[u8], key: &[u8]) -> Result<Arc<ServerConfig>, String> {
+    let (certs, key) = load_pem(crt, key)?;
+    let cfg = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("TLS server config: {e}"))?;
+    Ok(Arc::new(cfg))
+}
+
+fn publish_generation(dir: &Path, gen_name: &str) -> Result<(), String> {
+    sync_dir_best_effort(&dir.join("generations").join(gen_name));
+    let tmp_link = dir.join(format!(".current.tmp.{gen_name}"));
+    let _ = fs::remove_file(&tmp_link);
+    let target = Path::new("generations").join(gen_name);
+    symlink(&target, &tmp_link).map_err(|e| format!("stage generation symlink: {e}"))?;
+    if let Err(e) = fs::rename(&tmp_link, dir.join("current")) {
+        let _ = fs::remove_file(&tmp_link);
+        return Err(format!("publish certificate generation: {e}"));
+    }
+    sync_dir_best_effort(dir);
+    Ok(())
+}
+
+fn prune_old_generations(gens_dir: &Path, keep: &str) {
+    let Ok(entries) = fs::read_dir(gens_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_str() != Some(keep) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Runs `tailscale cert` into a new `generations/<gen>` directory, validates the staged bytes by
+/// constructing a complete `ServerConfig`, and atomically publishes `dir/current -> generations/<gen>`
+/// via a single symlink rename. Previous generations stay intact until publication succeeds.
 pub(crate) fn issue_or_renew(cli: &CliFn, dir: &Path, fqdn: &str) -> Result<bool, String> {
+    issue_or_renew_with_publisher(cli, dir, fqdn, publish_generation)
+}
+
+fn issue_or_renew_with_publisher<F>(
+    cli: &CliFn,
+    dir: &Path,
+    fqdn: &str,
+    publish: F,
+) -> Result<bool, String>
+where
+    F: FnOnce(&Path, &str) -> Result<(), String>,
+{
     if !valid_fqdn(fqdn) {
         return Err("invalid certificate FQDN".to_string());
     }
     ensure_private_dir(dir)?;
-    let staging = dir.join(".staging");
-    ensure_private_dir(&staging)?;
-    let (stage_crt, stage_key) = cert_paths(&staging, fqdn);
+    let gens_dir = dir.join("generations");
+    ensure_private_dir(&gens_dir)?;
+    let gen_name = next_generation_name();
+    let gen_dir = gens_dir.join(&gen_name);
+    ensure_private_dir(&gen_dir)?;
+    let (stage_crt, stage_key) = pair_paths(&gen_dir, fqdn);
+    let has_current = fs::symlink_metadata(dir.join("current")).is_ok();
     let (live_crt, live_key) = cert_paths(dir, fqdn);
-    let result = issue_into(cli, &stage_crt, &stage_key, fqdn).and_then(|(crt, key)| {
-        let changed = fs::read(&live_crt).ok().as_deref() != Some(&crt[..])
+    let outcome = issue_into(cli, &stage_crt, &stage_key, fqdn).and_then(|(crt, key)| {
+        let changed = !has_current
+            || fs::read(&live_crt).ok().as_deref() != Some(&crt[..])
             || fs::read(&live_key).ok().as_deref() != Some(&key[..]);
-        fs::rename(&stage_crt, &live_crt).map_err(|e| format!("install certificate: {e}"))?;
-        fs::rename(&stage_key, &live_key).map_err(|e| format!("install key: {e}"))?;
-        Ok(changed)
+        if !changed {
+            return Ok(false);
+        }
+        publish(dir, &gen_name)?;
+        Ok(true)
     });
-    if result.is_err() {
-        let _ = fs::remove_file(&stage_crt);
-        let _ = fs::remove_file(&stage_key);
+    match outcome {
+        Ok(true) => {
+            prune_old_generations(&gens_dir, &gen_name);
+            Ok(true)
+        }
+        Ok(false) => {
+            let _ = fs::remove_dir_all(&gen_dir);
+            Ok(false)
+        }
+        Err(e) => {
+            let _ = fs::remove_dir_all(&gen_dir);
+            Err(e)
+        }
     }
-    result
 }
 
 fn issue_into(
@@ -340,7 +428,7 @@ fn issue_into(
     set_private(key)?;
     let crt_bytes = fs::read(crt).map_err(|e| format!("read certificate: {e}"))?;
     let key_bytes = fs::read(key).map_err(|e| format!("read key: {e}"))?;
-    load_pem(&crt_bytes, &key_bytes)?;
+    let _ = build_server_config(&crt_bytes, &key_bytes)?;
     Ok((crt_bytes, key_bytes))
 }
 
@@ -348,12 +436,7 @@ pub(crate) fn load_server_config(dir: &Path, fqdn: &str) -> Result<Arc<ServerCon
     let (crt, key) = cert_paths(dir, fqdn);
     let crt = fs::read(&crt).map_err(|e| format!("read certificate: {e}"))?;
     let key = fs::read(&key).map_err(|e| format!("read key: {e}"))?;
-    let (certs, key) = load_pem(&crt, &key)?;
-    let cfg = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| format!("TLS server config: {e}"))?;
-    Ok(Arc::new(cfg))
+    build_server_config(&crt, &key)
 }
 
 pub(crate) fn renew_once(
@@ -709,40 +792,118 @@ mod tests {
         assert_eq!(record["ts_epoch_secs"], 42);
     }
 
+    fn write_pem_cli(
+        pem: (Vec<u8>, Vec<u8>),
+    ) -> impl Fn(&[&str], Duration) -> Result<String, String> {
+        move |args: &[&str], _: Duration| -> Result<String, String> {
+            let crt = args[args.iter().position(|a| *a == "--cert-file").unwrap() + 1];
+            let key = args[args.iter().position(|a| *a == "--key-file").unwrap() + 1];
+            assert!(args.iter().any(|a| *a == "--min-validity=720h"));
+            fs::write(crt, &pem.0).unwrap();
+            fs::write(key, &pem.1).unwrap();
+            Ok(String::new())
+        }
+    }
+
     #[test]
     fn cert_issue_installs_private_files_and_failed_reissue_keeps_live_pair() {
         let root = std::env::temp_dir().join(format!("direct-bind-test-{}", std::process::id()));
         let dir = root.join("certs");
         let _ = fs::remove_dir_all(&root);
         let pem = self_signed_pem("node.example.ts.net");
-        let cli = {
-            let pem = pem.clone();
-            move |args: &[&str], _: Duration| -> Result<String, String> {
-                let crt = args[args.iter().position(|a| *a == "--cert-file").unwrap() + 1];
-                let key = args[args.iter().position(|a| *a == "--key-file").unwrap() + 1];
-                assert!(args.iter().any(|a| *a == "--min-validity=720h"));
-                fs::write(crt, &pem.0).unwrap();
-                fs::write(key, &pem.1).unwrap();
-                Ok(String::new())
-            }
-        };
+        let cli = write_pem_cli(pem);
         let fqdn = "node.example.ts.net";
         assert_eq!(issue_or_renew(&cli, &dir, fqdn), Ok(true));
         let (crt, key) = cert_paths(&dir, fqdn);
-        for path in [&dir, &crt, &key] {
+        let gens_dir = dir.join("generations");
+        let gen1 = fs::read_link(dir.join("current")).unwrap();
+        for path in [&dir, &gens_dir, &dir.join(&gen1), &crt, &key] {
             let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
-            if path == &dir {
-                assert_eq!(mode, 0o700);
-            } else {
+            if path == &crt || path == &key {
                 assert_eq!(mode, 0o600);
+            } else {
+                assert_eq!(mode, 0o700);
             }
         }
         assert_eq!(issue_or_renew(&cli, &dir, fqdn), Ok(false));
+        assert_eq!(fs::read_link(dir.join("current")).unwrap(), gen1);
         let before = fs::read(&crt).unwrap();
         let bad = |_: &[&str], _: Duration| -> Result<String, String> { Err("boom".into()) };
         assert!(issue_or_renew(&bad, &dir, fqdn).is_err());
+        assert_eq!(fs::read_link(dir.join("current")).unwrap(), gen1);
         assert_eq!(fs::read(&crt).unwrap(), before);
         let _ = load_server_config(&dir, fqdn).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mismatched_cert_and_key_keeps_previous_generation_selected_and_loadable() {
+        let root =
+            std::env::temp_dir().join(format!("direct-bind-mismatch-{}", std::process::id()));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        let fqdn = "node.example.ts.net";
+        let pem1 = self_signed_pem(fqdn);
+        let pem2 = self_signed_pem(fqdn);
+        // Both halves parse independently as PEM, but cert2 does not match key1.
+        assert!(load_pem(&pem2.0, &pem1.1).is_ok());
+
+        let cli1 = write_pem_cli(pem1.clone());
+        assert_eq!(issue_or_renew(&cli1, &dir, fqdn), Ok(true));
+        let gen1 = fs::read_link(dir.join("current")).unwrap();
+
+        let cli_mismatch = write_pem_cli((pem2.0, pem1.1));
+        assert!(issue_or_renew(&cli_mismatch, &dir, fqdn).is_err());
+        assert_eq!(fs::read_link(dir.join("current")).unwrap(), gen1);
+        let (crt, key) = cert_paths(&dir, fqdn);
+        assert_eq!(fs::read(&crt).unwrap(), pem1.0);
+        let gens: Vec<_> = fs::read_dir(dir.join("generations"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(gens.len(), 1);
+        assert!(crt.starts_with(dir.join("current")));
+        assert!(key.starts_with(dir.join("current")));
+        let _ = load_server_config(&dir, fqdn).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn publication_failure_keeps_previous_generation_selected_and_loadable() {
+        let root = std::env::temp_dir().join(format!("direct-bind-pubfail-{}", std::process::id()));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        let fqdn = "node.example.ts.net";
+        let pem1 = self_signed_pem(fqdn);
+        let pem2 = self_signed_pem(fqdn);
+
+        let cli1 = write_pem_cli(pem1.clone());
+        assert_eq!(issue_or_renew(&cli1, &dir, fqdn), Ok(true));
+        let gen1 = fs::read_link(dir.join("current")).unwrap();
+
+        let cli2 = write_pem_cli(pem2);
+        let err = issue_or_renew_with_publisher(&cli2, &dir, fqdn, |_, _| {
+            Err("simulated publish error".to_string())
+        })
+        .unwrap_err();
+        assert!(err.contains("simulated publish error"));
+        assert_eq!(fs::read_link(dir.join("current")).unwrap(), gen1);
+        let (crt, _key) = cert_paths(&dir, fqdn);
+        assert_eq!(fs::read(&crt).unwrap(), pem1.0);
+        let gens: Vec<_> = fs::read_dir(dir.join("generations"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(gens.len(), 1);
+        let _ = load_server_config(&dir, fqdn).unwrap();
+
+        // Also confirm real publish_generation cleans its temp symlink on rename failure.
+        let blocked = root.join("blocked");
+        ensure_private_dir(&blocked.join("generations").join("gen-test")).unwrap();
+        ensure_private_dir(&blocked.join("current")).unwrap();
+        fs::write(blocked.join("current/nonempty"), b"x").unwrap();
+        assert!(publish_generation(&blocked, "gen-test").is_err());
+        assert!(!blocked.join(".current.tmp.gen-test").exists());
         let _ = fs::remove_dir_all(&root);
     }
 }
