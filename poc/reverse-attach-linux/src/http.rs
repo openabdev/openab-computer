@@ -222,6 +222,73 @@ fn append_audit(path: Option<&std::path::Path>, record: &Value, max_bytes: u64) 
     }
 }
 
+#[derive(Clone, Copy)]
+enum DirectIdentityMode {
+    CachedOnly,
+    FreshLookup,
+}
+
+#[derive(Clone, Copy)]
+enum DirectAuditRateLimit {
+    PreAuth,
+    Unbounded,
+}
+
+#[derive(Clone, Copy)]
+enum DirectAuditEvent {
+    NotFound,
+    Deny,
+    Allow,
+}
+
+impl DirectAuditEvent {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotFound => "not-found",
+            Self::Deny => "deny",
+            Self::Allow => "allow",
+        }
+    }
+}
+
+/// Resolves peer identity, emits the stderr line, appends the JSONL audit record, and returns
+/// whether the request should be served (`false` for pre-auth `NotFound`/`Deny`; for `Allow`,
+/// `true` unless `WhoIsMode::Enforce` denies the resolved identity).
+fn audit_direct(
+    ctx: &DirectCtx,
+    identity_mode: DirectIdentityMode,
+    rate_limit: DirectAuditRateLimit,
+    event: DirectAuditEvent,
+) -> bool {
+    if matches!(rate_limit, DirectAuditRateLimit::PreAuth)
+        && !ctx.audit_limiter.allow(ctx.peer.ip())
+    {
+        return false;
+    }
+    let id = match identity_mode {
+        DirectIdentityMode::CachedOnly => ctx.whois.lookup_cached(ctx.peer.ip()),
+        DirectIdentityMode::FreshLookup => ctx.whois.lookup(ctx.peer.ip()),
+    };
+    let served = match event {
+        DirectAuditEvent::Allow => {
+            let (whois_allowed, _reason) = direct_bind::binding_decision(id.as_ref(), &ctx.cfg);
+            ctx.cfg.mode != WhoIsMode::Enforce || whois_allowed
+        }
+        DirectAuditEvent::NotFound | DirectAuditEvent::Deny => false,
+    };
+    let (line, record) = direct_bind::audit_record(
+        &ctx.peer.to_string(),
+        id.as_ref(),
+        &ctx.cfg,
+        served,
+        event.as_str(),
+        now_epoch_secs(),
+    );
+    eprintln!("{line}");
+    append_audit(ctx.audit_path.as_deref(), &record, ctx.audit_max_bytes);
+    served
+}
+
 /// Accept loop for the standalone listener. Binding and certificate startup are retried inside
 /// the process: Tailscale may not be up when the user service starts, but later readiness must not
 /// require a daemon restart.
@@ -1098,19 +1165,12 @@ fn handle_conn(
     if let Some(ctx) = direct.as_deref() {
         let known = route == "/mcp" || route == "/attach" || route.starts_with("/attach/");
         if !known {
-            if ctx.audit_limiter.allow(ctx.peer.ip()) {
-                let id = ctx.whois.lookup_cached(ctx.peer.ip());
-                let (line, record) = direct_bind::audit_record(
-                    &ctx.peer.to_string(),
-                    id.as_ref(),
-                    &ctx.cfg,
-                    false,
-                    "not-found",
-                    now_epoch_secs(),
-                );
-                eprintln!("{line}");
-                append_audit(ctx.audit_path.as_deref(), &record, ctx.audit_max_bytes);
-            }
+            audit_direct(
+                ctx,
+                DirectIdentityMode::CachedOnly,
+                DirectAuditRateLimit::PreAuth,
+                DirectAuditEvent::NotFound,
+            );
             write_response(&mut stream, 404, "Not Found", "{\"error\":\"not found\"}");
             return Ok(());
         }
@@ -1120,19 +1180,12 @@ fn handle_conn(
         Ok(principal) => principal,
         Err(reason) => {
             if let Some(ctx) = direct.as_deref() {
-                if ctx.audit_limiter.allow(ctx.peer.ip()) {
-                    let id = ctx.whois.lookup_cached(ctx.peer.ip());
-                    let (line, record) = direct_bind::audit_record(
-                        &ctx.peer.to_string(),
-                        id.as_ref(),
-                        &ctx.cfg,
-                        false,
-                        "deny",
-                        now_epoch_secs(),
-                    );
-                    eprintln!("{line}");
-                    append_audit(ctx.audit_path.as_deref(), &record, ctx.audit_max_bytes);
-                }
+                audit_direct(
+                    ctx,
+                    DirectIdentityMode::CachedOnly,
+                    DirectAuditRateLimit::PreAuth,
+                    DirectAuditEvent::Deny,
+                );
             }
             eprintln!("deny {} {} : {reason}", req.method, route);
             write_response(
@@ -1146,21 +1199,12 @@ fn handle_conn(
     };
 
     if let Some(ctx) = direct.as_deref() {
-        let id = ctx.whois.lookup(ctx.peer.ip());
-        let (whois_allowed, _reason) = direct_bind::binding_decision(id.as_ref(), &ctx.cfg);
-        let enforce = ctx.cfg.mode == WhoIsMode::Enforce;
-        let served = !enforce || whois_allowed;
-        let (line, record) = direct_bind::audit_record(
-            &ctx.peer.to_string(),
-            id.as_ref(),
-            &ctx.cfg,
-            served,
-            "allow",
-            now_epoch_secs(),
-        );
-        eprintln!("{line}");
-        append_audit(ctx.audit_path.as_deref(), &record, ctx.audit_max_bytes);
-        if enforce && !whois_allowed {
+        if !audit_direct(
+            ctx,
+            DirectIdentityMode::FreshLookup,
+            DirectAuditRateLimit::Unbounded,
+            DirectAuditEvent::Allow,
+        ) {
             write_response(&mut stream, 403, "Forbidden", "{\"error\":\"forbidden\"}");
             return Ok(());
         }
@@ -3218,6 +3262,130 @@ mod direct_tests {
         let bak_path = PathBuf::from(format!("{}.1", audit_path.display()));
         assert!(fs::metadata(&audit_path).unwrap().len() <= max_bytes + 512);
         assert!(fs::metadata(&bak_path).unwrap().len() <= max_bytes + 512);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_audit_records_across_all_three_paths_match_expected_fields() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!(
+            "oab-audit-3paths-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let audit_path = dir.join("direct-whois.jsonl");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_ctx = direct_ctx(WhoIsMode::Audit, addr);
+
+        // 1) Unknown path (404): auth="not-found", decision="deny", served="deny"
+        // 2) Auth deny (401): auth="deny", decision="deny", served="deny"
+        // 3) Known path allow (200 in Audit mode): auth="allow", decision="allow", served="allow"
+        // 4) Known path enforce-deny (403 in Enforce mode with mismatched user):
+        //    auth="allow", decision="deny", served="deny"
+        let server = {
+            let audit_path = audit_path.clone();
+            thread::spawn(move || {
+                for step in 0..4 {
+                    let (s, _) = listener.accept().unwrap();
+                    let mut cfg = base_ctx.cfg.clone();
+                    if step == 3 {
+                        cfg.mode = WhoIsMode::Enforce;
+                        cfg.require_users = vec!["other@example.com".into()];
+                    }
+                    let ctx = Arc::new(DirectCtx {
+                        peer: base_ctx.peer,
+                        cfg,
+                        whois: Arc::clone(&base_ctx.whois),
+                        audit_path: Some(audit_path.clone()),
+                        audit_limiter: Arc::clone(&base_ctx.audit_limiter),
+                        audit_max_bytes: base_ctx.audit_max_bytes,
+                        allowed_hosts: base_ctx.allowed_hosts.clone(),
+                    });
+                    serve_one(s, ctx).join().unwrap();
+                }
+            })
+        };
+
+        // Step 0: unknown path 404
+        {
+            let mut c = TcpStream::connect(addr).unwrap();
+            write!(
+                c,
+                "GET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut raw = String::new();
+            c.read_to_string(&mut raw).unwrap();
+            assert!(raw.starts_with("HTTP/1.1 404"), "{raw}");
+        }
+        // Step 1: bad/missing auth 401
+        {
+            let mut c = TcpStream::connect(addr).unwrap();
+            request(&mut c, false);
+            let mut raw = String::new();
+            c.read_to_string(&mut raw).unwrap();
+            assert!(raw.starts_with("HTTP/1.1 401"), "{raw}");
+        }
+        // Step 2: valid auth 200 (Audit)
+        {
+            let mut c = TcpStream::connect(addr).unwrap();
+            request(&mut c, true);
+            let mut raw = String::new();
+            c.read_to_string(&mut raw).unwrap();
+            assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
+        }
+        // Step 3: valid bearer auth, Enforce WhoIs mismatch -> 403
+        {
+            let mut c = TcpStream::connect(addr).unwrap();
+            request(&mut c, true);
+            let mut raw = String::new();
+            c.read_to_string(&mut raw).unwrap();
+            assert!(raw.starts_with("HTTP/1.1 403"), "{raw}");
+        }
+        server.join().unwrap();
+
+        let text = fs::read_to_string(&audit_path).unwrap();
+        let recs: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(recs.len(), 4, "{text}");
+        assert_eq!(
+            (
+                recs[0]["auth"].as_str(),
+                recs[0]["decision"].as_str(),
+                recs[0]["served"].as_str()
+            ),
+            (Some("not-found"), Some("deny"), Some("deny"))
+        );
+        assert_eq!(
+            (
+                recs[1]["auth"].as_str(),
+                recs[1]["decision"].as_str(),
+                recs[1]["served"].as_str()
+            ),
+            (Some("deny"), Some("deny"), Some("deny"))
+        );
+        assert_eq!(
+            (
+                recs[2]["auth"].as_str(),
+                recs[2]["decision"].as_str(),
+                recs[2]["served"].as_str()
+            ),
+            (Some("allow"), Some("allow"), Some("allow"))
+        );
+        assert_eq!(
+            (
+                recs[3]["auth"].as_str(),
+                recs[3]["decision"].as_str(),
+                recs[3]["served"].as_str()
+            ),
+            (Some("allow"), Some("deny"), Some("deny"))
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
