@@ -578,6 +578,7 @@ pub(crate) struct PreAuthAuditLimiter {
     peers: Mutex<HashMap<IpAddr, (Instant, u32)>>,
     burst: u32,
     window: Duration,
+    peers_cap: usize,
 }
 
 impl PreAuthAuditLimiter {
@@ -586,21 +587,32 @@ impl PreAuthAuditLimiter {
     }
 
     pub(crate) fn with_limits(burst: u32, window: Duration) -> Self {
+        Self::with_cap(burst, window, PREAUTH_AUDIT_PEERS_CAP)
+    }
+
+    pub(crate) fn with_cap(burst: u32, window: Duration, peers_cap: usize) -> Self {
         Self {
             peers: Mutex::new(HashMap::new()),
             burst,
             window,
+            peers_cap,
         }
     }
 
     pub(crate) fn allow(&self, ip: IpAddr) -> bool {
-        if self.burst == 0 {
+        if self.burst == 0 || self.peers_cap == 0 {
             return false;
         }
         let now = Instant::now();
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        if !peers.contains_key(&ip) && peers.len() >= PREAUTH_AUDIT_PEERS_CAP {
-            peers.clear();
+        if !peers.contains_key(&ip) && peers.len() >= self.peers_cap {
+            peers.retain(|_, (started, _)| now.duration_since(*started) < self.window);
+            if peers.len() >= self.peers_cap {
+                if let Some((&oldest_ip, _)) = peers.iter().min_by_key(|(_, (started, _))| *started)
+                {
+                    peers.remove(&oldest_ip);
+                }
+            }
         }
         let entry = peers.entry(ip).or_insert((now, 0));
         if now.duration_since(entry.0) >= self.window {
@@ -935,5 +947,41 @@ mod tests {
         assert!(limiter.allow(ip));
         assert!(!limiter.allow(ip));
         assert!(limiter.allow(other));
+    }
+
+    #[test]
+    fn preauth_audit_limiter_evicts_expired_then_oldest_without_clearing_table() {
+        // 1. Active peer windows: hitting cap evicts only the oldest entry, keeping newer peer blocked.
+        let active_cap = PreAuthAuditLimiter::with_cap(1, Duration::from_secs(60), 2);
+        let peer_a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        let peer_b = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
+        let peer_c = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3));
+        assert!(active_cap.allow(peer_a));
+        assert!(!active_cap.allow(peer_a));
+        thread::sleep(Duration::from_millis(2));
+        assert!(active_cap.allow(peer_b));
+        assert!(!active_cap.allow(peer_b));
+
+        assert!(active_cap.allow(peer_c));
+        assert_eq!(active_cap.peers.lock().unwrap().len(), 2);
+        assert!(
+            !active_cap.allow(peer_b),
+            "peer_b budget must remain exhausted when peer_c arrives"
+        );
+
+        // 2. Expired window gets reclaimed before active peers.
+        let expiring = PreAuthAuditLimiter::with_cap(1, Duration::from_millis(20), 2);
+        assert!(expiring.allow(peer_a));
+        thread::sleep(Duration::from_millis(30));
+        assert!(expiring.allow(peer_b));
+        assert!(!expiring.allow(peer_b));
+        assert!(expiring.allow(peer_c));
+        let guard = expiring.peers.lock().unwrap();
+        assert_eq!(guard.len(), 2);
+        assert!(!guard.contains_key(&peer_a));
+        assert!(guard.contains_key(&peer_b));
+        assert!(guard.contains_key(&peer_c));
+        drop(guard);
+        assert!(!expiring.allow(peer_b));
     }
 }
