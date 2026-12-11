@@ -113,7 +113,7 @@ run_root() {
 # mappings are left untouched with a warning.
 APP_OWNED_SERVE_PORTS=()
 inspect_stale_serve() {
-  local serve_json legacy_ports="8795" kept_bind line kind val
+  local serve_json legacy_ports="8795" kept_bind kind val
   if [ -f "$UNITS/oab-computer.service" ]; then
     kept_bind="$(sed -nE 's/^Environment="?BIND=127\.0\.0\.1:([0-9]+)"?$/\1/p' "$UNITS/oab-computer.service" | tail -1)"
     if [ -n "$kept_bind" ] && [ "$kept_bind" != "8795" ]; then
