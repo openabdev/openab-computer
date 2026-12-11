@@ -2,8 +2,13 @@ import Darwin
 import Foundation
 import Security
 
-@_silgen_name("flock")
-private func cFlock(_ fd: Int32, _ operation: Int32) -> Int32
+private typealias FlockFn = @convention(c) (Int32, Int32) -> Int32
+private let cFlock: FlockFn = {
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "flock") else {
+        fatalError("flock symbol not found")
+    }
+    return unsafeBitCast(sym, to: FlockFn.self)
+}()
 
 /// The launch with no flags (a double-click in Finder): menu bar app plus the loopback backend, with a
 /// bearer token created on first run. Launches with flags never reach this code path.
