@@ -36,7 +36,7 @@ final class OwnerGrantPairingTests: XCTestCase {
         // Expired code is refused.
         let expiring = try await mgr.createOwnerPairingCode(ttl: 3600, codeTTL: 60)
         lock.lock(); now = now.addingTimeInterval(61); lock.unlock()
-        let req = AttachManager.Request(runtime: "wss://p1sb.tailb836bb.ts.net/tools/attach",
+        let req = AttachManager.Request(runtime: "wss://sb.tailnet-0000.ts.net/tools/attach",
                                         session: "b5-agy", profile: .owner, ttl: 3600,
                                         secret: "sec-1", adminCredential: nil)
         do {
@@ -63,7 +63,7 @@ final class OwnerGrantPairingTests: XCTestCase {
 
     func testMagicDNSRuntimeRequiresVerifiedTailnetPeer() async throws {
         let gate = FakeOwnerGate(.allowed)
-        let req = AttachManager.Request(runtime: "wss://p1sb.tailb836bb.ts.net/tools/attach",
+        let req = AttachManager.Request(runtime: "wss://sb.tailnet-0000.ts.net/tools/attach",
                                         session: "b5-agy", profile: .owner, ttl: 3600,
                                         secret: "sec-1", adminCredential: nil)
 
@@ -78,7 +78,7 @@ final class OwnerGrantPairingTests: XCTestCase {
         }
 
         let verifiedMgr = AttachManager(server: testServer(), ownerGate: gate,
-                                        tailnetHostVerifier: { host in host == "p1sb.tailb836bb.ts.net" })
+                                        tailnetHostVerifier: { host in host == "sb.tailnet-0000.ts.net" })
         let code2 = try await verifiedMgr.createOwnerPairingCode(ttl: 3600)
         let grant = try await verifiedMgr.redeemOwnerPairingCode(code2.code, request: req, principal: "tailnet-node:p1")
         XCTAssertEqual(grant.profile, .owner)
@@ -88,14 +88,14 @@ final class OwnerGrantPairingTests: XCTestCase {
     func testEndpointPairingRedemptionRequiresDirectTailnetWhoIs() async throws {
         let gate = FakeOwnerGate(.allowed)
         let mgr = AttachManager(server: testServer(), ownerGate: gate,
-                                tailnetHostVerifier: { host in host == "p1sb.tailb836bb.ts.net" })
+                                tailnetHostVerifier: { host in host == "sb.tailnet-0000.ts.net" })
         let pairing = try await mgr.createOwnerPairingCode(ttl: 3600, sessionHint: "b5-agy")
         let endpoint = MCPHTTPEndpoint(path: "/mcp", server: testServer(),
                                        auth: AuthPolicy(bearerToken: "secret-token"),
                                        attach: mgr)
         let payload: [String: Any] = [
             "pairing_code": pairing.code,
-            "runtime": "wss://p1sb.tailb836bb.ts.net/tools/attach",
+            "runtime": "wss://sb.tailnet-0000.ts.net/tools/attach",
             "session": "b5-agy",
             "ttl_secs": 3600,
             "secret": "sec-2"

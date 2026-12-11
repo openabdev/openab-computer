@@ -52,15 +52,15 @@
     ]
   },
   "identity_cases": [
-    {"runtime": "wss://p1sb.tailb836bb.ts.net/tools/attach", "tailnet_verified": true, "expect": "allow"},
-    {"runtime": "wss://p1sb.tailb836bb.ts.net:443/tools/attach", "tailnet_verified": true, "expect": "allow"},
-    {"runtime": "wss://p1sb.tailb836bb.ts.net/tools/attach", "tailnet_verified": false, "expect": "deny"},
+    {"runtime": "wss://sb.tailnet-0000.ts.net/tools/attach", "tailnet_verified": true, "expect": "allow"},
+    {"runtime": "wss://sb.tailnet-0000.ts.net:443/tools/attach", "tailnet_verified": true, "expect": "allow"},
+    {"runtime": "wss://sb.tailnet-0000.ts.net/tools/attach", "tailnet_verified": false, "expect": "deny"},
     {"runtime": "wss://pod.example.test/tools/attach", "tailnet_verified": false, "expect": "deny"},
-    {"runtime": "ws://p1sb.tailb836bb.ts.net/tools/attach", "tailnet_verified": true, "expect": "deny"},
-    {"runtime": "https://p1sb.tailb836bb.ts.net/tools/attach", "tailnet_verified": true, "expect": "deny"},
-    {"runtime": "wss://user@p1sb.tailb836bb.ts.net/tools/attach", "tailnet_verified": true, "expect": "deny"},
-    {"runtime": "wss://p1sb.tailb836bb.ts.net/tools/attach?x=1", "tailnet_verified": true, "expect": "deny"},
-    {"runtime": "wss://p1sb.tailb836bb.ts.net/tools/attach#frag", "tailnet_verified": true, "expect": "deny"},
-    {"runtime": "wss://p1sb.tailb836bb.ts.net:99999/tools/attach", "tailnet_verified": true, "expect": "deny"}
+    {"runtime": "ws://sb.tailnet-0000.ts.net/tools/attach", "tailnet_verified": true, "expect": "deny"},
+    {"runtime": "https://sb.tailnet-0000.ts.net/tools/attach", "tailnet_verified": true, "expect": "deny"},
+    {"runtime": "wss://user@sb.tailnet-0000.ts.net/tools/attach", "tailnet_verified": true, "expect": "deny"},
+    {"runtime": "wss://sb.tailnet-0000.ts.net/tools/attach?x=1", "tailnet_verified": true, "expect": "deny"},
+    {"runtime": "wss://sb.tailnet-0000.ts.net/tools/attach#frag", "tailnet_verified": true, "expect": "deny"},
+    {"runtime": "wss://sb.tailnet-0000.ts.net:99999/tools/attach", "tailnet_verified": true, "expect": "deny"}
   ]
 }
