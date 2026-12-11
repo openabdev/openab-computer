@@ -14,7 +14,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -31,7 +31,13 @@ const RETRY_EVERY: Duration = Duration::from_secs(30);
 const CLI_TIMEOUT: Duration = Duration::from_secs(60);
 const WHOIS_TIMEOUT: Duration = Duration::from_secs(2);
 const WHOIS_TTL: Duration = Duration::from_secs(5);
+const WHOIS_NEGATIVE_TTL: Duration = Duration::from_secs(2);
 const WHOIS_CACHE_CAP: usize = 1024;
+const WHOIS_MAX_INFLIGHT: usize = 4;
+pub(crate) const DIRECT_AUDIT_MAX_BYTES: u64 = 10 * 1024 * 1024;
+const PREAUTH_AUDIT_WINDOW: Duration = Duration::from_secs(60);
+const PREAUTH_AUDIT_BURST: u32 = 10;
+const PREAUTH_AUDIT_PEERS_CAP: usize = 1024;
 /// Renew when the certificate has less than this much validity left. `tailscale cert` returns
 /// the unchanged certificate while it still has this validity, so the normal 12-hourly check is
 /// not a new Let's Encrypt issuance.
@@ -667,10 +673,22 @@ pub(crate) fn binding_decision(id: Option<&Identity>, cfg: &Config) -> (bool, &'
     (false, "binding-not-matched")
 }
 
-/// Bounded successful-lookup cache. Failures are not cached: tailscaled may be starting.
+struct InflightGuard<'a>(&'a AtomicUsize);
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Bounded lookup cache for positive and failed WhoIs lookups, with an in-flight concurrency cap.
 pub(crate) struct WhoIs {
     cli: Arc<CliFn>,
-    cache: Mutex<HashMap<IpAddr, (Instant, Identity)>>,
+    cache: Mutex<HashMap<IpAddr, (Instant, Option<Identity>)>>,
+    positive_ttl: Duration,
+    negative_ttl: Duration,
+    inflight: AtomicUsize,
+    max_inflight: usize,
 }
 
 impl WhoIs {
@@ -678,30 +696,129 @@ impl WhoIs {
         WhoIs {
             cli,
             cache: Mutex::new(HashMap::new()),
+            positive_ttl: WHOIS_TTL,
+            negative_ttl: WHOIS_NEGATIVE_TTL,
+            inflight: AtomicUsize::new(0),
+            max_inflight: WHOIS_MAX_INFLIGHT,
         }
     }
 
-    pub(crate) fn lookup(&self, ip: IpAddr) -> Option<Identity> {
-        if let Some((at, id)) = self
-            .cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&ip)
-            .filter(|(at, _)| at.elapsed() < WHOIS_TTL)
-            .map(|(at, id)| (*at, id.clone()))
-        {
-            let _ = at;
-            return Some(id);
+    #[cfg(test)]
+    pub(crate) fn with_limits(
+        cli: Arc<CliFn>,
+        positive_ttl: Duration,
+        negative_ttl: Duration,
+        max_inflight: usize,
+    ) -> WhoIs {
+        WhoIs {
+            cli,
+            cache: Mutex::new(HashMap::new()),
+            positive_ttl,
+            negative_ttl,
+            inflight: AtomicUsize::new(0),
+            max_inflight,
         }
+    }
+
+    /// Return a valid positive cache entry without spawning `tailscale whois`.
+    pub(crate) fn lookup_cached(&self, ip: IpAddr) -> Option<Identity> {
+        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let (at, entry) = cache.get(&ip)?;
+        let id = entry.as_ref()?;
+        (at.elapsed() < self.positive_ttl).then(|| id.clone())
+    }
+
+    pub(crate) fn lookup(&self, ip: IpAddr) -> Option<Identity> {
+        {
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((at, entry)) = cache.get(&ip) {
+                match entry {
+                    Some(id) if at.elapsed() < self.positive_ttl => return Some(id.clone()),
+                    None if at.elapsed() < self.negative_ttl => return None,
+                    _ => {}
+                }
+            }
+        }
+        let mut cur = self.inflight.load(Ordering::Acquire);
+        loop {
+            if cur >= self.max_inflight {
+                return None;
+            }
+            match self.inflight.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
+        let _guard = InflightGuard(&self.inflight);
         let ip_text = ip.to_string();
-        let out = (*self.cli)(&["whois", "--json", ip_text.as_str()], WHOIS_TIMEOUT).ok()?;
-        let id = parse_whois(&out)?;
+        let id = (*self.cli)(&["whois", "--json", ip_text.as_str()], WHOIS_TIMEOUT)
+            .ok()
+            .and_then(|out| parse_whois(&out));
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         if cache.len() >= WHOIS_CACHE_CAP {
             cache.clear();
         }
         cache.insert(ip, (Instant::now(), id.clone()));
-        Some(id)
+        id
+    }
+}
+
+/// Per-peer fixed-window budget for pre-auth and unknown-path direct-bind audit entries.
+pub(crate) struct PreAuthAuditLimiter {
+    peers: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+    burst: u32,
+    window: Duration,
+    peers_cap: usize,
+}
+
+impl PreAuthAuditLimiter {
+    pub(crate) fn new() -> Self {
+        Self::with_limits(PREAUTH_AUDIT_BURST, PREAUTH_AUDIT_WINDOW)
+    }
+
+    pub(crate) fn with_limits(burst: u32, window: Duration) -> Self {
+        Self::with_cap(burst, window, PREAUTH_AUDIT_PEERS_CAP)
+    }
+
+    pub(crate) fn with_cap(burst: u32, window: Duration, peers_cap: usize) -> Self {
+        Self {
+            peers: Mutex::new(HashMap::new()),
+            burst,
+            window,
+            peers_cap,
+        }
+    }
+
+    pub(crate) fn allow(&self, ip: IpAddr) -> bool {
+        if self.burst == 0 || self.peers_cap == 0 {
+            return false;
+        }
+        let now = Instant::now();
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        if !peers.contains_key(&ip) && peers.len() >= self.peers_cap {
+            peers.retain(|_, (started, _)| now.duration_since(*started) < self.window);
+            if peers.len() >= self.peers_cap {
+                if let Some((&oldest_ip, _)) = peers.iter().min_by_key(|(_, (started, _))| *started)
+                {
+                    peers.remove(&oldest_ip);
+                }
+            }
+        }
+        let entry = peers.entry(ip).or_insert((now, 0));
+        if now.duration_since(entry.0) >= self.window {
+            *entry = (now, 1);
+            true
+        } else if entry.1 < self.burst {
+            entry.1 += 1;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -1275,5 +1392,126 @@ mod tests {
         assert_eq!(fs::read(&key_2).unwrap(), pem2.1);
         let _ = load_server_config(&dir, fqdn).unwrap();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn whois_caches_failed_lookups_for_negative_ttl() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cli: Arc<CliFn> = {
+            let calls = Arc::clone(&calls);
+            Arc::new(move |_: &[&str], _: Duration| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err("tailscaled unavailable".into())
+            })
+        };
+        let whois = WhoIs::with_limits(cli, Duration::from_secs(5), Duration::from_millis(60), 4);
+        let ip = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 9));
+        assert!(whois.lookup_cached(ip).is_none());
+        assert!(whois.lookup(ip).is_none());
+        assert!(whois.lookup(ip).is_none());
+        assert!(whois.lookup(ip).is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        thread::sleep(Duration::from_millis(80));
+        assert!(whois.lookup(ip).is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn whois_caps_concurrent_inflight_lookups() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let rx = Arc::new(Mutex::new(rx));
+        let entered = Arc::new(std::sync::Barrier::new(3));
+        let cli: Arc<CliFn> = {
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            let calls = Arc::clone(&calls);
+            let rx = Arc::clone(&rx);
+            let entered = Arc::clone(&entered);
+            Arc::new(move |_: &[&str], _: Duration| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(cur, Ordering::SeqCst);
+                entered.wait();
+                let _ = rx.lock().unwrap().recv();
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(WHOIS_USER.to_string())
+            })
+        };
+        let whois = Arc::new(WhoIs::with_limits(
+            cli,
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            2,
+        ));
+        let mut blocked = Vec::new();
+        for i in 1..=2u8 {
+            let w = Arc::clone(&whois);
+            blocked.push(thread::spawn(move || {
+                w.lookup(IpAddr::V4(Ipv4Addr::new(100, 64, 0, i)))
+            }));
+        }
+        entered.wait();
+        assert!(whois
+            .lookup(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 99)))
+            .is_none());
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        tx.send(()).unwrap();
+        tx.send(()).unwrap();
+        for h in blocked {
+            assert!(h.join().unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn preauth_audit_limiter_bounds_burst_per_window() {
+        let limiter = PreAuthAuditLimiter::with_limits(3, Duration::from_secs(60));
+        let ip = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10));
+        let other = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 11));
+        assert!(limiter.allow(ip));
+        assert!(limiter.allow(ip));
+        assert!(limiter.allow(ip));
+        assert!(!limiter.allow(ip));
+        assert!(limiter.allow(other));
+    }
+
+    #[test]
+    fn preauth_audit_limiter_evicts_expired_then_oldest_without_clearing_table() {
+        // 1. Active peer windows: hitting cap evicts only the oldest entry, keeping newer peer blocked.
+        let active_cap = PreAuthAuditLimiter::with_cap(1, Duration::from_secs(60), 2);
+        let peer_a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        let peer_b = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
+        let peer_c = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3));
+        assert!(active_cap.allow(peer_a));
+        assert!(!active_cap.allow(peer_a));
+        thread::sleep(Duration::from_millis(2));
+        assert!(active_cap.allow(peer_b));
+        assert!(!active_cap.allow(peer_b));
+
+        assert!(active_cap.allow(peer_c));
+        assert_eq!(active_cap.peers.lock().unwrap().len(), 2);
+        assert!(
+            !active_cap.allow(peer_b),
+            "peer_b budget must remain exhausted when peer_c arrives"
+        );
+
+        // 2. Expired window gets reclaimed before active peers.
+        let expiring = PreAuthAuditLimiter::with_cap(1, Duration::from_millis(20), 2);
+        assert!(expiring.allow(peer_a));
+        thread::sleep(Duration::from_millis(30));
+        assert!(expiring.allow(peer_b));
+        assert!(!expiring.allow(peer_b));
+        assert!(expiring.allow(peer_c));
+        let guard = expiring.peers.lock().unwrap();
+        assert_eq!(guard.len(), 2);
+        assert!(!guard.contains_key(&peer_a));
+        assert!(guard.contains_key(&peer_b));
+        assert!(guard.contains_key(&peer_c));
+        drop(guard);
+        assert!(!expiring.allow(peer_b));
     }
 }

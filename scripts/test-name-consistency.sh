@@ -87,7 +87,7 @@ WANT=$(printf '%s\n' ".local/$NAME" ".config/$NAME" "Library/Application Support
 eq "move-aside paths" "$OWNED" "$WANT"
 MOVE=$(sed -n '/^# MOVE-ASIDE-BEGIN/,/^# MOVE-ASIDE-END/p' "$HERE/install-prebuilt.sh")
 if [ -z "$MOVE" ]; then fail "move-aside block markers missing"
-elif echo "$MOVE" | grep -qE 'chown|rm -r|cp -R|chmod'; then fail "move-aside block re-owns, deletes or copies"
+elif grep -qE 'chown|rm -r|cp -R|chmod' <<<"$MOVE"; then fail "move-aside block re-owns, deletes or copies"
 else ok "move-aside block only renames"; fi
 
 # ------------------------------------------------------------------ macOS: assemble + install + parse
@@ -132,11 +132,11 @@ if [ -x /usr/libexec/PlistBuddy ]; then
       [ -s "$TOKEN_ARG" ] && ok "the token file named by the plist exists" || fail "the token file named by the plist does not exist"
       eq "plist StandardOutPath" "$($PB -c 'Print :StandardOutPath' "$PLIST")" "$HOME1/Library/Logs/$NAME/agent.log"
       eq "plist StandardErrorPath" "$($PB -c 'Print :StandardErrorPath' "$PLIST")" "$HOME1/Library/Logs/$NAME/agent.log"
-      if /usr/bin/plutil -p "$PLIST" | grep -q 'instance-mcp'; then fail "the plist mentions instance-mcp"; else ok "the plist has no instance-mcp"; fi
+      if grep -q 'instance-mcp' < <(/usr/bin/plutil -p "$PLIST"); then fail "the plist mentions instance-mcp"; else ok "the plist has no instance-mcp"; fi
     fi
     # The installer's pw-mcp probe names the label poc/pw-mcp/install.sh installs.
     has "installer probes the pw-mcp label" "$HERE/install-prebuilt.sh" "gui/\$UID_/$PW_LABEL"
-    if grep -v '^print ' "$T/launchctl.log" 2>/dev/null | grep -q .; then fail "installer called launchctl with a mutating subcommand under SKIP_LAUNCH=1"; fi
+    if grep -q . < <(grep -v '^print ' "$T/launchctl.log" 2>/dev/null); then fail "installer called launchctl with a mutating subcommand under SKIP_LAUNCH=1"; fi
 
     # The installer creates the four always-created paths the move-aside loop covers (Application Support is created on demand).
     for p in ".local/$NAME" ".config/$NAME" "Library/Logs/$NAME" "Library/LaunchAgents/$BUNDLE.plist"; do

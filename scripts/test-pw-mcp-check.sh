@@ -48,7 +48,7 @@ for pair in "$RS/child.rs:launch_vector" "$RS/health.rs:launch_spec"; do
   src="${pair%%:*}"; fn="${pair##*:}"
   text="$(body "$src" "$fn")"
   [ -n "$text" ] || { echo "FAIL: could not find fn $fn in $src" >&2; exit 1; }
-  if printf '%s\n' "$text" | grep -vE '^[[:space:]]*(//|///)' | grep -qE -- '"--(port|host|allowed-hosts|no-sandbox)"'; then
+  if grep -qE -- '"--(port|host|allowed-hosts|no-sandbox)"' < <(grep -vE '^[[:space:]]*(//|///)' <<<"$text"); then
     echo "FAIL: $fn in $src passes a listener or sandbox flag (Req 3.2)" >&2; exit 1
   fi
 done
