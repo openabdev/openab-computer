@@ -48,7 +48,7 @@ written as placeholders or as "an M4 Mac mini".
   Screen Recording / Accessibility ones. `exec_start` builds on the RAID work once FDA is granted.
 - **macOS 15+ required; `tailscale serve` and the loopback listener are retired (#257, #289, #290).** Direct-bind TLS
   imports the certificate in memory (`kSecImportToMemoryOnly`, macOS 15+) and resolves caller
-  identity first-hand via `tailscale whois` on port `8443`. Keeping a `tailscale serve` fallback
+  identity first-hand via `tailscale whois` on port `8444`. Keeping a `tailscale serve` fallback
   for macOS 14 was rejected because `serve` forwards to loopback where any local process can spoof
   identity headers; the macOS installer therefore requires macOS 15+ and fails closed on macOS 14.
   Upgrading via the `.pkg` / `install-prebuilt.sh` rewrites the LaunchAgent plist to the `0.14.0`

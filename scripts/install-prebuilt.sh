@@ -8,7 +8,7 @@
 #
 # Usage: install-prebuilt.sh <app> [--allow-login <email|auto>] [--direct-bind-port <n>]
 #
-# Env: DIRECT_PORT (default 8443; deprecated HTTPS_PORT also accepted).
+# Env: DIRECT_PORT (default 8444; deprecated HTTPS_PORT also accepted).
 # Deprecated flag: --https-port <n> (compatibility alias for --direct-bind-port; deprecated).
 # Test seams (not used by the package): INSTALL_HOME, ALLOW_UNSIGNED=1,
 # SKIP_LAUNCH=1, SKIP_TAILSCALE=1, LEGACY_LAUNCHCTL (a stub launchctl for the old-agent warning),
@@ -25,7 +25,7 @@ if [ -n "${DIRECT_PORT:-}" ] && [ -n "${HTTPS_PORT:-}" ]; then
 elif [ -z "${DIRECT_PORT:-}" ] && [ -n "${HTTPS_PORT:-}" ]; then
   echo "installer: HTTPS_PORT is deprecated; use DIRECT_PORT" >&2
 fi
-DIRECT_PORT="${DIRECT_PORT:-${HTTPS_PORT:-8443}}"
+DIRECT_PORT="${DIRECT_PORT:-${HTTPS_PORT:-8444}}"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --allow-login) [ "$#" -ge 2 ] || { echo "missing --allow-login value" >&2; exit 64; }; LOGIN=$2; shift 2 ;;

@@ -18,7 +18,7 @@
 # --no-browser            same as --browser none (kept for existing automation)
 # --yes                   agree to the browser download without asking. Runs no root action.
 # --access-mode direct    direct-only: the daemon binds the tailnet address and terminates TLS itself
-#                         on port 8443 (`serve` mode was removed; passing `serve` exits 64).
+#                         on port 8444 (`serve` mode was removed; passing `serve` exits 64).
 # --apply-system-changes  run the root actions this script prints, each with sudo (linger,
 #                         `tailscale set --operator`, removing stale `tailscale serve` mappings,
 #                         the AppArmor profile, missing libraries, fonts).
@@ -34,7 +34,7 @@ BASE="$HOME/.local/oab-computer"
 CFG="$HOME/.config/oab-computer"
 UNITS="$HOME/.config/systemd/user"
 # Deprecation shim: accept --access-mode direct and reject serve with exit 64.
-ALLOW_LOGIN=""; BROWSER_MODE=""; NO_BROWSER=0; YES=0; APPLY=0; SERVE_PORT=8443; HEADLESS_SEAT=0; ACCESS_MODE=direct
+ALLOW_LOGIN=""; BROWSER_MODE=""; NO_BROWSER=0; YES=0; APPLY=0; SERVE_PORT=8444; HEADLESS_SEAT=0; ACCESS_MODE=direct
 USER="${USER:-$(id -un)}"
 
 usage_err() { echo "install-linux.sh: $*" >&2; exit 64; }

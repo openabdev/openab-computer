@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 
 /// The public port used when `MCP_DIRECT_BIND_PORT` is unset. It is high enough for an
 /// unprivileged user unit and does not collide with the legacy `tailscale serve` port 8444.
-pub(crate) const DEFAULT_PORT: u16 = 8443;
+pub(crate) const DEFAULT_PORT: u16 = 8444;
 const RENEW_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
 const RETRY_EVERY: Duration = Duration::from_secs(30);
 const CLI_TIMEOUT: Duration = Duration::from_secs(60);

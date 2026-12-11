@@ -7,7 +7,7 @@ public struct DirectBindConfig: Equatable, Sendable {
     public var enabled: Bool
     public var port: UInt16
 
-    public init(enabled: Bool = false, port: UInt16 = 8443) {
+    public init(enabled: Bool = false, port: UInt16 = 8444) {
         self.enabled = enabled
         self.port = port
     }

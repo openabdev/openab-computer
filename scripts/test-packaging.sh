@@ -76,12 +76,12 @@ cmp "$APP/Contents/MacOS/oab-computer" "$INSTALLED/Contents/MacOS/oab-computer"
 grep -qx " *$TOKEN" < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -A1 -x ' *--token-file')
 grep -q -- '--allow-login' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")
 grep -q 'test@example.invalid' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")
-grep -qx ' *8443' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -A1 -x ' *--direct-bind-port')
+grep -qx ' *8444' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -A1 -x ' *--direct-bind-port')
 if grep -qxE ' *(--port|--direct-bind)' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST"); then
   echo "packaging test: retired --port or --direct-bind flag present in plist" >&2
   exit 1
 fi
-grep -q 'https://localhost:8443/mcp' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")
+grep -q 'https://localhost:8444/mcp' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")
 grep -q 'browser=http://127.0.0.1:8794/mcp' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")
 
 # The migration is one-shot: delete the new token and the next install generates a fresh one, never the old one.
@@ -271,8 +271,8 @@ TOKEN2="$HOME2/.config/oab-computer/token"
 [ "$(wc -c <"$TOKEN2" | tr -d ' ')" = 65 ]
 grep -qE '^[0-9a-f]{64}$' "$TOKEN2"
 grep -qx " *$TOKEN2" < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -A1 -x ' *--token-file')
-grep -qx ' *8443' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -A1 -x ' *--direct-bind-port')
-grep -q 'https://fixture.tail.example:8443/mcp' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST")
+grep -qx ' *8444' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -A1 -x ' *--direct-bind-port')
+grep -q 'https://fixture.tail.example:8444/mcp' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST")
 if grep -q '^serve' "$TS_LOG"; then
   echo "packaging test: fresh install on macOS 15+ must not invoke tailscale serve" >&2
   exit 1

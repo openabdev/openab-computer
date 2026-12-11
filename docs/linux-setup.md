@@ -34,7 +34,7 @@ flowchart LR
     subgraph node["Linux hands node, one box"]
         ts["tailscaled: tailnet address, certificate and first-hand WhoIs"]
         subgraph seat["Desktop seat, systemd user units, WAYLAND_DISPLAY wayland-0"]
-            mcp["oab-computer.service: direct tailnet HTTPS on 8443 (bearer + first-hand WhoIs audit/enforce); no loopback listener; serves /mcp /attach /healthz"]
+            mcp["oab-computer.service: direct tailnet HTTPS on 8444 (bearer + first-hand WhoIs audit/enforce); no loopback listener; serves /mcp /attach /healthz"]
             pw["managed browser, a transient unit the daemon starts on the first browser_* call, stdio only, no port, headed when a seat exists, persistent profile"]
             chrom["Chromium and Node.js, the pinned downloads in your own data directory"]
         end
@@ -54,7 +54,7 @@ flowchart LR
     mcp --> hands
 ```
 
-One systemd **user** unit with linger enabled. The daemon is direct-only: it binds the node's tailnet IPv4 address, terminates TLS itself on port 8443 with a certificate from `tailscale cert`, and records the caller's identity first-hand through `tailscale whois` in the audit file (no loopback HTTP listener and no `tailscale serve` proxy). The browser is a managed child of the
+One systemd **user** unit with linger enabled. The daemon is direct-only: it binds the node's tailnet IPv4 address, terminates TLS itself on port 8444 with a certificate from `tailscale cert`, and records the caller's identity first-hand through `tailscale whois` in the audit file (no loopback HTTP listener and no `tailscale serve` proxy). The browser is a managed child of the
 daemon with no listening port of its own, the same shape as macOS
 ([#119](https://github.com/openabdev/openab-computer/issues/119),
 [ADR](adr/linux-browser-tier.md)). The installer writes no browser unit and no `MCP_UPSTREAM` line.
@@ -233,7 +233,7 @@ After=graphical-session.target
 ExecStart=%h/.local/oab-computer/oab-computer
 Environment=MCP_TOKEN_FILE=%h/.config/oab-computer/token
 Environment=MCP_DIRECT_BIND=1
-Environment=MCP_DIRECT_BIND_PORT=8443
+Environment=MCP_DIRECT_BIND_PORT=8444
 Environment=MCP_REQUIRE_USER=$LOGIN
 Environment=MCP_WHOIS_MODE=audit
 Environment=WAYLAND_DISPLAY=wayland-0
@@ -252,11 +252,11 @@ systemctl --user daemon-reload
 systemctl --user enable --now oab-computer.service
 sudo loginctl enable-linger "$USER"      # keep user units alive without a login shell
 
-curl -s "https://$DNS:8443/healthz"           # ok
-curl -s -o /dev/null -w '%{http_code}\n' -X POST "https://$DNS:8443/mcp" -d '{}'   # 401
+curl -s "https://$DNS:8444/healthz"           # ok
+curl -s -o /dev/null -w '%{http_code}\n' -X POST "https://$DNS:8444/mcp" -d '{}'   # 401
 ```
 
-That is the direct-only unit: the daemon binds the node's tailnet IPv4 on port 8443 with TLS from `tailscale cert` (requiring `sudo tailscale set --operator="$USER"`), and there is no loopback HTTP listener. On the direct tailnet listener a request must carry the bearer. The daemon asks `tailscaled` for the first-hand WhoIs identity of the caller's tailnet address and writes it to the audit file (default or custom `MCP_DIRECT_AUDIT_FILE`; rotates at 10 MiB to `<path>.1` for ~20 MiB steady state and is bounded/lossy on pre-auth floods—follow with `tail -F` rather than `tail -f` across rotations). With `MCP_WHOIS_MODE=enforce` (which requires `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG` to be set, otherwise startup is refused), the daemon answers 403 on the direct listener when the first-hand WhoIs identity does not match `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG` (after bearer authentication; invalid bearer still returns 401). With the default `MCP_WHOIS_MODE=audit`, `MCP_REQUIRE_USER` and `MCP_REQUIRE_TAG` only label the audit decision. No proxy-supplied header is trusted. Permanent bind errors (`EADDRINUSE`, `EACCES`) exit non-zero instead of parking silently.
+That is the direct-only unit: the daemon binds the node's tailnet IPv4 on port 8444 with TLS from `tailscale cert` (requiring `sudo tailscale set --operator="$USER"`), and there is no loopback HTTP listener. On the direct tailnet listener a request must carry the bearer. The daemon asks `tailscaled` for the first-hand WhoIs identity of the caller's tailnet address and writes it to the audit file (default or custom `MCP_DIRECT_AUDIT_FILE`; rotates at 10 MiB to `<path>.1` for ~20 MiB steady state and is bounded/lossy on pre-auth floods—follow with `tail -F` rather than `tail -f` across rotations). With `MCP_WHOIS_MODE=enforce` (which requires `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG` to be set, otherwise startup is refused), the daemon answers 403 on the direct listener when the first-hand WhoIs identity does not match `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG` (after bearer authentication; invalid bearer still returns 401). With the default `MCP_WHOIS_MODE=audit`, `MCP_REQUIRE_USER` and `MCP_REQUIRE_TAG` only label the audit decision. No proxy-supplied header is trusted. Permanent bind errors (`EADDRINUSE`, `EACCES`) exit non-zero instead of parking silently.
 
 The unit has no `MCP_UPSTREAM` line. The managed browser needs none. If one is there (an older
 installer wrote it), a managed install wins over it and the daemon logs one
@@ -294,7 +294,7 @@ do not send secrets as tool arguments.
 
 With an installed systemd user unit, use `systemctl --user edit oab-computer.service`
 to add the following drop-in. Replace the Switchboard hostname and adjust the
-binary path if you built from source. The installer writes the direct-only unit on port 8443 (`--access-mode serve` was removed);
+binary path if you built from source. The installer writes the direct-only unit on port 8444 (`--access-mode serve` was removed);
 the drop-in preserves your switchboard settings on subsequent installer runs.
 
 ```ini
@@ -417,7 +417,7 @@ the profile and output folders stay. `remove` refuses while a managed browser is
 ### Ports
 
 The managed browser has no TCP or UDP port and does not use `8794`. The daemon listens on
-tailnet IPv4 at the chosen HTTPS port (default `8443`). There is no loopback HTTP listener and no `tailscale serve` `:8444` proxy. Chromium and Playwright hold two Unix listening sockets in the child's own `0700` temporary
+tailnet IPv4 at the chosen HTTPS port (default `8444`). There is no loopback HTTP listener and no `tailscale serve` `:8444` proxy. Chromium and Playwright hold two Unix listening sockets in the child's own `0700` temporary
 directory. They are not TCP or UDP ports, but they are listeners: another process of the same user
 can connect to them and drive the managed browser, so the claim "no socket of any kind" is not made.
 The rule (V2, decided in the ADR and requirement R1.1): no TCP or UDP listener, and every Unix listener
@@ -583,7 +583,7 @@ To change it, edit that file and run `OAB_UPDATE_DOCS=1 cargo test --release doc
 | `scripts/install-linux.sh` | `--yes` | Agrees to the browser download without asking. It runs no root action. |
 | `scripts/install-linux.sh` | `--apply-system-changes` | Runs the root actions the installer prints (linger, `tailscale set --operator`, removing any stale `tailscale serve` mapping, the AppArmor profile, missing libraries, fonts), each with `sudo`. Without it they are only printed. |
 | `scripts/install-linux.sh` | `--headless-seat` | No desktop on this node: run sway headless as the user unit `oab-seat.service`. sway must already be installed (`apt-get install sway`); the installer exits 78 if it is missing. |
-| `scripts/install-linux.sh` | `--serve-port N` | The tailnet HTTPS port for direct-bind. Default 8443. |
+| `scripts/install-linux.sh` | `--serve-port N` | The tailnet HTTPS port for direct-bind. Default 8444. |
 | `oab-computer` | `--switchboard URL` | Dial outward to a Switchboard `/vm/attach` endpoint instead of starting the HTTP listener. TLS is required except on loopback. |
 | `oab-computer` | `--switchboard-secret-file FILE` | Private attach-secret file, required in switchboard mode. Read again before each dial. |
 | `oab-computer` | `--switchboard-profile PROFILE` | Defaults to `observe`. Select `owner` explicitly for shell-equivalent access. |
@@ -606,7 +606,7 @@ To change it, edit that file and run `OAB_UPDATE_DOCS=1 cargo test --release doc
 | `MCP_TOKEN` | daemon | The bearer token, inline. Mutually exclusive with `MCP_TOKEN_FILE` (refused if both are set; prefer `MCP_TOKEN_FILE` for `rotate-token` live reload). |
 | `MCP_TOKEN_FILE` | daemon | A file that holds the bearer token and reloads live on `oab-computer rotate-token` without restart. The installer writes a 256-bit hex token with mode 600. Mutually exclusive with `MCP_TOKEN`. |
 | `MCP_DIRECT_BIND` | daemon | Direct-only build: enabled by default (`1`, `true`, or unset). Setting `0`, `false`, or `off` is refused with exit 64. |
-| `MCP_DIRECT_BIND_PORT` | daemon | Tailnet HTTPS port for direct bind. Default 8443. |
+| `MCP_DIRECT_BIND_PORT` | daemon | Tailnet HTTPS port for direct bind. Default 8444. |
 | `MCP_WHOIS_MODE` | daemon | `audit` (default) records the first-hand WhoIs decision without enforcing it; `enforce` requires `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG` and rejects callers that do not match with HTTP 403 after bearer authentication. |
 | `MCP_REQUIRE_USER` | daemon | Comma list of Tailscale user logins for the direct-bind listener (records the WhoIs binding under `MCP_WHOIS_MODE=audit`; enforced under `MCP_WHOIS_MODE=enforce`). Users and tags are alternatives: one match is enough. |
 | `MCP_REQUIRE_TAG` | daemon | Comma list of Tailscale tags for the direct-bind listener (records the WhoIs binding under `MCP_WHOIS_MODE=audit`; enforced under `MCP_WHOIS_MODE=enforce`). |
@@ -699,7 +699,7 @@ ss -ltn 'sport = :5900'                  # must print no listener line
 ## 5. Expose it
 
 The Linux node is direct-only (no loopback listener and no `tailscale serve` proxy). Its installer unit sets `MCP_DIRECT_BIND=1`, which makes the daemon bind
-the node's tailnet IPv4 address on the chosen HTTPS port (default **8443**), obtain `https://<host>.<tailnet>.ts.net`
+the node's tailnet IPv4 address on the chosen HTTPS port (default **8444**), obtain `https://<host>.<tailnet>.ts.net`
 certificate material with `tailscale cert`, and renew it in the background. Because `tailscale cert` is a privileged LocalAPI operation,
 the installer runs `sudo tailscale set --operator=$USER` (with `--apply-system-changes`, or prints it otherwise) before starting the unit;
 without that grant the certificate retry loop keeps logging `direct-bind: certificate not updated`.
@@ -710,7 +710,7 @@ direct TLS connection is not ready yet, inspect `journalctl --user -u oab-comput
 ```sh
 tailscale ip -4                 # the address the daemon binds
 tailscale status --json | python3 -c 'import sys,json; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))'
-# direct-only: https://<host>.<tailnet>.ts.net:8443 (tailnet only), TLS terminated by oab-computer itself
+# direct-only: https://<host>.<tailnet>.ts.net:8444 (tailnet only), TLS terminated by oab-computer itself
 ```
 
 Only the daemon is exposed on the tailnet. The managed browser has no port. Historical installs that still run
@@ -724,15 +724,15 @@ Direct-bind resolves WhoIs identity first-hand rather than from any proxy-suppli
 `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG`) it rejects mismatched callers with HTTP 403 after bearer
 authentication.
 
-**Trust boundary:** Direct-only is **not** a local-process isolation boundary. Same-host processes are inside the host trust boundary (as in the earlier loopback model): a local process can still connect to the node's own tailnet IP (`:8443`, where WhoIs resolves to the node's own identity), and `/healthz` is unauthenticated. The security boundary enforced by direct-bind is **bearer token + first-hand `tailscale whois` ownership** for **remote** tailnet callers (while removing stale `tailscale serve :8444` mappings avoids exposing an unrelated local process over tailnet HTTPS).
+**Trust boundary:** Direct-only is **not** a local-process isolation boundary. Same-host processes are inside the host trust boundary (as in the earlier loopback model): a local process can still connect to the node's own tailnet IP (`:8444`, where WhoIs resolves to the node's own identity), and `/healthz` is unauthenticated. The security boundary enforced by direct-bind is **bearer token + first-hand `tailscale whois` ownership** for **remote** tailnet callers (while removing stale `tailscale serve :8444` mappings avoids exposing an unrelated local process over tailnet HTTPS).
 
 ## 6. Verify from another tailnet machine
 
-Direct-bind HTTPS on port 8443:
+Direct-bind HTTPS on port 8444:
 
 ```sh
 TOKEN=$(ssh <host> 'cat ~/.config/oab-computer/token')
-U=https://<host>.<tailnet>.ts.net:8443
+U=https://<host>.<tailnet>.ts.net:8444
 curl -s $U/healthz                                                  # ok
 curl -s -o /dev/null -w '%{http_code}\n' -X POST $U/mcp -H 'Authorization: Bearer nope' -d '{}'   # 401
 curl -s -X POST $U/mcp -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
@@ -743,7 +743,7 @@ curl -s -X POST $U/mcp -H "Authorization: Bearer $TOKEN" -H 'Content-Type: appli
 Expect the local tools plus 32 `browser_*` (with the managed browser installed; the daemon must have been restarted after the install, which the installer does) (owner surface; direct `/mcp` is always owner).
 
 **OpenAB Connect Screens pane:** Add a Mac screen with Name `<host>`, URL
-`https://<host>.<tailnet>.ts.net:8443/mcp`, Display `0`, the token above, Max FPS `1`. Frames are
+`https://<host>.<tailnet>.ts.net:8444/mcp`, Display `0`, the token above, Max FPS `1`. Frames are
 JPEG, encoded in the daemon because Debian's `grim` has no libjpeg: about 50 KB for a 1080p
 desktop at Connect's quality 0.6, against about 2 MB as PNG.
 
@@ -752,7 +752,7 @@ desktop at Connect's quality 0.6, against about 2 MB as PNG.
 ```mermaid
 sequenceDiagram
     participant H as Human, CLI or Connect
-    participant N as hands node port 8443
+    participant N as hands node port 8444
     participant R as openab-pty runtime port 8090
     participant A as agent in the session
     H->>N: POST /attach with runtime, session, ttl_secs, admin_credential (observe only)
@@ -1003,7 +1003,7 @@ What a box with no desktop needed beyond the Pi, all handled by `install-linux.s
   Fixed in the daemon; symptom was `tools/list` shrinking to the local tools. External path
   only.
 - **Direct-only auth is bearer + WhoIs**; use
-  the direct `https://<host>.<tailnet>.ts.net:8443` URL that all tailnet callers use (see section 5).
+  the direct `https://<host>.<tailnet>.ts.net:8444` URL that all tailnet callers use (see section 5).
 - **`pkill -f` inside `ssh host 'sh -c …'` kills the `sh -c`** whose command line matches.
   Use `pkill -x <name>` — but `-x` matches at most 15 characters of the process name, so
   `pkill -x oab-computer` silently matches nothing.

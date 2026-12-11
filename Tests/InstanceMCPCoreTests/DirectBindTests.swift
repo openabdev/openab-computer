@@ -81,7 +81,7 @@ final class DirectBindTests: XCTestCase {
     func testDefaultIsOffOnPort8443() {
         let config = DirectBindConfig()
         XCTAssertFalse(config.enabled)
-        XCTAssertEqual(config.port, 8443)
+        XCTAssertEqual(config.port, 8444)
     }
 
     func testOnlyTailnetIPv4IsAccepted() {

@@ -8,7 +8,7 @@ public enum MCPRequestGuard {
     public static let loopbackHosts: Set<String> = ["127.0.0.1", "localhost"]
 
     public static func rejection(for req: HTTPRequest, allowedHosts: Set<String>,
-                                 tailnetPort: String = "8443", allowLoopback: Bool = true) -> HTTPResponse? {
+                                 tailnetPort: String = "8444", allowLoopback: Bool = true) -> HTTPResponse? {
         if req.header("origin") != nil {
             return .text(403, "origin not allowed\n")
         }
@@ -24,7 +24,7 @@ public enum MCPRequestGuard {
     /// Loopback names pass on any port when `allowLoopback` is true. A name in `allowedHosts`
     /// (this machine's tailnet name) passes only with no port or on `tailnetPort`.
     static func hostAllowed(_ header: String, allowedHosts: Set<String>,
-                            tailnetPort: String = "8443", allowLoopback: Bool = true) -> Bool {
+                            tailnetPort: String = "8444", allowLoopback: Bool = true) -> Bool {
         let (name, port) = splitHost(header)
         if allowLoopback && loopbackHosts.contains(name) { return true }
         return allowedHosts.contains(name) && (port == nil || port == tailnetPort)

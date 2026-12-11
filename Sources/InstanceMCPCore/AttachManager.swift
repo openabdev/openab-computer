@@ -80,7 +80,7 @@ public actor AttachManager {
         /// The owner presence check did not allow the owner grant. Nothing was minted or persisted.
         case notAuthorized(OwnerPresenceOutcome)
         /// An owner grant was asked for over `/attach` without a pairing code. Owner grants are
-        /// created only on the machine they control (or redeemed over direct `:8443` `/attach` with a
+        /// created only on the machine they control (or redeemed over direct `:8444` `/attach` with a
         /// locally generated one-time pairing code).
         case ownerLocalOnly
         /// The supplied pairing code is missing, expired, or already redeemed.
@@ -294,7 +294,7 @@ public actor AttachManager {
     }
 
     /// Owner grants are created only from this machine's own UI (the menu bar grant row) or by
-    /// redeeming a locally generated one-time pairing code over direct `:8443` `/attach`. The
+    /// redeeming a locally generated one-time pairing code over direct `:8444` `/attach`. The
     /// presence check runs before any mint, dial, table insert, or pairing code issuance.
     @discardableResult
     public func createOwner(_ req: Request, principal: String) async throws -> Grant {

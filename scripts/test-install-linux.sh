@@ -84,7 +84,7 @@ expect() {
   local base="$home/.local/oab-computer" cfg="$home/.config/oab-computer"
   local got="$home/.config/systemd/user/$unit"
   [ -f "$got" ] || { fail "$name: $unit not written"; return; }
-  local serve="${5:-8443}" expected="${6:-$unit}"
+  local serve="${5:-8444}" expected="${6:-$unit}"
   sed -e "s|@BASE@|$base|g" -e "s|@CFG@|$cfg|g" -e "s|@LOGIN@|$login|g" -e "s|@PORT@|$port|g" -e "s|@SERVE@|$serve|g" \
       "$T/expected-$expected" >"$T/$name/want-$unit"
   diff -u "$T/$name/want-$unit" "$got" || fail "$name: $unit differs from the expected text"
@@ -166,9 +166,9 @@ has directdefault "To install the browser later: $T/directdefault/home/.local/oa
 has directdefault "sudo loginctl enable-linger" out
 has directdefault "sudo tailscale set --operator=$(id -un)" out
 lacks directdefault "sudo tailscale serve" out
-has directdefault "direct-bind: the daemon publishes HTTPS on tailnet port 8443 itself" out
+has directdefault "direct-bind: the daemon publishes HTTPS on tailnet port 8444 itself" out
 has directdefault "NOT run" out
-grep -qF "curl -fsSi --resolve node.example.ts.net:8443:100.64.0.1 https://node.example.ts.net:8443/healthz" "$T/directdefault/calls" || fail "directdefault: health check did not probe :8443"
+grep -qF "curl -fsSi --resolve node.example.ts.net:8444:100.64.0.1 https://node.example.ts.net:8444/healthz" "$T/directdefault/calls" || fail "directdefault: health check did not probe :8444"
 if grep -qF "127.0.0.1:8795/healthz" "$T/directdefault/calls"; then fail "directdefault: health check probed loopback in direct mode"; fi
 no_root_ran directdefault
 tok="$T/directdefault/home/.config/oab-computer/token"
@@ -273,7 +273,7 @@ p=$(line_of managed "oab-computer browser plan"); f=$(line_of managed "oab-compu
 if ! { [ -n "$p" ] && [ -n "$f" ] && [ -n "$i" ] && [ "$p" -lt "$f" ] && [ "$f" -lt "$i" ]; }; then fail "managed: plan, preflight, install not in that order ($p $f $i)"; fi
 lacks managed "enable-linger" out
 lacks managed "sudo tailscale serve" out
-has managed "direct-bind: the daemon publishes HTTPS on tailnet port 8443 itself" out
+has managed "direct-bind: the daemon publishes HTTPS on tailnet port 8444 itself" out
 no_root_ran managed
 has managed "Sign in once" out
 
@@ -387,10 +387,10 @@ stub curl 'printf "HTTP/2 200\r\nX-OAB-Computer: 1\r\n\r\nok\n"'
 # Health check failure (F3 / R2-F12): exits 1 on non-200 OR 200 without X-OAB-Computer marker.
 stub curl 'exit 22'
 OAB_HEALTH_RETRIES=2 run_rc healthfail 1 --browser none
-has healthfail "NOT answering on https://node.example.ts.net:8443/healthz" err
+has healthfail "NOT answering on https://node.example.ts.net:8444/healthz" err
 stub curl 'printf "HTTP/2 200\r\n\r\nok\n"'
 OAB_HEALTH_RETRIES=2 run_rc healthnomarker 1 --browser none
-has healthnomarker "NOT answering on https://node.example.ts.net:8443/healthz" err
+has healthnomarker "NOT answering on https://node.example.ts.net:8444/healthz" err
 # R4-F2: rollback harness cases:
 # (1) marked unit + legacy binary + health failure -> restores both unit & binary byte-for-byte, daemon-reload + restart, exit 1, no serve off.
 stub curl 'exit 22'
@@ -615,7 +615,7 @@ run ownmarked2 --browser none --headless-seat
 expect ownmarked2 oab-seat.service ci-user 8795
 mkdir -p "$(UNITD ownport)"
 printf '[Service]\nExecStart=/mine\nEnvironment=MCP_DIRECT_BIND_PORT=9443\n' >"$(UNITD ownport)/oab-computer.service"
-STUB_ACTIVE="oab-computer.service" run ownport --browser none --serve-port 8443 --apply-system-changes
+STUB_ACTIVE="oab-computer.service" run ownport --browser none --serve-port 8444 --apply-system-changes
 grep -qF "https://node.example.ts.net:9443/healthz" "$T/ownport/calls" || fail "ownport: kept unit direct port 9443 was not probed"
 
 # 10. The generated docs table lists the installer's flags, no more and no fewer.

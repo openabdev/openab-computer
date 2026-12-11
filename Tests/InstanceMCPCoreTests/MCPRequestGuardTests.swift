@@ -19,10 +19,10 @@ final class MCPRequestGuardTests: XCTestCase {
 
     // MARK: D1 Host names
 
-    func testLoopbackAnyPortAndTailnetBareOrOn8443AreAccepted() {
+    func testLoopbackAnyPortAndTailnetBareOrOn8444AreAccepted() {
         for host in ["127.0.0.1", "127.0.0.1:9001", "localhost", "LOCALHOST:9002", "localhost.",
-                     "host.example.ts.net", "HOST.example.ts.net.", "host.example.ts.net:8443",
-                     "host.example.ts.net.:8443"] {
+                     "host.example.ts.net", "HOST.example.ts.net.", "host.example.ts.net:8444",
+                     "host.example.ts.net.:8444"] {
             XCTAssertNil(MCPRequestGuard.rejection(for: request(host: host), allowedHosts: tailnet), host)
         }
     }
