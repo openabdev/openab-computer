@@ -62,6 +62,7 @@ attributable in logs), unlike a tailnet key whose revocation needs the admin con
 **Generation & storage (host side).** Fresh installs on both macOS (`FirstRunSetup.swift`) and Linux (`scripts/install-linux.sh`), as well as every `oab-computer rotate-token` invocation (`FirstRunSetup.swift`, `auth.rs`), write a **per-node** random 256-bit token encoded as **64 lowercase hex characters** at mode `600` (`$XDG_CONFIG_HOME/oab-computer/token`, defaulting to `~/.config/oab-computer/token`), generated on first run and never shared fleet-wide. Existing pre-`0.15` Linux installs holding a legacy 40-character base64 token remain valid until rotated; running `oab-computer rotate-token` upgrades them cleanly in place to 64 lowercase hex characters without daemon restart.
 
 **Default path resolution & precedence:**
+
 - macOS `rotate-token`: `--token-file <path>` when passed, otherwise `~/.config/oab-computer/token`.
 - Linux `rotate-token`: `--token-file <path>` when passed, otherwise `MCP_TOKEN_FILE` → `$XDG_CONFIG_HOME/oab-computer/token` → `$HOME/.config/oab-computer/token`.
 - Both `--token` + `--token-file` (macOS) and `MCP_TOKEN` + `MCP_TOKEN_FILE` (Linux) are mutually exclusive and refused at startup, so inline token overrides never silently disable live token-file reload.
