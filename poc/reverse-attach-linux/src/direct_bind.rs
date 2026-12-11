@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr};
-use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -235,12 +235,32 @@ fn pair_paths(base: &Path, fqdn: &str) -> (PathBuf, PathBuf) {
     )
 }
 
-pub(crate) fn cert_paths(dir: &Path, fqdn: &str) -> (PathBuf, PathBuf) {
-    let current = dir.join("current");
-    if fs::symlink_metadata(&current).is_ok() {
-        pair_paths(&current, fqdn)
+fn resolve_current_dir(dir: &Path) -> Option<PathBuf> {
+    let target = fs::read_link(dir.join("current")).ok()?;
+    let resolved = if target.is_absolute() {
+        target
     } else {
-        pair_paths(dir, fqdn)
+        dir.join(target)
+    };
+    resolved.is_dir().then_some(resolved)
+}
+
+fn selected_generation_name(dir: &Path) -> Option<String> {
+    let target = fs::read_link(dir.join("current")).ok()?;
+    let is_gen = target
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n == "generations");
+    if !is_gen {
+        return None;
+    }
+    target.file_name()?.to_str().map(str::to_string)
+}
+
+pub(crate) fn cert_paths(dir: &Path, fqdn: &str) -> (PathBuf, PathBuf) {
+    match resolve_current_dir(dir) {
+        Some(gen_dir) => pair_paths(&gen_dir, fqdn),
+        None => pair_paths(dir, fqdn),
     }
 }
 
@@ -306,10 +326,30 @@ fn next_generation_name() -> String {
     format!("gen-{millis}-{}-{seq}", std::process::id())
 }
 
-fn sync_dir_best_effort(path: &Path) {
-    if let Ok(d) = fs::File::open(path) {
-        let _ = d.sync_all();
+fn acquire_cert_lock(dir: &Path) -> Result<fs::File, String> {
+    let lock_path = dir.join(".renew.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|e| format!("open certificate lock: {e}"))?;
+    set_private(&lock_path)?;
+    loop {
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive) {
+            Ok(()) => return Ok(file),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(format!("lock certificate directory: {e}")),
+        }
     }
+}
+
+fn sync_path(path: &Path, label: &str) -> Result<(), String> {
+    fs::File::open(path)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("sync {label}: {e}"))
 }
 
 fn build_server_config(crt: &[u8], key: &[u8]) -> Result<Arc<ServerConfig>, String> {
@@ -321,8 +361,14 @@ fn build_server_config(crt: &[u8], key: &[u8]) -> Result<Arc<ServerConfig>, Stri
     Ok(Arc::new(cfg))
 }
 
-fn publish_generation(dir: &Path, gen_name: &str) -> Result<(), String> {
-    sync_dir_best_effort(&dir.join("generations").join(gen_name));
+fn publish_generation(dir: &Path, gen_name: &str, fqdn: &str) -> Result<(), String> {
+    let gens_dir = dir.join("generations");
+    let gen_dir = gens_dir.join(gen_name);
+    let (crt, key) = pair_paths(&gen_dir, fqdn);
+    sync_path(&crt, "certificate file")?;
+    sync_path(&key, "key file")?;
+    sync_path(&gen_dir, "generation directory")?;
+    sync_path(&gens_dir, "generations directory")?;
     let tmp_link = dir.join(format!(".current.tmp.{gen_name}"));
     let _ = fs::remove_file(&tmp_link);
     let target = Path::new("generations").join(gen_name);
@@ -331,24 +377,34 @@ fn publish_generation(dir: &Path, gen_name: &str) -> Result<(), String> {
         let _ = fs::remove_file(&tmp_link);
         return Err(format!("publish certificate generation: {e}"));
     }
-    sync_dir_best_effort(dir);
+    sync_path(dir, "certificate directory")?;
     Ok(())
 }
 
-fn prune_old_generations(gens_dir: &Path, keep: &str) {
+fn prune_old_generations(dir: &Path, gens_dir: &Path, keep: &str, prev_keep: Option<&str>) {
+    let live_keep = selected_generation_name(dir);
     let Ok(entries) = fs::read_dir(gens_dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if entry.file_name().to_str() != Some(keep) {
-            let _ = fs::remove_dir_all(entry.path());
+        let name = entry.file_name();
+        let name_str = name.to_str();
+        if name_str == Some(keep)
+            || (live_keep.is_some() && name_str == live_keep.as_deref())
+            || (prev_keep.is_some() && name_str == prev_keep)
+        {
+            continue;
         }
+        let _ = fs::remove_dir_all(entry.path());
     }
 }
 
-/// Runs `tailscale cert` into a new `generations/<gen>` directory, validates the staged bytes by
-/// constructing a complete `ServerConfig`, and atomically publishes `dir/current -> generations/<gen>`
-/// via a single symlink rename. Previous generations stay intact until publication succeeds.
+/// Runs `tailscale cert` under an exclusive cross-process flock into a new `generations/<gen>`
+/// directory, validates the staged bytes by constructing a complete `ServerConfig`, persists the
+/// files and parent directories via an ordered fsync durability chain (cert/key files ->
+/// generation dir -> `generations/` -> atomic `current` symlink rename -> cert dir, failing
+/// publication on any sync error), and prunes older generations while keeping both the selected
+/// generation and the immediate previous generation so concurrent readers finish cleanly.
 pub(crate) fn issue_or_renew(cli: &CliFn, dir: &Path, fqdn: &str) -> Result<bool, String> {
     issue_or_renew_with_publisher(cli, dir, fqdn, publish_generation)
 }
@@ -360,20 +416,26 @@ fn issue_or_renew_with_publisher<F>(
     publish: F,
 ) -> Result<bool, String>
 where
-    F: FnOnce(&Path, &str) -> Result<(), String>,
+    F: FnOnce(&Path, &str, &str) -> Result<(), String>,
 {
     if !valid_fqdn(fqdn) {
         return Err("invalid certificate FQDN".to_string());
     }
     ensure_private_dir(dir)?;
+    let _lock = acquire_cert_lock(dir)?;
     let gens_dir = dir.join("generations");
     ensure_private_dir(&gens_dir)?;
     let gen_name = next_generation_name();
     let gen_dir = gens_dir.join(&gen_name);
     ensure_private_dir(&gen_dir)?;
     let (stage_crt, stage_key) = pair_paths(&gen_dir, fqdn);
-    let has_current = fs::symlink_metadata(dir.join("current")).is_ok();
-    let (live_crt, live_key) = cert_paths(dir, fqdn);
+    let prev_gen = selected_generation_name(dir);
+    let live_dir = resolve_current_dir(dir);
+    let has_current = live_dir.is_some();
+    let (live_crt, live_key) = match &live_dir {
+        Some(d) => pair_paths(d, fqdn),
+        None => pair_paths(dir, fqdn),
+    };
     let outcome = issue_into(cli, &stage_crt, &stage_key, fqdn).and_then(|(crt, key)| {
         let changed = !has_current
             || fs::read(&live_crt).ok().as_deref() != Some(&crt[..])
@@ -381,12 +443,12 @@ where
         if !changed {
             return Ok(false);
         }
-        publish(dir, &gen_name)?;
+        publish(dir, &gen_name, fqdn)?;
         Ok(true)
     });
     match outcome {
         Ok(true) => {
-            prune_old_generations(&gens_dir, &gen_name);
+            prune_old_generations(dir, &gens_dir, &gen_name, prev_gen.as_deref());
             Ok(true)
         }
         Ok(false) => {
@@ -394,7 +456,9 @@ where
             Ok(false)
         }
         Err(e) => {
-            let _ = fs::remove_dir_all(&gen_dir);
+            if selected_generation_name(dir).as_deref() != Some(gen_name.as_str()) {
+                let _ = fs::remove_dir_all(&gen_dir);
+            }
             Err(e)
         }
     }
@@ -433,8 +497,20 @@ fn issue_into(
 }
 
 pub(crate) fn load_server_config(dir: &Path, fqdn: &str) -> Result<Arc<ServerConfig>, String> {
+    load_server_config_with_hook(dir, fqdn, || {})
+}
+
+fn load_server_config_with_hook<F>(
+    dir: &Path,
+    fqdn: &str,
+    between_reads: F,
+) -> Result<Arc<ServerConfig>, String>
+where
+    F: FnOnce(),
+{
     let (crt, key) = cert_paths(dir, fqdn);
     let crt = fs::read(&crt).map_err(|e| format!("read certificate: {e}"))?;
+    between_reads();
     let key = fs::read(&key).map_err(|e| format!("read key: {e}"))?;
     build_server_config(&crt, &key)
 }
@@ -862,8 +938,8 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(gens.len(), 1);
-        assert!(crt.starts_with(dir.join("current")));
-        assert!(key.starts_with(dir.join("current")));
+        assert!(crt.starts_with(dir.join(&gen1)));
+        assert!(key.starts_with(dir.join(&gen1)));
         let _ = load_server_config(&dir, fqdn).unwrap();
         let _ = fs::remove_dir_all(&root);
     }
@@ -882,7 +958,7 @@ mod tests {
         let gen1 = fs::read_link(dir.join("current")).unwrap();
 
         let cli2 = write_pem_cli(pem2);
-        let err = issue_or_renew_with_publisher(&cli2, &dir, fqdn, |_, _| {
+        let err = issue_or_renew_with_publisher(&cli2, &dir, fqdn, |_, _, _| {
             Err("simulated publish error".to_string())
         })
         .unwrap_err();
@@ -899,11 +975,159 @@ mod tests {
 
         // Also confirm real publish_generation cleans its temp symlink on rename failure.
         let blocked = root.join("blocked");
-        ensure_private_dir(&blocked.join("generations").join("gen-test")).unwrap();
+        let blocked_gen = blocked.join("generations").join("gen-test");
+        ensure_private_dir(&blocked_gen).unwrap();
+        let (bcrt, bkey) = pair_paths(&blocked_gen, fqdn);
+        fs::write(bcrt, &pem1.0).unwrap();
+        fs::write(bkey, &pem1.1).unwrap();
         ensure_private_dir(&blocked.join("current")).unwrap();
         fs::write(blocked.join("current/nonempty"), b"x").unwrap();
-        assert!(publish_generation(&blocked, "gen-test").is_err());
+        assert!(publish_generation(&blocked, "gen-test", fqdn).is_err());
         assert!(!blocked.join(".current.tmp.gen-test").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_publish_prune_never_deletes_selected_generation() {
+        let root = std::env::temp_dir().join(format!(
+            "direct-bind-concurrent-prune-{}",
+            std::process::id()
+        ));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        let fqdn = "node.example.ts.net";
+        let pem1 = self_signed_pem(fqdn);
+        let pem2 = self_signed_pem(fqdn);
+
+        // Part 1: Deterministic A/B interleaving where writer A pauses after publishing genA,
+        // writer B publishes genB and prunes, then A resumes and calls prune_old_generations(..., genA).
+        let gens_dir = dir.join("generations");
+        let gen_a = "gen-a".to_string();
+        let gen_b = "gen-b".to_string();
+        ensure_private_dir(&gens_dir.join(&gen_a)).unwrap();
+        ensure_private_dir(&gens_dir.join(&gen_b)).unwrap();
+        let (a_crt, a_key) = pair_paths(&gens_dir.join(&gen_a), fqdn);
+        let (b_crt, b_key) = pair_paths(&gens_dir.join(&gen_b), fqdn);
+        fs::write(&a_crt, &pem1.0).unwrap();
+        fs::write(&a_key, &pem1.1).unwrap();
+        fs::write(&b_crt, &pem2.0).unwrap();
+        fs::write(&b_key, &pem2.1).unwrap();
+
+        publish_generation(&dir, &gen_a, fqdn).unwrap();
+        publish_generation(&dir, &gen_b, fqdn).unwrap();
+        prune_old_generations(&dir, &gens_dir, &gen_b, Some(&gen_a));
+        // Paused writer A now runs prune expecting only gen_a to survive.
+        prune_old_generations(&dir, &gens_dir, &gen_a, None);
+        assert_eq!(selected_generation_name(&dir).as_deref(), Some("gen-b"));
+        assert!(gens_dir.join(&gen_b).is_dir());
+        let _ = load_server_config(&dir, fqdn).unwrap();
+        let (live_crt, _) = cert_paths(&dir, fqdn);
+        assert_eq!(fs::read(&live_crt).unwrap(), pem2.0);
+
+        // Part 2: Real concurrent issue_or_renew writers under exclusive flock.
+        let _ = fs::remove_dir_all(&dir);
+        let mut handles = Vec::new();
+        for tid in 0..4usize {
+            let d = dir.clone();
+            let pair_a = pem1.clone();
+            let pair_b = pem2.clone();
+            handles.push(thread::spawn(move || {
+                for step in 0..5usize {
+                    let pem = if (tid + step) % 2 == 0 {
+                        pair_a.clone()
+                    } else {
+                        pair_b.clone()
+                    };
+                    let cli = write_pem_cli(pem);
+                    issue_or_renew(&cli, &d, fqdn).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(resolve_current_dir(&dir).is_some());
+        let _ = load_server_config(&dir, fqdn).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_server_config_reads_one_generation_during_swap() {
+        let root =
+            std::env::temp_dir().join(format!("direct-bind-swap-read-{}", std::process::id()));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        let fqdn = "node.example.ts.net";
+        let pem1 = self_signed_pem(fqdn);
+        let pem2 = self_signed_pem(fqdn);
+
+        let cli1 = write_pem_cli(pem1.clone());
+        assert_eq!(issue_or_renew(&cli1, &dir, fqdn), Ok(true));
+        let gen1 = selected_generation_name(&dir).unwrap();
+
+        // Stage gen2 cleanly, then swap current + prune between reading crt and reading key.
+        let gens_dir = dir.join("generations");
+        let gen2 = "gen-2".to_string();
+        let gen2_dir = gens_dir.join(&gen2);
+        ensure_private_dir(&gen2_dir).unwrap();
+        let (crt2, key2) = pair_paths(&gen2_dir, fqdn);
+        fs::write(crt2, &pem2.0).unwrap();
+        fs::write(key2, &pem2.1).unwrap();
+
+        let _ = load_server_config_with_hook(&dir, fqdn, || {
+            publish_generation(&dir, &gen2, fqdn).unwrap();
+            prune_old_generations(&dir, &gens_dir, &gen2, Some(&gen1));
+        })
+        .unwrap();
+        assert_eq!(
+            selected_generation_name(&dir).as_deref(),
+            Some(gen2.as_str())
+        );
+        let _ = load_server_config(&dir, fqdn).unwrap();
+
+        // Concurrent reader/writer loop while rotating between distinct cert/key pairs.
+        let dir_w = dir.clone();
+        let pair_a = pem1.clone();
+        let pair_b = pem2.clone();
+        let writer = thread::spawn(move || {
+            for step in 0..16usize {
+                let pem = if step % 2 == 0 {
+                    pair_a.clone()
+                } else {
+                    pair_b.clone()
+                };
+                let cli = write_pem_cli(pem);
+                issue_or_renew(&cli, &dir_w, fqdn).unwrap();
+            }
+        });
+        for _ in 0..40 {
+            let _ = load_server_config(&dir, fqdn).unwrap();
+        }
+        writer.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dangling_current_falls_back_to_legacy_pair_and_heals_on_renew() {
+        let root =
+            std::env::temp_dir().join(format!("direct-bind-dangling-{}", std::process::id()));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        ensure_private_dir(&dir).unwrap();
+        let fqdn = "node.example.ts.net";
+        let pem1 = self_signed_pem(fqdn);
+        let pem2 = self_signed_pem(fqdn);
+
+        let (legacy_crt, legacy_key) = pair_paths(&dir, fqdn);
+        fs::write(&legacy_crt, &pem1.0).unwrap();
+        fs::write(&legacy_key, &pem1.1).unwrap();
+        symlink(Path::new("generations/missing"), dir.join("current")).unwrap();
+
+        let _ = load_server_config(&dir, fqdn).unwrap();
+        let cli2 = write_pem_cli(pem2);
+        assert_eq!(issue_or_renew(&cli2, &dir, fqdn), Ok(true));
+        assert!(resolve_current_dir(&dir).is_some());
+        let _ = load_server_config(&dir, fqdn).unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 }
