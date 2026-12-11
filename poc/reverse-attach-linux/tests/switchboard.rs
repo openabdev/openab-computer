@@ -349,10 +349,57 @@ fn direct_only_refuses_mcp_direct_bind_off_with_exit_64() {
 }
 
 #[test]
+fn direct_only_refuses_insecure_local_with_exit_64() {
+    let mut daemon = Daemon(
+        Command::new(env!("CARGO_BIN_EXE_oab-computer"))
+            .env("MCP_INSECURE_LOCAL", "1")
+            .env("OAB_BROWSER", "off")
+            .env_remove("MCP_TOKEN")
+            .env_remove("MCP_TOKEN_FILE")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    assert_eq!(wait_for_exit(&mut daemon), 64);
+}
+
+#[cfg(target_os = "linux")]
+fn process_tcp_listen_inodes(pid: u32) -> Vec<String> {
+    let mut inodes = std::collections::HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) {
+        for e in entries.flatten() {
+            if let Ok(target) = std::fs::read_link(e.path()) {
+                if let Some(s) = target
+                    .to_str()
+                    .and_then(|t| t.strip_prefix("socket:["))
+                    .and_then(|t| t.strip_suffix(']'))
+                {
+                    inodes.insert(s.to_string());
+                }
+            }
+        }
+    }
+    let mut listening = Vec::new();
+    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            for line in text.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                // col[3] == "0A" is TCP_LISTEN; col[9] is socket inode.
+                if cols.len() > 9 && cols[3] == "0A" && inodes.contains(cols[9]) {
+                    listening.push(format!("{} inode={}", cols[1], cols[9]));
+                }
+            }
+        }
+    }
+    listening
+}
+
+#[test]
 fn direct_only_has_no_loopback_listener() {
     let scratch = Scratch::new();
     let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = occupied.local_addr().unwrap().port();
+    drop(occupied);
     let mut daemon = Daemon(
         Command::new(env!("CARGO_BIN_EXE_oab-computer"))
             .env("BIND", format!("127.0.0.1:{port}"))
@@ -368,24 +415,31 @@ fn direct_only_has_no_loopback_listener() {
             .spawn()
             .unwrap(),
     );
-    let mut stderr = daemon.0.stderr.take().unwrap();
-    thread::sleep(Duration::from_millis(500));
+    // Wait for daemon startup via owner.sock instead of fixed log-line timing.
+    let owner_sock = scratch.0.join("oab-computer/owner.sock");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !owner_sock.exists() && Instant::now() < deadline {
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "direct-only daemon exited on transient cert/tailnet wait"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(owner_sock.exists(), "daemon did not reach ready owner.sock");
     assert!(
-        daemon.0.try_wait().unwrap().is_none(),
-        "direct-only daemon exited on transient cert/tailnet wait"
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+        "loopback port {port} unexpectedly accepted a TCP connection"
     );
+    #[cfg(target_os = "linux")]
+    {
+        let listens = process_tcp_listen_inodes(daemon.0.id());
+        assert!(
+            listens.is_empty(),
+            "direct-only daemon unexpectedly bound TCP LISTEN sockets: {listens:?}"
+        );
+    }
     let _ = daemon.0.kill();
     let _ = daemon.0.wait();
-    let mut errors = String::new();
-    let _ = stderr.read_to_string(&mut errors);
-    assert!(
-        errors.contains("direct-bind only (no loopback listener)"),
-        "unexpected stderr: {errors}"
-    );
-    assert!(
-        !errors.contains("listening on 127.0.0.1"),
-        "loopback listener unexpectedly started: {errors}"
-    );
 }
 
 #[test]

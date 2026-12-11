@@ -82,7 +82,8 @@ impl Config {
         tags: Option<&str>,
     ) -> Result<Config, String> {
         match on.map(str::trim) {
-            None | Some("") | Some("1") | Some("true") => {}
+            None | Some("") | Some("1") => {}
+            Some(v) if v.eq_ignore_ascii_case("true") => {}
             Some(v) => {
                 return Err(format!(
                     "MCP_DIRECT_BIND={v} is not supported: this daemon is direct-only (loopback listener removed)"
@@ -913,7 +914,20 @@ mod tests {
         assert_eq!(c.port, DEFAULT_PORT);
         assert_eq!(c.mode, WhoIsMode::Audit);
         assert!(Config::from_values(Some("0"), None, None, None, None).is_err());
+        assert!(Config::from_values(Some("false"), None, None, None, None).is_err());
         assert!(Config::from_values(Some("off"), None, None, None, None).is_err());
+        assert_eq!(
+            Config::from_values(Some("TRUE"), None, None, None, None)
+                .unwrap()
+                .port,
+            DEFAULT_PORT
+        );
+        assert_eq!(
+            Config::from_values(Some(" 1 "), None, None, None, None)
+                .unwrap()
+                .port,
+            DEFAULT_PORT
+        );
         let c = Config::from_values(
             Some("1"),
             None,

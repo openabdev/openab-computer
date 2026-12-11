@@ -62,7 +62,7 @@ pub fn serve() {
         Ok(p) => Arc::new(p),
         Err(e) => {
             eprintln!("{e}");
-            std::process::exit(2);
+            std::process::exit(64);
         }
     };
     eprintln!("auth: {}", policy.describe());
@@ -111,6 +111,8 @@ struct DirectCtx {
     audit_max_bytes: u64,
     allowed_hosts: Option<Vec<String>>,
 }
+
+const TLS_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Returns true only for transient bind failures (interface/address not assigned yet);
 /// permanent failures such as `AddrInUse` or `PermissionDenied` return false so the daemon
@@ -281,7 +283,7 @@ fn accept_direct(
     loop {
         let tls_ready = holder.read().unwrap_or_else(|p| p.into_inner()).is_some();
         if !tls_ready {
-            thread::sleep(Duration::from_millis(250));
+            thread::sleep(TLS_POLL_INTERVAL);
             continue;
         }
         let ip = match direct_bind::tailnet_ipv4(&*cli) {
@@ -301,6 +303,10 @@ fn accept_direct(
                 continue;
             }
             Err(e) => {
+                // Rationale (R2-F10): PermissionDenied (e.g. privileged port <1024) cannot be fixed
+                // by restarting, so exit 64 (RestartPreventExitStatus=64 78). AddrInUse exits 1 so
+                // systemd can self-heal across a transient restart overlap, bounded by
+                // StartLimitIntervalSec/StartLimitBurst in the unit file.
                 let code = if e.kind() == std::io::ErrorKind::PermissionDenied {
                     64
                 } else {
@@ -1121,7 +1127,14 @@ fn handle_conn(
     let route = req.path.split('?').next().unwrap_or("").to_string();
 
     if req.method == "GET" && route == "/healthz" {
-        write_raw(&mut stream, 200, "OK", "text/plain", b"ok", &[]);
+        write_raw(
+            &mut stream,
+            200,
+            "OK",
+            "text/plain",
+            b"ok",
+            &[("X-OAB-Computer", "1")],
+        );
         return Ok(());
     }
 

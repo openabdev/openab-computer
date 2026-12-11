@@ -78,13 +78,14 @@ bash smoke.sh                  # RESULT: 55 passed, 0 failed
 | desktop (removed in #59) | list = `sys_info,screenshot`; forced `exec` → error, not executed (2026-09-28 run). Since #59 `smoke.sh` checks that a `desktop` request runs as `observe` with `requested_profile` and a `warning`, and that a stored `desktop` grant resumes as `observe` |
 | close handshake | client echoes the Close frame (was a bare EOF before the `socket.flush()` fix in `dial_loop`) |
 
-## Direct `/mcp` for OpenAB Connect's Screens pane (added 2026-09-28)
+## Direct `/mcp` for OpenAB Connect's Screens pane (added 2026-09-28; direct-only since 0.15.1)
 
-The same binary now also serves MCP Streamable-HTTP (JSON mode) on `POST /mcp`, gated by an
-`AuthPolicy` with the Swift daemon's semantics — `MCP_TOKEN` / `MCP_TOKEN_FILE` (bearer,
-constant-time) AND `MCP_ALLOW_LOGIN` (matched against the `Tailscale-User-Login` header that
-`tailscale serve` injects); `MCP_INSECURE_LOCAL=1` for loopback debugging; refuses to start with
-nothing set. `/healthz` is open. HTTP behaviour after auth matches Swift `MCPHTTPEndpoint`
+The same binary serves MCP Streamable-HTTP (JSON mode) on `POST /mcp` over direct tailnet TLS
+(`MCP_DIRECT_BIND_PORT`, default `8443`), gated by `MCP_TOKEN` / `MCP_TOKEN_FILE` (bearer,
+constant-time) and first-hand `tailscale whois` (`MCP_WHOIS_MODE=audit|enforce`, `MCP_REQUIRE_USER`,
+`MCP_REQUIRE_TAG`). *(Historical note: prior to direct-only Linux, `MCP_ALLOW_LOGIN`,
+`MCP_INSECURE_LOCAL=1`, `BIND 127.0.0.1:8795`, and `tailscale serve --https=8444` were used; those
+have been removed.)* `/healthz` is open (and returns `X-OAB-Computer: 1`). HTTP behaviour after auth matches Swift `MCPHTTPEndpoint`
 (`conformance/mcp_http_vectors.json`, #78): `Content-Type` must be `application/json` (else 415), a
 body that fails the JSON-RPC envelope (including one that is not valid UTF-8) is 400 with the JSON-RPC error, `initialize` issues an
 `Mcp-Session-Id` (random UUID v4, in memory, the oldest dropped past 1024), an id we did not issue
@@ -100,9 +101,8 @@ JPEG in 0.07 s vs a 2.0 MB PNG in 1.0 s.
 `sys_info` carries the `host` / `displays` / `permissions.screen_recording` / `agent.version`
 fields the Screens pane reads.
 
-On a Raspberry Pi: systemd user unit `oab-computer.service` (BIND 127.0.0.1:8795, seat env
-`WAYLAND_DISPLAY=wayland-0`, linger on) + `tailscale serve --bg --https=8444 http://127.0.0.1:8795`
-→ `https://<node>.<tailnet>.ts.net:8444/mcp`. Verified from the laptop: wrong token 401,
+On a Raspberry Pi (historical 2026-09-28 note; current direct-only installs use `MCP_DIRECT_BIND_PORT=8443` with no `BIND` and no `tailscale serve` mapping): systemd user unit `oab-computer.service` (seat env
+`WAYLAND_DISPLAY=wayland-0`, linger on) → `https://<node>.<tailnet>.ts.net:8443/mcp`. Verified from the laptop: wrong token 401,
 initialize 200 with `Mcp-Session-Id`, `sys_info` host=<node> displays=1, Connect-shaped screenshot
 call (`display 0, scale 1, quality 0.6, format jpeg`) → a 1920×1080 image (PNG at the time, 1.35 s; it is JPEG since #32 item 5, see above). Pi OS's labwc
 desktop keeps a 1920×1080 headless output alive with no monitor attached, so no sway needed.

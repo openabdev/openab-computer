@@ -33,6 +33,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 BASE="$HOME/.local/oab-computer"
 CFG="$HOME/.config/oab-computer"
 UNITS="$HOME/.config/systemd/user"
+# Deprecation shim: accept --access-mode direct and reject serve with exit 64.
 ALLOW_LOGIN=""; BROWSER_MODE=""; NO_BROWSER=0; YES=0; APPLY=0; SERVE_PORT=8443; HEADLESS_SEAT=0; ACCESS_MODE=direct
 USER="${USER:-$(id -un)}"
 
@@ -103,6 +104,92 @@ run_root() {
   fi
   echo "  refused: not a plain command, and not the AppArmor profile load: $cmd" >&2
   return 126
+}
+
+# Inspect pre-existing tailscale serve mappings BEFORE any file/unit/daemon mutation (R2-F2, R2-F4, R2-F5, R2-F7).
+# Fails closed if `tailscale serve status --json` fails or emits invalid JSON.
+# Only app-owned tailnet-only single-`/` mappings targeting a historical loopback port (8795 or kept unit BIND)
+# are marked for removal/blocking; unrelated ports, Funnel, subpaths, multi-handler, TCP, or Services
+# mappings are left untouched with a warning.
+APP_OWNED_SERVE_PORTS=()
+inspect_stale_serve() {
+  local serve_json legacy_ports="8795" kept_bind line kind val
+  if [ -f "$UNITS/oab-computer.service" ]; then
+    kept_bind="$(sed -nE 's/^Environment="?BIND=127\.0\.0\.1:([0-9]+)"?$/\1/p' "$UNITS/oab-computer.service" | tail -1)"
+    if [ -n "$kept_bind" ] && [ "$kept_bind" != "8795" ]; then
+      legacy_ports="$legacy_ports,$kept_bind"
+    fi
+  fi
+  if ! serve_json="$(tailscale serve status --json 2>/dev/null)"; then
+    echo "install: ERROR: could not verify stale serve mappings (tailscale serve status failed)" >&2
+    exit 1
+  fi
+  local parsed
+  if ! parsed="$(printf '%s' "$serve_json" | python3 -c '
+import sys, json, re
+legacy = set(sys.argv[1].split(","))
+try:
+    d = json.load(sys.stdin)
+except Exception as e:
+    sys.stderr.write(f"invalid JSON from tailscale serve status: {e}\n")
+    sys.exit(2)
+if not isinstance(d, dict):
+    sys.exit(2)
+loop_re = re.compile(r"^(?:https?|tcp)://(127\.0\.0\.1|localhost|\[::1\]):(\d+)/?$")
+any_loop_re = re.compile(r"(127\.0\.0\.1|localhost|\[::1\])")
+funnel_map = d.get("AllowFunnel") or {}
+for host, entry in (d.get("Web") or {}).items():
+    if not isinstance(entry, dict):
+        continue
+    handlers = entry.get("Handlers") or {}
+    is_funnel = bool(funnel_map.get(host))
+    m_port = re.search(r":(\d+)$", host)
+    port = m_port.group(1) if m_port else ""
+    if (not is_funnel) and len(handlers) == 1 and "/" in handlers and port:
+        proxy = (handlers["/"].get("Proxy") or "").strip()
+        m_tgt = loop_re.match(proxy)
+        if m_tgt and m_tgt.group(2) in legacy:
+            print(f"APP\t{port}")
+            continue
+    for path, h in handlers.items():
+        proxy = (h.get("Proxy") or "") if isinstance(h, dict) else ""
+        if any_loop_re.search(proxy):
+            print(f"WARN\tWeb {host} {path} -> {proxy} (funnel={is_funnel})")
+for p, entry in (d.get("TCP") or {}).items():
+    s = json.dumps(entry)
+    if any_loop_re.search(s):
+        print(f"WARN\tTCP :{p} -> {s}")
+for svc, entry in (d.get("Services") or {}).items():
+    s = json.dumps(entry)
+    if any_loop_re.search(s):
+        print(f"WARN\tServices {svc} -> {s}")
+' "$legacy_ports")"; then
+    echo "install: ERROR: could not verify stale serve mappings (invalid JSON)" >&2
+    exit 1
+  fi
+  while IFS=$'\t' read -r kind val; do
+    [ -n "$kind" ] || continue
+    case "$kind" in
+      APP) APP_OWNED_SERVE_PORTS+=("$val") ;;
+      WARN) echo "install: WARNING: leaving non-app-owned tailscale serve mapping untouched: $val" >&2 ;;
+    esac
+  done <<<"$parsed"
+  if [ "${#APP_OWNED_SERVE_PORTS[@]}" -gt 0 ] && [ "$APPLY" = 0 ]; then
+    echo "install: ERROR: stale app-owned tailscale serve mapping detected; remove it before installing or re-run with --apply-system-changes:" >&2
+    for p in "${APP_OWNED_SERVE_PORTS[@]}"; do
+      echo "  sudo tailscale serve --https=$p off" >&2
+    done
+    exit 1
+  fi
+}
+inspect_stale_serve
+
+ensure_tailscale_operator() {
+  local op
+  op="$(tailscale debug prefs 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("OperatorUser", ""))' 2>/dev/null || true)"
+  if [ "$op" != "$USER" ]; then
+    want_root "sudo tailscale set --operator=$USER" "lets the unprivileged daemon fetch and renew its own tailscale HTTPS certificate"
+  fi
 }
 flush_root() {
   local i rc
@@ -224,42 +311,7 @@ UNIT
   else
     mv -f "$SEAT_TMP" "$UNITS/oab-seat.service"
   fi
-  # Ensure tailscale operator & remove any stale tailscale serve mapping before starting the daemon
-# so first-run cert issuance succeeds and freed loopback ports are never exposed.
-STALE_SERVE_FOUND=0
-STALE_SERVE_BLOCKED=0
-OPERATOR=$(tailscale debug prefs 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("OperatorUser", ""))' 2>/dev/null || true)
-if [ "$OPERATOR" != "$USER" ]; then
-  want_root "sudo tailscale set --operator=$USER" "lets the unprivileged daemon fetch and renew its own tailscale HTTPS certificate"
-fi
-STALE_SERVE_PORTS="$(tailscale serve status --json 2>/dev/null | python3 -c '
-import sys, json, re
-try:
-    d = json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-ports = set()
-for host, entry in (d.get("Web") or {}).items():
-    for h in (entry.get("Handlers") or {}).values():
-        p = h.get("Proxy") or ""
-        if re.match(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:|$)", p):
-            m = re.search(r":(\d+)$", host)
-            if m:
-                ports.add(m.group(1))
-for p in sorted(ports, key=int):
-    print(p)
-' 2>/dev/null || true)"
-for sp in $STALE_SERVE_PORTS; do
-  STALE_SERVE_FOUND=1
-  want_root "sudo tailscale serve --https=$sp off" "removes stale tailscale serve proxy (serve mode was removed; leaving it exposes loopback over tailnet HTTPS)"
-done
-if [ "$APPLY" = 1 ]; then
-  flush_root
-elif [ "$STALE_SERVE_FOUND" = 1 ]; then
-  STALE_SERVE_BLOCKED=1
-fi
-
-systemctl --user daemon-reload
+  systemctl --user daemon-reload
   if [ -n "$SEAT_UNOWNED" ]; then
     # Never enable or start a unit this script did not write: its ExecStart is unreviewed.
     echo "install: oab-seat.service was not enabled or started by this run; the Wayland socket check below decides whether a seat exists." >&2
@@ -378,6 +430,8 @@ $OWNER_MARK
 [Unit]
 Description=oab-computer (Linux hands node: /mcp + /attach)
 After=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 ExecStart=$BASE/oab-computer
@@ -413,39 +467,9 @@ UNIT
   fi
 }
 
-# Ensure tailscale operator & remove any stale tailscale serve mapping before starting the daemon
-# so first-run cert issuance succeeds and freed loopback ports are never exposed.
-STALE_SERVE_FOUND=0
-STALE_SERVE_BLOCKED=0
-OPERATOR=$(tailscale debug prefs 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("OperatorUser", ""))' 2>/dev/null || true)
-if [ "$OPERATOR" != "$USER" ]; then
-  want_root "sudo tailscale set --operator=$USER" "lets the unprivileged daemon fetch and renew its own tailscale HTTPS certificate"
-fi
-STALE_SERVE_PORTS="$(tailscale serve status --json 2>/dev/null | python3 -c '
-import sys, json, re
-try:
-    d = json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-ports = set()
-for host, entry in (d.get("Web") or {}).items():
-    for h in (entry.get("Handlers") or {}).values():
-        p = h.get("Proxy") or ""
-        if re.match(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:|$)", p):
-            m = re.search(r":(\d+)$", host)
-            if m:
-                ports.add(m.group(1))
-for p in sorted(ports, key=int):
-    print(p)
-' 2>/dev/null || true)"
-for sp in $STALE_SERVE_PORTS; do
-  STALE_SERVE_FOUND=1
-  want_root "sudo tailscale serve --https=$sp off" "removes stale tailscale serve proxy (serve mode was removed; leaving it exposes loopback over tailnet HTTPS)"
-done
+ensure_tailscale_operator
 if [ "$APPLY" = 1 ]; then
   flush_root
-elif [ "$STALE_SERVE_FOUND" = 1 ]; then
-  STALE_SERVE_BLOCKED=1
 fi
 
 systemctl --user daemon-reload
@@ -538,9 +562,6 @@ if [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null || true)" != ye
 fi
 echo "direct-bind: the daemon publishes HTTPS on tailnet port $SERVE_PORT itself; no tailscale serve root action is needed"
 flush_root
-if [ "$STALE_SERVE_BLOCKED" = 1 ]; then
-  echo "install: ERROR: stale tailscale serve mapping detected; remove it with the sudo command above (or re-run with --apply-system-changes)" >&2
-fi
 
 DNS=$(tailscale status --json | python3 -c 'import sys,json;print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
 TS_IP=$(tailscale ip -4 2>/dev/null | head -1 || true)
@@ -554,13 +575,26 @@ elif [ "$DAEMON_FOREIGN" = 1 ] && ! systemctl --user is-active --quiet oab-compu
 else
   DAEMON_OK=0
   for _ in $(seq 1 "${OAB_HEALTH_RETRIES:-30}"); do
-    if curl -fsS "${RESOLVE_ARG[@]}" "https://$DNS:$SERVE_PORT/healthz" >/dev/null 2>&1; then
+    if resp="$(curl -fsSi ${RESOLVE_ARG[@]+"${RESOLVE_ARG[@]}"} "https://$DNS:$SERVE_PORT/healthz" 2>/dev/null)" \
+       && printf '%s\n' "$resp" | grep -qi '^x-oab-computer:[[:space:]]*1'; then
       DAEMON_OK=1; break
     fi
     sleep 1
   done
-  if [ "$DAEMON_OK" = 1 ]; then echo "daemon: ok (answering on https://$DNS:$SERVE_PORT/healthz)"
-  else echo "daemon: NOT answering on https://$DNS:$SERVE_PORT/healthz; see: journalctl --user -u oab-computer.service -n 50" >&2; HEALTH_FAILED=1; fi
+  if [ "$DAEMON_OK" = 1 ]; then
+    echo "daemon: ok (answering on https://$DNS:$SERVE_PORT/healthz)"
+    # Remove stale app-owned tailscale serve mappings ONLY after direct health is proven (R2-F8).
+    for sp in ${APP_OWNED_SERVE_PORTS[@]+"${APP_OWNED_SERVE_PORTS[@]}"}; do
+      want_root "sudo tailscale serve --https=$sp off" "removes stale app-owned tailscale serve proxy after direct health succeeded"
+    done
+    flush_root
+  else
+    echo "daemon: NOT answering on https://$DNS:$SERVE_PORT/healthz; see: journalctl --user -u oab-computer.service -n 50" >&2
+    if [ "${#APP_OWNED_SERVE_PORTS[@]}" -gt 0 ]; then
+      echo "install: keeping existing tailscale serve mapping intact because direct health did not succeed." >&2
+    fi
+    HEALTH_FAILED=1
+  fi
 fi
 echo "MCP URL : https://$DNS:$SERVE_PORT/mcp"
 echo "token   : $CFG/token   (require-user: $ALLOW_LOGIN)"
@@ -568,5 +602,5 @@ echo "lend    : POST https://$DNS:$SERVE_PORT/attach   (see docs/linux-setup.md)
 if [ "$BROWSER_READY" = 1 ]; then
   echo "Sign in once (a login that the browser keeps): ssh -t <this node> '$BASE/oab-computer browser signin'   (see docs/linux-setup.md)"
 fi
-if [ "$ROOT_FAILED" = 1 ] || [ "$STALE_SERVE_BLOCKED" = 1 ] || [ "$HEALTH_FAILED" = 1 ]; then exit 1; fi
+if [ "$ROOT_FAILED" = 1 ] || [ "$HEALTH_FAILED" = 1 ]; then exit 1; fi
 if [ "$BROWSER_WANTED" = 1 ] && [ "$BROWSER_FAILED" = 1 ]; then exit 1; fi

@@ -44,7 +44,8 @@ stub() { # stub NAME [BODY]: logs "NAME args" to $LOG, then runs BODY (default: 
   chmod 755 "$STUBS/$1"
 }
 # No wlrctl stub on purpose: nothing uses it (#130), so the installer must not require it.
-for c in grim wtype sway curl systemd-run apt-get; do stub "$c"; done
+for c in grim wtype sway systemd-run apt-get; do stub "$c"; done
+stub curl 'printf "HTTP/2 200\r\nX-OAB-Computer: 1\r\n\r\nok\n"'
 # systemctl: is-active / is-enabled answer "yes" only for the units named in $STUB_ACTIVE.
 stub systemctl 'case "$2" in is-active|is-enabled) case " ${STUB_ACTIVE:-} " in *" ${@: -1} "*) exit 0;; esac; exit 1;; esac; exit 0'
 stub loginctl 'case "$1" in show-user) echo "${STUB_LINGER:-no}";; esac; exit 0'
@@ -105,6 +106,8 @@ cat >"$T/expected-oab-computer.service" <<'EOF'
 [Unit]
 Description=oab-computer (Linux hands node: /mcp + /attach)
 After=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 ExecStart=@BASE@/oab-computer
@@ -166,7 +169,7 @@ has directdefault "sudo tailscale set --operator=$(id -un)" out
 lacks directdefault "sudo tailscale serve" out
 has directdefault "direct-bind: the daemon publishes HTTPS on tailnet port 8443 itself" out
 has directdefault "NOT run" out
-grep -qF "curl -fsS --resolve node.example.ts.net:8443:100.64.0.1 https://node.example.ts.net:8443/healthz" "$T/directdefault/calls" || fail "directdefault: health check did not probe :8443"
+grep -qF "curl -fsSi --resolve node.example.ts.net:8443:100.64.0.1 https://node.example.ts.net:8443/healthz" "$T/directdefault/calls" || fail "directdefault: health check did not probe :8443"
 if grep -qF "127.0.0.1:8795/healthz" "$T/directdefault/calls"; then fail "directdefault: health check probed loopback in direct mode"; fi
 no_root_ran directdefault
 tok="$T/directdefault/home/.config/oab-computer/token"
@@ -309,23 +312,46 @@ expect portlow oab-computer.service ci-user 8795 65535
 has portlow "direct-bind: the daemon publishes HTTPS on tailnet port 65535 itself" out
 lacks portlow "sudo tailscale serve" out
 
-# Stale tailscale serve mapping (F2): blocks without --apply-system-changes, removes with it before starting daemon.
+# Stale tailscale serve mapping (F2 / R2-F2 / R2-F4 / R2-F5 / R2-F6 / R2-F8):
+# 1) R2-F4: app-owned stale mapping without --apply-system-changes exits 1 BEFORE writing unit or touching systemd.
 export STUB_SERVE_JSON='{"TCP":{"8444":{"HTTPS":true}},"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}}}}'
 run_rc staleserve 1 --browser none
-has staleserve "sudo tailscale serve --https=8444 off" out
-has staleserve "stale tailscale serve mapping detected" err
+has staleserve "sudo tailscale serve --https=8444 off" err
+has staleserve "stale app-owned tailscale serve mapping detected" err
+[ ! -e "$T/staleserve/home/.config/systemd/user/oab-computer.service" ] || fail "staleserve: unit was written before blocking"
+if grep -qE 'systemctl --user (enable|start|restart)' "$T/staleserve/calls"; then fail "staleserve: systemctl mutated daemon before blocking"; fi
+# 2) R2-F8: with --apply-system-changes, serve off runs AFTER health check succeeds.
 run staleserveapply --browser none --apply-system-changes
-unset STUB_SERVE_JSON
 has staleserveapply "sudo tailscale serve --https=8444 off" calls
+s_curl=$(line_of staleserveapply "curl -fsSi")
 s_off=$(line_of staleserveapply "sudo tailscale serve --https=8444 off")
-s_start=$(line_of staleserveapply "systemctl --user enable --now oab-computer.service")
-[ -n "$s_off" ] && [ -n "$s_start" ] && [ "$s_off" -lt "$s_start" ] || fail "staleserveapply: stale serve removal did not run before daemon start ($s_off vs $s_start)"
+[ -n "$s_curl" ] && [ -n "$s_off" ] && [ "$s_curl" -lt "$s_off" ] || fail "staleserveapply: stale serve removed before health check ($s_curl vs $s_off)"
+# 3) ER-B11-2: non-app-owned shapes (unrelated :443->3000, AllowFunnel, subpath/multi-handler) are warned and NOT blocked/removed.
+export STUB_SERVE_JSON='{"AllowFunnel":{"node.example.ts.net:8445":true},"Web":{"node.example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}},"node.example.ts.net:8445":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}},"node.example.ts.net:8446":{"Handlers":{"/sub":{"Proxy":"http://127.0.0.1:8795"}}}}}'
+run nonappserve --browser none
+lacks nonappserve "sudo tailscale serve" calls
+has nonappserve "leaving non-app-owned tailscale serve mapping untouched" err
+# 4) ER-B11-4: --headless-seat + stale + --apply-system-changes runs set --operator and serve off exactly once.
+export STUB_SERVE_JSON='{"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}}}}'
+run headlessstale --browser none --headless-seat --apply-system-changes
+[ "$(grep -c 'sudo tailscale set --operator=' "$T/headlessstale/calls")" = 1 ] || fail "headlessstale: expected 1 set --operator call"
+[ "$(grep -c 'sudo tailscale serve --https=8444 off' "$T/headlessstale/calls")" = 1 ] || fail "headlessstale: expected 1 serve off call"
+unset STUB_SERVE_JSON
+# 5) ER-B11-3: invalid JSON from tailscale serve status fails closed before unit/daemon.
+export STUB_SERVE_JSON='{not-json'
+run_rc badservejson 1 --browser none
+has badservejson "could not verify stale serve mappings" err
+[ ! -e "$T/badservejson/home/.config/systemd/user/oab-computer.service" ] || fail "badservejson: unit written on serve status parse failure"
+unset STUB_SERVE_JSON
 
-# Health check failure (F3): exits 1 when direct endpoint never answers.
+# Health check failure (F3 / R2-F12): exits 1 on non-200 OR 200 without X-OAB-Computer marker.
 stub curl 'exit 22'
 OAB_HEALTH_RETRIES=2 run_rc healthfail 1 --browser none
 has healthfail "NOT answering on https://node.example.ts.net:8443/healthz" err
-stub curl 'exit 0'
+stub curl 'printf "HTTP/2 200\r\n\r\nok\n"'
+OAB_HEALTH_RETRIES=2 run_rc healthnomarker 1 --browser none
+has healthnomarker "NOT answering on https://node.example.ts.net:8443/healthz" err
+stub curl 'printf "HTTP/2 200\r\nX-OAB-Computer: 1\r\n\r\nok\n"'
 
 # A direct-mode apply run grants the unprivileged user Tailscale operator access for certificate
 # renewal, but never installs a serve mapping.

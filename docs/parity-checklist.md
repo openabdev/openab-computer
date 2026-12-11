@@ -132,7 +132,7 @@ verified (**open**).
 |---|---|---|---|
 | Install consent | pre-checked step in the wizard | prompt `[Y/n]` on a terminal; with no terminal no download unless `--browser managed` or `--yes` (D6); `scripts/test-install-linux.sh` | drift, by decision |
 | Downloaded Node.js check | SHA-256 and a code-signature check against the Node.js release team | SHA-256 only | drift, no Linux signature check |
-| Root actions | none | printed with the exact command and reason; run only with `scripts/install-linux.sh --apply-system-changes` (linger, `tailscale serve`, the AppArmor profile, libraries, fonts); `oab-computer browser` never runs one (D7); `scripts/test-install-linux.sh` | drift, by decision |
+| Root actions | none | printed with the exact command and reason; run only with `scripts/install-linux.sh --apply-system-changes` (linger, `tailscale set --operator`, removing stale app-owned `tailscale serve` mapping, the AppArmor profile, libraries, fonts); `oab-computer browser` never runs one (D7); `scripts/test-install-linux.sh` | drift, by decision |
 | Process containment | the app owns the child | a transient systemd user unit, verified by a self-test, or no managed browser (`containment_unverified`) (D4) | drift, by decision |
 | Sweep before a start | markers only | kills same-user processes whose executable is under a version or staging directory of the install root, even one started by hand (`sweep_tests`) | drift, recorded in the ADR |
 | Saved passwords | the macOS Keychain | `--password-store=basic`: obfuscation under a `0700` profile directory, not strong encryption (D11); `child_tests`, `docs_table` | drift, by decision |

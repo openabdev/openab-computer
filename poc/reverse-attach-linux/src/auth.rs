@@ -139,19 +139,18 @@ pub(crate) fn rotate_token_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-// AuthPolicy — same shape as the Swift daemon: every configured check must pass.
+// AuthPolicy — direct-only: every request requires a bearer token (`MCP_TOKEN` / `MCP_TOKEN_FILE`).
 //   MCP_TOKEN / MCP_TOKEN_FILE   require `Authorization: Bearer` (constant-time compare)
-//   MCP_ALLOW_LOGIN              comma list matched against `Tailscale-User-Login`
-//                                (injected+overwritten by `tailscale serve`)
-//   MCP_INSECURE_LOCAL=1         allow bare loopback requests with nothing else set
+//   MCP_INSECURE_LOCAL           deprecated in direct-only mode (refused at startup with exit 64)
 // ---------------------------------------------------------------------------
 
 pub(crate) struct AuthPolicy {
     token: RwLock<Option<String>>,
     token_file: Option<TokenFileWatcher>,
+    // Retained for #[cfg(test)] conformance/auth_vectors.json (shared with Swift); always empty/false in from_env().
     allow_logins: Vec<String>,
     insecure_local: bool,
-    /// Whether identity forwarded by `tailscale serve` is trusted on the loopback path.
+    // Retained for #[cfg(test)] conformance/auth_vectors.json; always false in from_env().
     serve_identity: bool,
 }
 
@@ -194,9 +193,15 @@ impl AuthPolicy {
             }
         }
         let insecure_local = matches!(env_insecure, Some("1") | Some("true"));
+        if insecure_local {
+            return Err(
+                "MCP_INSECURE_LOCAL is not supported in direct-only mode (no loopback listener); set MCP_TOKEN or MCP_TOKEN_FILE"
+                    .to_string(),
+            );
+        }
         // Direct-only: forwarded Tailscale-User-Login headers are never trusted at runtime;
         // authentication is bearer-token only (with optional WhoIs binding in direct_bind).
-        Self::new_with_token_file(token, token_file, Vec::new(), insecure_local, false)
+        Self::new_with_token_file(token, token_file, Vec::new(), false, false)
     }
 
     #[cfg(test)]
@@ -544,8 +549,12 @@ mod direct_only_auth_tests {
     }
 
     #[test]
-    fn runtime_policy_requires_token_when_insecure_local_unset() {
+    fn runtime_policy_requires_token_and_refuses_insecure_local() {
         assert!(AuthPolicy::from_env_values(None, None, None).is_err());
+        let err = AuthPolicy::from_env_values(None, None, Some("1"))
+            .err()
+            .expect("MCP_INSECURE_LOCAL=1 must be refused in direct-only mode");
+        assert!(err.contains("MCP_INSECURE_LOCAL is not supported"));
     }
 
     #[test]

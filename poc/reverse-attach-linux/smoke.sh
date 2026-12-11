@@ -308,6 +308,33 @@ kill $RA 2>/dev/null; wait $RA 2>/dev/null
 start_ra
 check "a revoked grant is not resumed" "[[ \$(c https://100.64.0.1:18443/attach | python3 -c 'import sys,json;print(len(json.load(sys.stdin)[\"grants\"]))') == 0 ]]"
 
+echo "== direct-only R2-F12 / R2-F13 process checks =="
+hdr=$(curl -s -m 5 --cacert "$GRANTS_DIR/smoke.crt" -D - -o /dev/null https://100.64.0.1:18443/healthz)
+check "healthz carries X-OAB-Computer: 1 (R2-F12)" "echo \"\$hdr\" | grep -qi '^x-oab-computer:[[:space:]]*1'"
+rc_inuse=0
+env PATH="$GRANTS_DIR/bin:$PATH" XDG_CONFIG_HOME="$GRANTS_DIR/cfg" XDG_STATE_HOME="$GRANTS_DIR/f1" \
+  MCP_DIRECT_BIND_PORT=18443 MCP_TOKEN=smoke-token MCP_DIRECT_AUDIT_FILE=off OAB_BROWSER=off \
+  $BIN >/dev/null 2>&1 || rc_inuse=$?
+check "AddrInUse exits 1 (R2-F13)" "[[ '$rc_inuse' == 1 ]]"
+if [[ $(id -u) != 0 ]]; then
+  rc_perm=0
+  env PATH="$GRANTS_DIR/bin:$PATH" XDG_CONFIG_HOME="$GRANTS_DIR/cfg" XDG_STATE_HOME="$GRANTS_DIR/f1p" \
+    MCP_DIRECT_BIND_PORT=1 MCP_TOKEN=smoke-token MCP_DIRECT_AUDIT_FILE=off OAB_BROWSER=off \
+    $BIN >/dev/null 2>&1 || rc_perm=$?
+  check "PermissionDenied exits 64 (R2-F13)" "[[ '$rc_perm' == 64 ]]"
+fi
+mkdir -p "$GRANTS_DIR/bin2"
+cp "$GRANTS_DIR/bin/tailscale" "$GRANTS_DIR/bin2/tailscale"
+sed -i 's/100\.64\.0\.1/100.64.0.2/g' "$GRANTS_DIR/bin2/tailscale"
+env PATH="$GRANTS_DIR/bin2:$PATH" XDG_CONFIG_HOME="$GRANTS_DIR/cfg" XDG_STATE_HOME="$GRANTS_DIR/f1n" \
+  MCP_DIRECT_BIND_PORT=18443 MCP_TOKEN=smoke-token MCP_DIRECT_AUDIT_FILE=off OAB_BROWSER=off \
+  $BIN >"$GRANTS_DIR/ana.log" 2>&1 &
+ANA_PID=$!
+sleep 1.2
+ana_alive=0
+if kill -0 "$ANA_PID" 2>/dev/null; then ana_alive=1; kill "$ANA_PID" 2>/dev/null; wait "$ANA_PID" 2>/dev/null || true; fi
+check "AddrNotAvailable stays alive and retries (R2-F13)" "[[ '$ana_alive' == 1 ]] && grep -q 'not available yet' '$GRANTS_DIR/ana.log'"
+
 echo
 echo "oab-computer stderr:"; sed 's/^/  /' $RA_LOG
 echo "RESULT: $pass passed, $fail failed"

@@ -186,8 +186,7 @@ the flag.
 | Action | Command | Why |
 | --- | --- | --- |
 | Linger | `sudo loginctl enable-linger $USER` | The daemon and the browser keep running after you log out and start again at boot. Printed only when linger is off. |
-| Tailscale operator, direct mode only | `sudo tailscale set --operator=$USER` | Lets the unprivileged daemon call `tailscale cert` to fetch and renew its own HTTPS certificate. Printed only when the user is not already the Tailscale operator. |
-| Grant Tailscale operator / remove stale serve | `sudo tailscale set --operator=$USER` / `sudo tailscale serve --https=8444 off` | Lets the unprivileged daemon fetch its own `tailscale cert` certificate, and removes any legacy `tailscale serve` loopback proxy (blocked if present without `--apply-system-changes`). |
+| Tailscale operator / remove stale serve | `sudo tailscale set --operator=$USER` / `sudo tailscale serve --https=8444 off` | Lets the unprivileged daemon fetch its own `tailscale cert` certificate, and removes any legacy app-owned `tailscale serve` `:8444 -> 127.0.0.1:8795` proxy (blocked if present without `--apply-system-changes`). |
 | AppArmor | `printf ... \| sudo tee /etc/apparmor.d/oab-computer-chromium-<id>` then `sudo apparmor_parser -r ...` | Only where `kernel.apparmor_restrict_unprivileged_userns` is 1 (Ubuntu 24.04): Chromium cannot make its sandbox without it. The profile names your own data path, not `/home/*`, and covers every version directory, so it serves later updates. The single glob is the decided design (ADR D7): its path lies in your own data directory, so code running as you could place a file named `chrome` there and run it with `userns` allowed; it needs code execution as you first and gives back only the unprivileged user namespace. `oab-computer browser preflight` prints the exact text. |
 | Libraries | `sudo apt-get install ...` | Libraries the preflight found missing, with the package names. |
 | Fonts | `sudo apt-get install -y fonts-dejavu-core fonts-liberation fonts-noto-cjk fonts-noto-color-emoji` | A server has none and pages render as boxes. Printed only when no font is found, and only in a run that does the browser step (not with `--browser none`). |
@@ -612,7 +611,7 @@ To change it, edit that file and run `OAB_UPDATE_DOCS=1 cargo test --release doc
 | `MCP_REQUIRE_USER` | daemon | Comma list of Tailscale user logins for the direct-bind listener (records the WhoIs binding under `MCP_WHOIS_MODE=audit`; enforced under `MCP_WHOIS_MODE=enforce`). Users and tags are alternatives: one match is enough. |
 | `MCP_REQUIRE_TAG` | daemon | Comma list of Tailscale tags for the direct-bind listener (records the WhoIs binding under `MCP_WHOIS_MODE=audit`; enforced under `MCP_WHOIS_MODE=enforce`). |
 | `MCP_DIRECT_AUDIT_FILE` | daemon | Bounded JSONL WhoIs audit file for direct-bind requests (applies to both the default path and custom paths). Rotates the active file to `<path>.1` once it reaches `10 MiB` (keeping one prior `.1` generation and overwriting older `.1` files; each file stays under `10 MiB` + 1 record, so the pair stays under `20 MiB` + 2 records in steady state; follow with `tail -F` rather than `tail -f` across rotations). Pre-auth audit is bounded and lossy by design: cache misses record `null` identity with `reason=no-whois` when a user/tag binding is configured (`reason=no-binding` otherwise) without spawning `tailscale whois`, and records beyond the per-peer pre-auth window are dropped without a drop marker. `off` disables the file; stderr audit logging remains. Default: `$XDG_CONFIG_HOME` or `~/.config` under `oab-computer/direct-whois.jsonl`. |
-| `MCP_INSECURE_LOCAL` | daemon | `1` or `true` lets the daemon start with no token and no login set. It is for loopback debugging only; never set it on a node reachable through `tailscale serve`. |
+| `MCP_INSECURE_LOCAL` | daemon | Deprecated in direct-only mode: refused at startup with exit 64 because there is no loopback listener and direct-bind requires `MCP_TOKEN` or `MCP_TOKEN_FILE`. |
 | `MCP_AUDIT_FILE` | daemon | Where the audit log is written. Default: `$XDG_STATE_HOME` or `~/.local/state`. |
 | `MCP_GRANTS_FILE` | daemon | Where lend grants are stored. Same default directory. |
 | `MCP_MAX_LEASE` | daemon | Longest lease `POST /attach` accepts for `observe`, a whole number plus `s`, `m`, `h` or `d` from `1h` to `365d` (for example `7d`). Default `24h`. Remote `owner` requests are refused over `/attach` (`owner_max_lease_secs` ceiling is `30d`); local memory-only `owner` grants created via `oab-computer owner create` allow up to `365d`. Anything else stops the daemon with exit 64. `GET /attach` reports it as `max_lease_secs`, and `owner_max_lease_secs` for `owner`. |
@@ -857,8 +856,8 @@ systemctl --user status oab-computer
 oab-computer browser status                       # the managed browser: state, containment, display
 journalctl --user -u oab-computer -f            # one line per deny / upstream error
 systemctl --user restart oab-computer           # grants are in memory: re-lend afterwards
-sudo tailscale serve --https=8444 off               # remove any historical serve mapping
-systemctl --user stop oab-computer                    # stop the daemon and the node (direct: also the tailnet listener)
+sudo tailscale serve --https=8444 off               # remove any historical app-owned serve mapping if present
+systemctl --user stop oab-computer                    # stop the daemon and the tailnet listener
 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/user/$(id -u) wlr-randr    # outputs the tools see
 ```
 

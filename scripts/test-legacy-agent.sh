@@ -97,10 +97,15 @@ STUBS="$T/stubs"; mkdir -p "$STUBS"
 LOG="$T/calls.log"
 stub() { printf '#!/bin/bash\necho "%s $*" >>"%s"\n%s\n' "$1" "$LOG" "${2:-exit 0}" >"$STUBS/$1"; chmod 755 "$STUBS/$1"; }
 # No wlrctl stub: nothing uses it (#130).
-for c in grim wtype sway loginctl curl; do stub "$c"; done
+for c in grim wtype sway loginctl; do stub "$c"; done
+stub curl 'printf "HTTP/2 200\r\nX-OAB-Computer: 1\r\n\r\nok\n"'
 stub sudo 'exit 1'
 stub fc-list 'echo "DejaVuSans.ttf: DejaVu Sans:style=Book"'
-stub tailscale '[ "$1 $2" = "status --json" ] && echo '"'"'{"Self":{"UserID":7,"DNSName":"node.example.ts.net."},"User":{"7":{"LoginName":"ci-user"}}}'"'"'
+stub tailscale 'case "$1 $2" in
+  "status --json") echo '"'"'{"Self":{"UserID":7,"DNSName":"node.example.ts.net."},"User":{"7":{"LoginName":"ci-user"}}}'"'"';;
+  "serve status") echo "{}";;
+  "ip -4") echo "100.64.0.1";;
+esac
 exit 0'
 REAL_LS="$(command -v ls)"
 stub ls 'case "$1" in /run/user/*) printf "wayland-0\n";; *) exec '"$REAL_LS"' "$@";; esac'
