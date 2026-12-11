@@ -383,13 +383,16 @@ fn publish_generation(dir: &Path, gen_name: &str, fqdn: &str) -> Result<(), Stri
     sync_path(&key, "key file")?;
     sync_path(&gen_dir, "generation directory")?;
     sync_path(&gens_dir, "generations directory")?;
-    // Ensure `generations/` and `.publish.pending` directory entries are durable in `dir` before
-    // moving the `current` symlink onto `generations/<gen_name>`.
-    sync_path(dir, "certificate directory before rename")?;
     let tmp_link = dir.join(format!(".current.tmp.{gen_name}"));
     let _ = fs::remove_file(&tmp_link);
     let target = Path::new("generations").join(gen_name);
     symlink(&target, &tmp_link).map_err(|e| format!("stage generation symlink: {e}"))?;
+    // Ensure `generations/`, `.publish.pending`, and the staged symlink are durable in `dir` before
+    // moving `current` onto `generations/<gen_name>`.
+    if let Err(e) = sync_path(dir, "certificate directory before rename") {
+        let _ = fs::remove_file(&tmp_link);
+        return Err(e);
+    }
     if let Err(e) = fs::rename(&tmp_link, dir.join("current")) {
         let _ = fs::remove_file(&tmp_link);
         return Err(format!("publish certificate generation: {e}"));
