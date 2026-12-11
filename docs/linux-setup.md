@@ -724,6 +724,8 @@ Direct-bind resolves WhoIs identity first-hand rather than from any proxy-suppli
 `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG`) it rejects mismatched callers with HTTP 403 after bearer
 authentication.
 
+**Trust boundary:** Direct-only is **not** a local-process isolation boundary. Same-host processes are inside the host trust boundary (as in the earlier loopback model): a local process can still connect to the node's own tailnet IP (`:8443`, where WhoIs resolves to the node's own identity), and `/healthz` is unauthenticated. The security boundary enforced by direct-bind is **bearer token + first-hand `tailscale whois` ownership** for **remote** tailnet callers (while removing stale `tailscale serve :8444` mappings avoids exposing an unrelated local process over tailnet HTTPS).
+
 ## 6. Verify from another tailnet machine
 
 Direct-bind HTTPS on port 8443:

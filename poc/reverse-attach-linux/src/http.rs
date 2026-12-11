@@ -332,6 +332,9 @@ fn accept_direct(
                     };
                     // Only tailnet peers may reach the direct listener. A LAN host that can route to
                     // the tailnet address is refused before TLS and before any WhoIs lookup.
+                    // Note (R2-F3): same-host processes connecting to the node's own tailnet IP
+                    // carry a CGNAT peer address and are treated as inside the host trust boundary;
+                    // the remote security boundary is bearer auth + first-hand WhoIs ownership.
                     let tailnet_peer = match peer.ip() {
                         std::net::IpAddr::V4(v4) => direct_bind::is_tailnet_ipv4(v4),
                         std::net::IpAddr::V6(_) => false,

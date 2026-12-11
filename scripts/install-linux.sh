@@ -573,6 +573,8 @@ if [ "$INSTANCE_UNIT_LIVE" = 1 ]; then
 elif [ "$DAEMON_FOREIGN" = 1 ] && ! systemctl --user is-active --quiet oab-computer.service; then
   echo "daemon: not started (unmarked unit was not running) and not checked." >&2
 else
+  # Same-host processes are inside the trust boundary (R2-F3): healthz over the node's tailnet IP
+  # checks daemon readiness and X-OAB-Computer: 1, not local-process isolation.
   DAEMON_OK=0
   for _ in $(seq 1 "${OAB_HEALTH_RETRIES:-30}"); do
     if resp="$(curl -fsSi ${RESOLVE_ARG[@]+"${RESOLVE_ARG[@]}"} "https://$DNS:$SERVE_PORT/healthz" 2>/dev/null)" \
