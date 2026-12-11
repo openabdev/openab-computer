@@ -3,6 +3,9 @@ import Foundation
 import XCTest
 @testable import InstanceMCPCore
 
+@_silgen_name("flock")
+private func testFlock(_ fd: Int32, _ operation: Int32) -> Int32
+
 final class FirstRunSetupTests: XCTestCase {
     private var home: String!
 
@@ -281,14 +284,19 @@ final class FirstRunSetupTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: path + ".lock"), "the lock directory is removed")
     }
 
-    /// The installer and the no-flag launch must use one lock. While an installer run holds "token.lock", a first
-    /// launch waits and writes nothing; when the installer releases it, the launch reuses the installer's token.
+    /// The installer and the no-flag launch must share the kernel-released `.flock` lock. While another holder
+    /// holds `FirstRunSetup.lockPath(for: path)`, a first launch waits and writes nothing; when released, it reads
+    /// the holder's token instead of replacing it.
     func testFirstRunWaitsForTheInstallersTokenLockAndReusesItsToken() throws {
         let path = FirstRunSetup.tokenPath(home: home)
-        try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent,
-                                                withIntermediateDirectories: true)
-        let lock = path + ".lock"
-        XCTAssertEqual(mkdir(lock, 0o777), 0, "the installer's lock is taken first")
+        let dir = (path as NSString).deletingLastPathComponent
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let lock = FirstRunSetup.lockPath(for: path)
+        let lockFd = open(lock, O_CREAT | O_RDWR, 0o600)
+        XCTAssertGreaterThanOrEqual(lockFd, 0)
+        var lockClosed = false
+        defer { if !lockClosed { close(lockFd) } }
+        XCTAssertEqual(testFlock(lockFd, LOCK_EX), 0, "the external token lock is taken first")
 
         let outcome = NSLock()
         var result: (token: String, created: Bool, copiedFrom: String?)?
@@ -304,13 +312,14 @@ final class FirstRunSetupTests: XCTestCase {
         usleep(400_000)
         XCTAssertFalse(FileManager.default.fileExists(atPath: path), "the first launch writes nothing while the lock is held")
 
-        // The installer's own protocol: write "$LOCK/token", move it into place, then remove the lock directory.
         let installerToken = String(repeating: "ab", count: 32)
-        XCTAssertTrue(FileManager.default.createFile(atPath: lock + "/token",
+        let tmp = (dir as NSString).appendingPathComponent(".installer.tmp.\(getpid())")
+        XCTAssertTrue(FileManager.default.createFile(atPath: tmp,
                                                      contents: Data((installerToken + "\n").utf8),
                                                      attributes: [.posixPermissions: 0o600]))
-        XCTAssertEqual(rename(lock + "/token", path), 0)
-        XCTAssertEqual(rmdir(lock), 0)
+        XCTAssertEqual(rename(tmp, path), 0)
+        close(lockFd)
+        lockClosed = true
 
         XCTAssertEqual(finished.wait(timeout: .now() + 10), .success, "the waiting launch proceeds once the lock is free")
         outcome.lock()
@@ -319,7 +328,6 @@ final class FirstRunSetupTests: XCTestCase {
         XCTAssertEqual(made?.token, installerToken, "the launch uses the installer's token")
         XCTAssertEqual(made?.created, false)
         XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), installerToken + "\n")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: lock), "the launch leaves no lock directory behind")
     }
 
     func testTailscaleLoginIsReadTheSameWayTheInstallerReadsIt() {
@@ -691,15 +699,143 @@ final class FirstRunSetupTests: XCTestCase {
         let dir = (path as NSString).deletingLastPathComponent
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         // Simulate a leftover legacy .lock directory from a killed process + existing .flock file.
-        try FileManager.default.createDirectory(atPath: FirstRunSetup.lockPath(for: path), withIntermediateDirectories: true)
-        FileManager.default.createFile(atPath: path + ".flock", contents: Data())
+        try FileManager.default.createDirectory(atPath: path + ".lock", withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: FirstRunSetup.lockPath(for: path), contents: Data())
 
+        let first = try FirstRunSetup.loadOrCreateToken(at: path)
+        XCTAssertTrue(first.created)
         let rotated = try FirstRunSetup.rotateToken(at: path)
         XCTAssertEqual(rotated.count, 64)
+        XCTAssertNotEqual(rotated, first.token)
         XCTAssertEqual(try mode(of: path), 0o600)
-        XCTAssertEqual(try mode(of: path + ".flock"), 0o600)
+        XCTAssertEqual(try mode(of: FirstRunSetup.lockPath(for: path)), 0o600)
         let leftovers = try FileManager.default.contentsOfDirectory(atPath: dir).filter { $0.hasPrefix(".token.tmp.") }
         XCTAssertTrue(leftovers.isEmpty, "staging temp files must be cleaned up: \(leftovers)")
+    }
+
+    func testFirstRunPausedAfterStagingSerializesWithConcurrentRotateToken() throws {
+        let path = FirstRunSetup.tokenPath(home: home)
+        let stagedReady = DispatchSemaphore(value: 0)
+        let allowFirstRunRename = DispatchSemaphore(value: 0)
+        let firstRunDone = DispatchSemaphore(value: 0)
+        let rotateDone = DispatchSemaphore(value: 0)
+
+        let stateLock = NSLock()
+        var order: [String] = []
+        var firstRunToken: String?
+        var rotatedToken: String?
+
+        FirstRunSetup.stagedTokenObserver = { staged in
+            // Only pause the first-run writer (once) after its missing check and staging write.
+            let shouldPause: Bool = {
+                stateLock.lock()
+                defer { stateLock.unlock() }
+                if order.isEmpty {
+                    order.append("first-run-staged")
+                    return true
+                }
+                return false
+            }()
+            if shouldPause {
+                XCTAssertTrue(FileManager.default.fileExists(atPath: staged))
+                stagedReady.signal()
+                _ = allowFirstRunRename.wait(timeout: .now() + 10)
+            }
+        }
+        defer { FirstRunSetup.stagedTokenObserver = nil }
+
+        DispatchQueue.global().async {
+            let res = try? FirstRunSetup.loadOrCreateToken(at: path)
+            stateLock.lock()
+            firstRunToken = res?.token
+            order.append("first-run-done")
+            stateLock.unlock()
+            firstRunDone.signal()
+        }
+
+        XCTAssertEqual(stagedReady.wait(timeout: .now() + 5), .success)
+
+        // Start rotateToken concurrently while loadOrCreateToken is paused mid-write under .flock.
+        DispatchQueue.global().async {
+            let res = try? FirstRunSetup.rotateToken(at: path)
+            stateLock.lock()
+            rotatedToken = res
+            order.append("rotate-done")
+            stateLock.unlock()
+            rotateDone.signal()
+        }
+
+        // Rotate must remain blocked on the shared .flock while loadOrCreateToken is paused.
+        XCTAssertEqual(rotateDone.wait(timeout: .now() + 0.25), .timedOut,
+                       "rotateToken must block on shared .flock while loadOrCreateToken holds it")
+
+        allowFirstRunRename.signal()
+        XCTAssertEqual(firstRunDone.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(rotateDone.wait(timeout: .now() + 5), .success)
+
+        stateLock.lock()
+        let recordedOrder = order
+        let firstTok = firstRunToken
+        let rotTok = rotatedToken
+        stateLock.unlock()
+
+        XCTAssertEqual(recordedOrder, ["first-run-staged", "first-run-done", "rotate-done"])
+        XCTAssertNotNil(firstTok)
+        XCTAssertNotNil(rotTok)
+        XCTAssertNotEqual(firstTok, rotTok)
+        // Last serialized writer's token wins on disk.
+        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines), rotTok)
+    }
+
+    func testFirstRunQueuedBehindRotateTokenReusesRotatedToken() throws {
+        let path = FirstRunSetup.tokenPath(home: home)
+        let dir = (path as NSString).deletingLastPathComponent
+        let legacy = FirstRunSetup.legacyTokenPath(home: home)
+        let legacyDir = (legacy as NSString).deletingLastPathComponent
+        try FileManager.default.createDirectory(atPath: legacyDir, withIntermediateDirectories: true)
+        let legacyToken = String(repeating: "cc", count: 32)
+        try Data((legacyToken + "\n").utf8).write(to: URL(fileURLWithPath: legacy))
+
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let lockFd = open(FirstRunSetup.lockPath(for: path), O_CREAT | O_RDWR, 0o600)
+        XCTAssertGreaterThanOrEqual(lockFd, 0)
+        var lockClosed = false
+        defer { if !lockClosed { close(lockFd) } }
+        XCTAssertEqual(testFlock(lockFd, LOCK_EX), 0)
+
+        let stateLock = NSLock()
+        var firstRunResult: (token: String, created: Bool, copiedFrom: String?)?
+        let firstRunDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            let res = try? FirstRunSetup.loadOrCreateToken(at: path, legacyPaths: [legacy])
+            stateLock.lock()
+            firstRunResult = res
+            stateLock.unlock()
+            firstRunDone.signal()
+        }
+
+        usleep(250_000)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path),
+                       "firstRun must wait behind .flock holder before reading or installing token")
+
+        // Simulated rotation finishes writing the rotated token under the lock before releasing it.
+        let rotatedToken = String(repeating: "dd", count: 32)
+        let tmp = (dir as NSString).appendingPathComponent(".rot.tmp.\(getpid())")
+        XCTAssertTrue(FileManager.default.createFile(atPath: tmp,
+                                                     contents: Data((rotatedToken + "\n").utf8),
+                                                     attributes: [.posixPermissions: 0o600]))
+        XCTAssertEqual(rename(tmp, path), 0)
+        close(lockFd)
+        lockClosed = true
+
+        XCTAssertEqual(firstRunDone.wait(timeout: .now() + 5), .success)
+        stateLock.lock()
+        let res = firstRunResult
+        stateLock.unlock()
+        XCTAssertEqual(res?.token, rotatedToken, "queued firstRun must re-read the rotated token instead of copying legacy")
+        XCTAssertEqual(res?.created, false)
+        XCTAssertNil(res?.copiedFrom)
+        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines), rotatedToken)
     }
 
     func testLiveTokenProviderReflectsRotatedTokenForMenuAndCopy() throws {

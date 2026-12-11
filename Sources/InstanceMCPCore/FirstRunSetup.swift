@@ -2,6 +2,9 @@ import Darwin
 import Foundation
 import Security
 
+@_silgen_name("flock")
+private func cFlock(_ fd: Int32, _ operation: Int32) -> Int32
+
 /// The launch with no flags (a double-click in Finder): menu bar app plus the loopback backend, with a
 /// bearer token created on first run. Launches with flags never reach this code path.
 public enum FirstRunSetup {
@@ -142,6 +145,8 @@ public enum FirstRunSetup {
     /// The legacy files are read without their own locks: a 0.11.0 installer run must not overlap the first
     /// 0.12 launch. If two first runs race, the one that creates the directory is the one that migrates; the
     /// other may generate a fresh token, which is the safe outcome (a new token, never a leaked one).
+    /// Where the first launch and `install-prebuilt.sh` write the token, sharing a kernel-released `flock(2)` lock
+    /// on `<token>.flock` with `rotate-token`.
     /// - Returns: the token; `created` when this call generated it; `copiedFrom` when it came from a legacy file.
     public static func loadOrCreateToken(at path: String, legacyPaths: [String] = [])
         throws -> (token: String, created: Bool, copiedFrom: String?) {
@@ -155,58 +160,64 @@ public enum FirstRunSetup {
         } else if errno != EEXIST {
             throw FirstRunError.io("cannot create \(dir): errno \(errno)")
         }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir)
 
-        // The same lock as scripts/install-prebuilt.sh: an atomic mkdir on "<token>.lock" (mode 700), tried 50
-        // times 0.1 s apart, removed on exit. Sharing this lock (not a private one) means a first no-flag launch
-        // and an installer run cannot both see a missing token and rotate it under each other.
-        let lock = lockPath(for: path)
-        var acquired = false
-        for _ in 0..<50 {
-            if mkdir(lock, 0o700) == 0 { acquired = true; break }
-            usleep(100_000)
-        }
-        guard acquired else { throw FirstRunError.io("timed out waiting for the token lock at \(lock)") }
-        defer { try? FileManager.default.removeItem(atPath: lock) }
+        return try withTokenLock(at: path) {
+            // Re-read under the lock: a launch that lost the race reads the winner's token and never replaces it.
+            if let existing = try readToken(at: path) {
+                try setMode600(path)
+                return (existing, false, nil)
+            }
 
-        // Re-read under the lock: a launch that lost the race reads the winner's token and never replaces it.
-        if let existing = try readToken(at: path) {
-            try setMode600(path)
-            return (existing, false, nil)
-        }
-
-        // Staged file is written at mode 600 with O_EXCL inside `lock`.
-        var copiedFrom: String?
-        var token = ""
-        if mayMigrate {
-            for legacy in legacyPaths {
-                if let inherited = try readToken(at: legacy) {
-                    token = inherited
-                    copiedFrom = legacy
-                    break
+            // Staged file is written at mode 600 with O_EXCL inside `<token>.flock`.
+            var copiedFrom: String?
+            var token = ""
+            if mayMigrate {
+                for legacy in legacyPaths {
+                    if let inherited = try readToken(at: legacy) {
+                        token = inherited
+                        copiedFrom = legacy
+                        break
+                    }
                 }
             }
-        }
-        // Copy the legacy token byte for byte (the old file stays for the installed agent); generate otherwise.
-        var content: [UInt8]
-        if let legacy = copiedFrom {
-            do { content = [UInt8](try Data(contentsOf: URL(fileURLWithPath: legacy))) } catch {
-                throw FirstRunError.io("cannot read the token from \(legacy): \(error.localizedDescription)")
+            // Copy the legacy token byte for byte (the old file stays for the installed agent); generate otherwise.
+            if let legacy = copiedFrom {
+                let content: [UInt8]
+                do { content = [UInt8](try Data(contentsOf: URL(fileURLWithPath: legacy))) } catch {
+                    throw FirstRunError.io("cannot read the token from \(legacy): \(error.localizedDescription)")
+                }
+                let staged = (dir as NSString).appendingPathComponent(".token.tmp.\(getpid()).\(UUID().uuidString)")
+                try installStagedToken(content: content, stagedPath: staged, to: path, parentDir: dir)
+                return (token, false, copiedFrom)
+            } else {
+                let newToken = try generateAndInstallToken(to: path, parentDir: dir)
+                return (newToken, true, nil)
             }
-            try atomicInstallToken(content: content, to: path, lock: lock)
-            return (token, false, copiedFrom)
-        } else {
-            let newToken = try generateAndInstallToken(to: path, lock: lock)
-            return (newToken, true, nil)
         }
     }
 
-    private static let rotateInProcessLock = NSLock()
+    private static func withTokenLock<T>(at path: String, _ body: () throws -> T) throws -> T {
+        let flockPath = lockPath(for: path)
+        let lockFd = open(flockPath, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        guard lockFd >= 0 else {
+            throw FirstRunError.io("cannot open token lock \(flockPath): errno \(errno)")
+        }
+        defer { close(lockFd) }
+        try setMode600(flockPath)
 
-    /// Generates a new 256-bit token under an in-process mutex + kernel-released `fcntl(F_SETLKW)`
-    /// advisory lock on `<path>.flock`, writes it to a unique `O_EXCL` mode-0600 staging file,
-    /// calls `fsync` before `rename(2)`, enforces mode 600, and calls `fsync` on the parent directory
-    /// so crashes or power loss cannot resurrect a prior token.
-    /// Also avoids stale `<token>.lock` directories left behind by a killed process.
+        while cFlock(lockFd, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            throw FirstRunError.io("cannot acquire token lock \(flockPath): errno \(errno)")
+        }
+        return try body()
+    }
+
+    /// Generates a new 256-bit token under a kernel-released `flock(2)` lock on `<path>.flock`,
+    /// writes it to a unique `O_EXCL` mode-0600 staging file, flushes with `fcntl(F_FULLFSYNC)`
+    /// (falling back to `fsync` only on unsupported volumes) before `rename(2)`, enforces mode 600,
+    /// and `F_FULLFSYNC`-flushes the parent directory so crashes or power loss cannot resurrect a prior token.
+    /// Also avoids stale `<token>.lock` directories left behind by older killed processes.
     @discardableResult
     public static func rotateToken(at path: String) throws -> String {
         let dir = (path as NSString).deletingLastPathComponent
@@ -214,29 +225,12 @@ public enum FirstRunSetup {
         let _ = mkdir(dir, 0o700)
         try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir)
 
-        rotateInProcessLock.lock()
-        defer { rotateInProcessLock.unlock() }
-
-        let flockPath = path + ".flock"
-        let lockFd = open(flockPath, O_CREAT | O_RDWR, 0o600)
-        guard lockFd >= 0 else {
-            throw FirstRunError.io("cannot open token lock \(flockPath): errno \(errno)")
+        return try withTokenLock(at: path) {
+            try generateAndInstallToken(to: path, parentDir: dir)
         }
-        defer { close(lockFd) }
-        try setMode600(flockPath)
+    }
 
-        var lockStruct = Darwin.flock(
-            l_start: 0,
-            l_len: 0,
-            l_pid: 0,
-            l_type: Int16(F_WRLCK),
-            l_whence: Int16(SEEK_SET)
-        )
-        while fcntl(lockFd, F_SETLKW, &lockStruct) != 0 {
-            if errno == EINTR { continue }
-            throw FirstRunError.io("cannot acquire token lock \(flockPath): errno \(errno)")
-        }
-
+    private static func generateAndInstallToken(to path: String, parentDir dir: String) throws -> String {
         var bytes = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
             throw FirstRunError.randomUnavailable
@@ -248,21 +242,19 @@ public enum FirstRunSetup {
         return token
     }
 
-    private static func generateAndInstallToken(to path: String, lock: String) throws -> String {
-        var bytes = [UInt8](repeating: 0, count: 32)
-        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
-            throw FirstRunError.randomUnavailable
+    private static func fullSync(fd: Int32, description: String) throws {
+        if fcntl(fd, F_FULLFSYNC) == 0 {
+            return
         }
-        let token = bytes.map { String(format: "%02x", $0) }.joined()
-        let content = Array((token + "\n").utf8)
-        try atomicInstallToken(content: content, to: path, lock: lock)
-        return token
-    }
-
-    private static func atomicInstallToken(content: [UInt8], to path: String, lock: String) throws {
-        let tmp = lock + "/token"
-        let dir = (path as NSString).deletingLastPathComponent
-        try installStagedToken(content: content, stagedPath: tmp, to: path, parentDir: dir)
+        let fcntlErr = errno
+        // Fall back to fsync(2) only where F_FULLFSYNC is unsupported (for example, non-APFS/virtual volumes).
+        if fcntlErr == ENOTSUP || fcntlErr == EINVAL || fcntlErr == ENOTTY {
+            guard fsync(fd) == 0 else {
+                throw FirstRunError.io("cannot fsync \(description): errno \(errno)")
+            }
+            return
+        }
+        throw FirstRunError.io("cannot F_FULLFSYNC \(description): errno \(fcntlErr)")
     }
 
     private static func installStagedToken(content: [UInt8], stagedPath tmp: String, to path: String, parentDir: String) throws {
@@ -276,7 +268,7 @@ public enum FirstRunSetup {
         }
         let written = content.withUnsafeBufferPointer { write(fd, $0.baseAddress, $0.count) }
         guard written == content.count else { throw FirstRunError.io("short write to \(tmp)") }
-        guard fsync(fd) == 0 else { throw FirstRunError.io("cannot fsync \(tmp): errno \(errno)") }
+        try fullSync(fd: fd, description: tmp)
         close(fd)
         needsClose = false
         stagedTokenObserver?(tmp)
@@ -291,17 +283,15 @@ public enum FirstRunSetup {
     private static func syncDirectory(at path: String) throws {
         let dirFd = open(path, O_RDONLY)
         guard dirFd >= 0 else {
-            throw FirstRunError.io("cannot open directory \(path) for fsync: errno \(errno)")
+            throw FirstRunError.io("cannot open directory \(path) for sync: errno \(errno)")
         }
         defer { close(dirFd) }
-        guard fsync(dirFd) == 0 else {
-            throw FirstRunError.io("cannot fsync directory \(path): errno \(errno)")
-        }
+        try fullSync(fd: dirFd, description: "directory \(path)")
     }
 
-    /// The lock directory the installer uses for the token file: "$TOKEN_FILE.lock".
+    /// The shared kernel-released `flock(2)` lock file used by all writers of the token file: "$TOKEN_FILE.flock".
     public static func lockPath(for tokenPath: String) -> String {
-        tokenPath + ".lock"
+        tokenPath + ".flock"
     }
 
     /// The login the installer passes to --allow-login. It reads the same fields from

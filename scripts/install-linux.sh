@@ -254,15 +254,79 @@ fi
 install -m 755 "$HERE/oab-computer" "$BASE/oab-computer"
 # 0.11 and earlier kept the token under ~/.config/oab-instance-mcp. Copy it (source only, the old file
 # stays) so existing clients keep working; generate a token only when neither file has one.
+# Both installer writes and `oab-computer rotate-token` share the kernel-released `flock(2)` lock
+# on "$CFG/token.flock" (mode 0600) so concurrent install and rotation never overwrite each other.
+with_token_flock() {
+  local lock_file="$1.flock"
+  shift
+  [ ! -L "$lock_file" ] || { echo "refusing symlink token lock $lock_file" >&2; exit 78; }
+  if command -v flock >/dev/null 2>&1; then
+    (
+      umask 077
+      : >>"$lock_file"
+      chmod 600 "$lock_file"
+    )
+    flock "$lock_file" "$@"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import fcntl, os, sys
+lock = sys.argv[1]
+fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+os.chmod(lock, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+os.set_inheritable(fd, True)
+os.execvp(sys.argv[2], sys.argv[2:])
+' "$lock_file" "$@"
+  elif [ -x /usr/bin/perl ] || command -v perl >/dev/null 2>&1; then
+    # shellcheck disable=SC2016  # Perl variables evaluate inside the Perl interpreter.
+    perl -e '
+use strict; use warnings; use Fcntl qw(:flock O_CREAT O_RDWR O_NOFOLLOW F_SETFD);
+my $lock = shift @ARGV;
+sysopen(my $fh, $lock, O_CREAT | O_RDWR | O_NOFOLLOW, 0600) or die "open $lock: $!\n";
+chmod 0600, $lock or die "chmod $lock: $!\n";
+flock($fh, LOCK_EX) or die "flock $lock: $!\n";
+fcntl($fh, F_SETFD, 0) or die "fcntl $lock: $!\n";
+exec @ARGV or die "exec: $!\n";
+' "$lock_file" "$@"
+  else
+    echo "missing: flock, python3, or perl for token lock" >&2
+    exit 78
+  fi
+}
+
+mkdir -p "$CFG"
+chmod 700 "$CFG"
 OLD_TOKEN="$HOME/.config/oab-instance-mcp/token"
-if [ ! -s "$CFG/token" ] && [ -s "$OLD_TOKEN" ]; then
-  mkdir -p "$CFG"; ( umask 077; cp "$OLD_TOKEN" "$CFG/token" ); chmod 600 "$CFG/token"
-  echo "copied the bearer token from $OLD_TOKEN to $CFG/token"
-fi
-if [ ! -s "$CFG/token" ]; then
-  od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$CFG/token"; printf '\n' >> "$CFG/token"; chmod 600 "$CFG/token"
-  echo "generated bearer token at $CFG/token"
-fi
+# shellcheck disable=SC2016  # Arguments expand inside the locked child shell.
+with_token_flock "$CFG/token" /bin/bash -c '
+  set -e
+  umask 077
+  CFG="$1"
+  OLD_TOKEN="$2"
+  TMP_TOKEN="$CFG/.token.tmp.$$"
+  trap '\''rm -f "$TMP_TOKEN"'\'' EXIT
+  if [ ! -s "$CFG/token" ] && [ -s "$OLD_TOKEN" ]; then
+    cp "$OLD_TOKEN" "$TMP_TOKEN"
+    chmod 600 "$TMP_TOKEN"
+    if [ -n "${OAB_TEST_TOKEN_LOCK_READY_FILE:-}" ] && [ -n "${OAB_TEST_TOKEN_LOCK_GO_FILE:-}" ]; then
+      : >"$OAB_TEST_TOKEN_LOCK_READY_FILE"
+      while [ ! -f "$OAB_TEST_TOKEN_LOCK_GO_FILE" ]; do sleep 0.05; done
+    fi
+    mv "$TMP_TOKEN" "$CFG/token"
+    chmod 600 "$CFG/token"
+    echo "copied the bearer token from $OLD_TOKEN to $CFG/token"
+  elif [ ! -s "$CFG/token" ]; then
+    { od -An -tx1 -N32 /dev/urandom | tr -d " \n"; printf "\n"; } > "$TMP_TOKEN"
+    chmod 600 "$TMP_TOKEN"
+    if [ -n "${OAB_TEST_TOKEN_LOCK_READY_FILE:-}" ] && [ -n "${OAB_TEST_TOKEN_LOCK_GO_FILE:-}" ]; then
+      : >"$OAB_TEST_TOKEN_LOCK_READY_FILE"
+      while [ ! -f "$OAB_TEST_TOKEN_LOCK_GO_FILE" ]; do sleep 0.05; done
+    fi
+    mv "$TMP_TOKEN" "$CFG/token"
+    chmod 600 "$CFG/token"
+    echo "generated bearer token at $CFG/token"
+  fi
+' _ "$CFG" "$OLD_TOKEN"
 
 # Serve is the default: the daemon listens on loopback and `tailscale serve` forwards to it, with
 # forwarded-header identity. Direct bind is opt-in (`--access-mode direct`): the daemon binds the
