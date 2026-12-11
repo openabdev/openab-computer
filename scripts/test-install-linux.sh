@@ -338,6 +338,12 @@ export STUB_SERVE_JSON='{"Web":{"node.example.ts.net:443":{"Handlers":{"/":{"Pro
 run foreign3000 --browser none
 lacks foreign3000 "sudo tailscale serve" calls
 has foreign3000 "leaving non-app-owned tailscale serve mapping untouched" err
+# R4-F5: positive side of the marker gate — marked unit with custom BIND=127.0.0.1:8899 + :8444 -> 8899 IS app-owned.
+mkdir -p "$T/markedcustom/home/.config/systemd/user"
+printf '# oab-computer-installer: marker\n[Service]\nExecStart=/mine\nEnvironment=BIND=127.0.0.1:8899\n' >"$T/markedcustom/home/.config/systemd/user/oab-computer.service"
+export STUB_SERVE_JSON='{"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8899"}}}}}'
+run_rc markedcustom 1 --browser none
+has markedcustom "sudo tailscale serve --https=8444 --set-path=/ off" err
 # 4) R3-F4: same-port sibling handler (/grafana -> :3000) alongside app-owned (/ -> :8795) removes only `/` via `--set-path=/ off`.
 export STUB_SERVE_JSON='{"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"},"/grafana":{"Proxy":"http://127.0.0.1:3000"}}}}}'
 run sibling8444 --browser none --apply-system-changes
@@ -385,6 +391,37 @@ has healthfail "NOT answering on https://node.example.ts.net:8443/healthz" err
 stub curl 'printf "HTTP/2 200\r\n\r\nok\n"'
 OAB_HEALTH_RETRIES=2 run_rc healthnomarker 1 --browser none
 has healthnomarker "NOT answering on https://node.example.ts.net:8443/healthz" err
+# R4-F2: rollback harness cases:
+# (1) marked unit + legacy binary + health failure -> restores both unit & binary byte-for-byte, daemon-reload + restart, exit 1, no serve off.
+stub curl 'exit 22'
+mkdir -p "$T/rollbackmarked/home/.config/systemd/user" "$T/rollbackmarked/home/.local/oab-computer"
+printf '# oab-computer-installer: marker\n[Service]\nExecStart=/old\nEnvironment=BIND=127.0.0.1:8795\n' >"$T/rollbackmarked/home/.config/systemd/user/oab-computer.service"
+printf '#!/bin/sh\necho LEGACY_BIN\n' >"$T/rollbackmarked/home/.local/oab-computer/oab-computer"
+cp "$T/rollbackmarked/home/.config/systemd/user/oab-computer.service" "$T/rb_unit.orig"
+cp "$T/rollbackmarked/home/.local/oab-computer/oab-computer" "$T/rb_bin.orig"
+export STUB_SERVE_JSON='{"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}}}}'
+OAB_HEALTH_RETRIES=2 run_rc rollbackmarked 1 --browser none --apply-system-changes
+unset STUB_SERVE_JSON
+cmp -s "$T/rb_unit.orig" "$T/rollbackmarked/home/.config/systemd/user/oab-computer.service" || fail "rollbackmarked: unit was not restored byte-for-byte"
+cmp -s "$T/rb_bin.orig" "$T/rollbackmarked/home/.local/oab-computer/oab-computer" || fail "rollbackmarked: binary was not restored byte-for-byte"
+has rollbackmarked "systemctl --user daemon-reload" calls
+has rollbackmarked "systemctl --user restart oab-computer.service" calls
+lacks rollbackmarked "sudo tailscale serve" calls
+has rollbackmarked "rolled back oab-computer binary and unit" err
+# (2) foreign unit + health failure -> .service zero mutation, no rollback message.
+mkdir -p "$T/rollbackforeign/home/.config/systemd/user"
+printf '[Service]\nExecStart=/foreign\n' >"$T/rollbackforeign/home/.config/systemd/user/oab-computer.service"
+cp "$T/rollbackforeign/home/.config/systemd/user/oab-computer.service" "$T/rbf_unit.orig"
+STUB_ACTIVE="oab-computer.service" OAB_HEALTH_RETRIES=2 run_rc rollbackforeign 1 --browser none
+cmp -s "$T/rbf_unit.orig" "$T/rollbackforeign/home/.config/systemd/user/oab-computer.service" || fail "rollbackforeign: foreign unit mutated"
+lacks rollbackforeign "rolled back" err
+# (3) INSTANCE_UNIT_LIVE=1 -> no backup/rollback, old unit untouched.
+mkdir -p "$T/instlive/home/.config/systemd/user"
+printf '[Service]\nExecStart=/old11\n' >"$T/instlive/home/.config/systemd/user/oab-instance-mcp.service"
+cp "$T/instlive/home/.config/systemd/user/oab-instance-mcp.service" "$T/instlive.orig"
+STUB_ACTIVE="oab-instance-mcp.service" run instlive --browser none
+cmp -s "$T/instlive.orig" "$T/instlive/home/.config/systemd/user/oab-instance-mcp.service" || fail "instlive: old unit mutated"
+lacks instlive "rolled back" err
 stub curl 'printf "HTTP/2 200\r\nX-OAB-Computer: 1\r\n\r\nok\n"'
 
 # A direct-mode apply run grants the unprivileged user Tailscale operator access for certificate

@@ -186,7 +186,7 @@ the flag.
 | Action | Command | Why |
 | --- | --- | --- |
 | Linger | `sudo loginctl enable-linger $USER` | The daemon and the browser keep running after you log out and start again at boot. Printed only when linger is off. |
-| Tailscale operator / remove stale serve | `sudo tailscale set --operator=$USER` / `sudo tailscale serve --https=8444 off` | Lets the unprivileged daemon fetch its own `tailscale cert` certificate, and removes any legacy app-owned `tailscale serve` `:8444 -> 127.0.0.1:8795` proxy (blocked if present without `--apply-system-changes`). |
+| Tailscale operator / remove stale serve | `sudo tailscale set --operator=$USER` / `sudo tailscale serve --https=8444 --set-path=/ off` | Lets the unprivileged daemon fetch its own `tailscale cert` certificate, and removes only the legacy app-owned `tailscale serve` `:8444 / -> 127.0.0.1:8795` handler (blocked if present without `--apply-system-changes`; sibling paths on `:8444` are preserved). |
 | AppArmor | `printf ... \| sudo tee /etc/apparmor.d/oab-computer-chromium-<id>` then `sudo apparmor_parser -r ...` | Only where `kernel.apparmor_restrict_unprivileged_userns` is 1 (Ubuntu 24.04): Chromium cannot make its sandbox without it. The profile names your own data path, not `/home/*`, and covers every version directory, so it serves later updates. The single glob is the decided design (ADR D7): its path lies in your own data directory, so code running as you could place a file named `chrome` there and run it with `userns` allowed; it needs code execution as you first and gives back only the unprivileged user namespace. `oab-computer browser preflight` prints the exact text. |
 | Libraries | `sudo apt-get install ...` | Libraries the preflight found missing, with the package names. |
 | Fonts | `sudo apt-get install -y fonts-dejavu-core fonts-liberation fonts-noto-cjk fonts-noto-color-emoji` | A server has none and pages render as boxes. Printed only when no font is found, and only in a run that does the browser step (not with `--browser none`). |
@@ -703,7 +703,7 @@ the node's tailnet IPv4 address on the chosen HTTPS port (default **8443**), obt
 certificate material with `tailscale cert`, and renew it in the background. Because `tailscale cert` is a privileged LocalAPI operation,
 the installer runs `sudo tailscale set --operator=$USER` (with `--apply-system-changes`, or prints it otherwise) before starting the unit;
 without that grant the certificate retry loop keeps logging `direct-bind: certificate not updated`.
-If a host still has a historical `:8444 -> 127.0.0.1:8795` `tailscale serve` mapping from an older version, the installer removes only that `/` handler (`sudo tailscale serve --https=8444 --set-path=/ off`) after proving direct health under `--apply-system-changes` (preserving any sibling path handlers on `:8444`), or blocks before mutating units/services if `--apply-system-changes` is omitted. If a kept unit already sets `BIND=off`, custom non-`8795` loopback ports are no longer recorded, so non-`:8444` mappings only emit a warning and should be checked manually (`sudo tailscale serve --https=<port> off`). Certificate issuance is asynchronous; if the first
+If a host still has a historical `:8444 -> 127.0.0.1:8795` `tailscale serve` mapping from an older version, the installer removes only that `/` handler (`sudo tailscale serve --https=8444 --set-path=/ off`) after proving direct health under `--apply-system-changes` (preserving any sibling path handlers on `:8444`), or blocks before mutating units/services if `--apply-system-changes` is omitted. (The `# oab-computer-installer:` line in the unit is an ownership marker so the installer knows whether it may rewrite the unit, not a security/trust boundary.) If a kept unit already sets `BIND=off`, custom non-`8795` loopback ports are no longer recorded, so non-`:8444` mappings only emit a warning and should be checked manually (`sudo tailscale serve --https=<port> off`). Certificate issuance is asynchronous; if the first
 direct TLS connection is not ready yet, inspect `journalctl --user -u oab-computer -f` for the
 `direct-bind:` lines.
 
@@ -858,7 +858,7 @@ systemctl --user status oab-computer
 oab-computer browser status                       # the managed browser: state, containment, display
 journalctl --user -u oab-computer -f            # one line per deny / upstream error
 systemctl --user restart oab-computer           # grants are in memory: re-lend afterwards
-sudo tailscale serve --https=8444 off               # remove any historical app-owned serve mapping if present
+sudo tailscale serve --https=8444 --set-path=/ off   # remove only historical app-owned / mapping if present
 systemctl --user stop oab-computer                    # stop the daemon and the tailnet listener
 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/user/$(id -u) wlr-randr    # outputs the tools see
 ```

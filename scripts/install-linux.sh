@@ -177,7 +177,7 @@ for svc, entry in (d.get("Services") or {}).items():
 }
 
 inspect_stale_serve() {
-  local parsed kind val warned=0
+  local parsed kind val
   compute_legacy_loopback_ports
   if ! parsed="$(parse_stale_serve_json)"; then
     echo "install: ERROR: could not verify stale serve mappings (invalid JSON)" >&2
@@ -187,10 +187,10 @@ inspect_stale_serve() {
     [ -n "$kind" ] || continue
     case "$kind" in
       APP) APP_OWNED_SERVE_PORTS+=("$val") ;;
-      WARN) warned=1; echo "install: WARNING: leaving non-app-owned tailscale serve mapping untouched: $val" >&2 ;;
+      WARN) echo "install: WARNING: leaving non-app-owned tailscale serve mapping untouched: $val" >&2 ;;
     esac
   done <<<"$parsed"
-  if [ "$warned" = 1 ] && [ "$LEGACY_UNIT_BIND_OFF" = 1 ]; then
+  if [ "$LEGACY_UNIT_BIND_OFF" = 1 ]; then
     echo "install: note: kept unit has BIND=off (custom legacy loopback ports are no longer recorded); verify and remove any custom app serve mapping manually with sudo tailscale serve --https=<port> off" >&2
   fi
   if [ "${#APP_OWNED_SERVE_PORTS[@]}" -gt 0 ] && [ "$APPLY" = 0 ]; then
@@ -354,6 +354,11 @@ if [ -z "$ALLOW_LOGIN" ]; then
   case "$ALLOW_LOGIN" in *[[:space:]]*|*[\"\'\\\$\`]*) echo "unexpected Tailscale login; pass --allow-login" >&2; exit 78;; esac
 fi
 
+BIN_BAK=""
+if [ "$INSTANCE_UNIT_LIVE" = 0 ] && [ -f "$BASE/oab-computer" ]; then
+  BIN_BAK="$(mktemp)"
+  cp -p "$BASE/oab-computer" "$BIN_BAK"
+fi
 install -m 755 "$HERE/oab-computer" "$BASE/oab-computer"
 # 0.11 and earlier kept the token under ~/.config/oab-instance-mcp. Copy it (source only, the old file
 # stays) so existing clients keep working; generate a token only when neither file has one.
@@ -610,6 +615,7 @@ else
   if [ "$DAEMON_OK" = 1 ]; then
     echo "daemon: ok (answering on https://$DNS:$SERVE_PORT/healthz)"
     [ -n "${UNIT_BAK:-}" ] && rm -f "$UNIT_BAK" || true
+    [ -n "${BIN_BAK:-}" ] && rm -f "$BIN_BAK" || true
     # Re-validate live serve status right before destructive removal (R3-S3), and use
     # `--set-path=/ off` so any sibling handlers on :8444 are preserved (R3-F4).
     if [ "${#APP_OWNED_SERVE_PORTS[@]}" -gt 0 ]; then
@@ -637,14 +643,16 @@ else
   else
     echo "daemon: NOT answering on https://$DNS:$SERVE_PORT/healthz; see: journalctl --user -u oab-computer.service -n 50" >&2
     if [ -n "${UNIT_BAK:-}" ] && [ "$DAEMON_FOREIGN" = 0 ]; then
+      [ -n "${BIN_BAK:-}" ] && { install -m 755 "$BIN_BAK" "$BASE/oab-computer"; rm -f "$BIN_BAK"; } || true
       cp -f "$UNIT_BAK" "$UNITS/oab-computer.service"
       rm -f "$UNIT_BAK"
       systemctl --user daemon-reload
       systemctl --user restart oab-computer.service || true
-      echo "install: rolled back oab-computer.service to previous unit so legacy serve path remains active." >&2
+      echo "install: rolled back oab-computer binary and unit to previous version so legacy serve path remains active." >&2
     elif [ "${#APP_OWNED_SERVE_PORTS[@]}" -gt 0 ]; then
       echo "install: keeping existing tailscale serve mapping intact because direct health did not succeed." >&2
     fi
+    [ -n "${BIN_BAK:-}" ] && rm -f "$BIN_BAK" || true
     HEALTH_FAILED=1
   fi
 fi
