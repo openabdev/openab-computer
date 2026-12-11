@@ -150,9 +150,8 @@ RestartSec=2
 WantedBy=default.target
 EOF
 
-# 1. Direct-injected defaults (run_rc pins --access-mode direct), no terminal: units, token, no browser
+# 1. Direct-only defaults, no terminal: units, token, no browser
 # unit, no upstream line, nothing downloaded, the root actions printed and not run.
-# The true no-flag default is serve; see `servedefault` below.
 run directdefault --headless-seat
 expect directdefault oab-computer.service ci-user 8795
 expect directdefault oab-seat.service ci-user 8795
@@ -312,37 +311,72 @@ expect portlow oab-computer.service ci-user 8795 65535
 has portlow "direct-bind: the daemon publishes HTTPS on tailnet port 65535 itself" out
 lacks portlow "sudo tailscale serve" out
 
-# Stale tailscale serve mapping (F2 / R2-F2 / R2-F4 / R2-F5 / R2-F6 / R2-F8):
-# 1) R2-F4: app-owned stale mapping without --apply-system-changes exits 1 BEFORE writing unit or touching systemd.
+# Stale tailscale serve mapping (F2 / R2-F2 / R2-F4 / R2-F5 / R2-F6 / R2-F8 / R3-S1 / R3-S3 / R3-F4):
+# 1) R2-F4: app-owned (:8444 / -> 127.0.0.1:8795) without --apply-system-changes exits 1 BEFORE writing unit or touching systemd.
 export STUB_SERVE_JSON='{"TCP":{"8444":{"HTTPS":true}},"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}}}}'
 run_rc staleserve 1 --browser none
-has staleserve "sudo tailscale serve --https=8444 off" err
+has staleserve "sudo tailscale serve --https=8444 --set-path=/ off" err
 has staleserve "stale app-owned tailscale serve mapping detected" err
 [ ! -e "$T/staleserve/home/.config/systemd/user/oab-computer.service" ] || fail "staleserve: unit was written before blocking"
 if grep -qE 'systemctl --user (enable|start|restart)' "$T/staleserve/calls"; then fail "staleserve: systemctl mutated daemon before blocking"; fi
 # 2) R2-F8: with --apply-system-changes, serve off runs AFTER health check succeeds.
 run staleserveapply --browser none --apply-system-changes
-has staleserveapply "sudo tailscale serve --https=8444 off" calls
+has staleserveapply "sudo tailscale serve --https=8444 --set-path=/ off" calls
 s_curl=$(line_of staleserveapply "curl -fsSi")
-s_off=$(line_of staleserveapply "sudo tailscale serve --https=8444 off")
+s_off=$(line_of staleserveapply "sudo tailscale serve --https=8444 --set-path=/ off")
 [ -n "$s_curl" ] && [ -n "$s_off" ] && [ "$s_curl" -lt "$s_off" ] || fail "staleserveapply: stale serve removed before health check ($s_curl vs $s_off)"
-# 3) ER-B11-2: non-app-owned shapes (unrelated :443->3000, AllowFunnel, subpath/multi-handler) are warned and NOT blocked/removed.
-export STUB_SERVE_JSON='{"AllowFunnel":{"node.example.ts.net:8445":true},"Web":{"node.example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}},"node.example.ts.net:8445":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}},"node.example.ts.net:8446":{"Handlers":{"/sub":{"Proxy":"http://127.0.0.1:8795"}}}}}'
+# 3) ER-B11-5 (R3-S1): :443->8795, :8445->8795, AllowFunnel, subpath, and unmarked foreign BIND=3000 + :443->3000 are warning-only (with & without --apply).
+export STUB_SERVE_JSON='{"AllowFunnel":{"node.example.ts.net:8444":true},"Web":{"node.example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}},"node.example.ts.net:8445":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}},"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}}}}'
 run nonappserve --browser none
 lacks nonappserve "sudo tailscale serve" calls
 has nonappserve "leaving non-app-owned tailscale serve mapping untouched" err
-# 4) ER-B11-4: --headless-seat + stale + --apply-system-changes runs set --operator and serve off exactly once.
+run nonappserveapply --browser none --apply-system-changes
+lacks nonappserveapply "sudo tailscale serve" calls
+mkdir -p "$T/foreign3000/home/.config/systemd/user"
+printf '[Service]\nExecStart=/mine\nEnvironment=BIND=127.0.0.1:3000\n' >"$T/foreign3000/home/.config/systemd/user/oab-computer.service"
+export STUB_SERVE_JSON='{"Web":{"node.example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}}}}'
+run foreign3000 --browser none
+lacks foreign3000 "sudo tailscale serve" calls
+has foreign3000 "leaving non-app-owned tailscale serve mapping untouched" err
+# 4) R3-F4: same-port sibling handler (/grafana -> :3000) alongside app-owned (/ -> :8795) removes only `/` via `--set-path=/ off`.
+export STUB_SERVE_JSON='{"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"},"/grafana":{"Proxy":"http://127.0.0.1:3000"}}}}}'
+run sibling8444 --browser none --apply-system-changes
+has sibling8444 "sudo tailscale serve --https=8444 --set-path=/ off" calls
+has sibling8444 "leaving non-app-owned tailscale serve mapping untouched: Web node.example.ts.net:8444 /grafana" err
+# 5) ER-B11-4: --headless-seat + stale + --apply-system-changes runs set --operator and serve off exactly once.
 export STUB_SERVE_JSON='{"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}}}}'
 run headlessstale --browser none --headless-seat --apply-system-changes
 [ "$(grep -c 'sudo tailscale set --operator=' "$T/headlessstale/calls")" = 1 ] || fail "headlessstale: expected 1 set --operator call"
-[ "$(grep -c 'sudo tailscale serve --https=8444 off' "$T/headlessstale/calls")" = 1 ] || fail "headlessstale: expected 1 serve off call"
+[ "$(grep -c 'sudo tailscale serve --https=8444 --set-path=/ off' "$T/headlessstale/calls")" = 1 ] || fail "headlessstale: expected 1 serve off call"
 unset STUB_SERVE_JSON
-# 5) ER-B11-3: invalid JSON from tailscale serve status fails closed before unit/daemon.
+# 6) ER-B11-3: invalid JSON from tailscale serve status fails closed before unit/daemon.
 export STUB_SERVE_JSON='{not-json'
 run_rc badservejson 1 --browser none
 has badservejson "could not verify stale serve mappings" err
 [ ! -e "$T/badservejson/home/.config/systemd/user/oab-computer.service" ] || fail "badservejson: unit written on serve status parse failure"
 unset STUB_SERVE_JSON
+# 7) ER-B11-7 (R3-S3): if serve status mutates to non-app-owned during health check, revalidation skips serve off.
+SERVE_FIX="$T/er_b11_7_serve.json"
+printf '%s' '{"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}}}}' > "$SERVE_FIX"
+stub tailscale 'case "$1 $2" in
+  "status --json") echo '"'"'{"Self":{"UserID":7,"DNSName":"node.example.ts.net."},"User":{"7":{"LoginName":"ci-user"}}}'"'"';;
+  "debug prefs") echo "{\"OperatorUser\":\"${STUB_OPERATOR:-}\"}";;
+  "serve status") cat "'"$SERVE_FIX"'";;
+  "ip -4") echo "100.64.0.1";;
+esac
+exit 0'
+stub curl 'printf '"'"'{"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}}}}'"'"' > "'"$SERVE_FIX"'"; printf "HTTP/2 200\r\nX-OAB-Computer: 1\r\n\r\nok\n"'
+run revalidate --browser none --apply-system-changes
+lacks revalidate "sudo tailscale serve" calls
+has revalidate "is no longer app-owned; skipping serve off" err
+stub tailscale 'case "$1 $2" in
+  "status --json") echo '"'"'{"Self":{"UserID":7,"DNSName":"node.example.ts.net."},"User":{"7":{"LoginName":"ci-user"}}}'"'"';;
+  "debug prefs") echo "{\"OperatorUser\":\"${STUB_OPERATOR:-}\"}";;
+  "serve status") [ -n "${STUB_SERVE_JSON:-}" ] && printf "%s\n" "$STUB_SERVE_JSON" || echo "{}";;
+  "ip -4") echo "100.64.0.1";;
+esac
+exit 0'
+stub curl 'printf "HTTP/2 200\r\nX-OAB-Computer: 1\r\n\r\nok\n"'
 
 # Health check failure (F3 / R2-F12): exits 1 on non-200 OR 200 without X-OAB-Computer marker.
 stub curl 'exit 22'
@@ -525,8 +559,8 @@ run ownmarked --browser none
 run ownmarked --browser none --serve-port 9443
 grep -q 'MCP_DIRECT_BIND_PORT=9443' "$(UNITD ownmarked)/oab-computer.service" || fail "ownmarked: a unit with the marker was not rewritten"
 
-# 9e. An unmarked oab-seat.service is left byte for byte, and a kept daemon unit's port drives the
-# health check and the serve command (not --port).
+# 9e. An unmarked oab-seat.service is left byte for byte, and a kept daemon unit's direct port drives the
+# health check (not --serve-port).
 mkdir -p "$(UNITD ownseat)"
 printf '[Service]\nExecStart=/my/sway\n' >"$(UNITD ownseat)/oab-seat.service"
 cp "$(UNITD ownseat)/oab-seat.service" "$T/ownseat.orig"

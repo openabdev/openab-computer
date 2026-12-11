@@ -142,6 +142,7 @@ fn outbound_process_serves_observe_without_http_and_redials_only_when_allowed() 
     let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
     let bind = occupied.local_addr().unwrap();
     let mut command = daemon_command(&mock, &path);
+    // Intentionally set BIND to verify --switchboard never binds an HTTP listener.
     command.env("BIND", bind.to_string());
     let mut daemon = Daemon(command.spawn().unwrap());
 
@@ -315,6 +316,7 @@ fn invalid_daemon_options_fail_before_http_start() {
         let mut daemon = Daemon(
             Command::new(env!("CARGO_BIN_EXE_oab-computer"))
                 .args(args)
+                // Intentionally set BIND to verify invalid CLI options exit 2 before HTTP setup.
                 .env("BIND", occupied.local_addr().unwrap().to_string())
                 .env("MCP_INSECURE_LOCAL", "1")
                 .stderr(Stdio::piped())

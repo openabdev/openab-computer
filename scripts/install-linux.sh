@@ -106,26 +106,37 @@ run_root() {
   return 126
 }
 
-# Inspect pre-existing tailscale serve mappings BEFORE any file/unit/daemon mutation (R2-F2, R2-F4, R2-F5, R2-F7).
+# Inspect pre-existing tailscale serve mappings BEFORE any file/unit/daemon mutation (R2-F2, R2-F4, R2-F5, R2-F7, R3-S1, R3-F4).
 # Fails closed if `tailscale serve status --json` fails or emits invalid JSON.
-# Only app-owned tailnet-only single-`/` mappings targeting a historical loopback port (8795 or kept unit BIND)
-# are marked for removal/blocking; unrelated ports, Funnel, subpaths, multi-handler, TCP, or Services
-# mappings are left untouched with a warning.
+# Only the historical :8444 tailnet-only `/` handler targeting a known app loopback port (8795, or a
+# marked installer unit's BIND=127.0.0.1:<port>) is app-owned; unrelated ports, Funnel, subpaths,
+# TCP, or Services mappings are left untouched with a warning. Same-port sibling handlers (e.g.
+# /grafana) are preserved via `--set-path=/ off`.
 APP_OWNED_SERVE_PORTS=()
-inspect_stale_serve() {
-  local serve_json legacy_ports="8795" kept_bind kind val
+LEGACY_UNIT_BIND_OFF=0
+LEGACY_LOOPBACK_PORTS="8795"
+
+compute_legacy_loopback_ports() {
+  local kept_bind
   if [ -f "$UNITS/oab-computer.service" ]; then
-    kept_bind="$(sed -nE 's/^Environment="?BIND=127\.0\.0\.1:([0-9]+)"?$/\1/p' "$UNITS/oab-computer.service" | tail -1)"
-    if [ -n "$kept_bind" ] && [ "$kept_bind" != "8795" ]; then
-      legacy_ports="$legacy_ports,$kept_bind"
+    if grep -qiE '^Environment="?BIND=off"?$' "$UNITS/oab-computer.service"; then
+      LEGACY_UNIT_BIND_OFF=1
+    elif grep -qF '# oab-computer-installer:' "$UNITS/oab-computer.service"; then
+      kept_bind="$(sed -nE 's/^Environment="?BIND=127\.0\.0\.1:([0-9]+)"?$/\1/p' "$UNITS/oab-computer.service" | tail -1)"
+      if [ -n "$kept_bind" ] && [ "$kept_bind" != "8795" ]; then
+        LEGACY_LOOPBACK_PORTS="8795,$kept_bind"
+      fi
     fi
   fi
+}
+
+parse_stale_serve_json() {
+  local serve_json
   if ! serve_json="$(tailscale serve status --json 2>/dev/null)"; then
     echo "install: ERROR: could not verify stale serve mappings (tailscale serve status failed)" >&2
-    exit 1
+    return 1
   fi
-  local parsed
-  if ! parsed="$(printf '%s' "$serve_json" | python3 -c '
+  printf '%s' "$serve_json" | python3 -c '
 import sys, json, re
 legacy = set(sys.argv[1].split(","))
 try:
@@ -145,14 +156,13 @@ for host, entry in (d.get("Web") or {}).items():
     is_funnel = bool(funnel_map.get(host))
     m_port = re.search(r":(\d+)$", host)
     port = m_port.group(1) if m_port else ""
-    if (not is_funnel) and len(handlers) == 1 and "/" in handlers and port:
-        proxy = (handlers["/"].get("Proxy") or "").strip()
-        m_tgt = loop_re.match(proxy)
-        if m_tgt and m_tgt.group(2) in legacy:
-            print(f"APP\t{port}")
-            continue
     for path, h in handlers.items():
-        proxy = (h.get("Proxy") or "") if isinstance(h, dict) else ""
+        proxy = (h.get("Proxy") or "").strip() if isinstance(h, dict) else ""
+        if (not is_funnel) and port == "8444" and path == "/":
+            m_tgt = loop_re.match(proxy)
+            if m_tgt and m_tgt.group(2) in legacy:
+                print(f"APP\t{port}")
+                continue
         if any_loop_re.search(proxy):
             print(f"WARN\tWeb {host} {path} -> {proxy} (funnel={is_funnel})")
 for p, entry in (d.get("TCP") or {}).items():
@@ -163,7 +173,13 @@ for svc, entry in (d.get("Services") or {}).items():
     s = json.dumps(entry)
     if any_loop_re.search(s):
         print(f"WARN\tServices {svc} -> {s}")
-' "$legacy_ports")"; then
+' "$LEGACY_LOOPBACK_PORTS"
+}
+
+inspect_stale_serve() {
+  local parsed kind val warned=0
+  compute_legacy_loopback_ports
+  if ! parsed="$(parse_stale_serve_json)"; then
     echo "install: ERROR: could not verify stale serve mappings (invalid JSON)" >&2
     exit 1
   fi
@@ -171,13 +187,16 @@ for svc, entry in (d.get("Services") or {}).items():
     [ -n "$kind" ] || continue
     case "$kind" in
       APP) APP_OWNED_SERVE_PORTS+=("$val") ;;
-      WARN) echo "install: WARNING: leaving non-app-owned tailscale serve mapping untouched: $val" >&2 ;;
+      WARN) warned=1; echo "install: WARNING: leaving non-app-owned tailscale serve mapping untouched: $val" >&2 ;;
     esac
   done <<<"$parsed"
+  if [ "$warned" = 1 ] && [ "$LEGACY_UNIT_BIND_OFF" = 1 ]; then
+    echo "install: note: kept unit has BIND=off (custom legacy loopback ports are no longer recorded); verify and remove any custom app serve mapping manually with sudo tailscale serve --https=<port> off" >&2
+  fi
   if [ "${#APP_OWNED_SERVE_PORTS[@]}" -gt 0 ] && [ "$APPLY" = 0 ]; then
     echo "install: ERROR: stale app-owned tailscale serve mapping detected; remove it before installing or re-run with --apply-system-changes:" >&2
     for p in "${APP_OWNED_SERVE_PORTS[@]}"; do
-      echo "  sudo tailscale serve --https=$p off" >&2
+      echo "  sudo tailscale serve --https=$p --set-path=/ off" >&2
     done
     exit 1
   fi
@@ -463,6 +482,11 @@ UNIT
       echo "That unit still sets MCP_UPSTREAM; a managed browser wins over it (D5). Remove the line at cutover (docs/linux-setup.md)." >&2
     fi
   else
+    UNIT_BAK=""
+    if [ -f "$UNITS/oab-computer.service" ]; then
+      UNIT_BAK="$(mktemp)"
+      cp -f "$UNITS/oab-computer.service" "$UNIT_BAK"
+    fi
     mv -f "$UNIT_TMP" "$UNITS/oab-computer.service"
   fi
 }
@@ -585,14 +609,40 @@ else
   done
   if [ "$DAEMON_OK" = 1 ]; then
     echo "daemon: ok (answering on https://$DNS:$SERVE_PORT/healthz)"
-    # Remove stale app-owned tailscale serve mappings ONLY after direct health is proven (R2-F8).
-    for sp in ${APP_OWNED_SERVE_PORTS[@]+"${APP_OWNED_SERVE_PORTS[@]}"}; do
-      want_root "sudo tailscale serve --https=$sp off" "removes stale app-owned tailscale serve proxy after direct health succeeded"
-    done
-    flush_root
+    [ -n "${UNIT_BAK:-}" ] && rm -f "$UNIT_BAK" || true
+    # Re-validate live serve status right before destructive removal (R3-S3), and use
+    # `--set-path=/ off` so any sibling handlers on :8444 are preserved (R3-F4).
+    if [ "${#APP_OWNED_SERVE_PORTS[@]}" -gt 0 ]; then
+      if fresh_parsed="$(parse_stale_serve_json)"; then
+        fresh_ports=()
+        while IFS=$'\t' read -r kind val; do
+          [ "$kind" = APP ] && fresh_ports+=("$val")
+        done <<<"$fresh_parsed"
+        for sp in "${APP_OWNED_SERVE_PORTS[@]}"; do
+          still_app=0
+          for fp in ${fresh_ports[@]+"${fresh_ports[@]}"}; do
+            [ "$fp" = "$sp" ] && still_app=1
+          done
+          if [ "$still_app" = 1 ]; then
+            want_root "sudo tailscale serve --https=$sp --set-path=/ off" "removes stale app-owned tailscale serve / proxy after direct health succeeded"
+          else
+            echo "install: WARNING: tailscale serve :$sp changed before removal and is no longer app-owned; skipping serve off" >&2
+          fi
+        done
+        flush_root
+      else
+        echo "install: WARNING: could not revalidate tailscale serve status before removal; skipping serve off" >&2
+      fi
+    fi
   else
     echo "daemon: NOT answering on https://$DNS:$SERVE_PORT/healthz; see: journalctl --user -u oab-computer.service -n 50" >&2
-    if [ "${#APP_OWNED_SERVE_PORTS[@]}" -gt 0 ]; then
+    if [ -n "${UNIT_BAK:-}" ] && [ "$DAEMON_FOREIGN" = 0 ]; then
+      cp -f "$UNIT_BAK" "$UNITS/oab-computer.service"
+      rm -f "$UNIT_BAK"
+      systemctl --user daemon-reload
+      systemctl --user restart oab-computer.service || true
+      echo "install: rolled back oab-computer.service to previous unit so legacy serve path remains active." >&2
+    elif [ "${#APP_OWNED_SERVE_PORTS[@]}" -gt 0 ]; then
       echo "install: keeping existing tailscale serve mapping intact because direct health did not succeed." >&2
     fi
     HEALTH_FAILED=1

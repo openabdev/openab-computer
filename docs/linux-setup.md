@@ -208,7 +208,7 @@ tarballs are built in a Debian 12 container as the low glibc 2.36 build baseline
 Ubuntu 22.04/24.04, Debian 13, Raspberry Pi OS (trixie), and later (checked by `scripts/check-glibc-floor.sh`, see
 [releasing.md](releasing.md#linux-release-gates)).
 
-`smoke.sh` runs the binary with `MCP_INSECURE_LOCAL=1` against `mock_runtime.py` on loopback.
+`smoke.sh` runs the binary in direct-only TLS mode against `mock_runtime.py` using a stubbed tailnet address and `MCP_TOKEN`.
 It does not need the desktop or the network, so run it first when something is off. The same
 smoke runs in CI on amd64 and arm64 for every push.
 
@@ -703,7 +703,7 @@ the node's tailnet IPv4 address on the chosen HTTPS port (default **8443**), obt
 certificate material with `tailscale cert`, and renew it in the background. Because `tailscale cert` is a privileged LocalAPI operation,
 the installer runs `sudo tailscale set --operator=$USER` (with `--apply-system-changes`, or prints it otherwise) before starting the unit;
 without that grant the certificate retry loop keeps logging `direct-bind: certificate not updated`.
-If a host still has a historical `tailscale serve` mapping from an older version, the installer removes it (under `--apply-system-changes`) or blocks with the exact removal command so the retired loopback port cannot be exposed. Certificate issuance is asynchronous; if the first
+If a host still has a historical `:8444 -> 127.0.0.1:8795` `tailscale serve` mapping from an older version, the installer removes only that `/` handler (`sudo tailscale serve --https=8444 --set-path=/ off`) after proving direct health under `--apply-system-changes` (preserving any sibling path handlers on `:8444`), or blocks before mutating units/services if `--apply-system-changes` is omitted. If a kept unit already sets `BIND=off`, custom non-`8795` loopback ports are no longer recorded, so non-`:8444` mappings only emit a warning and should be checked manually (`sudo tailscale serve --https=<port> off`). Certificate issuance is asynchronous; if the first
 direct TLS connection is not ready yet, inspect `journalctl --user -u oab-computer -f` for the
 `direct-bind:` lines.
 
