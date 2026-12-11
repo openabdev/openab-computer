@@ -69,4 +69,53 @@ final class HTTPConformanceTests: XCTestCase {
             }
         }
     }
+
+    func testHTTPEndpointLiveReloadsRotatedTokenFileWithoutRestart() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("oab-live-reload-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let tokenPath = dir.appendingPathComponent("token").path
+        let first = try FirstRunSetup.rotateToken(at: tokenPath)
+
+        var logs: [String] = []
+        let logLock = NSLock()
+        let ep = MCPHTTPEndpoint(
+            server: MCPServer(name: "t", version: "0", tools: [EchoTool()]),
+            auth: AuthPolicy(bearerToken: first),
+            tokenFile: tokenPath,
+            log: { msg in logLock.lock(); logs.append(msg); logLock.unlock() }
+        )
+
+        let reqWith: (String) -> HTTPRequest = { tok in
+            HTTPRequest(method: "POST", path: "/mcp", query: nil,
+                        headers: ["authorization": "Bearer \(tok)", "content-type": "application/json"],
+                        body: Data("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}".utf8))
+        }
+
+        let r1 = await ep.handle(reqWith(first), remoteIsLoopback: false)
+        XCTAssertEqual(r1.status, 200)
+
+        // Ensure mtime/inode advance and rotate via FirstRunSetup.rotateToken.
+        usleep(20_000)
+        let second = try FirstRunSetup.rotateToken(at: tokenPath)
+        XCTAssertNotEqual(first, second)
+
+        let rOldAfterRotate = await ep.handle(reqWith(first), remoteIsLoopback: false)
+        XCTAssertEqual(rOldAfterRotate.status, 401)
+        let rNewAfterRotate = await ep.handle(reqWith(second), remoteIsLoopback: false)
+        XCTAssertEqual(rNewAfterRotate.status, 200)
+
+        // Empty token file retains last known good token.
+        usleep(20_000)
+        try "  \n".write(toFile: tokenPath, atomically: false, encoding: .utf8)
+        let rEmptyFile = await ep.handle(reqWith(second), remoteIsLoopback: false)
+        XCTAssertEqual(rEmptyFile.status, 200)
+
+        logLock.lock()
+        let joined = logs.joined(separator: "\n")
+        logLock.unlock()
+        XCTAssertFalse(joined.contains(first), "logs must never print tokens")
+        XCTAssertFalse(joined.contains(second), "logs must never print tokens")
+    }
 }

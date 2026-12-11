@@ -440,6 +440,33 @@ mkdir -p "$BASE" "$LOG_DIR" "$(dirname "$PLIST")" "$(dirname "$(dirname "$TOKEN_
 # rotates it. FirstRunSetup.swift applies the same rule and the same source order.
 MAY_MIGRATE=0
 if mkdir -m 700 "$(dirname "$TOKEN_FILE")" 2>/dev/null; then MAY_MIGRATE=1; fi
+# A usable token has a non-whitespace character, the same test as FirstRunSetup.readToken.
+usable_token() { [ -f "$1" ] && [ -n "$(/usr/bin/tr -d '[:space:]' <"$1")" ]; }
+
+# Shared kernel-released flock(2) helper on "<token>.flock" (mode 0600, O_NOFOLLOW) so
+# installer carry-over/migration/generation, FirstRunSetup.loadOrCreateToken, and
+# `oab-computer rotate-token` never act on stale missing-token state or overwrite each other.
+with_token_flock() {
+  local lock_file="$1.flock"
+  shift
+  [ -x /usr/bin/perl ] || {
+    echo "installer: missing required /usr/bin/perl for token lock" >&2
+    exit 70
+  }
+  # shellcheck disable=SC2016  # Perl variables evaluate inside the Perl interpreter.
+  /usr/bin/perl -e '
+    use strict;
+    use warnings;
+    use Fcntl qw(:flock O_CREAT O_RDWR O_NOFOLLOW F_SETFD);
+    my $lock = shift @ARGV;
+    sysopen(my $fh, $lock, O_CREAT | O_RDWR | O_NOFOLLOW, 0600) or die "open $lock: $!\n";
+    chmod(0600, $fh) or die "fchmod $lock: $!\n";
+    flock($fh, LOCK_EX) or die "flock $lock: $!\n";
+    fcntl($fh, F_SETFD, 0) or die "fcntl $lock: $!\n";
+    exec @ARGV or die "exec: $!\n";
+  ' "$lock_file" "$@"
+}
+
 # When the config directory was moved aside, carry over what is safely readable, by CONTENT only.
 # Each file must be a regular file, not a symlink, with a single link, and readable by this uid; it is read through
 # its path (never followed, never re-owned) and written as a new user-owned 0600 file. The old directory is untouched.
@@ -454,22 +481,30 @@ if [ "$MAY_MIGRATE" = 1 ] && [ -n "$CONFIG_ASIDE" ]; then
     dst="$(dirname "$TOKEN_FILE")/$f"
     tmp="$(dirname "$TOKEN_FILE")/.$f.carry.$$"
     if [ ! -L "$CONFIG_ASIDE" ] && [ ! -L "$src" ] && [ -f "$src" ] && [ -r "$src" ] &&
-       [ "$(/usr/bin/stat -f %l "$src")" = 1 ] && [ -n "$(/usr/bin/tr -d '[:space:]' <"$src" 2>/dev/null)" ] &&
-       (
-         umask 077
-         if [ "$f" = token ]; then
-           got=0
-           for _ in $(/usr/bin/seq 1 50); do
-             if mkdir "$TOKEN_FILE.lock" 2>/dev/null; then got=1; break; fi
-             sleep 0.1
-           done
-           [ "$got" = 1 ] || exit 1
-           trap 'rm -rf "$TOKEN_FILE.lock"' EXIT
-         fi
-         /bin/cat "$src" >"$tmp" && mv "$tmp" "$dst"
-       ) 2>/dev/null; then
-      chmod 600 "$dst"
-      CARRIED="$CARRIED $f"
+       [ "$(/usr/bin/stat -f %l "$src")" = 1 ] && [ -n "$(/usr/bin/tr -d '[:space:]' <"$src" 2>/dev/null)" ]; then
+      if [ "$f" = token ]; then
+        # shellcheck disable=SC2016  # Arguments expand inside the locked child shell.
+        if with_token_flock "$TOKEN_FILE" /bin/bash -c '
+          set -e
+          umask 077
+          src="$1" tmp="$2" dst="$3"
+          trap '\''rm -f "$tmp"'\'' EXIT
+          [ ! -s "$dst" ] || exit 0
+          /bin/cat "$src" >"$tmp" && chmod 600 "$tmp" && mv "$tmp" "$dst"
+        ' _ "$src" "$tmp" "$dst" 2>/dev/null; then
+          chmod 600 "$dst"
+          CARRIED="$CARRIED $f"
+        else
+          rm -f "$tmp"
+          LOST="$LOST $f"
+        fi
+      elif ( umask 077; /bin/cat "$src" >"$tmp" && mv "$tmp" "$dst" ) 2>/dev/null; then
+        chmod 600 "$dst"
+        CARRIED="$CARRIED $f"
+      else
+        rm -f "$tmp"
+        LOST="$LOST $f"
+      fi
     else
       rm -f "$tmp"
       LOST="$LOST $f"
@@ -481,29 +516,32 @@ if [ "$MAY_MIGRATE" = 1 ] && [ -n "$CONFIG_ASIDE" ]; then
     echo "installer: switchboard.profile is set to observe; switchboard.profile and switchboard.secure-set-value in $CONFIG_ASIDE were not carried over (edit $(dirname "$TOKEN_FILE")/switchboard.profile to change it)." >&2 ;;
   esac
 fi
-# A usable token has a non-whitespace character, the same test as FirstRunSetup.readToken.
-usable_token() { [ -f "$1" ] && [ -n "$(/usr/bin/tr -d '[:space:]' <"$1")" ]; }
 
 # Generate once and preserve across every update. No release artifact or package
-# ever contains a user bearer token. An atomic mkdir lock prevents two concurrent
-# Installer.app attempts from racing and rotating the token clients already hold.
-# The lock directory and every staged file are private (umask 077): no byte of a token is group/other readable.
-(
+# ever contains a user bearer token. Holding "$TOKEN_FILE.flock" serializes this
+# installer, FirstRunSetup.loadOrCreateToken, and `oab-computer rotate-token`.
+# Every staged file is private (umask 077, mode 600): no byte of a token is group/other readable.
+# shellcheck disable=SC2016  # Arguments expand inside the locked child shell.
+with_token_flock "$TOKEN_FILE" /bin/bash -c '
+  set -e
   umask 077
-  LOCK="$TOKEN_FILE.lock"
-  acquired=0
-  for _ in $(/usr/bin/seq 1 50); do
-    if mkdir "$LOCK" 2>/dev/null; then acquired=1; break; fi
-    sleep 0.1
-  done
-  [ "$acquired" = 1 ] || { echo "installer: timed out waiting for token lock" >&2; exit 70; }
-  TMP_TOKEN="$LOCK/token"
-  trap 'rm -rf "$LOCK"' EXIT
+  TOKEN_FILE="$1"
+  MAY_MIGRATE="$2"
+  LEGACY_TOKEN_FILE="$3"
+  OLDEST_TOKEN_FILE="$4"
+  usable_token() { [ -f "$1" ] && [ -n "$(/usr/bin/tr -d '\''[:space:]'\'' <"$1")" ]; }
+  TMP_TOKEN="$(dirname "$TOKEN_FILE")/.token.tmp.$$"
+  trap '\''rm -f "$TMP_TOKEN"'\'' EXIT
   # Copy, never move: the installed 0.11.0 agent keeps reading its file. The 0.11.0 path wins over the pre-0.4.0 one.
   if [ "$MAY_MIGRATE" = 1 ] && [ ! -s "$TOKEN_FILE" ]; then
     for src in "$LEGACY_TOKEN_FILE" "$OLDEST_TOKEN_FILE"; do
       if usable_token "$src"; then
-        cat "$src" >"$TMP_TOKEN"
+        /bin/cat "$src" >"$TMP_TOKEN"
+        chmod 600 "$TMP_TOKEN"
+        if [ -n "${OAB_TEST_TOKEN_LOCK_READY_FILE:-}" ] && [ -n "${OAB_TEST_TOKEN_LOCK_GO_FILE:-}" ]; then
+          : >"$OAB_TEST_TOKEN_LOCK_READY_FILE"
+          while [ ! -f "$OAB_TEST_TOKEN_LOCK_GO_FILE" ]; do /bin/sleep 0.05; done
+        fi
         mv "$TMP_TOKEN" "$TOKEN_FILE"
         echo "installer: token copied from $src (the old file is left in place)" >&2
         break
@@ -512,9 +550,17 @@ usable_token() { [ -f "$1" ] && [ -n "$(/usr/bin/tr -d '[:space:]' <"$1")" ]; }
   fi
   if [ ! -s "$TOKEN_FILE" ]; then
     /usr/bin/openssl rand -hex 32 >"$TMP_TOKEN"
+    chmod 600 "$TMP_TOKEN"
+    if [ -n "${OAB_TEST_TOKEN_LOCK_READY_FILE:-}" ] && [ -n "${OAB_TEST_TOKEN_LOCK_GO_FILE:-}" ]; then
+      : >"$OAB_TEST_TOKEN_LOCK_READY_FILE"
+      while [ ! -f "$OAB_TEST_TOKEN_LOCK_GO_FILE" ]; do /bin/sleep 0.05; done
+    fi
     mv "$TMP_TOKEN" "$TOKEN_FILE"
   fi
-)
+' _ "$TOKEN_FILE" "$MAY_MIGRATE" "$LEGACY_TOKEN_FILE" "$OLDEST_TOKEN_FILE" || {
+  echo "installer: failed to write token under lock" >&2
+  exit 70
+}
 chmod 600 "$TOKEN_FILE"
 
 LCTL="${OAB_TEST_LAUNCHCTL:-/bin/launchctl}"

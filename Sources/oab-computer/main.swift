@@ -12,6 +12,38 @@ if PermissionCheckCommand.isInvocation(Array(CommandLine.arguments.dropFirst()))
     exit(PermissionCheckCommand.exitCode(reader: SystemCorePermissionReader()))
 }
 
+// First-class rotation subcommand: `oab-computer rotate-token [--token-file <path>]`.
+if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "rotate-token" {
+    var rotArgs = Array(CommandLine.arguments.dropFirst(2))
+    var targetPath: String? = nil
+    while !rotArgs.isEmpty {
+        let flag = rotArgs.removeFirst()
+        switch flag {
+        case "--token-file":
+            guard !rotArgs.isEmpty else {
+                fputs("rotate-token: missing value for --token-file\n", stderr)
+                exit(2)
+            }
+            targetPath = (rotArgs.removeFirst() as NSString).expandingTildeInPath
+        case "-h", "--help":
+            print("USAGE: oab-computer rotate-token [--token-file <path>]")
+            exit(0)
+        default:
+            fputs("rotate-token: unknown argument \(flag)\n", stderr)
+            exit(2)
+        }
+    }
+    let resolved = targetPath ?? FirstRunSetup.tokenPath(home: FirstRunSetup.homeDirectory())
+    do {
+        _ = try FirstRunSetup.rotateToken(at: resolved)
+        print("rotated token at \(resolved)")
+        exit(0)
+    } catch {
+        fputs("rotate-token: \(error)\n", stderr)
+        exit(1)
+    }
+}
+
 struct Options {
     var path = "/mcp"
     var allowLogins: Set<String> = []
@@ -48,6 +80,7 @@ func usage() -> Never {
     USAGE: oab-computer [--path /mcp] [--direct-bind-port 8443]
                         [--allow-login <email>]... (--token <str> | --token-file <path>)
                         [--quiet] [--menu-bar] [--public-url <https://…/mcp>]
+           oab-computer rotate-token [--token-file <path>]
 
     With no arguments (a Finder launch): starts the menu bar app and binds only the node's
     tailnet IPv4 address on port 8443 with TLS, with a bearer token at ~/.config/oab-computer/token
@@ -238,11 +271,14 @@ if firstRunLaunch {
         firstRunNotice = plan.notice
         firstRunLines = plan.logLines
     } catch {
-        showFirstRunAlert("Could not prepare the token file: \(error). Quit any other oab-computer that is running, " +
-                          "remove \(FirstRunSetup.lockPath(for: FirstRunSetup.tokenPath(home: home))) if it is left over from a crash, " +
+        showFirstRunAlert("Could not prepare the token file: \(error). Quit any other oab-computer or installer that is running, " +
                           "then open the app again. Details are in \(FirstRunSetup.logPath(home: home)).")
         exit(73)
     }
+}
+
+if opts.token != nil && opts.tokenFile != nil {
+    fputs("set only one of --token or --token-file\n", stderr); exit(64)
 }
 
 if let f = opts.tokenFile {
@@ -374,7 +410,11 @@ let tailnetDisabledForTests = ProcessInfo.processInfo.environment["OAB_COMPUTER_
 #else
 let tailnetDisabledForTests = false
 #endif
-let endpoint = MCPHTTPEndpoint(path: opts.path, server: server, auth: auth, attach: attachManager, log: log)
+let expandedTokenFile = opts.tokenFile.map { ($0 as NSString).expandingTildeInPath }
+let tokenMonitor = expandedTokenFile.map { TokenFileMonitor(path: $0) }
+let liveTokenProvider = LiveTokenProvider(monitor: tokenMonitor, fallback: opts.token)
+let endpoint = MCPHTTPEndpoint(path: opts.path, server: server, auth: auth, attach: attachManager,
+                               tokenFile: expandedTokenFile, tokenMonitor: tokenMonitor, log: log)
 
 // Tailnet direct-bind (openabdev/openab-computer#288) is the sole network listener.
 // If no tailnet address or CLI is available, no network listener is started (no loopback fallback).
@@ -527,6 +567,7 @@ if opts.menuBar {
             url: StatePaths.migrationNotesURL(stateDirectory: opts.stateDirectory),
             log: log)
         let ctrl = StatusItemController(version: version, url: publicURL, logPath: logPath, token: opts.token,
+                                        tokenProvider: { liveTokenProvider.currentToken(log: log) },
                                         attach: attachManager, switchboard: switchboardSupervisor, notice: firstRunNotice,
                                         upstreams: opts.upstreams.map { NetworkUpstream(name: $0.0, url: $0.1) },
                                         attachEnabled: opts.attach, browserReport: { await browserRouter.report() },

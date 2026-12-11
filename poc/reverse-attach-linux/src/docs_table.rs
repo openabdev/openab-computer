@@ -77,8 +77,8 @@ const FLAGS: &[Flag] = &[
 /// `(name, read by, meaning)`.
 const ENV: &[(&str, &str, &str)] = &[
     ("BIND", "daemon", "Loopback control-server listen address. The unit sets `127.0.0.1:8795`; direct tailnet access is configured separately with `MCP_DIRECT_BIND`."),
-    ("MCP_TOKEN", "daemon", "The bearer token, inline. Prefer `MCP_TOKEN_FILE`."),
-    ("MCP_TOKEN_FILE", "daemon", "A file that holds the bearer token. The installer writes it with mode 600."),
+    ("MCP_TOKEN", "daemon", "The bearer token, inline. Mutually exclusive with `MCP_TOKEN_FILE` (refused if both are set; prefer `MCP_TOKEN_FILE` for `rotate-token` live reload)."),
+    ("MCP_TOKEN_FILE", "daemon", "A file that holds the bearer token and reloads live on `oab-computer rotate-token` without restart. The installer writes a 256-bit hex token with mode 600. Mutually exclusive with `MCP_TOKEN`."),
     ("MCP_ALLOW_LOGIN", "daemon", "Comma list of Tailscale logins, matched against the `Tailscale-User-Login` header that legacy `tailscale serve` adds. Every check that is configured must pass: with a token and a login set, a call needs both."),
     ("MCP_SERVE_IDENTITY", "daemon", "`off`, `0` or `false` stops the loopback serve path from trusting forwarded Tailscale identity headers, leaving bearer-token or explicitly local authentication. Forwarded identity is on by default, as on main. The installer's direct unit writes `off` explicitly."),
     ("MCP_DIRECT_BIND", "daemon", "`1` or `true` enables the standalone tailnet listener: the daemon binds the node's tailnet IPv4, terminates TLS with a `tailscale cert` certificate, and identifies callers with first-hand WhoIs."),

@@ -119,3 +119,107 @@ public struct AuthPolicy: Sendable, Equatable {
         return diff == 0
     }
 }
+
+/// Watches a `--token-file` via lightweight `stat` metadata so `oab-computer rotate-token` takes effect
+/// on the next HTTP request without restarting the daemon or breaking shutdown signal contracts.
+public final class TokenFileMonitor: @unchecked Sendable {
+    private struct FileStamp: Equatable {
+        let inode: UInt64
+        let modified: Date
+        let size: UInt64
+    }
+
+    public let path: String
+    private let lock = NSLock()
+    private var lastStamp: FileStamp?
+    private var cachedToken: String?
+    private var warnedStatFailure = false
+
+    public init(path: String) {
+        self.path = path
+    }
+
+    public func currentToken(fallback: String?, log: ((String) -> Void)? = nil) -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else {
+            var shouldWarn = false
+            let retained: String?
+            lock.lock()
+            if !warnedStatFailure {
+                warnedStatFailure = true
+                shouldWarn = true
+            }
+            retained = cachedToken ?? fallback
+            lock.unlock()
+            if shouldWarn {
+                log?("auth: cannot stat token file \(path); keeping previous token")
+            }
+            return retained
+        }
+
+        let stamp = FileStamp(
+            inode: (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0,
+            modified: (attrs[.modificationDate] as? Date) ?? .distantPast,
+            size: (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        )
+
+        lock.lock()
+        warnedStatFailure = false
+        if lastStamp == stamp, let cached = cachedToken {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        guard let raw = try? String(contentsOfFile: path, encoding: .utf8) else {
+            log?("auth: cannot read rotated token file \(path); keeping previous token")
+            lock.lock()
+            let retained = cachedToken ?? fallback
+            lock.unlock()
+            return retained
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            log?("auth: token file \(path) is empty; keeping previous token")
+            lock.lock()
+            let retained = cachedToken ?? fallback
+            lock.unlock()
+            return retained
+        }
+
+        lock.lock()
+        let rotated = cachedToken != nil && cachedToken != trimmed
+        lastStamp = stamp
+        cachedToken = trimmed
+        lock.unlock()
+        if rotated {
+            log?("auth: reloaded rotated token from \(path)")
+        }
+        return trimmed
+    }
+}
+
+/// Shared live bearer-token provider used by the menu bar ("Copy Token") and HTTP endpoint so UI copy
+/// stays synchronized with `rotate-token` without restarting the app.
+public struct LiveTokenProvider: Sendable {
+    public let monitor: TokenFileMonitor?
+    public let fallback: String?
+
+    public init(monitor: TokenFileMonitor?, fallback: String?) {
+        self.monitor = monitor
+        self.fallback = fallback
+    }
+
+    public func currentToken(log: ((String) -> Void)? = nil) -> String? {
+        monitor?.currentToken(fallback: fallback, log: log) ?? fallback
+    }
+
+    public static func mask(_ token: String) -> String {
+        guard token.count > 12 else { return String(repeating: "•", count: token.count) }
+        return token.prefix(6) + "…" + token.suffix(4)
+    }
+
+    public func menuLabel(log: ((String) -> Void)? = nil) -> String? {
+        guard let token = currentToken(log: log), !token.isEmpty else { return nil }
+        return "Token: \(Self.mask(token))"
+    }
+}

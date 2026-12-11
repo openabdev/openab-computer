@@ -59,17 +59,25 @@ attributable in logs), unlike a tailnet key whose revocation needs the admin con
 
 ## Token lifecycle
 
-**Generation & storage (agent side, the Mac).** `deploy.sh` generates a random token on first
-deploy if one does not already exist, stores it at `~/.config/oab-instance-mcp/token` (mode 600),
-and passes `--token-file` to the LaunchAgent (alongside the existing `--allow-login`). Re-deploys
-reuse the existing file so the token is stable across upgrades (like the TCC grants). Rotation =
-delete the file and re-deploy, then update clients.
+**Generation & storage (host side).** Fresh installs on both macOS (`FirstRunSetup.swift`, `scripts/install-prebuilt.sh`) and Linux (`scripts/install-linux.sh`), as well as every `oab-computer rotate-token` invocation (`FirstRunSetup.swift`, `auth.rs`), write a **per-node** random 256-bit token encoded as **64 lowercase hex characters** at mode `600` (see default path resolution below), generated on first run and never shared fleet-wide. Existing pre-`0.15` Linux installs holding a legacy 40-character base64 token remain valid until rotated; running `oab-computer rotate-token` upgrades them cleanly in place to 64 lowercase hex characters without daemon restart.
 
+**Default path resolution & precedence:**
+
+- macOS `rotate-token`: `--token-file <path>` when passed, otherwise `~/.config/oab-computer/token`.
+- Linux `rotate-token`: `--token-file <path>` when passed, otherwise `MCP_TOKEN_FILE` → `$XDG_CONFIG_HOME/oab-computer/token` → `$HOME/.config/oab-computer/token`.
+- Both `--token` + `--token-file` (macOS) and `MCP_TOKEN` + `MCP_TOKEN_FILE` (Linux) are mutually exclusive and refused at startup, so inline token overrides never silently disable live token-file reload.
+
+1. **Routine rotation (`rotate-token`):** Run `oab-computer rotate-token --token-file <path>` to generate a fresh 256-bit secret (`64` lowercase hex chars) under the shared kernel-released `flock(2)` lock on `<token>.flock` (opened once with `O_CREAT | O_RDWR | O_NOFOLLOW` mode `600`, with fd-derived `fchmod` + `flock(2)` — shared across `rotate-token`, macOS `FirstRunSetup.loadOrCreateToken`, `scripts/install-prebuilt.sh`, and `scripts/install-linux.sh`, with zero stale `<token>.lock` wedging across `SIGKILL` or power loss), stage it in a unique `O_EXCL` mode-`600` temporary file (`.token.tmp.<pid>.*`), flush the staged file (`fcntl(F_FULLFSYNC)` on macOS, retrying `EINTR`; `sync_all()` / `fsync(2)` on Linux), atomically `rename(2)` it onto `<path>`, enforce mode `600`, and flush the parent directory (`F_FULLFSYNC` on macOS, `sync_all()` on Linux) before returning exit code `0` without printing the secret.
+   - **Crash durability contract:** If power loss or a signal occurs *before* `rename(2)`, `<path>` remains untouched (previous token stays valid; leftover staging file does not affect readers). Once `rotate-token` exits `0`, the new token and directory entry are durable across process crashes on both platforms, and survive sudden power loss on volumes supporting `fcntl(F_FULLFSYNC)` (macOS APFS/HFS+) or strict `fsync(2)` drive-cache flush semantics (Linux). On macOS volumes where `F_FULLFSYNC` returns `ENOTSUP`, `EOPNOTSUPP`, `EINVAL`, or `ENOTTY`, `oab-computer` logs an explicit degraded-durability warning naming the path/errno to `stderr` before falling back to `fsync(2)` (process-crash durable, without hardware volatile-cache power-loss guarantees on that volume). If any other sync step fails, both platforms fail closed and exit non-zero.
+   - **Unified exit codes:** Both macOS and Linux return `0` on success or `--help`, `2` on invalid/missing CLI flags (`rotate-token: ...` on stderr), and `1` on I/O or lock errors (`rotate-token: ...` on stderr).
+2. **Live reload & UI parity without restart:** On `--token-file` / `MCP_TOKEN_FILE`, `TokenFileMonitor` (`AuthPolicy.swift`) and `TokenFileWatcher` (`auth.rs`) check file metadata (`st_ino`, `mtime`, `size`) per request and swap the active bearer token on the next request without restarting LaunchAgent/systemd or altering `SIGHUP` shutdown semantics. Missing/empty/unreadable files keep the last known good token and both platforms log a warning once per stat failure. On macOS, `StatusItemController` reads through `LiveTokenProvider` backed by the shared `TokenFileMonitor`, so menu masking and **Copy Token** immediately serve the rotated token without restart.
+
+```sh
+oab-computer rotate-token --token-file ~/.config/oab-computer/token
+# Daemon args: … --allow-login <email> --token-file ~/.config/oab-computer/token
 ```
-token=$(openssl rand -hex 32)          # 256-bit
-umask 077; printf '%s' "$token" > ~/.config/oab-instance-mcp/token
-# LaunchAgent args: … --allow-login <email> --token-file ~/.config/oab-instance-mcp/token
-```
+
+See also the Phases 2–3 design note for demoting this per-node bearer to a bootstrap credential that mints short-lived session and scoped capability tokens: [`short-lived-credentials.md`](../designs/short-lived-credentials.md).
 
 **Distribution.** The menu bar gains a "Copy Token" action (and shows a masked form) so a human
 at the Mac can copy the token and paste it into Connect. The token is never logged or shown in

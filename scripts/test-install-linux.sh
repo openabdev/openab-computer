@@ -199,6 +199,91 @@ has directdefault "NOT run" out
 no_root_ran directdefault
 tok="$T/directdefault/home/.config/oab-computer/token"
 if [ ! -s "$tok" ] || [ "$(stat -c %a "$tok")" != 600 ]; then fail "directdefault: token missing or not mode 600"; fi
+grep -qE '^[0-9a-f]{64}$' "$tok" || fail "directdefault: token is not 64 lowercase hex characters"
+if [ ! -e "$tok.flock" ] || [ "$(stat -c %a "$tok.flock")" != 600 ]; then fail "directdefault: token.flock missing or not mode 600"; fi
+if compgen -G "$T/directdefault/home/.config/oab-computer/.token.tmp.*" >/dev/null; then fail "directdefault: leftover staged token file"; fi
+
+# 1b. Deterministic token lock race (R2-F2):
+#   (i) install-linux.sh paused after missing-check + staging holds token.flock; concurrent flock rotation
+#       blocks until install finishes, then last serialized writer's token wins on disk.
+if command -v flock >/dev/null 2>&1; then
+  race1_home="$T/race1/home"
+  race1_cfg="$race1_home/.config/oab-computer"
+  mkdir -p "$race1_home"
+  ready1="$T/race1.ready"; go1="$T/race1.go"; rot_done1="$T/race1.rot_done"
+  rm -f "$ready1" "$go1" "$rot_done1"
+  (
+    cd "$PKG" && HOME="$race1_home" USER="${USER:-$(id -un)}" PATH="$STUBS:$PATH" \
+      OAB_TEST_TOKEN_LOCK_READY_FILE="$ready1" OAB_TEST_TOKEN_LOCK_GO_FILE="$go1" \
+      ./install-linux.sh --access-mode direct --allow-login ci-user >/dev/null 2>&1
+  ) &
+  inst_pid=$!
+  for _ in $(seq 1 100); do [ -f "$ready1" ] && break; sleep 0.05; done
+  [ -f "$ready1" ] || fail "race1: installer did not pause on token staging seam"
+  rot_tok1="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  (
+    flock "$race1_cfg/token.flock" /bin/bash -c 'printf "%s\n" "$1" >"$2.tmp" && chmod 600 "$2.tmp" && mv "$2.tmp" "$2"' _ "$rot_tok1" "$race1_cfg/token"
+    : >"$rot_done1"
+  ) &
+  rot_pid=$!
+  sleep 0.3
+  if [ -f "$rot_done1" ]; then fail "race1: concurrent token.flock writer completed while installer held lock"; fi
+  : >"$go1"
+  wait "$inst_pid" || fail "race1: installer exited non-zero"
+  wait "$rot_pid" || fail "race1: flock writer exited non-zero"
+  [ "$(cat "$race1_cfg/token")" = "$rot_tok1" ] || fail "race1: final token was overwritten instead of last serialized writer winning"
+
+  # (ii) install-linux.sh queued behind active token.flock rotation sees rotated token under lock and
+  #      must NOT overwrite it with legacy token copy or fresh generation.
+  race2_home="$T/race2/home"
+  race2_cfg="$race2_home/.config/oab-computer"
+  mkdir -p "$race2_home/.config/oab-instance-mcp" "$race2_cfg"
+  printf 'legacy-should-never-overwrite-rotated\n' >"$race2_home/.config/oab-instance-mcp/token"
+  rot_tok2="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  holder_ready="$T/race2.held"; holder_go="$T/race2.go"
+  rm -f "$holder_ready" "$holder_go"
+  (
+    flock "$race2_cfg/token.flock" /bin/bash -c '
+      : >"$1"
+      while [ ! -f "$2" ]; do sleep 0.05; done
+      printf "%s\n" "$3" >"$4.tmp" && chmod 600 "$4.tmp" && mv "$4.tmp" "$4"
+    ' _ "$holder_ready" "$holder_go" "$rot_tok2" "$race2_cfg/token"
+  ) &
+  hold_pid=$!
+  for _ in $(seq 1 100); do [ -f "$holder_ready" ] && break; sleep 0.05; done
+  [ -f "$holder_ready" ] || fail "race2: holder did not acquire token.flock"
+  (
+    cd "$PKG" && HOME="$race2_home" USER="${USER:-$(id -un)}" PATH="$STUBS:$PATH" \
+      ./install-linux.sh --access-mode direct --allow-login ci-user >/dev/null 2>&1
+  ) &
+  inst2_pid=$!
+  sleep 0.3
+  if [ -f "$race2_cfg/token" ]; then fail "race2: installer wrote token while token.flock was held"; fi
+  : >"$holder_go"
+  wait "$hold_pid" || fail "race2: holder failed"
+  wait "$inst2_pid" || fail "race2: installer failed"
+  [ "$(cat "$race2_cfg/token")" = "$rot_tok2" ] || fail "race2: queued installer overwrote rotated token with legacy copy"
+fi
+
+# (iii) O_NOFOLLOW lock contract (R3-F1): pre-planted token.flock symlink in a non-private dir
+#       must be refused without modifying the decoy's contents or mode.
+race3_home="$T/race3/home"
+race3_cfg="$race3_home/.config/oab-computer"
+mkdir -p "$race3_cfg"
+chmod 755 "$race3_cfg"
+decoy="$T/race3-decoy"
+printf 'untouched-decoy\n' >"$decoy"
+chmod 644 "$decoy"
+ln -s "$decoy" "$race3_cfg/token.flock"
+race3_rc=0
+(
+  cd "$PKG" && HOME="$race3_home" USER="${USER:-$(id -un)}" PATH="$STUBS:$PATH" \
+    ./install-linux.sh --access-mode direct --allow-login ci-user >/dev/null 2>&1
+) </dev/null || race3_rc=$?
+[ "$race3_rc" -ne 0 ] || fail "race3: installer accepted symlinked token.flock"
+[ ! -e "$race3_cfg/token" ] || fail "race3: token was created despite symlinked token.flock"
+[ "$(cat "$decoy")" = "untouched-decoy" ] || fail "race3: decoy contents modified through token.flock symlink"
+[ "$(stat -c %a "$decoy")" = 644 ] || fail "race3: decoy mode modified through token.flock symlink"
 grep -qF '# Apps opened via `bash` belong to the desktop' "$T/directdefault/home/.config/systemd/user/oab-computer.service" || fail "directdefault: KillMode comment mangled"
 for t in "$T/directdefault/home/.local/oab-computer"/*; do
   case "$t" in */oab-computer) ;; *) fail "directdefault: unexpected file in the install dir: $t";; esac

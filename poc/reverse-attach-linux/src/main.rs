@@ -117,6 +117,52 @@ fn main() {
         };
         std::process::exit(owner_cli::run(&rest));
     }
+    // `oab-computer rotate-token [--token-file <path>]`: rotate this node's bearer token file.
+    if args.get(1).is_some_and(|a| a == "rotate-token") {
+        let Some(rest) = args[2..]
+            .iter()
+            .map(|a| a.to_str().map(str::to_string))
+            .collect::<Option<Vec<String>>>()
+        else {
+            eprintln!("rotate-token: arguments must be UTF-8");
+            std::process::exit(2);
+        };
+        let mut target: Option<std::path::PathBuf> = None;
+        let mut i = 0;
+        while i < rest.len() {
+            match rest[i].as_str() {
+                "--token-file" => {
+                    let Some(val) = rest.get(i + 1) else {
+                        eprintln!("rotate-token: missing value for --token-file");
+                        std::process::exit(2);
+                    };
+                    target = Some(std::path::PathBuf::from(val));
+                    i += 2;
+                }
+                "-h" | "--help" => {
+                    println!("USAGE: oab-computer rotate-token [--token-file <path>]");
+                    std::process::exit(0);
+                }
+                other => {
+                    eprintln!("rotate-token: unknown argument {other}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        let path = match target {
+            Some(p) => p,
+            None => auth::default_token_path().unwrap_or_else(|e| {
+                eprintln!("rotate-token: {e}");
+                std::process::exit(1);
+            }),
+        };
+        if let Err(e) = auth::rotate_token_file(&path) {
+            eprintln!("rotate-token: {e}");
+            std::process::exit(1);
+        }
+        println!("rotated token at {}", path.display());
+        std::process::exit(0);
+    }
     let switchboard =
         switchboard::Config::parse(args.get(1..).unwrap_or(&[])).unwrap_or_else(|error| {
             eprintln!("{error}");
