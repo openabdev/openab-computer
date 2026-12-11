@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 /// Grants: "lend this Mac to that session, with that profile, for that long."
 ///
@@ -78,9 +79,12 @@ public actor AttachManager {
         case runtimeTTLCap(max: Int)
         /// The owner presence check did not allow the owner grant. Nothing was minted or persisted.
         case notAuthorized(OwnerPresenceOutcome)
-        /// An owner grant was asked for over `/attach`. Owner grants are created only on the machine
-        /// they control (the menu bar here, the node CLI on Linux), never through the HTTP route.
+        /// An owner grant was asked for over `/attach` without a pairing code. Owner grants are
+        /// created only on the machine they control (or redeemed over direct `:8443` `/attach` with a
+        /// locally generated one-time pairing code).
         case ownerLocalOnly
+        /// The supplied pairing code is missing, expired, or already redeemed.
+        case pairingCodeInvalid
         /// The owner's pending row was removed (revoke) or expired while the mint ran. The minted secret was dropped; nothing was attached.
         case revokedDuringCreate
 
@@ -90,6 +94,7 @@ public actor AttachManager {
             case .ttlTooLong(let max, _): return "ttl_secs must be 1...\(max)"
             case .runtimeTTLCap(let max): return "the runtime allows a lease of at most \(max) seconds"
             case .ownerLocalOnly: return AttachManager.ownerLocalOnlyMessage
+            case .pairingCodeInvalid: return "pairing code is invalid, expired, or already used"
             case .revokedDuringCreate: return "owner grant was revoked or expired while it was being created; nothing was attached"
             case .notAuthorized(let outcome):
                 switch outcome {
@@ -133,14 +138,32 @@ public actor AttachManager {
     /// pinned in `conformance/owner_runtime_vectors.json`). Other grants remain bounded by `LeaseCap`.
     public static let ownerGrantMaxSeconds: TimeInterval = 365 * 24 * 3600
     public static let defaultTTL: TimeInterval = 3600
+    public static let defaultPairingCodeTTL: TimeInterval = 600
+
+    public struct PairingCode: Equatable, Sendable {
+        public let code: String
+        public let ttl: TimeInterval
+        public let sessionHint: String?
+        public let expiresAt: Date
+
+        public init(code: String, ttl: TimeInterval, sessionHint: String?, expiresAt: Date) {
+            self.code = code
+            self.ttl = ttl
+            self.sessionHint = sessionHint
+            self.expiresAt = expiresAt
+        }
+    }
+
+    public typealias TailnetHostVerifier = @Sendable (_ host: String) async -> Bool
 
     /// The daemon-wide lease ceiling (`--max-lease`). `GET /attach` reports it as `max_lease_secs`.
     /// Non-local shell-equivalent ceilings stay bounded by `LeaseCap.ownerMaxSecs` (`30 d`).
     public nonisolated let maxLease: TimeInterval
 
-    /// The 403 body for an owner grant asked for over `/attach`. Byte-identical on Linux and pinned in
-    /// `conformance/profile_vectors.json`.
-    public static let ownerLocalOnlyMessage = "owner grants are not created over /attach; create one on the machine it will control"
+    /// The 403 body for an owner grant asked for over `/attach` without a pairing code.
+    /// Byte-identical on Linux and pinned in `conformance/profile_vectors.json`.
+    public static let ownerLocalOnlyMessage =
+        "owner grants without a pairing code are not created over /attach; use Create owner grant… on the machine it will control"
 
     /// The longest lifetime `profile` may request in local-owner vs default paths (`conformance/owner_runtime_vectors.json`).
     static func ttlLimit(for profile: ToolProfile) -> TimeInterval {
@@ -166,6 +189,10 @@ public actor AttachManager {
     /// Presence check for owner grants. The default refuses every owner grant (fail closed).
     private let ownerGate: OwnerPresenceGate
     private let notifier: GrantNotifier
+    private let tailnetHostVerifier: TailnetHostVerifier
+    private let clock: @Sendable () -> Date
+    /// Memory-only one-time pairing codes for standalone owner-grant creation (#332).
+    private var pairingCodes: [String: PairingCode] = [:]
     /// Owner rows, memory only. A row is inserted pending before the mint, bound at commit,
     /// and removed first by `revoke`.
     nonisolated let ownerTable = OwnerTable()
@@ -179,6 +206,8 @@ public actor AttachManager {
                 store: GrantStore? = nil,
                 audit: AuditLog? = nil,
                 maxLease: TimeInterval = AttachManager.defaultMaxLease,
+                tailnetHostVerifier: @escaping TailnetHostVerifier = AttachManager.defaultTailnetHostVerifier,
+                clock: @escaping @Sendable () -> Date = { Date() },
                 log: @escaping @Sendable (String) -> Void = { _ in }) {
         self.maxLease = maxLease
         self.baseServer = server
@@ -194,6 +223,8 @@ public actor AttachManager {
         self.audit = audit
         self.ownerGate = ownerGate
         self.notifier = notifier
+        self.tailnetHostVerifier = tailnetHostVerifier
+        self.clock = clock
     }
 
     /// Re-dial every persisted grant still inside its deadline, under its original
@@ -262,15 +293,76 @@ public actor AttachManager {
         try await admit(req, principal: principal, local: false)
     }
 
-    /// Owner grants are created only from this machine's own UI (the menu bar grant row). The presence
-    /// check runs before any mint, dial or table insert. A request that resolves to `observe` passes
-    /// through without the check.
+    /// Owner grants are created only from this machine's own UI (the menu bar grant row) or by
+    /// redeeming a locally generated one-time pairing code over direct `:8443` `/attach`. The
+    /// presence check runs before any mint, dial, table insert, or pairing code issuance.
     @discardableResult
     public func createOwner(_ req: Request, principal: String) async throws -> Grant {
         try await admit(req, principal: principal, local: true)
     }
 
-    private func admit(_ req: Request, principal: String, local: Bool) async throws -> Grant {
+    /// Generates a memory-only, single-use pairing code after passing local owner presence check (#332).
+    public func createOwnerPairingCode(ttl: TimeInterval,
+                                       sessionHint: String? = nil,
+                                       codeTTL: TimeInterval = AttachManager.defaultPairingCodeTTL) async throws -> PairingCode {
+        guard ttl > 0, ttl <= Self.ownerGrantMaxSeconds else {
+            throw Failure.badRequest("ttl_secs must be 1...\(Int(Self.ownerGrantMaxSeconds))")
+        }
+        guard codeTTL > 0 else {
+            throw Failure.badRequest("pairing code ttl must be positive")
+        }
+        let hint = sessionHint?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedHint = (hint?.isEmpty == false) ? hint : nil
+        if let normalizedHint {
+            guard normalizedHint.count <= 32,
+                  normalizedHint.allSatisfy({ $0.isASCII && ($0.isLowercase || $0.isNumber || $0 == "-") }) else {
+                throw Failure.badRequest("session must match [a-z0-9-]{1,32}")
+            }
+        }
+        let outcome = await ownerGate.authorize(
+            reason: normalizedHint.map { "Create one-time owner pairing code for session \($0)" }
+                ?? "Create a one-time owner pairing code for this Mac")
+        guard outcome == .allowed else { throw Failure.notAuthorized(outcome) }
+
+        let now = clock()
+        sweepExpiredPairingCodes(now: now)
+        var bytes = [UInt8](repeating: 0, count: 16)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            throw Failure.badRequest("failed to generate pairing code")
+        }
+        let token = "oabp_" + bytes.map { String(format: "%02x", $0) }.joined()
+        let entry = PairingCode(code: token, ttl: ttl, sessionHint: normalizedHint,
+                                expiresAt: now.addingTimeInterval(codeTTL))
+        pairingCodes[token] = entry
+        log("owner pairing code created (expires in \(Int(codeTTL))s, grant ttl \(Int(ttl))s\(normalizedHint.map { ", session=\($0)" } ?? ""))")
+        return entry
+    }
+
+    /// Redeems a one-time pairing code over a verified direct tailnet `/attach` request (#332).
+    /// Consumes the code atomically so it cannot be replayed, clamps TTL to the code's ceiling,
+    /// and validates the runtime with `OwnerRuntimePolicy` + tailnet host verification.
+    @discardableResult
+    public func redeemOwnerPairingCode(_ code: String, request req: Request, principal: String) async throws -> Grant {
+        let now = clock()
+        sweepExpiredPairingCodes(now: now)
+        guard !code.isEmpty, let entry = pairingCodes.removeValue(forKey: code), entry.expiresAt > now else {
+            throw Failure.pairingCodeInvalid
+        }
+        if let hint = entry.sessionHint, req.session != hint {
+            throw Failure.badRequest("session does not match pairing code")
+        }
+        let effectiveTTL = min(req.ttl, entry.ttl)
+        let ownerReq = Request(runtime: req.runtime, session: req.session, profile: .owner,
+                               ttl: effectiveTTL, secret: req.secret, adminCredential: req.adminCredential,
+                               requestedProfile: ToolProfile.owner.rawValue)
+        return try await admit(ownerReq, principal: principal, local: true, presenceAlreadyVerified: true)
+    }
+
+    private func sweepExpiredPairingCodes(now: Date) {
+        pairingCodes = pairingCodes.filter { $0.value.expiresAt > now }
+    }
+
+    private func admit(_ req: Request, principal: String, local: Bool, presenceAlreadyVerified: Bool = false) async throws -> Grant {
         // One source of truth: the caller supplies the raw runtime string, and
         // `admit` parses it once here so validation, minting, dialing and
         // persistence all operate on the same runtime.
@@ -312,21 +404,20 @@ public actor AttachManager {
         do {
             switch (req.secret, req.adminCredential) {
             case (let s?, nil) where !s.isEmpty:
-                if profile == .owner, !OwnerRuntimePolicy.allowed(runtimeURL) {
-                    throw Failure.badRequest(OwnerRuntimePolicy.refusalMessage)
-                }
-                try await requireOwnerAuthorization(req, runtimeURL: runtimeURL, profile: profile)
+                try await requireOwnerAuthorization(req, runtimeURL: runtimeURL, profile: profile,
+                                                    presenceAlreadyVerified: presenceAlreadyVerified)
                 reserveOwnerRow(id, profile: profile, session: req.session, expiresAt: expiresAt)
                 secret = s
             case (nil, let cred?) where !cred.isEmpty:
-                if profile == .owner, !OwnerRuntimePolicy.allowed(runtimeURL) {
-                    throw Failure.badRequest(OwnerRuntimePolicy.refusalMessage)
+                if profile == .owner {
+                    try await validateOwnerRuntime(runtimeURL)
                 }
                 try Self.validateMintInputs(
                     runtime: req.runtime,
                     session: req.session,
                     credential: cred)
-                try await requireOwnerAuthorization(req, runtimeURL: runtimeURL, profile: profile)
+                try await requireOwnerAuthorization(req, runtimeURL: runtimeURL, profile: profile,
+                                                    presenceAlreadyVerified: presenceAlreadyVerified)
                 reserveOwnerRow(id, profile: profile, session: req.session, expiresAt: expiresAt)
                 let minted: (secret: String, expiresIn: TimeInterval)
                 do {
@@ -391,15 +482,52 @@ public actor AttachManager {
         ownerTable.insert(OwnerTable.Row(id: id, session: session, secret: "", expiresAt: expiresAt))
     }
 
-    /// Owner grants pass the runtime allow-list, then one presence check, before anything is minted,
-    /// dialled or persisted. Observe grants pass straight through.
-    private func requireOwnerAuthorization(_ req: Request, runtimeURL: URL, profile: ToolProfile) async throws {
+    /// Owner grants pass the runtime allow-list (literal or verified tailnet peer), then one presence
+    /// check (unless already verified when issuing a pairing code), before anything is minted, dialled or persisted.
+    private func requireOwnerAuthorization(_ req: Request, runtimeURL: URL, profile: ToolProfile,
+                                           presenceAlreadyVerified: Bool = false) async throws {
         guard profile == .owner else { return }
-        guard OwnerRuntimePolicy.allowed(runtimeURL) else {
-            throw Failure.badRequest(OwnerRuntimePolicy.refusalMessage)
-        }
+        try await validateOwnerRuntime(runtimeURL)
+        if presenceAlreadyVerified { return }
         let outcome = await ownerGate.authorize(reason: "Grant owner control of this Mac to session \(req.session)")
         guard outcome == .allowed else { throw Failure.notAuthorized(outcome) }
+    }
+
+    private func validateOwnerRuntime(_ runtimeURL: URL) async throws {
+        guard let parsed = OwnerRuntimePolicy.parseWSSRuntime(runtimeURL.absoluteString) else {
+            throw Failure.badRequest(OwnerRuntimePolicy.refusalMessage)
+        }
+        if parsed.isLiteralAllowed { return }
+        let verified = await tailnetHostVerifier(parsed.host)
+        guard verified else {
+            throw Failure.badRequest(OwnerRuntimePolicy.refusalMessage)
+        }
+    }
+
+    /// Default verifier for MagicDNS / tailnet hostnames: checks `tailscale status --json`
+    /// for `Self.DNSName` or any `Peer[*].DNSName` matching `host`. Fails closed if CLI/status fails.
+    public static let defaultTailnetHostVerifier: TailnetHostVerifier = { host in
+        guard let cli = FirstRunSetup.tailscaleCandidates().first else { return false }
+        let normalized = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !normalized.isEmpty else { return false }
+        let res = await Task.detached(priority: .utility) {
+            FirstRunSetup.systemTailscaleCommandRunner(cli, FirstRunSetup.tailscaleFullStatusArguments, 2.0)
+        }.value
+        guard case .finished(let data, let status) = res, status == 0,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        func dnsMatches(_ entry: [String: Any]?) -> Bool {
+            guard let dns = entry?["DNSName"] as? String else { return false }
+            return dns.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) == normalized
+        }
+        if dnsMatches(root["Self"] as? [String: Any]) { return true }
+        if let peers = root["Peer"] as? [String: Any] {
+            for (_, value) in peers {
+                if dnsMatches(value as? [String: Any]) { return true }
+            }
+        }
+        return false
     }
 
     /// Register `grant` and start dialling. Shared by `create` and `resume`.

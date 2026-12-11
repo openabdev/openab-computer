@@ -11,7 +11,7 @@ use std::net::Ipv4Addr;
 /// The 403 body for an owner grant asked for over `/attach`. Byte-identical to Swift
 /// `AttachManager.ownerLocalOnlyMessage`, pinned by `owner_local_only_message` in `conformance/profile_vectors.json`.
 pub(crate) const OWNER_LOCAL_ONLY_MESSAGE: &str =
-    "owner grants are not created over /attach; create one on the machine it will control";
+    "owner grants without a pairing code are not created over /attach; use Create owner grant… on the machine it will control";
 
 pub(crate) const RUNTIME_REFUSED: &str =
     "owner grants need a wss:// runtime on localhost, 127.0.0.0/8, ::1 or 100.64.0.0/10";

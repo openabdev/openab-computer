@@ -17,6 +17,20 @@ final class OwnerRuntimePolicyTests: XCTestCase {
         }
     }
 
+    func testIdentityPathVectorsMatchPolicy() throws {
+        let doc = try loadConformanceVector("owner_runtime_vectors.json")
+        let cases = try XCTUnwrap(doc["identity_cases"] as? [[String: Any]])
+        XCTAssertGreaterThanOrEqual(cases.count, 8)
+        for c in cases {
+            let runtime = try XCTUnwrap(c["runtime"] as? String)
+            let verified = try XCTUnwrap(c["tailnet_verified"] as? Bool)
+            let expect = try XCTUnwrap(c["expect"] as? String)
+            let url = try XCTUnwrap(URL(string: runtime))
+            let got = OwnerRuntimePolicy.allowed(url, tailnetHostVerified: verified)
+            XCTAssertEqual(got, expect == "allow", "\(runtime) (verified=\(verified)) expected \(expect)")
+        }
+    }
+
     /// C4: a refused owner runtime is a 400 before the gate is asked and before anything is minted.
     func testARefusedOwnerRuntimeIsRejectedBeforeTheGate() async {
         for runtime in ["ws://127.0.0.1:9", "wss://pod.example.test", "wss://user@127.0.0.1:9"] {

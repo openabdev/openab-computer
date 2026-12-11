@@ -61,6 +61,22 @@ public actor MCPHTTPEndpoint {
             return .text(404, "not found\n")
         }
 
+        if isAttach, req.method == "POST", req.path == "/attach",
+           let attach,
+           req.header("content-type")?.lowercased().hasPrefix("application/json") == true,
+           let body = try? JSONCoding.decoder.decode(JSONValue.self, from: req.body),
+           let pairingCode = body["pairing_code"]?.stringValue, !pairingCode.isEmpty {
+            // Pairing-code redemption is strictly direct-bind + WhoIs-verified peer only (#332).
+            if direct, let peerNode {
+                let principal = req.header("tailscale-user-login") ?? "tailnet-node:\(peerNode)"
+                let resp = await redeemPairingRoute(attach: attach, code: pairingCode, body: body, principal: principal)
+                auditLabel?(resp.status == 202 ? "allow" : "deny")
+                return resp
+            }
+            auditLabel?("deny")
+            return .json(403, JSONValue.object(["error": "pairing code redemption requires a verified direct tailnet connection"]))
+        }
+
         switch effectiveAuth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback,
                                     direct: direct, peerNode: peerNode) {
         case .deny(let why):
@@ -204,6 +220,28 @@ extension MCPHTTPEndpoint {
 // MARK: - Network.framework listener
 
 extension MCPHTTPEndpoint {
+    private func redeemPairingRoute(attach: AttachManager, code: String, body: JSONValue, principal: String) async -> HTTPResponse {
+        guard let runtimeStr = body["runtime"]?.stringValue else {
+            return .json(400, JSONValue.object(["error": "runtime (ws:// or wss:// URL) is required"]))
+        }
+        guard let session = body["session"]?.stringValue else {
+            return .json(400, JSONValue.object(["error": "session is required"]))
+        }
+        let ttl = TimeInterval(body["ttl_secs"]?.intValue ?? Int(AttachManager.ownerGrantMaxSeconds))
+        let request = AttachManager.Request(runtime: runtimeStr, session: session, profile: .owner, ttl: ttl,
+                                            secret: body["secret"]?.stringValue,
+                                            adminCredential: body["admin_credential"]?.stringValue,
+                                            requestedProfile: ToolProfile.owner.rawValue)
+        do {
+            let grant = try await attach.redeemOwnerPairingCode(code, request: request, principal: principal)
+            return .json(202, grant.json)
+        } catch let f as AttachManager.Failure {
+            return Self.attachFailure(f)
+        } catch {
+            return .json(500, JSONValue.object(["error": .string("\(error)")]))
+        }
+    }
+
     /// HTTP status and body for an `AttachManager` failure. Never carries runtime bytes.
     static func attachFailure(_ f: AttachManager.Failure) -> HTTPResponse {
         switch f {
@@ -217,7 +255,7 @@ extension MCPHTTPEndpoint {
             return .json(400, JSONValue.object(["error": .string(f.description),
                                                 "max_ttl_secs": .number(Double(max)),
                                                 "max_ttl_profile": .string("runtime")]))
-        case .notAuthorized, .ownerLocalOnly:
+        case .notAuthorized, .ownerLocalOnly, .pairingCodeInvalid:
             return .json(403, JSONValue.object(["error": .string(f.description)]))
         case .mintFailed, .mintResponseInvalid:
             return .json(502, JSONValue.object(["error": .string(f.description)]))

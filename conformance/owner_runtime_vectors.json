@@ -50,5 +50,17 @@
       {"ttl_secs": 31622400, "expect": "deny"},
       {"ttl_secs": 0, "expect": "deny"}
     ]
-  }
+  },
+  "identity_cases": [
+    {"runtime": "wss://sb.example.ts.net/tools/attach", "tailnet_verified": true, "expect": "allow"},
+    {"runtime": "wss://sb.example.ts.net:443/tools/attach", "tailnet_verified": true, "expect": "allow"},
+    {"runtime": "wss://sb.example.ts.net/tools/attach", "tailnet_verified": false, "expect": "deny"},
+    {"runtime": "wss://pod.example.test/tools/attach", "tailnet_verified": false, "expect": "deny"},
+    {"runtime": "ws://sb.example.ts.net/tools/attach", "tailnet_verified": true, "expect": "deny"},
+    {"runtime": "https://sb.example.ts.net/tools/attach", "tailnet_verified": true, "expect": "deny"},
+    {"runtime": "wss://@sb.example.ts.net/tools/attach", "tailnet_verified": true, "expect": "deny"},
+    {"runtime": "wss://sb.example.ts.net/tools/attach?x=1", "tailnet_verified": true, "expect": "deny"},
+    {"runtime": "wss://sb.example.ts.net/tools/attach#frag", "tailnet_verified": true, "expect": "deny"},
+    {"runtime": "wss://sb.example.ts.net:99999/tools/attach", "tailnet_verified": true, "expect": "deny"}
+  ]
 }
