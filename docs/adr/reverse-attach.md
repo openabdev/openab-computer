@@ -98,10 +98,14 @@ allowlist), not something this design provides.
    client, attributed to the human login; the granting device need not stay online.
 
    > **Amendment (2026-12).** The `POST /attach` flow above, remote renewal
-   > and the 24 h ceiling now apply to `observe` grants only. `owner` grants are never created over
-   > `/attach` (the daemon answers 403). They are created locally only: the macOS menu action
-   > **Create owner grant…**, or `oab-computer owner create` on Linux. They are memory-only, are
-   > cleared by a restart, and are capped at 365 days. The text above is kept as history.
+   > and the 24 h ceiling now apply to `observe` grants only. Unpaired `owner` grants are never created over
+   > `/attach` (the daemon answers 403). `owner` grants are created locally on the machine they control via
+   > **Create owner grant…** in the macOS menu bar (which verifies local presence and mints a short-lived,
+   > single-use pairing code that an agent redeems over a verified direct tailnet `:8443` `POST /attach`,
+   > or via the row shortcut for an existing session) or `oab-computer owner create` on Linux.
+   > `OwnerRuntimePolicy` validates `wss://` runtimes on loopback, `100.64.0.0/10`, or verified tailnet peers
+   > (such as MagicDNS switchboard hosts). They are memory-only, are cleared by a restart, and are capped at
+   > 365 days. The text above is kept as history.
 
 ### Prior art
 

@@ -195,7 +195,7 @@ check "observe grant ended/revoked (CLOSES tail=4010)" "[[ \$(echo '$st' | state
 
 echo "== owner over /attach is refused, nothing is persisted =="
 : > $LOG
-OWNER_MSG='{"error":"owner grants are not created over /attach; create one on the machine it will control"}'
+OWNER_MSG='{"error":"owner grants without a pairing code are not created over /attach; use Create owner grant… on the machine it will control"}'
 for body in '"secret":"preminted-xyz"' '"admin_credential":"admin-secret"'; do
   raw=$(c -w '\n%{http_code}' -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"ownrefused","profile":"owner","ttl_secs":60,'"$body"'}')
   code=$(echo "$raw" | tail -1); r=$(echo "$raw" | sed '$d')

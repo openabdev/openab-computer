@@ -689,8 +689,13 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             grantRowItems.append(item)
             index += 1
         }
-        if grants.isEmpty { return }
-        insert(label("Reverse-attach grants"))
+        if grants.isEmpty {
+            insert(label("Reverse-attach grants: none"))
+        } else {
+            insert(label("Reverse-attach grants"))
+        }
+        let standaloneOwner = label("   Create owner grant…", action: #selector(createStandaloneOwnerGrant))
+        insert(standaloneOwner)
         let now = Date()
         for grant in grants {
             let row = GrantRowModel.make(grant, now: now)
@@ -705,12 +710,75 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             let revoke = label("   Revoke \(row.session)…", action: #selector(revokeGrant(_:)))
             revoke.representedObject = row.id
             insert(revoke)
-            // Owner grants are created only here, from a grant row on this Mac.
+            // Kept as a convenience shortcut when an observe row already exists; standalone pairing above works with zero rows (#332).
             if row.profile != ToolProfile.owner.rawValue {
                 let makeOwner = label("   Create owner grant for \(row.session)…", action: #selector(createOwnerGrant(_:)))
                 makeOwner.representedObject = row.id
                 insert(makeOwner)
             }
+        }
+    }
+
+    /// Standalone owner-grant pairing flow (#332): works with zero live grants.
+    /// Presence check runs before generating the single-use, memory-only pairing code.
+    @objc private func createStandaloneOwnerGrant() {
+        guard let attach, let input = standaloneOwnerGrantInput() else { return }
+        Task {
+            do {
+                let pairing = try await attach.createOwnerPairingCode(ttl: input.duration, sessionHint: input.sessionHint)
+                showPairingCodeAlert(pairing)
+            } catch let failure as AttachManager.Failure {
+                showOwnerGrantFailure(failure.description)
+            } catch {
+                showOwnerGrantFailure("\(error)")
+            }
+            renderGrants(await attach.liveGrants())
+        }
+    }
+
+    private func standaloneOwnerGrantInput() -> (sessionHint: String?, duration: TimeInterval)? {
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "Create owner grant pairing code"
+        alert.informativeText = "Generates a one-time pairing code (valid 10 minutes) that an agent can redeem over direct :8443 /attach for full owner control of this Mac. Touch ID or your password is asked next."
+        let sessionField = NSTextField(frame: NSRect(x: 0, y: 30, width: 300, height: 24))
+        sessionField.placeholderString = "Optional session name (e.g. b5-agy)"
+        let lifetime = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 300, height: 26), pullsDown: false)
+        let options: [(String, TimeInterval)] = [("1 hour", 3600), ("24 hours", 86400),
+                                                 ("365 days", AttachManager.ownerGrantMaxSeconds)]
+        for (title, seconds) in options {
+            lifetime.addItem(withTitle: title)
+            lifetime.lastItem?.tag = Int(seconds)
+        }
+        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 60))
+        accessory.addSubview(sessionField)
+        accessory.addSubview(lifetime)
+        alert.accessoryView = accessory
+        alert.addButton(withTitle: "Continue")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        let rawSession = sessionField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (rawSession.isEmpty ? nil : rawSession, TimeInterval(lifetime.selectedItem?.tag ?? Int(AttachManager.defaultTTL)))
+    }
+
+    private func showPairingCodeAlert(_ pairing: AttachManager.PairingCode) {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Owner pairing code ready"
+        let ttlMinutes = max(1, Int(pairing.expiresAt.timeIntervalSinceNow.rounded() / 60))
+        alert.informativeText = "Give this single-use code to the agent to redeem via POST /attach on :8443. It expires in about \(ttlMinutes) minutes and is stored in memory only."
+        let codeField = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+        codeField.stringValue = pairing.code
+        codeField.isEditable = false
+        codeField.isSelectable = true
+        alert.accessoryView = codeField
+        alert.addButton(withTitle: "Copy Code")
+        alert.addButton(withTitle: "Done")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(pairing.code, forType: .string)
         }
     }
 
