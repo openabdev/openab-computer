@@ -642,17 +642,33 @@ else
     fi
   else
     echo "daemon: NOT answering on https://$DNS:$SERVE_PORT/healthz; see: journalctl --user -u oab-computer.service -n 50" >&2
+    BIN_RESTORED=0
+    if [ -n "${BIN_BAK:-}" ]; then
+      if install -m 755 "$BIN_BAK" "$BASE/oab-computer"; then
+        rm -f "$BIN_BAK"
+        BIN_RESTORED=1
+      else
+        echo "install: WARNING: failed to restore oab-computer binary from $BIN_BAK to $BASE/oab-computer; backup kept." >&2
+      fi
+    fi
     if [ -n "${UNIT_BAK:-}" ] && [ "$DAEMON_FOREIGN" = 0 ]; then
-      [ -n "${BIN_BAK:-}" ] && { install -m 755 "$BIN_BAK" "$BASE/oab-computer"; rm -f "$BIN_BAK"; } || true
       cp -f "$UNIT_BAK" "$UNITS/oab-computer.service"
       rm -f "$UNIT_BAK"
       systemctl --user daemon-reload
       systemctl --user restart oab-computer.service || true
-      echo "install: rolled back oab-computer binary and unit to previous version so legacy serve path remains active." >&2
-    elif [ "${#APP_OWNED_SERVE_PORTS[@]}" -gt 0 ]; then
-      echo "install: keeping existing tailscale serve mapping intact because direct health did not succeed." >&2
+      if [ "$BIN_RESTORED" = 1 ]; then
+        echo "install: rolled back oab-computer binary and unit to previous version so legacy serve path remains active." >&2
+      else
+        echo "install: rolled back oab-computer unit to previous version (see binary restore warning above)." >&2
+      fi
+    else
+      if [ "$BIN_RESTORED" = 1 ]; then
+        echo "install: restored previous oab-computer binary." >&2
+      fi
+      if [ "${#APP_OWNED_SERVE_PORTS[@]}" -gt 0 ]; then
+        echo "install: keeping existing tailscale serve mapping intact because direct health did not succeed." >&2
+      fi
     fi
-    [ -n "${BIN_BAK:-}" ] && rm -f "$BIN_BAK" || true
     HEALTH_FAILED=1
   fi
 fi

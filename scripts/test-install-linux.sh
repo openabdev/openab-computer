@@ -408,12 +408,16 @@ has rollbackmarked "systemctl --user daemon-reload" calls
 has rollbackmarked "systemctl --user restart oab-computer.service" calls
 lacks rollbackmarked "sudo tailscale serve" calls
 has rollbackmarked "rolled back oab-computer binary and unit" err
-# (2) foreign unit + health failure -> .service zero mutation, no rollback message.
-mkdir -p "$T/rollbackforeign/home/.config/systemd/user"
+# (2) foreign unit + health failure -> .service zero mutation, binary restored, no unit rollback message.
+mkdir -p "$T/rollbackforeign/home/.local/oab-computer" "$T/rollbackforeign/home/.config/systemd/user"
+printf '#!/bin/sh\necho foreign-bin\n' >"$T/rollbackforeign/home/.local/oab-computer/oab-computer"
+chmod 755 "$T/rollbackforeign/home/.local/oab-computer/oab-computer"
+cp "$T/rollbackforeign/home/.local/oab-computer/oab-computer" "$T/rbf_bin.orig"
 printf '[Service]\nExecStart=/foreign\n' >"$T/rollbackforeign/home/.config/systemd/user/oab-computer.service"
 cp "$T/rollbackforeign/home/.config/systemd/user/oab-computer.service" "$T/rbf_unit.orig"
 STUB_ACTIVE="oab-computer.service" OAB_HEALTH_RETRIES=2 run_rc rollbackforeign 1 --browser none
 cmp -s "$T/rbf_unit.orig" "$T/rollbackforeign/home/.config/systemd/user/oab-computer.service" || fail "rollbackforeign: foreign unit mutated"
+cmp -s "$T/rbf_bin.orig" "$T/rollbackforeign/home/.local/oab-computer/oab-computer" || fail "rollbackforeign: binary not restored"
 lacks rollbackforeign "rolled back" err
 # (3) INSTANCE_UNIT_LIVE=1 -> no backup/rollback, old unit untouched.
 mkdir -p "$T/instlive/home/.config/systemd/user"
