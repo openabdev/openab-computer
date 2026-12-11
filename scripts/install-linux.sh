@@ -326,6 +326,8 @@ with_token_flock "$CFG/token" /bin/bash -c '
 # forwarded-header identity. Direct bind is opt-in (`--access-mode direct`): the daemon binds the
 # tailnet address itself and records first-hand WhoIs in audit mode only.
 if [ "$ACCESS_MODE" = direct ]; then
+  DAEMON_BIND=off
+  HEALTH_CHECK_DIRECT=1
   ACCESS_ENV="# With MCP_WHOIS_MODE=audit (installer default), MCP_REQUIRE_USER labels the audit decision only; set MCP_WHOIS_MODE=enforce to gate access.
 Environment=MCP_DIRECT_BIND=1
 Environment=MCP_DIRECT_BIND_PORT=$SERVE_PORT
@@ -333,6 +335,8 @@ Environment=MCP_REQUIRE_USER=$ALLOW_LOGIN
 Environment=MCP_WHOIS_MODE=audit
 Environment=MCP_SERVE_IDENTITY=off"
 else
+  DAEMON_BIND="127.0.0.1:$PORT"
+  HEALTH_CHECK_DIRECT=0
   ACCESS_ENV="Environment=MCP_ALLOW_LOGIN=$ALLOW_LOGIN"
 fi
 
@@ -356,7 +360,7 @@ After=graphical-session.target
 
 [Service]
 ExecStart=$BASE/oab-computer
-Environment=BIND=127.0.0.1:$PORT
+Environment=BIND=$DAEMON_BIND
 Environment=MCP_TOKEN_FILE=$CFG/token
 $ACCESS_ENV
 Environment=WAYLAND_DISPLAY=$WL
@@ -379,12 +383,21 @@ UNIT
     place_proposed "$UNIT_TMP" "$UNITS/oab-computer.service"
     echo "install: note: $UNITS/oab-computer.service was not written by this installer, so it was left as it is (so --port and --allow-login did not change it)." >&2
     # The health check and the tailscale serve line must follow the unit that actually runs.
-    KEPT_BIND="$(sed -n 's/^Environment=BIND=127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p' "$UNITS/oab-computer.service" | tail -1)"
-    if [ -n "$KEPT_BIND" ] && [ "$KEPT_BIND" != "$PORT" ]; then
-      echo "install: note: the kept unit listens on port $KEPT_BIND, so the health check and the tailscale serve command below use $KEPT_BIND, not --port $PORT." >&2
-      PORT="$KEPT_BIND"
-    elif [ -z "$KEPT_BIND" ]; then
-      echo "install: note: could not read a 127.0.0.1 BIND port from the kept unit; the health check and tailscale serve command use port $PORT and may not match it." >&2
+    if grep -qiE '^Environment=BIND=off$' "$UNITS/oab-computer.service"; then
+      HEALTH_CHECK_DIRECT=1
+      KEPT_DIRECT_PORT="$(sed -n 's/^Environment=MCP_DIRECT_BIND_PORT=\([0-9][0-9]*\)$/\1/p' "$UNITS/oab-computer.service" | tail -1)"
+      if [ -n "$KEPT_DIRECT_PORT" ]; then SERVE_PORT="$KEPT_DIRECT_PORT"; fi
+    else
+      KEPT_BIND="$(sed -n 's/^Environment=BIND=127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p' "$UNITS/oab-computer.service" | tail -1)"
+      if [ -n "$KEPT_BIND" ] && [ "$KEPT_BIND" != "$PORT" ]; then
+        echo "install: note: the kept unit listens on port $KEPT_BIND, so the health check and the tailscale serve command below use $KEPT_BIND, not --port $PORT." >&2
+        PORT="$KEPT_BIND"
+        HEALTH_CHECK_DIRECT=0
+      elif [ -n "$KEPT_BIND" ]; then
+        HEALTH_CHECK_DIRECT=0
+      elif [ "$HEALTH_CHECK_DIRECT" = 0 ]; then
+        echo "install: note: could not read a 127.0.0.1 BIND port from the kept unit; the health check and tailscale serve command use port $PORT and may not match it." >&2
+      fi
     fi
     echo "The unit this run would have written is $PROPOSED. To adopt it: review it, move it over oab-computer.service, then daemon-reload and restart." >&2
     if grep -qE 'MCP_UPSTREAM=' "$UNITS/oab-computer.service"; then
@@ -496,14 +509,17 @@ else
 fi
 flush_root
 
+DNS=$(tailscale status --json | python3 -c 'import sys,json;print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
 sleep 1
 if [ "$INSTANCE_UNIT_LIVE" = 1 ]; then
   echo "daemon: not started and not checked. The old unit oab-instance-mcp.service may hold port $PORT; turn it off as warned above, then run: systemctl --user enable --now oab-computer.service" >&2
+elif [ "$HEALTH_CHECK_DIRECT" = 1 ]; then
+  if curl -fsS "https://$DNS:$SERVE_PORT/healthz" >/dev/null; then echo "daemon: ok"
+  else echo "daemon: NOT answering on https://$DNS:$SERVE_PORT; see: journalctl --user -u oab-computer.service -n 50" >&2; fi
 else
   if curl -fsS "127.0.0.1:$PORT/healthz" >/dev/null; then echo "daemon: ok"
   else echo "daemon: NOT answering on 127.0.0.1:$PORT; see: journalctl --user -u oab-computer.service -n 50" >&2; fi
 fi
-DNS=$(tailscale status --json | python3 -c 'import sys,json;print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
 echo "MCP URL : https://$DNS:$SERVE_PORT/mcp"
 if [ "$ACCESS_MODE" = direct ]; then echo "token   : $CFG/token   (require-user: $ALLOW_LOGIN)"; else echo "token   : $CFG/token   (allow-login: $ALLOW_LOGIN)"; fi
 echo "lend    : POST https://$DNS:$SERVE_PORT/attach   (see docs/linux-setup.md)"

@@ -31,6 +31,27 @@ const DIRECT_BIND_RETRY: Duration = Duration::from_secs(30);
 // HTTP control server
 // ---------------------------------------------------------------------------
 
+/// Resolves the `BIND` environment variable against whether direct-bind is enabled.
+///
+/// Returns `Ok(None)` when `BIND=off` (case-insensitive) and `has_direct` is true,
+/// `Err(...)` if `BIND=off` without `MCP_DIRECT_BIND=1`, or `Ok(Some(addr))` otherwise.
+fn parse_bind_mode(raw: Option<&str>, has_direct: bool) -> Result<Option<String>, String> {
+    match raw {
+        None => Ok(Some("127.0.0.1:8790".to_string())),
+        Some(v) if v.trim().eq_ignore_ascii_case("off") => {
+            if has_direct {
+                Ok(None)
+            } else {
+                Err(
+                    "BIND=off requires MCP_DIRECT_BIND=1; refusing to start with no listeners"
+                        .to_string(),
+                )
+            }
+        }
+        Some(v) => Ok(Some(v.to_string())),
+    }
+}
+
 pub fn serve() {
     // The lease ceiling is an operator choice made at start; a bad value stops the daemon before it binds.
     let lease = match crate::lease_cap::Config::from_env() {
@@ -40,7 +61,6 @@ pub fn serve() {
             std::process::exit(64);
         }
     };
-    let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:8790".to_string());
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
     match store::init_from_env() {
         Some(path) => eprintln!("grants: persisted at {}", path.display()),
@@ -74,20 +94,37 @@ pub fn serve() {
             std::process::exit(2);
         }
     };
+    let bind = match parse_bind_mode(std::env::var("BIND").ok().as_deref(), direct.is_some()) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(64);
+        }
+    };
     // The router picks the browser backend (managed child or external listener) and may exit 64.
     let ups = crate::backend::build_for_daemon(&crate::backend::EnvIn::from_env());
     if let Ok(mut g) = UPSTREAMS.lock() {
         *g = ups;
     }
 
-    let listener = match TcpListener::bind(&bind) {
+    let listener = bind.as_ref().map(|addr| match TcpListener::bind(addr) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("failed to bind {bind}: {e}");
+            eprintln!("failed to bind {addr}: {e}");
             std::process::exit(1);
         }
-    };
-    eprintln!("reverse-attach control server listening on {bind}");
+    });
+    match &bind {
+        Some(addr) if direct.is_some() => {
+            eprintln!("reverse-attach control server listening on {addr} (loopback + direct-bind)");
+        }
+        Some(addr) => {
+            eprintln!("reverse-attach control server listening on {addr} (loopback only)");
+        }
+        None => {
+            eprintln!("reverse-attach control server: loopback listener disabled (BIND=off); direct-bind only");
+        }
+    }
     // The owner route: a local Unix socket for the node CLI (`oab-computer owner create`). It is not on
     // the TCP listener, so `/attach` cannot reach it. A failure here leaves observe grants working.
     // The same table is used by the socket (insert), the dial loop (bind) and `DELETE /attach/{id}` (revoke).
@@ -106,9 +143,18 @@ pub fn serve() {
     resume_grants(&registry);
     let sessions = Arc::new(McpSessions::default());
     let table = owner_table();
-    if let Some(cfg) = direct {
-        start_direct(cfg, &registry, &policy, &sessions, lease, table.clone());
-    }
+    let direct_started = direct
+        .is_some_and(|cfg| start_direct(cfg, &registry, &policy, &sessions, lease, table.clone()));
+
+    let Some(listener) = listener else {
+        if !direct_started {
+            eprintln!("BIND=off: direct-bind failed to start; refusing to run with no listeners");
+            std::process::exit(64);
+        }
+        loop {
+            thread::park();
+        }
+    };
 
     for stream in listener.incoming() {
         match stream {
@@ -151,14 +197,14 @@ fn start_direct(
     sessions: &Arc<McpSessions>,
     lease: crate::lease_cap::Config,
     table: Arc<OwnerTable>,
-) {
+) -> bool {
     let holder: TlsHolder = Arc::new(RwLock::new(None));
     let cli: Arc<CliFn> = Arc::new(direct_bind::tailscale_cli);
     let cert_dir = match direct_bind::cert_dir() {
         Ok(dir) => dir,
         Err(e) => {
             eprintln!("direct-bind: disabled: {e}");
-            return;
+            return false;
         }
     };
     direct_bind::spawn_renewal(holder.clone(), cli.clone(), cert_dir);
@@ -183,6 +229,7 @@ fn start_direct(
             cfg, holder, whois, audit_path, registry, policy, sessions, lease, table,
         )
     });
+    true
 }
 
 fn direct_allowed_hosts(ip: std::net::IpAddr) -> Vec<String> {
@@ -3387,5 +3434,42 @@ mod direct_tests {
             (Some("allow"), Some("deny"), Some("deny"))
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod bind_mode_tests {
+    use super::parse_bind_mode;
+
+    #[test]
+    fn defaults_to_loopback_regardless_of_direct_bind() {
+        assert_eq!(
+            parse_bind_mode(None, false).unwrap(),
+            Some("127.0.0.1:8790".to_string())
+        );
+        assert_eq!(
+            parse_bind_mode(None, true).unwrap(),
+            Some("127.0.0.1:8790".to_string())
+        );
+    }
+
+    #[test]
+    fn bind_off_requires_direct_bind_and_disables_loopback() {
+        assert!(parse_bind_mode(Some("off"), false).is_err());
+        assert!(parse_bind_mode(Some(" OFF "), false).is_err());
+        assert_eq!(parse_bind_mode(Some("off"), true).unwrap(), None);
+        assert_eq!(parse_bind_mode(Some("Off"), true).unwrap(), None);
+    }
+
+    #[test]
+    fn explicit_bind_address_is_preserved() {
+        assert_eq!(
+            parse_bind_mode(Some("127.0.0.1:8795"), false).unwrap(),
+            Some("127.0.0.1:8795".to_string())
+        );
+        assert_eq!(
+            parse_bind_mode(Some("127.0.0.1:8795"), true).unwrap(),
+            Some("127.0.0.1:8795".to_string())
+        );
     }
 }

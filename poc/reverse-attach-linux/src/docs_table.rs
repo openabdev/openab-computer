@@ -76,7 +76,7 @@ const FLAGS: &[Flag] = &[
 
 /// `(name, read by, meaning)`.
 const ENV: &[(&str, &str, &str)] = &[
-    ("BIND", "daemon", "Loopback control-server listen address. The unit sets `127.0.0.1:8795`; direct tailnet access is configured separately with `MCP_DIRECT_BIND`."),
+    ("BIND", "daemon", "Loopback control-server listen address, or `off` to disable loopback when `MCP_DIRECT_BIND=1` is set (refused with exit 64 if direct-bind is not enabled). The installer writes `127.0.0.1:8795` in `serve` mode and `off` in `direct` mode."),
     ("MCP_TOKEN", "daemon", "The bearer token, inline. Mutually exclusive with `MCP_TOKEN_FILE` (refused if both are set; prefer `MCP_TOKEN_FILE` for `rotate-token` live reload)."),
     ("MCP_TOKEN_FILE", "daemon", "A file that holds the bearer token and reloads live on `oab-computer rotate-token` without restart. The installer writes a 256-bit hex token with mode 600. Mutually exclusive with `MCP_TOKEN`."),
     ("MCP_ALLOW_LOGIN", "daemon", "Comma list of Tailscale logins, matched against the `Tailscale-User-Login` header that legacy `tailscale serve` adds. Every check that is configured must pass: with a token and a login set, a call needs both."),

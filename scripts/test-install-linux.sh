@@ -111,7 +111,7 @@ After=graphical-session.target
 
 [Service]
 ExecStart=@BASE@/oab-computer
-Environment=BIND=127.0.0.1:@PORT@
+Environment=BIND=off
 Environment=MCP_TOKEN_FILE=@CFG@/token
 # With MCP_WHOIS_MODE=audit (installer default), MCP_REQUIRE_USER labels the audit decision only; set MCP_WHOIS_MODE=enforce to gate access.
 Environment=MCP_DIRECT_BIND=1
@@ -196,6 +196,8 @@ has directdefault "sudo tailscale set --operator=$(id -un)" out
 lacks directdefault "sudo tailscale serve" out
 has directdefault "direct-bind: the daemon publishes HTTPS on tailnet port 8443 itself" out
 has directdefault "NOT run" out
+grep -qF "curl -fsS https://node.example.ts.net:8443/healthz" "$T/directdefault/calls" || fail "directdefault: health check did not probe :8443"
+if grep -qF "127.0.0.1:8795/healthz" "$T/directdefault/calls"; then fail "directdefault: health check probed loopback in direct mode"; fi
 no_root_ran directdefault
 tok="$T/directdefault/home/.config/oab-computer/token"
 if [ ! -s "$tok" ] || [ "$(stat -c %a "$tok")" != 600 ]; then fail "directdefault: token missing or not mode 600"; fi
@@ -526,8 +528,8 @@ has ownquoted "MCP_UPSTREAM" err
 # An unmarked daemon unit that is not running is never enabled or started.
 if grep -qE 'systemctl --user (enable|start|restart).* oab-computer.service' "$T/ownplain/calls"; then fail "ownplain: an unowned, stopped daemon unit was enabled or started"; fi
 has ownplain "was not enabled or started" err
-run ownmarked --browser none
-run ownmarked --browser none --port 8801
+run ownmarked --browser none --access-mode serve
+run ownmarked --browser none --access-mode serve --port 8801
 grep -q 'BIND=127.0.0.1:8801' "$(UNITD ownmarked)/oab-computer.service" || fail "ownmarked: a unit with the marker was not rewritten"
 
 # 9e. An unmarked oab-seat.service is left byte for byte, and a kept daemon unit's port drives the
