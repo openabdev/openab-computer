@@ -52,15 +52,15 @@
     ]
   },
   "identity_cases": [
-    {"runtime": "wss://sb.tailnet-0000.ts.net/tools/attach", "tailnet_verified": true, "expect": "allow"},
-    {"runtime": "wss://sb.tailnet-0000.ts.net:443/tools/attach", "tailnet_verified": true, "expect": "allow"},
-    {"runtime": "wss://sb.tailnet-0000.ts.net/tools/attach", "tailnet_verified": false, "expect": "deny"},
+    {"runtime": "wss://sb.example.ts.net/tools/attach", "tailnet_verified": true, "expect": "allow"},
+    {"runtime": "wss://sb.example.ts.net:443/tools/attach", "tailnet_verified": true, "expect": "allow"},
+    {"runtime": "wss://sb.example.ts.net/tools/attach", "tailnet_verified": false, "expect": "deny"},
     {"runtime": "wss://pod.example.test/tools/attach", "tailnet_verified": false, "expect": "deny"},
-    {"runtime": "ws://sb.tailnet-0000.ts.net/tools/attach", "tailnet_verified": true, "expect": "deny"},
-    {"runtime": "https://sb.tailnet-0000.ts.net/tools/attach", "tailnet_verified": true, "expect": "deny"},
-    {"runtime": "wss://user@sb.tailnet-0000.ts.net/tools/attach", "tailnet_verified": true, "expect": "deny"},
-    {"runtime": "wss://sb.tailnet-0000.ts.net/tools/attach?x=1", "tailnet_verified": true, "expect": "deny"},
-    {"runtime": "wss://sb.tailnet-0000.ts.net/tools/attach#frag", "tailnet_verified": true, "expect": "deny"},
-    {"runtime": "wss://sb.tailnet-0000.ts.net:99999/tools/attach", "tailnet_verified": true, "expect": "deny"}
+    {"runtime": "ws://sb.example.ts.net/tools/attach", "tailnet_verified": true, "expect": "deny"},
+    {"runtime": "https://sb.example.ts.net/tools/attach", "tailnet_verified": true, "expect": "deny"},
+    {"runtime": "wss://@sb.example.ts.net/tools/attach", "tailnet_verified": true, "expect": "deny"},
+    {"runtime": "wss://sb.example.ts.net/tools/attach?x=1", "tailnet_verified": true, "expect": "deny"},
+    {"runtime": "wss://sb.example.ts.net/tools/attach#frag", "tailnet_verified": true, "expect": "deny"},
+    {"runtime": "wss://sb.example.ts.net:99999/tools/attach", "tailnet_verified": true, "expect": "deny"}
   ]
 }
