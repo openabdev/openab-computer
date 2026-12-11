@@ -8,8 +8,8 @@
 #
 # Usage: install-prebuilt.sh <app> [--allow-login <email|auto>] [--direct-bind-port <n>]
 #
-# Env: DIRECT_PORT (default 8443; deprecated HTTPS_PORT also accepted, planned removal in 0.15.0).
-# Deprecated flag: --https-port <n> (compatibility alias for --direct-bind-port; planned removal in 0.15.0).
+# Env: DIRECT_PORT (default 8443; deprecated HTTPS_PORT also accepted).
+# Deprecated flag: --https-port <n> (compatibility alias for --direct-bind-port; deprecated).
 # Test seams (not used by the package): INSTALL_HOME, ALLOW_UNSIGNED=1,
 # SKIP_LAUNCH=1, SKIP_TAILSCALE=1, LEGACY_LAUNCHCTL (a stub launchctl for the old-agent warning),
 # OAB_TEST_LAUNCHCTL (a stub launchctl for the stop/start window) and OAB_TEST_FAIL=swap|plist|bootstrap
@@ -21,9 +21,9 @@ SOURCE="${1:?usage: install-prebuilt.sh <app> [--allow-login <email|auto>]}"
 shift
 LOGIN=auto
 if [ -n "${DIRECT_PORT:-}" ] && [ -n "${HTTPS_PORT:-}" ]; then
-  echo "installer: HTTPS_PORT is ignored because DIRECT_PORT is set (HTTPS_PORT planned removal in 0.15.0)" >&2
+  echo "installer: HTTPS_PORT is ignored because DIRECT_PORT is set (HTTPS_PORT is deprecated)" >&2
 elif [ -z "${DIRECT_PORT:-}" ] && [ -n "${HTTPS_PORT:-}" ]; then
-  echo "installer: HTTPS_PORT is deprecated (planned removal in 0.15.0); use DIRECT_PORT" >&2
+  echo "installer: HTTPS_PORT is deprecated; use DIRECT_PORT" >&2
 fi
 DIRECT_PORT="${DIRECT_PORT:-${HTTPS_PORT:-8443}}"
 while [ "$#" -gt 0 ]; do
@@ -32,7 +32,7 @@ while [ "$#" -gt 0 ]; do
     --direct-bind-port) [ "$#" -ge 2 ] || exit 64; DIRECT_PORT=$2; shift 2 ;;
     --https-port)
       [ "$#" -ge 2 ] || exit 64
-      echo "installer: --https-port is deprecated (planned removal in 0.15.0); use --direct-bind-port" >&2
+      echo "installer: --https-port is deprecated; use --direct-bind-port" >&2
       DIRECT_PORT=$2; shift 2 ;;
     -h|--help) sed -n '2,/^set -Eeuo pipefail/{/^set /d;p;}' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 64 ;;
