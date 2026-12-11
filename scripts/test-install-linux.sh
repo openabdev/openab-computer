@@ -264,6 +264,26 @@ if command -v flock >/dev/null 2>&1; then
   wait "$inst2_pid" || fail "race2: installer failed"
   [ "$(cat "$race2_cfg/token")" = "$rot_tok2" ] || fail "race2: queued installer overwrote rotated token with legacy copy"
 fi
+
+# (iii) O_NOFOLLOW lock contract (R3-F1): pre-planted token.flock symlink in a non-private dir
+#       must be refused without modifying the decoy's contents or mode.
+race3_home="$T/race3/home"
+race3_cfg="$race3_home/.config/oab-computer"
+mkdir -p "$race3_cfg"
+chmod 755 "$race3_cfg"
+decoy="$T/race3-decoy"
+printf 'untouched-decoy\n' >"$decoy"
+chmod 644 "$decoy"
+ln -s "$decoy" "$race3_cfg/token.flock"
+race3_rc=0
+(
+  cd "$PKG" && HOME="$race3_home" USER="${USER:-$(id -un)}" PATH="$STUBS:$PATH" \
+    ./install-linux.sh --access-mode direct --allow-login ci-user >/dev/null 2>&1
+) </dev/null || race3_rc=$?
+[ "$race3_rc" -ne 0 ] || fail "race3: installer accepted symlinked token.flock"
+[ ! -e "$race3_cfg/token" ] || fail "race3: token was created despite symlinked token.flock"
+[ "$(cat "$decoy")" = "untouched-decoy" ] || fail "race3: decoy contents modified through token.flock symlink"
+[ "$(stat -c %a "$decoy")" = 644 ] || fail "race3: decoy mode modified through token.flock symlink"
 grep -qF '# Apps opened via `bash` belong to the desktop' "$T/directdefault/home/.config/systemd/user/oab-computer.service" || fail "directdefault: KillMode comment mangled"
 for t in "$T/directdefault/home/.local/oab-computer"/*; do
   case "$t" in */oab-computer) ;; *) fail "directdefault: unexpected file in the install dir: $t";; esac

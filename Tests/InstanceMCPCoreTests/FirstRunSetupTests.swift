@@ -838,6 +838,24 @@ final class FirstRunSetupTests: XCTestCase {
         XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines), rotatedToken)
     }
 
+    func testRotateTokenRefusesSymlinkFlockWithoutTouchingDecoy() throws {
+        let nonPrivate = (home as NSString).appendingPathComponent("non-private-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(atPath: nonPrivate, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o755])
+        let decoy = (nonPrivate as NSString).appendingPathComponent("decoy")
+        let decoyData = Data("untouched-decoy\n".utf8)
+        XCTAssertTrue(FileManager.default.createFile(atPath: decoy, contents: decoyData,
+                                                     attributes: [.posixPermissions: 0o644]))
+        let path = (nonPrivate as NSString).appendingPathComponent("token")
+        let flock = FirstRunSetup.lockPath(for: path)
+        try FileManager.default.createSymbolicLink(atPath: flock, withDestinationPath: decoy)
+
+        XCTAssertThrowsError(try FirstRunSetup.rotateToken(at: path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: decoy)), decoyData)
+        XCTAssertEqual(try mode(of: decoy), 0o644)
+    }
+
     func testLiveTokenProviderReflectsRotatedTokenForMenuAndCopy() throws {
         let path = FirstRunSetup.tokenPath(home: home)
         let first = try FirstRunSetup.loadOrCreateToken(at: path).token

@@ -449,6 +449,10 @@ usable_token() { [ -f "$1" ] && [ -n "$(/usr/bin/tr -d '[:space:]' <"$1")" ]; }
 with_token_flock() {
   local lock_file="$1.flock"
   shift
+  [ -x /usr/bin/perl ] || {
+    echo "installer: missing required /usr/bin/perl for token lock" >&2
+    exit 70
+  }
   # shellcheck disable=SC2016  # Perl variables evaluate inside the Perl interpreter.
   /usr/bin/perl -e '
     use strict;
@@ -456,7 +460,7 @@ with_token_flock() {
     use Fcntl qw(:flock O_CREAT O_RDWR O_NOFOLLOW F_SETFD);
     my $lock = shift @ARGV;
     sysopen(my $fh, $lock, O_CREAT | O_RDWR | O_NOFOLLOW, 0600) or die "open $lock: $!\n";
-    chmod 0600, $lock or die "chmod $lock: $!\n";
+    chmod(0600, $fh) or die "fchmod $lock: $!\n";
     flock($fh, LOCK_EX) or die "flock $lock: $!\n";
     fcntl($fh, F_SETFD, 0) or die "fcntl $lock: $!\n";
     exec @ARGV or die "exec: $!\n";

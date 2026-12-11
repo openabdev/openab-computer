@@ -271,8 +271,7 @@ if firstRunLaunch {
         firstRunNotice = plan.notice
         firstRunLines = plan.logLines
     } catch {
-        showFirstRunAlert("Could not prepare the token file: \(error). Quit any other oab-computer that is running, " +
-                          "remove \(FirstRunSetup.lockPath(for: FirstRunSetup.tokenPath(home: home))) if it is left over from a crash, " +
+        showFirstRunAlert("Could not prepare the token file: \(error). Quit any other oab-computer or installer that is running, " +
                           "then open the app again. Details are in \(FirstRunSetup.logPath(home: home)).")
         exit(73)
     }

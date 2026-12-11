@@ -259,20 +259,14 @@ install -m 755 "$HERE/oab-computer" "$BASE/oab-computer"
 with_token_flock() {
   local lock_file="$1.flock"
   shift
-  [ ! -L "$lock_file" ] || { echo "refusing symlink token lock $lock_file" >&2; exit 78; }
-  if command -v flock >/dev/null 2>&1; then
-    (
-      umask 077
-      : >>"$lock_file"
-      chmod 600 "$lock_file"
-    )
-    flock "$lock_file" "$@"
-  elif command -v python3 >/dev/null 2>&1; then
+  # Always open with O_NOFOLLOW and derive fchmod + flock(2) from that single fd (no pathname
+  # check-then-open race; avoid pathname `flock(1)` which follows symlinks and opens TOCTOU).
+  if command -v python3 >/dev/null 2>&1; then
     python3 -c '
 import fcntl, os, sys
 lock = sys.argv[1]
 fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-os.chmod(lock, 0o600)
+os.fchmod(fd, 0o600)
 fcntl.flock(fd, fcntl.LOCK_EX)
 os.set_inheritable(fd, True)
 os.execvp(sys.argv[2], sys.argv[2:])
@@ -283,13 +277,13 @@ os.execvp(sys.argv[2], sys.argv[2:])
 use strict; use warnings; use Fcntl qw(:flock O_CREAT O_RDWR O_NOFOLLOW F_SETFD);
 my $lock = shift @ARGV;
 sysopen(my $fh, $lock, O_CREAT | O_RDWR | O_NOFOLLOW, 0600) or die "open $lock: $!\n";
-chmod 0600, $lock or die "chmod $lock: $!\n";
+chmod(0600, $fh) or die "fchmod $lock: $!\n";
 flock($fh, LOCK_EX) or die "flock $lock: $!\n";
 fcntl($fh, F_SETFD, 0) or die "fcntl $lock: $!\n";
 exec @ARGV or die "exec: $!\n";
 ' "$lock_file" "$@"
   else
-    echo "missing: flock, python3, or perl for token lock" >&2
+    echo "missing: python3 or perl for O_NOFOLLOW token lock" >&2
     exit 78
   fi
 }

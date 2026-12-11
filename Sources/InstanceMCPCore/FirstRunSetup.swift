@@ -204,7 +204,9 @@ public enum FirstRunSetup {
             throw FirstRunError.io("cannot open token lock \(flockPath): errno \(errno)")
         }
         defer { close(lockFd) }
-        try setMode600(flockPath)
+        guard fchmod(lockFd, 0o600) == 0 else {
+            throw FirstRunError.io("cannot chmod token lock \(flockPath): errno \(errno)")
+        }
 
         while cFlock(lockFd, LOCK_EX) != 0 {
             if errno == EINTR { continue }
@@ -243,18 +245,25 @@ public enum FirstRunSetup {
     }
 
     private static func fullSync(fd: Int32, description: String) throws {
-        if fcntl(fd, F_FULLFSYNC) == 0 {
-            return
-        }
-        let fcntlErr = errno
-        // Fall back to fsync(2) only where F_FULLFSYNC is unsupported (for example, non-APFS/virtual volumes).
-        if fcntlErr == ENOTSUP || fcntlErr == EINVAL || fcntlErr == ENOTTY {
-            guard fsync(fd) == 0 else {
-                throw FirstRunError.io("cannot fsync \(description): errno \(errno)")
+        while true {
+            if fcntl(fd, F_FULLFSYNC) == 0 {
+                return
             }
-            return
+            let fcntlErr = errno
+            if fcntlErr == EINTR {
+                continue
+            }
+            // Fall back to fsync(2) only where F_FULLFSYNC is unsupported on this volume.
+            if fcntlErr == ENOTSUP || fcntlErr == EOPNOTSUPP || fcntlErr == EINVAL || fcntlErr == ENOTTY {
+                fputs("warning: F_FULLFSYNC unsupported for \(description) (errno \(fcntlErr)); falling back to fsync (power-loss durability degraded on this volume)\n", stderr)
+                while fsync(fd) != 0 {
+                    if errno == EINTR { continue }
+                    throw FirstRunError.io("cannot fsync \(description): errno \(errno)")
+                }
+                return
+            }
+            throw FirstRunError.io("cannot F_FULLFSYNC \(description): errno \(fcntlErr)")
         }
-        throw FirstRunError.io("cannot F_FULLFSYNC \(description): errno \(fcntlErr)")
     }
 
     private static func installStagedToken(content: [UInt8], stagedPath tmp: String, to path: String, parentDir: String) throws {

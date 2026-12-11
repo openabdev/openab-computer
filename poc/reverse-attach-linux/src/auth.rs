@@ -73,15 +73,18 @@ pub(crate) fn rotate_token_file(path: &Path) -> Result<(), String> {
     let mut flock_os = path.as_os_str().to_os_string();
     flock_os.push(".flock");
     let flock_path = PathBuf::from(flock_os);
-    let flock_file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(&flock_path)
-        .map_err(|e| format!("open token flock {}: {e}", flock_path.display()))?;
-    fs::set_permissions(&flock_path, fs::Permissions::from_mode(0o600))
+    let flock_fd = rustix::fs::open(
+        &flock_path,
+        rustix::fs::OFlags::CREATE
+            | rustix::fs::OFlags::RDWR
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::from_raw_mode(0o600),
+    )
+    .map_err(|e| format!("open token flock {}: {e}", flock_path.display()))?;
+    let flock_file = fs::File::from(flock_fd);
+    flock_file
+        .set_permissions(fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("chmod 600 {}: {e}", flock_path.display()))?;
     loop {
         match rustix::fs::flock(&flock_file, rustix::fs::FlockOperation::LockExclusive) {
@@ -805,5 +808,38 @@ mod serve_identity_tests {
             panic!("expected startup refusal when both MCP_TOKEN and MCP_TOKEN_FILE are set");
         };
         assert!(err.contains("set only one of MCP_TOKEN or MCP_TOKEN_FILE"));
+    }
+
+    #[test]
+    fn rotate_token_refuses_symlink_flock_without_touching_decoy() {
+        let root = std::env::temp_dir().join(format!("auth-flock-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        // Intentionally non-private parent dir so symlink-following races would matter.
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let decoy = root.join("decoy");
+        let original = b"untouched-decoy\n";
+        fs::write(&decoy, original).unwrap();
+        fs::set_permissions(&decoy, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let token = root.join("token");
+        let flock = root.join("token.flock");
+        std::os::unix::fs::symlink(&decoy, &flock).unwrap();
+
+        let Err(err) = rotate_token_file(&token) else {
+            panic!("rotate_token_file must refuse a symlinked .flock");
+        };
+        assert!(err.contains("open token flock"), "unexpected error: {err}");
+        assert!(
+            !token.exists(),
+            "token must not be created on symlink refusal"
+        );
+        assert_eq!(fs::read(&decoy).unwrap(), original);
+        assert_eq!(
+            fs::metadata(&decoy).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
