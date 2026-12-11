@@ -12,6 +12,35 @@ if PermissionCheckCommand.isInvocation(Array(CommandLine.arguments.dropFirst()))
     exit(PermissionCheckCommand.exitCode(reader: SystemCorePermissionReader()))
 }
 
+// First-class rotation subcommand: `oab-computer rotate-token [--token-file <path>]`.
+if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "rotate-token" {
+    var rotArgs = Array(CommandLine.arguments.dropFirst(2))
+    var targetPath: String? = nil
+    while !rotArgs.isEmpty {
+        let flag = rotArgs.removeFirst()
+        switch flag {
+        case "--token-file":
+            guard !rotArgs.isEmpty else { fputs("missing value for --token-file\n", stderr); exit(64) }
+            targetPath = (rotArgs.removeFirst() as NSString).expandingTildeInPath
+        case "-h", "--help":
+            print("USAGE: oab-computer rotate-token [--token-file <path>]")
+            exit(0)
+        default:
+            fputs("unknown rotate-token argument: \(flag)\n", stderr)
+            exit(64)
+        }
+    }
+    let resolved = targetPath ?? FirstRunSetup.tokenPath(home: FirstRunSetup.homeDirectory())
+    do {
+        _ = try FirstRunSetup.rotateToken(at: resolved)
+        print("rotated token at \(resolved)")
+        exit(0)
+    } catch {
+        fputs("rotate-token failed for \(resolved): \(error)\n", stderr)
+        exit(66)
+    }
+}
+
 struct Options {
     var path = "/mcp"
     var allowLogins: Set<String> = []
@@ -48,6 +77,7 @@ func usage() -> Never {
     USAGE: oab-computer [--path /mcp] [--direct-bind-port 8443]
                         [--allow-login <email>]... (--token <str> | --token-file <path>)
                         [--quiet] [--menu-bar] [--public-url <https://…/mcp>]
+           oab-computer rotate-token [--token-file <path>]
 
     With no arguments (a Finder launch): starts the menu bar app and binds only the node's
     tailnet IPv4 address on port 8443 with TLS, with a bearer token at ~/.config/oab-computer/token
@@ -374,7 +404,9 @@ let tailnetDisabledForTests = ProcessInfo.processInfo.environment["OAB_COMPUTER_
 #else
 let tailnetDisabledForTests = false
 #endif
-let endpoint = MCPHTTPEndpoint(path: opts.path, server: server, auth: auth, attach: attachManager, log: log)
+let expandedTokenFile = opts.tokenFile.map { ($0 as NSString).expandingTildeInPath }
+let endpoint = MCPHTTPEndpoint(path: opts.path, server: server, auth: auth, attach: attachManager,
+                               tokenFile: expandedTokenFile, log: log)
 
 // Tailnet direct-bind (openabdev/openab-computer#288) is the sole network listener.
 // If no tailnet address or CLI is available, no network listener is started (no loopback fallback).

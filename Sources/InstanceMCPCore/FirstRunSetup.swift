@@ -174,9 +174,7 @@ public enum FirstRunSetup {
             return (existing, false, nil)
         }
 
-        // The staged file lives in the lock directory and is created at mode 600 with O_EXCL, for a copy as for a
-        // generated token, so no byte of a token is ever readable by another user.
-        let tmp = lock + "/token"
+        // Staged file is written at mode 600 with O_EXCL inside `lock`.
         var copiedFrom: String?
         var token = ""
         if mayMigrate {
@@ -194,14 +192,46 @@ public enum FirstRunSetup {
             do { content = [UInt8](try Data(contentsOf: URL(fileURLWithPath: legacy))) } catch {
                 throw FirstRunError.io("cannot read the token from \(legacy): \(error.localizedDescription)")
             }
+            try atomicInstallToken(content: content, to: path, lock: lock)
+            return (token, false, copiedFrom)
         } else {
-            var bytes = [UInt8](repeating: 0, count: 32)
-            guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
-                throw FirstRunError.randomUnavailable
-            }
-            token = bytes.map { String(format: "%02x", $0) }.joined()
-            content = Array((token + "\n").utf8)
+            let newToken = try generateAndInstallToken(to: path, lock: lock)
+            return (newToken, true, nil)
         }
+    }
+
+    /// Generates a new 256-bit token and atomically replaces `path` under its lock directory (mode 600).
+    /// Safe to run while an `oab-computer` daemon is live: `--token-file` reloads on change without restart.
+    @discardableResult
+    public static func rotateToken(at path: String) throws -> String {
+        let dir = (path as NSString).deletingLastPathComponent
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let _ = mkdir(dir, 0o700)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir)
+        let lock = lockPath(for: path)
+        var acquired = false
+        for _ in 0..<50 {
+            if mkdir(lock, 0o700) == 0 { acquired = true; break }
+            usleep(100_000)
+        }
+        guard acquired else { throw FirstRunError.io("timed out waiting for the token lock at \(lock)") }
+        defer { try? FileManager.default.removeItem(atPath: lock) }
+        return try generateAndInstallToken(to: path, lock: lock)
+    }
+
+    private static func generateAndInstallToken(to path: String, lock: String) throws -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            throw FirstRunError.randomUnavailable
+        }
+        let token = bytes.map { String(format: "%02x", $0) }.joined()
+        let content = Array((token + "\n").utf8)
+        try atomicInstallToken(content: content, to: path, lock: lock)
+        return token
+    }
+
+    private static func atomicInstallToken(content: [UInt8], to path: String, lock: String) throws {
+        let tmp = lock + "/token"
         let fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0o600)
         guard fd >= 0 else { throw FirstRunError.io("cannot create the temp token in \(lock): errno \(errno)") }
         let written = content.withUnsafeBufferPointer { write(fd, $0.baseAddress, $0.count) }
@@ -212,7 +242,6 @@ public enum FirstRunSetup {
             throw FirstRunError.io("cannot move the token into place at \(path): errno \(errno)")
         }
         try setMode600(path)
-        return (token, copiedFrom == nil, copiedFrom)
     }
 
     /// The lock directory the installer uses for the token file: "$TOKEN_FILE.lock".

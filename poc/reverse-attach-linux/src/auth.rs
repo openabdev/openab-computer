@@ -1,6 +1,106 @@
 //! AuthPolicy — same decision table as the Swift daemon: every configured check must pass.
 
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, RwLock};
+use std::time::{Duration, SystemTime};
+
 use crate::http::HttpRequest;
+
+struct TokenFileWatcher {
+    path: PathBuf,
+    last_stamp: Mutex<Option<(u64, SystemTime, u64)>>,
+}
+
+struct LockDirGuard(PathBuf);
+
+impl Drop for LockDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(crate) fn default_token_path() -> Result<PathBuf, String> {
+    if let Ok(path) = std::env::var("MCP_TOKEN_FILE") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .ok_or_else(|| {
+            "cannot resolve config directory (HOME and XDG_CONFIG_HOME unset)".to_string()
+        })?;
+    Ok(base.join("oab-computer/token"))
+}
+
+pub(crate) fn rotate_token_file(path: &Path) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("invalid token path: {}", path.display()))?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .map_err(|e| format!("create {}: {e}", parent.display()))?;
+    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock = PathBuf::from(lock_os);
+    let mut acquired = false;
+    for _ in 0..50 {
+        match fs::DirBuilder::new().mode(0o700).create(&lock) {
+            Ok(()) => {
+                acquired = true;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(format!("create lock {}: {e}", lock.display())),
+        }
+    }
+    if !acquired {
+        return Err(format!("timed out waiting for lock {}", lock.display()));
+    }
+    let _guard = LockDirGuard(lock.clone());
+
+    let mut bytes = [0u8; 32];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|e| format!("read /dev/urandom: {e}"))?;
+    let mut line = String::with_capacity(65);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut line, "{b:02x}");
+    }
+    line.push('\n');
+
+    let tmp = lock.join("token");
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        f.write_all(line.as_bytes())
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+    }
+    fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {e}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod 600 {}: {e}", path.display()))?;
+    Ok(())
+}
 
 // AuthPolicy — same shape as the Swift daemon: every configured check must pass.
 //   MCP_TOKEN / MCP_TOKEN_FILE   require `Authorization: Bearer` (constant-time compare)
@@ -10,7 +110,8 @@ use crate::http::HttpRequest;
 // ---------------------------------------------------------------------------
 
 pub(crate) struct AuthPolicy {
-    token: Option<String>,
+    token: RwLock<Option<String>>,
+    token_file: Option<TokenFileWatcher>,
     allow_logins: Vec<String>,
     insecure_local: bool,
     /// Whether identity forwarded by `tailscale serve` is trusted on the loopback path.
@@ -34,13 +135,22 @@ fn serve_identity_enabled(value: Option<&str>) -> bool {
 impl AuthPolicy {
     pub(crate) fn from_env() -> Result<AuthPolicy, String> {
         let mut token = std::env::var("MCP_TOKEN").ok().filter(|s| !s.is_empty());
+        let mut token_file = None;
         if token.is_none() {
             if let Ok(path) = std::env::var("MCP_TOKEN_FILE") {
-                let t = std::fs::read_to_string(&path)
-                    .map_err(|e| format!("MCP_TOKEN_FILE {path}: {e}"))?;
+                let t =
+                    fs::read_to_string(&path).map_err(|e| format!("MCP_TOKEN_FILE {path}: {e}"))?;
                 let t = t.trim().to_string();
                 if !t.is_empty() {
                     token = Some(t);
+                    let path_buf = PathBuf::from(&path);
+                    let stamp = fs::metadata(&path_buf)
+                        .ok()
+                        .and_then(|m| m.modified().ok().map(|mt| (m.ino(), mt, m.len())));
+                    token_file = Some(TokenFileWatcher {
+                        path: path_buf,
+                        last_stamp: Mutex::new(stamp),
+                    });
                 }
             }
         }
@@ -68,7 +178,13 @@ impl AuthPolicy {
                     .to_string(),
             );
         }
-        Self::new_with_serve_identity(token, allow_logins, insecure_local, serve_identity)
+        Self::new_with_token_file(
+            token,
+            token_file,
+            allow_logins,
+            insecure_local,
+            serve_identity,
+        )
     }
 
     #[cfg(test)]
@@ -82,8 +198,19 @@ impl AuthPolicy {
         Self::new_with_serve_identity(token, allow_logins, insecure_local, true)
     }
 
+    #[cfg(test)]
     fn new_with_serve_identity(
         token: Option<String>,
+        allow_logins: Vec<String>,
+        insecure_local: bool,
+        serve_identity: bool,
+    ) -> Result<AuthPolicy, String> {
+        Self::new_with_token_file(token, None, allow_logins, insecure_local, serve_identity)
+    }
+
+    fn new_with_token_file(
+        token: Option<String>,
+        token_file: Option<TokenFileWatcher>,
         allow_logins: Vec<String>,
         insecure_local: bool,
         serve_identity: bool,
@@ -98,19 +225,71 @@ impl AuthPolicy {
             );
         }
         Ok(AuthPolicy {
-            token,
+            token: RwLock::new(token),
+            token_file,
             allow_logins,
             insecure_local,
             serve_identity,
         })
     }
 
+    fn current_token(&self) -> Option<String> {
+        if let Some(watcher) = &self.token_file {
+            if let Ok(meta) = fs::metadata(&watcher.path) {
+                if let Ok(mt) = meta.modified() {
+                    let stamp = (meta.ino(), mt, meta.len());
+                    let unchanged = watcher
+                        .last_stamp
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .is_some_and(|s| *s == stamp);
+                    if !unchanged {
+                        match fs::read_to_string(&watcher.path) {
+                            Ok(raw) => {
+                                let trimmed = raw.trim().to_string();
+                                if trimmed.is_empty() {
+                                    eprintln!(
+                                        "auth: token file {} is empty; keeping previous token",
+                                        watcher.path.display()
+                                    );
+                                } else {
+                                    let mut guard =
+                                        self.token.write().unwrap_or_else(|p| p.into_inner());
+                                    if guard.as_deref() != Some(trimmed.as_str()) {
+                                        eprintln!(
+                                            "auth: reloaded rotated token from {}",
+                                            watcher.path.display()
+                                        );
+                                    }
+                                    *guard = Some(trimmed);
+                                    *watcher.last_stamp.lock().unwrap_or_else(|p| p.into_inner()) =
+                                        Some(stamp);
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "auth: cannot read rotated token file {}: {e}; keeping previous token",
+                                    watcher.path.display()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.token.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
     pub(crate) fn describe(&self) -> String {
+        let has_token = self
+            .token
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some();
         let mut out = format!(
             "token={} allow_login={:?} insecure_local={}",
-            self.token.is_some(),
-            self.allow_logins,
-            self.insecure_local
+            has_token, self.allow_logins, self.insecure_local
         );
         if !self.serve_identity {
             out.push_str(" serve_identity=off");
@@ -153,11 +332,12 @@ impl AuthPolicy {
         } else {
             None
         };
+        let token = self.current_token();
         let local_ok = remote_is_loopback && !via_tailscale && self.insecure_local;
 
         if !self.serve_identity {
-            if self.token.is_some() {
-                return self.check_token_only(authorization);
+            if let Some(expected) = token.as_deref() {
+                return Self::check_token_value(expected, authorization);
             }
             return if local_ok {
                 Decision::Allow("local".into())
@@ -166,7 +346,7 @@ impl AuthPolicy {
             };
         }
 
-        if let Some(expected) = &self.token {
+        if let Some(expected) = token.as_deref() {
             let Some(auth) = authorization else {
                 return Decision::Deny("missing Authorization header".into());
             };
@@ -194,7 +374,7 @@ impl AuthPolicy {
         if let Some(l) = login {
             return Decision::Allow(l);
         }
-        if self.token.is_some() {
+        if token.is_some() {
             return Decision::Allow("token".into());
         }
         if local_ok {
@@ -203,10 +383,7 @@ impl AuthPolicy {
         Decision::Deny("unauthenticated".into())
     }
 
-    fn check_token_only(&self, authorization: Option<&str>) -> Decision {
-        let Some(expected) = &self.token else {
-            return Decision::Deny("unauthenticated".into());
-        };
+    fn check_token_value(expected: &str, authorization: Option<&str>) -> Decision {
         let Some(auth) = authorization else {
             return Decision::Deny("missing Authorization header".into());
         };
@@ -379,5 +556,91 @@ mod serve_identity_tests {
         assert!(serve_identity_enabled(None));
         assert!(serve_identity_enabled(Some("on")));
         assert!(!serve_identity_enabled(Some("off")));
+    }
+
+    #[test]
+    fn rotate_token_file_creates_private_distinct_per_node_tokens() {
+        let root = std::env::temp_dir().join(format!("auth-rotate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let node1 = root.join("node1/token");
+        let node2 = root.join("node2/token");
+        rotate_token_file(&node1).unwrap();
+        rotate_token_file(&node2).unwrap();
+
+        let t1 = fs::read_to_string(&node1).unwrap();
+        let t2 = fs::read_to_string(&node2).unwrap();
+        assert_eq!(t1.trim().len(), 64);
+        assert_eq!(t2.trim().len(), 64);
+        assert!(t1.trim().chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(t1, t2);
+        assert_eq!(
+            fs::metadata(&node1).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(node1.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        rotate_token_file(&node1).unwrap();
+        let t1_next = fs::read_to_string(&node1).unwrap();
+        assert_eq!(t1_next.trim().len(), 64);
+        assert_ne!(t1, t1_next);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auth_policy_live_reloads_rotated_token_file_without_restart() {
+        let root = std::env::temp_dir().join(format!("auth-live-reload-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let path = root.join("token");
+        rotate_token_file(&path).unwrap();
+        let first = fs::read_to_string(&path).unwrap().trim().to_string();
+        let stamp = fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok().map(|mt| (m.ino(), mt, m.len())));
+        let policy = AuthPolicy::new_with_token_file(
+            Some(first.clone()),
+            Some(TokenFileWatcher {
+                path: path.clone(),
+                last_stamp: Mutex::new(stamp),
+            }),
+            vec![],
+            false,
+            false,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            policy.decide(Some(&format!("Bearer {first}")), None, false, false),
+            Decision::Allow(_)
+        ));
+
+        // Atomic rotation supersedes the old token without recreating AuthPolicy.
+        std::thread::sleep(Duration::from_millis(20));
+        rotate_token_file(&path).unwrap();
+        let second = fs::read_to_string(&path).unwrap().trim().to_string();
+        assert_ne!(first, second);
+        assert!(matches!(
+            policy.decide(Some(&format!("Bearer {first}")), None, false, false),
+            Decision::Deny(_)
+        ));
+        assert!(matches!(
+            policy.decide(Some(&format!("Bearer {second}")), None, false, false),
+            Decision::Allow(_)
+        ));
+
+        // Empty replacement preserves last known good token.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&path, "  \n").unwrap();
+        assert!(matches!(
+            policy.decide(Some(&format!("Bearer {second}")), None, false, false),
+            Decision::Allow(_)
+        ));
+        let _ = fs::remove_dir_all(&root);
     }
 }

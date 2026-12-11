@@ -605,4 +605,48 @@ final class FirstRunSetupTests: XCTestCase {
         XCTAssertTrue(log.contains(FirstRunSetup.tokenOnlyNotice) || log.contains("no-flag launch: Tailscale login detected"),
                       "the Tailscale result (token-only notice or detected login) reaches the log")
     }
+
+    func testRotateTokenProducesDistinctMode600PerNodeTokens() throws {
+        let nodeA = (home as NSString).appendingPathComponent("node-a/.config/oab-computer/token")
+        let nodeB = (home as NSString).appendingPathComponent("node-b/.config/oab-computer/token")
+
+        let tokenA1 = try FirstRunSetup.rotateToken(at: nodeA)
+        let tokenB1 = try FirstRunSetup.rotateToken(at: nodeB)
+        XCTAssertEqual(tokenA1.count, 64)
+        XCTAssertEqual(tokenB1.count, 64)
+        XCTAssertNotEqual(tokenA1, tokenB1)
+        XCTAssertEqual(try mode(of: nodeA), 0o600)
+        XCTAssertEqual(try mode(of: nodeB), 0o600)
+        XCTAssertEqual(try String(contentsOfFile: nodeA, encoding: .utf8), tokenA1 + "\n")
+
+        let tokenA2 = try FirstRunSetup.rotateToken(at: nodeA)
+        XCTAssertEqual(tokenA2.count, 64)
+        XCTAssertNotEqual(tokenA1, tokenA2)
+        XCTAssertEqual(try mode(of: nodeA), 0o600)
+    }
+
+    func testRotateTokenCLISubcommandRotatesWithoutPrintingSecret() throws {
+        let binary = try builtBinary()
+        let path = FirstRunSetup.tokenPath(home: home)
+        let initial = try FirstRunSetup.loadOrCreateToken(at: path).token
+
+        let p = Process()
+        let out = Pipe()
+        p.executableURL = binary
+        p.arguments = ["rotate-token", "--token-file", path]
+        p.standardOutput = out
+        p.standardError = out
+        try p.run()
+        p.waitUntilExit()
+        XCTAssertEqual(p.terminationStatus, 0)
+
+        let stdout = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let rotated = try String(contentsOfFile: path, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(rotated.count, 64)
+        XCTAssertNotEqual(rotated, initial)
+        XCTAssertTrue(stdout.contains("rotated token at \(path)"))
+        XCTAssertFalse(stdout.contains(rotated), "rotate-token CLI must never print the secret")
+        XCTAssertEqual(try mode(of: path), 0o600)
+    }
 }

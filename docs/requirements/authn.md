@@ -59,17 +59,17 @@ attributable in logs), unlike a tailnet key whose revocation needs the admin con
 
 ## Token lifecycle
 
-**Generation & storage (agent side, the Mac).** `deploy.sh` generates a random token on first
-deploy if one does not already exist, stores it at `~/.config/oab-instance-mcp/token` (mode 600),
-and passes `--token-file` to the LaunchAgent (alongside the existing `--allow-login`). Re-deploys
-reuse the existing file so the token is stable across upgrades (like the TCC grants). Rotation =
-delete the file and re-deploy, then update clients.
+**Generation & storage (host side).** Both the macOS daemon (`FirstRunSetup.swift`) and the Linux daemon (`auth.rs`) store a **per-node** random 256-bit token at `~/.config/oab-computer/token` (mode `600`, `$XDG_CONFIG_HOME/oab-computer/token` when set on Linux), generated on first run and never shared fleet-wide. Passing `--token-file` (macOS) or `MCP_TOKEN_FILE` (Linux) enables automatic live reload:
 
+1. **Routine rotation (`rotate-token`):** Run `oab-computer rotate-token [--token-file <path>]` to generate a fresh 256-bit secret, stage it `0600` under `<token>.lock/token` (`O_EXCL`), and atomically `rename` it into place without printing the secret.
+2. **Live reload without restart:** On `--token-file` / `MCP_TOKEN_FILE`, `TokenFileMonitor` (`AuthPolicy.swift`) and `TokenFileWatcher` (`auth.rs`) watch file metadata (`st_ino`, `mtime`, `size`) and swap the active bearer token on the next request without restarting LaunchAgent/systemd or altering `SIGHUP` shutdown semantics. Empty or temporarily unreadable files keep the last known good token and log a warning.
+
+```sh
+oab-computer rotate-token --token-file ~/.config/oab-computer/token
+# Daemon args: … --allow-login <email> --token-file ~/.config/oab-computer/token
 ```
-token=$(openssl rand -hex 32)          # 256-bit
-umask 077; printf '%s' "$token" > ~/.config/oab-instance-mcp/token
-# LaunchAgent args: … --allow-login <email> --token-file ~/.config/oab-instance-mcp/token
-```
+
+See also the Phases 2–3 design note for demoting this per-node bearer to a bootstrap credential that mints short-lived session and scoped capability tokens: [`short-lived-credentials.md`](../designs/short-lived-credentials.md).
 
 **Distribution.** The menu bar gains a "Copy Token" action (and shows a masked form) so a human
 at the Mac can copy the token and paste it into Connect. The token is never logged or shown in

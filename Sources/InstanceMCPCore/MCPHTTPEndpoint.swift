@@ -13,14 +13,24 @@ public actor MCPHTTPEndpoint {
     public let path: String
     private let server: MCPServer
     private let auth: AuthPolicy
+    private let tokenFile: TokenFileMonitor?
     private var sessions: Set<String> = []
     private let log: @Sendable (String) -> Void
     /// Reverse-attach grants (`/attach`). nil ⇒ the routes answer 404.
     private let attach: AttachManager?
 
     public init(path: String = "/mcp", server: MCPServer, auth: AuthPolicy, attach: AttachManager? = nil,
-                log: @escaping @Sendable (String) -> Void = { _ in }) {
-        self.path = path; self.server = server; self.auth = auth; self.attach = attach; self.log = log
+                tokenFile: String? = nil, log: @escaping @Sendable (String) -> Void = { _ in }) {
+        self.path = path; self.server = server; self.auth = auth; self.attach = attach
+        self.tokenFile = tokenFile.map { TokenFileMonitor(path: $0) }
+        self.log = log
+    }
+
+    private func currentAuth() -> AuthPolicy {
+        guard let tokenFile else { return auth }
+        var updated = auth
+        updated.bearerToken = tokenFile.currentToken(fallback: auth.bearerToken, log: log)
+        return updated
     }
 
     /// `auditLabel` is called once with the audit label for the request: `allow` or `deny` from the policy (including
@@ -38,10 +48,11 @@ public actor MCPHTTPEndpoint {
                        auditLabel: (@Sendable (String) -> Void)? = nil) async -> HTTPResponse {
         if req.path == "/healthz" { return .text(200, "ok\n") }
         let isAttach = attach != nil && (req.path == "/attach" || req.path.hasPrefix("/attach/"))
+        let effectiveAuth = currentAuth()
         guard req.path == path || isAttach else {
             if let auditLabel {
-                switch auth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback,
-                                   direct: direct, peerNode: peerNode) {
+                switch effectiveAuth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback,
+                                            direct: direct, peerNode: peerNode) {
                 case .allow: auditLabel("allow")
                 case .deny, .forbidden: auditLabel("deny")
                 }
@@ -49,8 +60,8 @@ public actor MCPHTTPEndpoint {
             return .text(404, "not found\n")
         }
 
-        switch auth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback,
-                           direct: direct, peerNode: peerNode) {
+        switch effectiveAuth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback,
+                                    direct: direct, peerNode: peerNode) {
         case .deny(let why):
             auditLabel?("deny")
             log("deny \(req.method) \(req.path) from \(req.headers["x-forwarded-for"] ?? "local"): \(why)")
