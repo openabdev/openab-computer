@@ -155,45 +155,22 @@ pub(crate) struct AuthPolicy {
     serve_identity: bool,
 }
 
-/// Dual mode with a login allow-list cannot authorize direct callers (they carry no forwarded login).
-pub(crate) fn direct_serve_login_conflict(
-    direct_bind: bool,
-    serve_identity: bool,
-    allow_logins: &[String],
-) -> bool {
-    direct_bind && serve_identity && !allow_logins.is_empty()
-}
-
-fn serve_identity_enabled(value: Option<&str>) -> bool {
-    // Default on, as on main. The installer's direct unit writes off explicitly.
-    !matches!(value, Some("off") | Some("0") | Some("false"))
-}
-
 impl AuthPolicy {
     pub(crate) fn from_env() -> Result<AuthPolicy, String> {
         let env_token = std::env::var("MCP_TOKEN").ok();
         let env_token_file = std::env::var("MCP_TOKEN_FILE").ok();
-        let env_allow = std::env::var("MCP_ALLOW_LOGIN").ok();
         let env_insecure = std::env::var("MCP_INSECURE_LOCAL").ok();
-        let env_serve_id = std::env::var("MCP_SERVE_IDENTITY").ok();
-        let env_direct = std::env::var("MCP_DIRECT_BIND").ok();
         Self::from_env_values(
             env_token.as_deref(),
             env_token_file.as_deref(),
-            env_allow.as_deref(),
             env_insecure.as_deref(),
-            env_serve_id.as_deref(),
-            env_direct.as_deref(),
         )
     }
 
     fn from_env_values(
         env_token: Option<&str>,
         env_token_file: Option<&str>,
-        env_allow: Option<&str>,
         env_insecure: Option<&str>,
-        env_serve_id: Option<&str>,
-        env_direct: Option<&str>,
     ) -> Result<AuthPolicy, String> {
         let inline = env_token.map(str::trim).filter(|s| !s.is_empty());
         let file_path = env_token_file.map(str::trim).filter(|s| !s.is_empty());
@@ -216,30 +193,10 @@ impl AuthPolicy {
                 }
             }
         }
-        let allow_logins: Vec<String> = env_allow
-            .unwrap_or_default()
-            .split(',')
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
         let insecure_local = matches!(env_insecure, Some("1") | Some("true"));
-        let serve_identity = serve_identity_enabled(env_serve_id);
-        // Dual mode: direct requests carry no forwarded login, so a login allow-list would refuse
-        // every direct caller. Refuse the combination at startup instead.
-        let direct_bind = matches!(env_direct, Some("1") | Some("true"));
-        if direct_serve_login_conflict(direct_bind, serve_identity, &allow_logins) {
-            return Err(
-                "MCP_SERVE_IDENTITY=on with MCP_DIRECT_BIND and MCP_ALLOW_LOGIN is not supported"
-                    .to_string(),
-            );
-        }
-        Self::new_with_token_file(
-            token,
-            token_file,
-            allow_logins,
-            insecure_local,
-            serve_identity,
-        )
+        // Direct-only: forwarded Tailscale-User-Login headers are never trusted at runtime;
+        // authentication is bearer-token only (with optional WhoIs binding in direct_bind).
+        Self::new_with_token_file(token, token_file, Vec::new(), insecure_local, false)
     }
 
     #[cfg(test)]
@@ -274,9 +231,7 @@ impl AuthPolicy {
         let login_auth_effective = serve_identity && !allow_logins.is_empty();
         if token.is_none() && !login_auth_effective && !insecure_local {
             return Err(
-                "refusing to start with no auth: set MCP_TOKEN / MCP_TOKEN_FILE and/or \
-                        MCP_ALLOW_LOGIN (or MCP_INSECURE_LOCAL=1 for loopback debugging)"
-                    .to_string(),
+                "refusing to start with no auth: set MCP_TOKEN / MCP_TOKEN_FILE".to_string(),
             );
         }
         Ok(AuthPolicy {
@@ -570,19 +525,13 @@ mod conformance {
 }
 
 #[cfg(test)]
-mod serve_identity_tests {
+mod direct_only_auth_tests {
     use super::*;
     use std::time::Duration;
 
     #[test]
-    fn serve_identity_off_makes_the_loopback_path_bearer_or_local_only() {
-        let policy = AuthPolicy::new_with_serve_identity(
-            Some("token".to_string()),
-            vec!["user@example.com".to_string()],
-            false,
-            false,
-        )
-        .unwrap();
+    fn runtime_policy_is_bearer_only_and_ignores_forwarded_headers() {
+        let policy = AuthPolicy::from_env_values(Some("token"), None, None).unwrap();
         assert_eq!(
             policy.decide(None, Some("user@example.com"), true, false),
             Decision::Deny("missing Authorization header".into())
@@ -595,44 +544,8 @@ mod serve_identity_tests {
     }
 
     #[test]
-    fn serve_identity_off_does_not_count_forwarded_logins_as_startup_auth() {
-        assert!(AuthPolicy::new_with_serve_identity(
-            None,
-            vec!["user@example.com".to_string()],
-            false,
-            false,
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn direct_serve_login_conflict_only_when_all_three_are_set() {
-        let users = vec!["a.com".to_string()];
-        assert!(direct_serve_login_conflict(true, true, &users));
-        assert!(!direct_serve_login_conflict(true, false, &users));
-        assert!(!direct_serve_login_conflict(false, true, &users));
-        assert!(!direct_serve_login_conflict(true, true, &[]));
-    }
-
-    #[test]
-    fn dual_mode_direct_bearer_request_is_allowed_and_bad_bearer_denied() {
-        // Direct listener: forwarded headers are stripped before auth, so only the bearer decides.
-        let p = AuthPolicy::new_with_serve_identity(Some("t".into()), vec![], false, true).unwrap();
-        assert!(matches!(
-            p.decide(Some("Bearer t"), None, false, false),
-            Decision::Allow(_)
-        ));
-        assert!(matches!(
-            p.decide(Some("Bearer x"), None, false, false),
-            Decision::Deny(_)
-        ));
-    }
-
-    #[test]
-    fn serve_identity_defaults_on_as_on_main_even_with_direct_bind() {
-        assert!(serve_identity_enabled(None));
-        assert!(serve_identity_enabled(Some("on")));
-        assert!(!serve_identity_enabled(Some("off")));
+    fn runtime_policy_requires_token_when_insecure_local_unset() {
+        assert!(AuthPolicy::from_env_values(None, None, None).is_err());
     }
 
     #[test]
@@ -764,9 +677,7 @@ mod serve_identity_tests {
         fs::write(&path, format!("{legacy_40}\n")).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
 
-        let policy =
-            AuthPolicy::from_env_values(None, Some(path.to_str().unwrap()), None, None, None, None)
-                .unwrap();
+        let policy = AuthPolicy::from_env_values(None, Some(path.to_str().unwrap()), None).unwrap();
         assert!(matches!(
             policy.decide(Some(&format!("Bearer {legacy_40}")), None, false, false),
             Decision::Allow(_)
@@ -800,9 +711,6 @@ mod serve_identity_tests {
         let Err(err) = AuthPolicy::from_env_values(
             Some("inline-secret"),
             Some("/tmp/nonexistent-token"),
-            None,
-            None,
-            None,
             None,
         ) else {
             panic!("expected startup refusal when both MCP_TOKEN and MCP_TOKEN_FILE are set");

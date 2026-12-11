@@ -31,27 +31,6 @@ const DIRECT_BIND_RETRY: Duration = Duration::from_secs(30);
 // HTTP control server
 // ---------------------------------------------------------------------------
 
-/// Resolves the `BIND` environment variable against whether direct-bind is enabled.
-///
-/// Returns `Ok(None)` when `BIND=off` (case-insensitive) and `has_direct` is true,
-/// `Err(...)` if `BIND=off` without `MCP_DIRECT_BIND=1`, or `Ok(Some(addr))` otherwise.
-fn parse_bind_mode(raw: Option<&str>, has_direct: bool) -> Result<Option<String>, String> {
-    match raw {
-        None => Ok(Some("127.0.0.1:8790".to_string())),
-        Some(v) if v.trim().eq_ignore_ascii_case("off") => {
-            if has_direct {
-                Ok(None)
-            } else {
-                Err(
-                    "BIND=off requires MCP_DIRECT_BIND=1; refusing to start with no listeners"
-                        .to_string(),
-                )
-            }
-        }
-        Some(v) => Ok(Some(v.to_string())),
-    }
-}
-
 pub fn serve() {
     // The lease ceiling is an operator choice made at start; a bad value stops the daemon before it binds.
     let lease = match crate::lease_cap::Config::from_env() {
@@ -91,13 +70,6 @@ pub fn serve() {
         Ok(d) => d,
         Err(e) => {
             eprintln!("{e}");
-            std::process::exit(2);
-        }
-    };
-    let bind = match parse_bind_mode(std::env::var("BIND").ok().as_deref(), direct.is_some()) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("{e}");
             std::process::exit(64);
         }
     };
@@ -107,24 +79,7 @@ pub fn serve() {
         *g = ups;
     }
 
-    let listener = bind.as_ref().map(|addr| match TcpListener::bind(addr) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("failed to bind {addr}: {e}");
-            std::process::exit(1);
-        }
-    });
-    match &bind {
-        Some(addr) if direct.is_some() => {
-            eprintln!("reverse-attach control server listening on {addr} (loopback + direct-bind)");
-        }
-        Some(addr) => {
-            eprintln!("reverse-attach control server listening on {addr} (loopback only)");
-        }
-        None => {
-            eprintln!("reverse-attach control server: loopback listener disabled (BIND=off); direct-bind only");
-        }
-    }
+    eprintln!("reverse-attach control server: direct-bind only (no loopback listener)");
     // The owner route: a local Unix socket for the node CLI (`oab-computer owner create`). It is not on
     // the TCP listener, so `/attach` cannot reach it. A failure here leaves observe grants working.
     // The same table is used by the socket (insert), the dial loop (bind) and `DELETE /attach/{id}` (revoke).
@@ -143,39 +98,7 @@ pub fn serve() {
     resume_grants(&registry);
     let sessions = Arc::new(McpSessions::default());
     let table = owner_table();
-    let direct_started = direct
-        .is_some_and(|cfg| start_direct(cfg, &registry, &policy, &sessions, lease, table.clone()));
-
-    let Some(listener) = listener else {
-        if !direct_started {
-            eprintln!("BIND=off: direct-bind failed to start; refusing to run with no listeners");
-            std::process::exit(64);
-        }
-        loop {
-            thread::park();
-        }
-    };
-
-    for stream in listener.incoming() {
-        match stream {
-            Ok(s) => {
-                let reg = registry.clone();
-                let pol = policy.clone();
-                let ses = sessions.clone();
-                let peer_is_loopback = s.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
-                let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
-                let tbl = table.clone();
-                thread::spawn(move || {
-                    if let Err(e) =
-                        handle_conn(s, reg, pol, &ses, peer_is_loopback, None, lease, &tbl)
-                    {
-                        eprintln!("connection error: {e}");
-                    }
-                });
-            }
-            Err(e) => eprintln!("accept error: {e}"),
-        }
-    }
+    run_direct(direct, registry, policy, sessions, lease, table);
 }
 
 /// Per-connection context for the standalone tailnet listener.
@@ -189,22 +112,29 @@ struct DirectCtx {
     allowed_hosts: Option<Vec<String>>,
 }
 
+/// Returns true only for transient bind failures (interface/address not assigned yet);
+/// permanent failures such as `AddrInUse` or `PermissionDenied` return false so the daemon
+/// fails closed instead of silently hanging with zero listeners.
+fn is_transient_bind_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::AddrNotAvailable
+}
+
 #[allow(clippy::too_many_arguments)]
-fn start_direct(
+fn run_direct(
     cfg: direct_bind::Config,
-    registry: &Registry,
-    policy: &Arc<AuthPolicy>,
-    sessions: &Arc<McpSessions>,
+    registry: Registry,
+    policy: Arc<AuthPolicy>,
+    sessions: Arc<McpSessions>,
     lease: crate::lease_cap::Config,
     table: Arc<OwnerTable>,
-) -> bool {
+) -> ! {
     let holder: TlsHolder = Arc::new(RwLock::new(None));
     let cli: Arc<CliFn> = Arc::new(direct_bind::tailscale_cli);
     let cert_dir = match direct_bind::cert_dir() {
         Ok(dir) => dir,
         Err(e) => {
-            eprintln!("direct-bind: disabled: {e}");
-            return false;
+            eprintln!("direct-bind: fatal: {e}");
+            std::process::exit(64);
         }
     };
     direct_bind::spawn_renewal(holder.clone(), cli.clone(), cert_dir);
@@ -221,15 +151,10 @@ fn start_direct(
             WhoIsMode::Enforce => "enforce",
         }
     );
-    let registry = registry.clone();
-    let policy = policy.clone();
-    let sessions = sessions.clone();
-    thread::spawn(move || {
-        accept_direct(
-            cfg, holder, whois, audit_path, registry, policy, sessions, lease, table,
-        )
-    });
-    true
+    accept_direct(
+        cfg, holder, whois, audit_path, registry, policy, sessions, lease, table,
+    );
+    std::process::exit(1);
 }
 
 fn direct_allowed_hosts(ip: std::net::IpAddr) -> Vec<String> {
@@ -356,7 +281,7 @@ fn accept_direct(
     loop {
         let tls_ready = holder.read().unwrap_or_else(|p| p.into_inner()).is_some();
         if !tls_ready {
-            thread::sleep(DIRECT_BIND_RETRY);
+            thread::sleep(Duration::from_millis(250));
             continue;
         }
         let ip = match direct_bind::tailnet_ipv4(&*cli) {
@@ -370,10 +295,22 @@ fn accept_direct(
         let allowed_hosts = Some(direct_allowed_hosts(std::net::IpAddr::V4(ip)));
         let listener = match TcpListener::bind((ip, cfg.port)) {
             Ok(l) => l,
-            Err(e) => {
-                eprintln!("direct-bind: cannot bind {ip}:{}: {e}", cfg.port);
+            Err(e) if is_transient_bind_error(&e) => {
+                eprintln!("direct-bind: {ip}:{} not available yet: {e}", cfg.port);
                 thread::sleep(DIRECT_BIND_RETRY);
                 continue;
+            }
+            Err(e) => {
+                let code = if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    64
+                } else {
+                    1
+                };
+                eprintln!(
+                    "direct-bind: fatal bind error on {ip}:{}: {e}; exiting",
+                    cfg.port
+                );
+                std::process::exit(code);
             }
         };
         eprintln!("direct-bind: HTTPS listening on {ip}:{}", cfg.port);
@@ -3438,38 +3375,18 @@ mod direct_tests {
 }
 
 #[cfg(test)]
-mod bind_mode_tests {
-    use super::parse_bind_mode;
+mod direct_only_bind_tests {
+    use super::is_transient_bind_error;
+    use std::io::{Error, ErrorKind};
 
     #[test]
-    fn defaults_to_loopback_regardless_of_direct_bind() {
-        assert_eq!(
-            parse_bind_mode(None, false).unwrap(),
-            Some("127.0.0.1:8790".to_string())
-        );
-        assert_eq!(
-            parse_bind_mode(None, true).unwrap(),
-            Some("127.0.0.1:8790".to_string())
-        );
-    }
-
-    #[test]
-    fn bind_off_requires_direct_bind_and_disables_loopback() {
-        assert!(parse_bind_mode(Some("off"), false).is_err());
-        assert!(parse_bind_mode(Some(" OFF "), false).is_err());
-        assert_eq!(parse_bind_mode(Some("off"), true).unwrap(), None);
-        assert_eq!(parse_bind_mode(Some("Off"), true).unwrap(), None);
-    }
-
-    #[test]
-    fn explicit_bind_address_is_preserved() {
-        assert_eq!(
-            parse_bind_mode(Some("127.0.0.1:8795"), false).unwrap(),
-            Some("127.0.0.1:8795".to_string())
-        );
-        assert_eq!(
-            parse_bind_mode(Some("127.0.0.1:8795"), true).unwrap(),
-            Some("127.0.0.1:8795".to_string())
-        );
+    fn addr_not_available_is_transient_while_addr_in_use_and_permission_denied_are_fatal() {
+        assert!(is_transient_bind_error(&Error::from(
+            ErrorKind::AddrNotAvailable
+        )));
+        assert!(!is_transient_bind_error(&Error::from(ErrorKind::AddrInUse)));
+        assert!(!is_transient_bind_error(&Error::from(
+            ErrorKind::PermissionDenied
+        )));
     }
 }

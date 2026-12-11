@@ -53,6 +53,8 @@ stub fc-list '[ -n "${STUB_NOFONTS:-}" ] || echo "DejaVuSans.ttf: DejaVu Sans:st
 stub tailscale 'case "$1 $2" in
   "status --json") echo '"'"'{"Self":{"UserID":7,"DNSName":"node.example.ts.net."},"User":{"7":{"LoginName":"ci-user"}}}'"'"';;
   "debug prefs") echo "{\"OperatorUser\":\"${STUB_OPERATOR:-}\"}";;
+  "serve status") [ -n "${STUB_SERVE_JSON:-}" ] && printf "%s\n" "$STUB_SERVE_JSON" || echo "{}";;
+  "ip -4") echo "100.64.0.1";;
 esac
 exit 0'
 # The installer finds the Wayland socket with `ls /run/user/<uid>`; answer for that path only.
@@ -67,14 +69,9 @@ export STUB_LOG="$LOG"
 run_rc() {
   local name="$1" want="$2" rc=0; shift 2
   local home="$T/$name/home"
-  # The installer defaults to serve. Cases written for the direct unit pin direct mode here, unless
-  # the case names --access-mode itself.
-  local mode_arg=(--access-mode direct)
-  [ "${NO_MODE_INJECT:-0}" = 1 ] && mode_arg=()
-  for a in "$@"; do [ "$a" = --access-mode ] && mode_arg=(); done
   mkdir -p "$home"
   : >"$LOG"
-  (cd "$PKG" && HOME="$home" USER="${USER:-$(id -un)}" PATH="$STUBS:$PATH" ./install-linux.sh "${mode_arg[@]}" "$@") </dev/null >"$T/$name/out" 2>"$T/$name/err" || rc=$?
+  (cd "$PKG" && HOME="$home" USER="${USER:-$(id -un)}" PATH="$STUBS:$PATH" ./install-linux.sh "$@") </dev/null >"$T/$name/out" 2>"$T/$name/err" || rc=$?
   cp "$LOG" "$T/$name/calls"
   if [ "$rc" != "$want" ]; then cat "$T/$name/out" "$T/$name/err" >&2; fail "$name: exit $rc, wanted $want"; fi
 }
@@ -111,39 +108,12 @@ After=graphical-session.target
 
 [Service]
 ExecStart=@BASE@/oab-computer
-Environment=BIND=off
 Environment=MCP_TOKEN_FILE=@CFG@/token
 # With MCP_WHOIS_MODE=audit (installer default), MCP_REQUIRE_USER labels the audit decision only; set MCP_WHOIS_MODE=enforce to gate access.
 Environment=MCP_DIRECT_BIND=1
 Environment=MCP_DIRECT_BIND_PORT=@SERVE@
 Environment=MCP_REQUIRE_USER=@LOGIN@
 Environment=MCP_WHOIS_MODE=audit
-Environment=MCP_SERVE_IDENTITY=off
-Environment=WAYLAND_DISPLAY=wayland-1
-Environment=XDG_RUNTIME_DIR=/run/user/%U
-Restart=always
-RestartSec=2
-# Exit 64 means a configuration the daemon refuses (for example a non-loopback upstream URL):
-# restarting cannot fix it, so systemd must not loop on it.
-# Exit 78 means a replaced or revoked Switchboard attach; only an operator should restart it.
-RestartPreventExitStatus=64 78
-# Apps opened via `bash` belong to the desktop, not to this daemon: a restart must not kill them.
-KillMode=process
-
-[Install]
-WantedBy=default.target
-EOF
-cat >"$T/expected-serve-oab-computer.service" <<'EOF'
-# oab-computer-installer: this unit is written by install-linux.sh and rewritten on every run. Remove this line to keep your own edits.
-[Unit]
-Description=oab-computer (Linux hands node: /mcp + /attach)
-After=graphical-session.target
-
-[Service]
-ExecStart=@BASE@/oab-computer
-Environment=BIND=127.0.0.1:@PORT@
-Environment=MCP_TOKEN_FILE=@CFG@/token
-Environment=MCP_ALLOW_LOGIN=@LOGIN@
 Environment=WAYLAND_DISPLAY=wayland-1
 Environment=XDG_RUNTIME_DIR=/run/user/%U
 Restart=always
@@ -196,7 +166,7 @@ has directdefault "sudo tailscale set --operator=$(id -un)" out
 lacks directdefault "sudo tailscale serve" out
 has directdefault "direct-bind: the daemon publishes HTTPS on tailnet port 8443 itself" out
 has directdefault "NOT run" out
-grep -qF "curl -fsS https://node.example.ts.net:8443/healthz" "$T/directdefault/calls" || fail "directdefault: health check did not probe :8443"
+grep -qF "curl -fsS --resolve node.example.ts.net:8443:100.64.0.1 https://node.example.ts.net:8443/healthz" "$T/directdefault/calls" || fail "directdefault: health check did not probe :8443"
 if grep -qF "127.0.0.1:8795/healthz" "$T/directdefault/calls"; then fail "directdefault: health check probed loopback in direct mode"; fi
 no_root_ran directdefault
 tok="$T/directdefault/home/.config/oab-computer/token"
@@ -293,7 +263,7 @@ done
 
 # 2. --browser managed: the plan text verbatim, then preflight, then install, in that order. An
 # explicit port and login. Linger already on: no linger action.
-STUB_LINGER=yes run managed --browser managed --allow-login ci-other --port 9000
+STUB_LINGER=yes run managed --browser managed --allow-login ci-other
 expect managed oab-computer.service ci-other 9000
 no_old_browser managed
 has managed "STUB PLAN TEXT. Installs to ~/.local/share/oab-computer/playwright." out
@@ -321,43 +291,41 @@ for n in none nobrowser; do
 done
 
 # 5. Contradicting flags and bad values exit 64 before anything is written.
-for bad in "--no-browser --browser managed" "--no-browser --yes" "--browser none --yes" "--browser maybe" "--browser" "--port x" "--port" "--allow-login a\$b" "--access-mode maybe" "--access-mode" "--frobnicate"; do
+for bad in "--no-browser --browser managed" "--no-browser --yes" "--browser none --yes" "--browser maybe" "--browser" "--allow-login a\$b" "--access-mode serve" "--access-mode maybe" "--access-mode" "--frobnicate"; do
   n="bad-$(echo "$bad" | tr -c 'a-z0-9\n' '_')"
   # shellcheck disable=SC2086  # the words are the arguments on purpose
   run_rc "$n" 64 $bad
   [ ! -e "$T/$n/home/.config/systemd/user/oab-computer.service" ] || fail "$n: a unit was written for bad arguments"
 done
 
-# Each port is checked on its own: an empty one does not hide behind the other, and the range is 1 to
-# 65535 (#132). Empty strings must reach the installer as arguments, so these are not word-split.
-for pair in "--port|" "--serve-port|" "--port|0" "--serve-port|0" "--port|65536" "--serve-port|65536" \
-            "--port|99999999" "--serve-port|x" "--port|-1" "--serve-port|1.5"; do
+for pair in "--serve-port|" "--serve-port|0" "--serve-port|65536" "--serve-port|x" "--serve-port|1.5"; do
   n="badnum${pair%%|*}_${pair#*|}"; n="$(echo "$n" | tr -c 'A-Za-z0-9\n' '_')"
   run_rc "$n" 64 "${pair%%|*}" "${pair#*|}"
   [ ! -e "$T/$n/home/.config/systemd/user/oab-computer.service" ] || fail "$n: a unit was written for a bad number"
 done
-# One empty value with the other set is refused too (the check on the concatenation let it through).
-run_rc badpair 64 --port 9000 --serve-port ""
 # The ends of the range are fine.
-run portlow --browser none --port 1 --serve-port 65535
-expect portlow oab-computer.service ci-user 1 65535
+run portlow --browser none --serve-port 65535
+expect portlow oab-computer.service ci-user 8795 65535
 has portlow "direct-bind: the daemon publishes HTTPS on tailnet port 65535 itself" out
 lacks portlow "sudo tailscale serve" out
 
-# Legacy serve mode remains available explicitly and keeps the forwarded-login unit shape.
-run legacyserve --browser none --access-mode serve
-legacyunit="$T/legacyserve/home/.config/systemd/user/oab-computer.service"
-grep -qF 'Environment=MCP_ALLOW_LOGIN=ci-user' "$legacyunit" || fail "legacyserve: unit lacks MCP_ALLOW_LOGIN"
-if grep -qF 'MCP_DIRECT_BIND' "$legacyunit"; then fail "legacyserve: unit enables direct bind"; fi
-if grep -qF "MCP_SERVE_IDENTITY" "$legacyunit"; then fail "legacyserve: unit changes serve identity (must match main)"; fi
-# No flag at all: the installer default must be the serve unit on 8444, with no direct bind.
-NO_MODE_INJECT=1 run servedefault --browser none
-# Byte-for-byte: no direct-bind lines, no MCP_SERVE_IDENTITY/MCP_WHOIS_MODE/MCP_REQUIRE_USER, loopback BIND.
-expect servedefault oab-computer.service ci-user 8795 8444 serve-oab-computer.service
-has servedefault "sudo tailscale serve --bg --https=8444 http://127.0.0.1:8795" out
-lacks servedefault "tailscale set --operator" out
-lacks servedefault "direct-bind:" out
-has legacyserve "sudo tailscale serve --bg --https=8444 http://127.0.0.1:8795" out
+# Stale tailscale serve mapping (F2): blocks without --apply-system-changes, removes with it before starting daemon.
+export STUB_SERVE_JSON='{"TCP":{"8444":{"HTTPS":true}},"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}}}}'
+run_rc staleserve 1 --browser none
+has staleserve "sudo tailscale serve --https=8444 off" out
+has staleserve "stale tailscale serve mapping detected" err
+run staleserveapply --browser none --apply-system-changes
+unset STUB_SERVE_JSON
+has staleserveapply "sudo tailscale serve --https=8444 off" calls
+s_off=$(line_of staleserveapply "sudo tailscale serve --https=8444 off")
+s_start=$(line_of staleserveapply "systemctl --user enable --now oab-computer.service")
+[ -n "$s_off" ] && [ -n "$s_start" ] && [ "$s_off" -lt "$s_start" ] || fail "staleserveapply: stale serve removal did not run before daemon start ($s_off vs $s_start)"
+
+# Health check failure (F3): exits 1 when direct endpoint never answers.
+stub curl 'exit 22'
+OAB_HEALTH_RETRIES=2 run_rc healthfail 1 --browser none
+has healthfail "NOT answering on https://node.example.ts.net:8443/healthz" err
+stub curl 'exit 0'
 
 # A direct-mode apply run grants the unprivileged user Tailscale operator access for certificate
 # renewal, but never installs a serve mapping.
@@ -377,16 +345,15 @@ lacks operatoryes "tailscale set --operator" out
 BS=$'\\'
 AA=oab-computer-chromium-9f3a1c2e
 ACT="printf '%s${BS}${BS}n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile $AA /home/ci/.local/share/oab-computer/playwright/*/chromium/**/chrome flags=(unconfined) {' '  userns,' '}' | sudo tee /etc/apparmor.d/$AA >/dev/null && sudo apparmor_parser -r /etc/apparmor.d/$AA${BS}tprofile for your own data path"
-STUB_ROOT_ACTIONS="$ACT" STUB_NOFONTS=1 STUB_LINGER=no run apply --browser managed --apply-system-changes --access-mode serve
+STUB_ROOT_ACTIONS="$ACT" STUB_NOFONTS=1 STUB_LINGER=no run apply --browser managed --apply-system-changes
 has apply "running: printf" out
 has apply "sudo tee /etc/apparmor.d/$AA" calls
 has apply "sudo apparmor_parser -r /etc/apparmor.d/$AA" calls
 has apply "running: sudo loginctl enable-linger" out
-has apply "running: sudo tailscale serve --bg --https=8444 http://127.0.0.1:8795" out
+has apply "running: sudo tailscale set --operator=$(id -un)" out
 has apply "running: sudo apt-get install -y fonts-dejavu-core" out
-a=$(line_of apply "sudo apparmor_parser -r /etc/apparmor.d/$AA"); i=$(line_of apply "oab-computer browser install")
-l=$(line_of apply "sudo loginctl enable-linger"); s=$(line_of apply "sudo tailscale serve")
-if ! { [ -n "$a" ] && [ -n "$i" ] && [ -n "$l" ] && [ -n "$s" ] && [ "$a" -lt "$i" ] && [ "$i" -lt "$l" ] && [ "$l" -lt "$s" ]; }; then fail "apply: order is not apparmor, install, linger, serve ($a $i $l $s)"; fi
+op=$(line_of apply "sudo tailscale set --operator"); a=$(line_of apply "sudo apparmor_parser -r /etc/apparmor.d/$AA"); i=$(line_of apply "oab-computer browser install"); l=$(line_of apply "sudo loginctl enable-linger")
+if ! { [ -n "$op" ] && [ -n "$a" ] && [ -n "$i" ] && [ -n "$l" ] && [ "$op" -lt "$a" ] && [ "$a" -lt "$i" ] && [ "$i" -lt "$l" ]; }; then fail "apply: order is not operator, apparmor, install, linger ($op $a $i $l)"; fi
 n=$(grep -c '^oab-computer browser preflight$' "$T/apply/calls" || true)
 [ "$n" = 2 ] || fail "apply: wanted the preflight twice (before and after the root actions), saw $n"
 # Without the flag the same actions are printed and no sudo call is made, and the install still runs.
@@ -435,9 +402,9 @@ echo "sudo $*" >>"$STUB_LOG"
 case "$*" in *enable-linger*) exit 3;; esac
 exit 0
 EOS
-run_rc applyfail 1 --browser none --apply-system-changes --access-mode serve
+run_rc applyfail 1 --browser none --apply-system-changes
 has applyfail "failed (exit 3): sudo loginctl enable-linger" err
-[ -n "$(line_of applyfail "sudo tailscale serve")" ] || fail "applyfail: the later action did not run"
+[ -n "$(line_of applyfail "sudo tailscale set --operator")" ] || fail "applyfail: operator action did not run"
 stub sudo 'exit 0'
 
 # 7. The prompt: default yes, and no. A terminal comes from script(1) when it is installed.
@@ -528,9 +495,9 @@ has ownquoted "MCP_UPSTREAM" err
 # An unmarked daemon unit that is not running is never enabled or started.
 if grep -qE 'systemctl --user (enable|start|restart).* oab-computer.service' "$T/ownplain/calls"; then fail "ownplain: an unowned, stopped daemon unit was enabled or started"; fi
 has ownplain "was not enabled or started" err
-run ownmarked --browser none --access-mode serve
-run ownmarked --browser none --access-mode serve --port 8801
-grep -q 'BIND=127.0.0.1:8801' "$(UNITD ownmarked)/oab-computer.service" || fail "ownmarked: a unit with the marker was not rewritten"
+run ownmarked --browser none
+run ownmarked --browser none --serve-port 9443
+grep -q 'MCP_DIRECT_BIND_PORT=9443' "$(UNITD ownmarked)/oab-computer.service" || fail "ownmarked: a unit with the marker was not rewritten"
 
 # 9e. An unmarked oab-seat.service is left byte for byte, and a kept daemon unit's port drives the
 # health check and the serve command (not --port).
@@ -546,10 +513,9 @@ run ownmarked2 --browser none --headless-seat
 run ownmarked2 --browser none --headless-seat
 expect ownmarked2 oab-seat.service ci-user 8795
 mkdir -p "$(UNITD ownport)"
-printf '[Service]\nExecStart=/mine\nEnvironment=BIND=127.0.0.1:8123\n' >"$(UNITD ownport)/oab-computer.service"
-run ownport --browser none --port 9001 --apply-system-changes --access-mode serve
-has ownport "kept unit listens on port 8123" err
-has ownport "--https=8444 http://127.0.0.1:8123" out
+printf '[Service]\nExecStart=/mine\nEnvironment=MCP_DIRECT_BIND_PORT=9443\n' >"$(UNITD ownport)/oab-computer.service"
+STUB_ACTIVE="oab-computer.service" run ownport --browser none --serve-port 8443 --apply-system-changes
+grep -qF "https://node.example.ts.net:9443/healthz" "$T/ownport/calls" || fail "ownport: kept unit direct port 9443 was not probed"
 
 # 10. The generated docs table lists the installer's flags, no more and no fewer.
 doc="$HERE/../docs/linux-setup.md"
@@ -567,7 +533,7 @@ fi
 # installed here, and verify rejects a missing executable.
 if command -v systemd-analyze >/dev/null; then
   mkdir -p "$T/rt"; chmod 700 "$T/rt"   # a private runtime dir: verify never needs the real user manager
-  for name in directdefault managed servedefault legacyserve; do
+  for name in directdefault managed; do
     if ! out="$(HOME="$T/$name/home" XDG_RUNTIME_DIR="$T/rt" systemd-analyze --user verify "$T/$name/home/.config/systemd/user/oab-computer.service" 2>&1)" || [ -n "$out" ]; then
       echo "$out" >&2; fail "$name: systemd-analyze verify"
     fi

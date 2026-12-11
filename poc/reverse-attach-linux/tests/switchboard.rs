@@ -335,6 +335,60 @@ fn invalid_daemon_options_fail_before_http_start() {
 }
 
 #[test]
+fn direct_only_refuses_mcp_direct_bind_off_with_exit_64() {
+    let mut daemon = Daemon(
+        Command::new(env!("CARGO_BIN_EXE_oab-computer"))
+            .env("MCP_DIRECT_BIND", "off")
+            .env("MCP_TOKEN", "test-token")
+            .env("OAB_BROWSER", "off")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    assert_eq!(wait_for_exit(&mut daemon), 64);
+}
+
+#[test]
+fn direct_only_has_no_loopback_listener() {
+    let scratch = Scratch::new();
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let mut daemon = Daemon(
+        Command::new(env!("CARGO_BIN_EXE_oab-computer"))
+            .env("BIND", format!("127.0.0.1:{port}"))
+            .env("MCP_TOKEN", "test-token")
+            .env("OAB_BROWSER", "off")
+            .env("MCP_GRANTS_FILE", "off")
+            .env("MCP_AUDIT_FILE", "off")
+            .env("MCP_DIRECT_AUDIT_FILE", "off")
+            .env("XDG_CONFIG_HOME", &scratch.0)
+            .env("XDG_STATE_HOME", &scratch.0)
+            .env("PATH", "")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stderr = daemon.0.stderr.take().unwrap();
+    thread::sleep(Duration::from_millis(500));
+    assert!(
+        daemon.0.try_wait().unwrap().is_none(),
+        "direct-only daemon exited on transient cert/tailnet wait"
+    );
+    let _ = daemon.0.kill();
+    let _ = daemon.0.wait();
+    let mut errors = String::new();
+    let _ = stderr.read_to_string(&mut errors);
+    assert!(
+        errors.contains("direct-bind only (no loopback listener)"),
+        "unexpected stderr: {errors}"
+    );
+    assert!(
+        !errors.contains("listening on 127.0.0.1"),
+        "loopback listener unexpectedly started: {errors}"
+    );
+}
+
+#[test]
 fn terminal_close_reaps_attached_bash_and_background_job() {
     for code in [4002, 4003] {
         let scratch = Scratch::new();
