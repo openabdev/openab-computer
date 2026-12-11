@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -352,6 +352,20 @@ fn sync_path(path: &Path, label: &str) -> Result<(), String> {
         .map_err(|e| format!("sync {label}: {e}"))
 }
 
+fn write_private_marker(path: &Path, content: &[u8]) -> Result<(), String> {
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    set_private(path)?;
+    file.write_all(content)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("sync {}: {e}", path.display()))
+}
+
 fn build_server_config(crt: &[u8], key: &[u8]) -> Result<Arc<ServerConfig>, String> {
     let (certs, key) = load_pem(crt, key)?;
     let cfg = ServerConfig::builder()
@@ -369,6 +383,9 @@ fn publish_generation(dir: &Path, gen_name: &str, fqdn: &str) -> Result<(), Stri
     sync_path(&key, "key file")?;
     sync_path(&gen_dir, "generation directory")?;
     sync_path(&gens_dir, "generations directory")?;
+    // Ensure `generations/` and `.publish.pending` directory entries are durable in `dir` before
+    // moving the `current` symlink onto `generations/<gen_name>`.
+    sync_path(dir, "certificate directory before rename")?;
     let tmp_link = dir.join(format!(".current.tmp.{gen_name}"));
     let _ = fs::remove_file(&tmp_link);
     let target = Path::new("generations").join(gen_name);
@@ -401,10 +418,14 @@ fn prune_old_generations(dir: &Path, gens_dir: &Path, keep: &str, prev_keep: Opt
 
 /// Runs `tailscale cert` under an exclusive cross-process flock into a new `generations/<gen>`
 /// directory, validates the staged bytes by constructing a complete `ServerConfig`, persists the
-/// files and parent directories via an ordered fsync durability chain (cert/key files ->
-/// generation dir -> `generations/` -> atomic `current` symlink rename -> cert dir, failing
-/// publication on any sync error), and prunes older generations while keeping both the selected
-/// generation and the immediate previous generation so concurrent readers finish cleanly.
+/// files and parent directories via an ordered fsync durability chain (`generations/` creation sync
+/// on `dir` -> cert/key files -> generation dir -> `generations/` -> `dir` pre-rename sync -> atomic
+/// `current` symlink rename -> `dir` post-rename sync, failing publication on any sync error), and
+/// retains an unresolved `.publish.pending` marker across post-rename failures so subsequent renewals
+/// never silently short-circuit past a failed durability sync. Prunes older generations only after a
+/// successful changed publication while keeping the selected generation and the immediate previous
+/// generation so concurrent readers resolving `current` within that one-previous-generation retention
+/// window finish cleanly without `ENOENT`.
 pub(crate) fn issue_or_renew(cli: &CliFn, dir: &Path, fqdn: &str) -> Result<bool, String> {
     issue_or_renew_with_publisher(cli, dir, fqdn, publish_generation)
 }
@@ -424,7 +445,13 @@ where
     ensure_private_dir(dir)?;
     let _lock = acquire_cert_lock(dir)?;
     let gens_dir = dir.join("generations");
+    let gens_dir_created = !gens_dir.exists();
     ensure_private_dir(&gens_dir)?;
+    if gens_dir_created {
+        sync_path(dir, "certificate directory")?;
+    }
+    let pending_path = dir.join(".publish.pending");
+    let had_pending = pending_path.exists();
     let gen_name = next_generation_name();
     let gen_dir = gens_dir.join(&gen_name);
     ensure_private_dir(&gen_dir)?;
@@ -440,14 +467,16 @@ where
         let changed = !has_current
             || fs::read(&live_crt).ok().as_deref() != Some(&crt[..])
             || fs::read(&live_key).ok().as_deref() != Some(&key[..]);
-        if !changed {
+        if !changed && !had_pending {
             return Ok(false);
         }
+        write_private_marker(&pending_path, gen_name.as_bytes())?;
         publish(dir, &gen_name, fqdn)?;
         Ok(true)
     });
     match outcome {
         Ok(true) => {
+            let _ = fs::remove_file(&pending_path);
             prune_old_generations(dir, &gens_dir, &gen_name, prev_gen.as_deref());
             Ok(true)
         }
@@ -456,8 +485,13 @@ where
             Ok(false)
         }
         Err(e) => {
-            if selected_generation_name(dir).as_deref() != Some(gen_name.as_str()) {
+            let published_this_gen =
+                selected_generation_name(dir).as_deref() == Some(gen_name.as_str());
+            if !published_this_gen {
                 let _ = fs::remove_dir_all(&gen_dir);
+                if !had_pending {
+                    let _ = fs::remove_file(&pending_path);
+                }
             }
             Err(e)
         }
@@ -1002,12 +1036,17 @@ mod tests {
         // Part 1: Deterministic A/B interleaving where writer A pauses after publishing genA,
         // writer B publishes genB and prunes, then A resumes and calls prune_old_generations(..., genA).
         let gens_dir = dir.join("generations");
+        let gen_0 = "gen-0".to_string();
         let gen_a = "gen-a".to_string();
         let gen_b = "gen-b".to_string();
+        ensure_private_dir(&gens_dir.join(&gen_0)).unwrap();
         ensure_private_dir(&gens_dir.join(&gen_a)).unwrap();
         ensure_private_dir(&gens_dir.join(&gen_b)).unwrap();
+        let (z_crt, z_key) = pair_paths(&gens_dir.join(&gen_0), fqdn);
         let (a_crt, a_key) = pair_paths(&gens_dir.join(&gen_a), fqdn);
         let (b_crt, b_key) = pair_paths(&gens_dir.join(&gen_b), fqdn);
+        fs::write(&z_crt, &pem1.0).unwrap();
+        fs::write(&z_key, &pem1.1).unwrap();
         fs::write(&a_crt, &pem1.0).unwrap();
         fs::write(&a_key, &pem1.1).unwrap();
         fs::write(&b_crt, &pem2.0).unwrap();
@@ -1016,6 +1055,7 @@ mod tests {
         publish_generation(&dir, &gen_a, fqdn).unwrap();
         publish_generation(&dir, &gen_b, fqdn).unwrap();
         prune_old_generations(&dir, &gens_dir, &gen_b, Some(&gen_a));
+        assert!(!gens_dir.join(&gen_0).exists());
         // Paused writer A now runs prune expecting only gen_a to survive.
         prune_old_generations(&dir, &gens_dir, &gen_a, None);
         assert_eq!(selected_generation_name(&dir).as_deref(), Some("gen-b"));
@@ -1047,7 +1087,92 @@ mod tests {
             h.join().unwrap();
         }
         assert!(resolve_current_dir(&dir).is_some());
+        let remaining_gens = fs::read_dir(dir.join("generations"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .count();
+        assert!(
+            (1..=2).contains(&remaining_gens),
+            "expected <= 2 generations, got {remaining_gens}"
+        );
         let _ = load_server_config(&dir, fqdn).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn issue_or_renew_blocks_on_flock_until_holder_releases() {
+        let root =
+            std::env::temp_dir().join(format!("direct-bind-flock-blocks-{}", std::process::id()));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        ensure_private_dir(&dir).unwrap();
+        let fqdn = "node.example.ts.net";
+        let pem = self_signed_pem(fqdn);
+
+        let guard = acquire_cert_lock(&dir).unwrap();
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered_clone = Arc::clone(&entered);
+        let dir_clone = dir.clone();
+        let pem_clone = pem.clone();
+        let handle = thread::spawn(move || {
+            let cli: Box<CliFn> = Box::new(move |args, _| {
+                entered_clone.store(true, Ordering::SeqCst);
+                let crt = Path::new(args[2]);
+                let key = Path::new(args[4]);
+                fs::write(crt, &pem_clone.0).unwrap();
+                fs::write(key, &pem_clone.1).unwrap();
+                Ok(String::new())
+            });
+            issue_or_renew(&cli, &dir_clone, fqdn)
+        });
+
+        thread::sleep(Duration::from_millis(120));
+        assert!(
+            !entered.load(Ordering::SeqCst),
+            "issue_or_renew must block on flock before invoking tailscale cli"
+        );
+        drop(guard);
+        assert_eq!(handle.join().unwrap(), Ok(true));
+        assert!(entered.load(Ordering::SeqCst));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn post_rename_publication_error_does_not_silently_drop_durability_retry() {
+        let root = std::env::temp_dir().join(format!(
+            "direct-bind-post-rename-retry-{}",
+            std::process::id()
+        ));
+        let dir = root.join("certs");
+        let _ = fs::remove_dir_all(&root);
+        let fqdn = "node.example.ts.net";
+        let pem = self_signed_pem(fqdn);
+        let cli = write_pem_cli(pem.clone());
+
+        let err = issue_or_renew_with_publisher(&cli, &dir, fqdn, |d, g, f| {
+            publish_generation(d, g, f)?;
+            Err("injected post-rename directory sync error".to_string())
+        })
+        .unwrap_err();
+        assert!(err.contains("injected post-rename"));
+        let selected_after_fail = selected_generation_name(&dir).unwrap();
+        assert!(dir.join(".publish.pending").exists());
+        assert!(dir.join("generations").join(&selected_after_fail).is_dir());
+
+        // Subsequent identical-bytes renewal must still retry durability (not silently return Ok(false)).
+        let err2 = issue_or_renew_with_publisher(&cli, &dir, fqdn, |d, g, f| {
+            publish_generation(d, g, f)?;
+            Err("still failing sync".to_string())
+        })
+        .unwrap_err();
+        assert!(err2.contains("still failing"));
+        assert!(dir.join(".publish.pending").exists());
+
+        // Once the real publisher succeeds, the retry completes with Ok(true) and clears the marker.
+        assert_eq!(issue_or_renew(&cli, &dir, fqdn), Ok(true));
+        assert!(!dir.join(".publish.pending").exists());
+        // Now an unchanged renewal cleanly short-circuits to Ok(false).
+        assert_eq!(issue_or_renew(&cli, &dir, fqdn), Ok(false));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1124,9 +1249,27 @@ mod tests {
         symlink(Path::new("generations/missing"), dir.join("current")).unwrap();
 
         let _ = load_server_config(&dir, fqdn).unwrap();
-        let cli2 = write_pem_cli(pem2);
+        // Identical bytes still heal a dangling `current` symlink into `generations/`.
+        let cli1 = write_pem_cli(pem1.clone());
+        assert_eq!(issue_or_renew(&cli1, &dir, fqdn), Ok(true));
+        let healed_dir_1 = resolve_current_dir(&dir).expect("current healed on identical bytes");
+        assert!(healed_dir_1.starts_with(dir.join("generations")));
+        let (crt_1, key_1) = cert_paths(&dir, fqdn);
+        assert!(crt_1.starts_with(dir.join("generations")));
+        assert_eq!(fs::read(&crt_1).unwrap(), pem1.0);
+        assert_eq!(fs::read(&key_1).unwrap(), pem1.1);
+        let _ = load_server_config(&dir, fqdn).unwrap();
+
+        // Changed bytes also publish and update `cert_paths` to the new generation.
+        let cli2 = write_pem_cli(pem2.clone());
         assert_eq!(issue_or_renew(&cli2, &dir, fqdn), Ok(true));
-        assert!(resolve_current_dir(&dir).is_some());
+        let healed_dir_2 = resolve_current_dir(&dir).expect("current updated on changed bytes");
+        assert!(healed_dir_2.starts_with(dir.join("generations")));
+        assert_ne!(healed_dir_2, healed_dir_1);
+        let (crt_2, key_2) = cert_paths(&dir, fqdn);
+        assert!(crt_2.starts_with(dir.join("generations")));
+        assert_eq!(fs::read(&crt_2).unwrap(), pem2.0);
+        assert_eq!(fs::read(&key_2).unwrap(), pem2.1);
         let _ = load_server_config(&dir, fqdn).unwrap();
         let _ = fs::remove_dir_all(&root);
     }
