@@ -127,7 +127,7 @@ linux_case() { # linux_case NAME UNITS_ACTIVE WITH_OLD_UNIT_FILES(0|1)
   [ "$rc" = 0 ] || { cat "$T/lin-$name.err" >&2; fail "linux $name: installer exited $rc"; }
   [ -f "$home/.config/systemd/user/oab-computer.service" ] || fail "linux $name: new unit not written"
   # Only is-active / is-enabled may name an old unit.
-  if grep -E 'oab-instance-mcp|oab-pw-mcp|oab-computer-pw-mcp' "$T/lin-$name.calls" | grep -vqE '^systemctl --user is-(active|enabled) --quiet '; then
+  if grep -vqE '^systemctl --user is-(active|enabled) --quiet ' < <(grep -E 'oab-instance-mcp|oab-pw-mcp|oab-computer-pw-mcp' "$T/lin-$name.calls"); then
     fail "linux $name: a non-query systemctl call named an old unit: $(grep -E 'oab-instance-mcp|oab-pw-mcp|oab-computer-pw-mcp' "$T/lin-$name.calls" | grep -vE '^systemctl --user is-(active|enabled) --quiet ' | head -1)"
   fi
   if [ "$withfiles" = 1 ]; then

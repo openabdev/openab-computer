@@ -12,8 +12,8 @@ trap 'rm -rf "$T"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 # The header says it is deprecated and where to read more.
-head -n 8 "$SCRIPT" | grep -q '^# DEPRECATED' || fail "no DEPRECATED header in the first lines of pw-mcp.sh"
-head -n 8 "$SCRIPT" | grep -q 'docs/linux-cutover.md' || fail "the header does not point at docs/linux-cutover.md"
+grep -q '^# DEPRECATED' < <(head -n 8 "$SCRIPT") || fail "no DEPRECATED header in the first lines of pw-mcp.sh"
+grep -q 'docs/linux-cutover.md' < <(head -n 8 "$SCRIPT") || fail "the header does not point at docs/linux-cutover.md"
 
 mkdir -p "$T/home/.local/oab-computer/pw-mcp/node_modules/.bin"
 STUB="$T/home/.local/oab-computer/pw-mcp/node_modules/.bin/playwright-mcp"

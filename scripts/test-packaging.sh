@@ -73,16 +73,16 @@ cmp "$APP/Contents/MacOS/oab-computer" "$INSTALLED/Contents/MacOS/oab-computer"
 [ "$(stat -f '%Lp' "$TOKEN")" = 600 ]
 [ "$(wc -c <"$TOKEN" | tr -d ' ')" = 65 ] # 64 hex + newline
 /usr/bin/plutil -lint "$PLIST" >/dev/null
-/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -A1 -x ' *--token-file' | grep -qx " *$TOKEN"
-/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -q -- '--allow-login'
-/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -q 'test@example.invalid'
-/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -A1 -x ' *--direct-bind-port' | grep -qx ' *8443'
-if /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -qxE ' *(--port|--direct-bind)'; then
+grep -qx " *$TOKEN" < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -A1 -x ' *--token-file')
+grep -q -- '--allow-login' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")
+grep -q 'test@example.invalid' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")
+grep -qx ' *8443' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -A1 -x ' *--direct-bind-port')
+if grep -qxE ' *(--port|--direct-bind)' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST"); then
   echo "packaging test: retired --port or --direct-bind flag present in plist" >&2
   exit 1
 fi
-/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -q 'https://localhost:8443/mcp'
-/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -q 'browser=http://127.0.0.1:8794/mcp'
+grep -q 'https://localhost:8443/mcp' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")
+grep -q 'browser=http://127.0.0.1:8794/mcp' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")
 
 # The migration is one-shot: delete the new token and the next install generates a fresh one, never the old one.
 rm -f "$TOKEN"
@@ -122,7 +122,7 @@ ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME1" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
 
 # Switchboard mode comes from config files and survives an update.
 SBC="$HOME1/.config/oab-computer"
-if /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -q -- '--switchboard'; then
+if grep -q -- '--switchboard' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST"); then
   echo "switchboard args present without config" >&2; exit 1
 fi
 echo 'wss://sb.example.invalid/vm/attach' >"$SBC/switchboard.url"
@@ -131,41 +131,41 @@ echo 'owner' >"$SBC/switchboard.profile"
 ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME1" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid >/dev/null
 SB_ARGS=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")
-echo "$SB_ARGS" | grep -qx ' *--switchboard'
-echo "$SB_ARGS" | grep -qx ' *wss://sb.example.invalid/vm/attach'
-echo "$SB_ARGS" | grep -qx " *$SBC/switchboard.secret"
-echo "$SB_ARGS" | grep -qx ' *owner'
-if echo "$SB_ARGS" | grep -q 'not-a-real-secret'; then echo "secret leaked into the plist" >&2; exit 1; fi
+grep -qx ' *--switchboard' <<<"$SB_ARGS"
+grep -qx ' *wss://sb.example.invalid/vm/attach' <<<"$SB_ARGS"
+grep -qx " *$SBC/switchboard.secret" <<<"$SB_ARGS"
+grep -qx ' *owner' <<<"$SB_ARGS"
+if grep -q 'not-a-real-secret' <<<"$SB_ARGS"; then echo "secret leaked into the plist" >&2; exit 1; fi
 # Secure set_value through the switchboard is refused unless the operator opts in.
-if echo "$SB_ARGS" | grep -q -- '--switchboard-allow-secure-set-value'; then
+if grep -q -- '--switchboard-allow-secure-set-value' <<<"$SB_ARGS"; then
   echo "secure set_value allowed without opt-in" >&2; exit 1
 fi
 echo 'allow' >"$SBC/switchboard.secure-set-value"
 ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME1" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid >/dev/null
-/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -qx ' *--switchboard-allow-secure-set-value'
+grep -qx ' *--switchboard-allow-secure-set-value' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")
 echo 'yes' >"$SBC/switchboard.secure-set-value"
 SB_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME1" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid 2>&1 >/dev/null)
-if /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -q -- '--switchboard-allow-secure-set-value'; then
+if grep -q -- '--switchboard-allow-secure-set-value' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST"); then
   echo "secure set_value allowed by a file that does not say allow" >&2; exit 1
 fi
-echo "$SB_ERR" | grep -q "switchboard.secure-set-value says 'yes'"
+grep -q "switchboard.secure-set-value says 'yes'" <<<"$SB_ERR"
 rm -f "$SBC/switchboard.secure-set-value"
 # A 0.8.x `desktop` (#59) is written as observe, never owner, with a warning.
 echo 'desktop' >"$SBC/switchboard.profile"
 SB_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME1" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid 2>&1 >/dev/null)
 SB_ARGS=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")
-echo "$SB_ARGS" | grep -qx ' *observe'
-if echo "$SB_ARGS" | grep -qx ' *desktop\| *owner'; then echo "desktop not mapped to observe" >&2; exit 1; fi
-echo "$SB_ERR" | grep -q "switchboard.profile says 'desktop'"
+grep -qx ' *observe' <<<"$SB_ARGS"
+if grep -qx ' *desktop\| *owner' <<<"$SB_ARGS"; then echo "desktop not mapped to observe" >&2; exit 1; fi
+grep -q "switchboard.profile says 'desktop'" <<<"$SB_ERR"
 [ "$(cat "$SBC/switchboard.profile")" = "desktop" ]
 rm -f "$SBC/switchboard.url" "$SBC/switchboard.secret" "$SBC/switchboard.profile"
 
 # The lease ceiling comes from the max-lease file, is checked before anything changes, and survives an update.
 # The cases are conformance/lease_cap_vectors.json, which the Swift and Linux parser tests also read.
-if /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -q -- '--max-lease'; then
+if grep -q -- '--max-lease' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST"); then
   echo "--max-lease present without a max-lease file" >&2; exit 1
 fi
 install_ok() { ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME1" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
@@ -181,7 +181,7 @@ while IFS= read -r line <&3; do
   if install_ok; then got=1; else got=0; fi
   [ "$got" = "$want" ] || { echo "max-lease '$value': installer accepted=$got, want $want" >&2; exit 1; }
   if [ "$want" = 1 ]; then
-    /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -A1 -x ' *--max-lease' | grep -qx " *$value"
+    grep -qx " *$value" < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -A1 -x ' *--max-lease')
   else
     # A refused value touches nothing: the old plist and app stay as they were.
     [ "$(cat "$PLIST")" = "$PLIST_BEFORE" ] || { echo "max-lease '$value': the plist changed on a refusal" >&2; exit 1; }
@@ -216,12 +216,12 @@ printf '7d\n\n\n' >"$SBC/max-lease"   # trailing blank lines are fine
 install_ok
 printf '7d\n' >"$SBC/max-lease"
 install_ok
-/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -A1 -x ' *--max-lease' | grep -qx ' *7d'
+grep -qx ' *7d' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -A1 -x ' *--max-lease')
 install_ok   # an update keeps the flag
-/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -A1 -x ' *--max-lease' | grep -qx ' *7d'
+grep -qx ' *7d' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -A1 -x ' *--max-lease')
 rm -f "$SBC/max-lease"
 install_ok   # removing the file returns to 24h
-if /usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -q -- '--max-lease'; then
+if grep -q -- '--max-lease' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST"); then
   echo "--max-lease stayed after the file was removed" >&2; exit 1
 fi
 
@@ -264,15 +264,15 @@ ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME2" SKIP_LAUNCH=1 \
   TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG" \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" >/dev/null
 AUTO_PLIST="$HOME2/Library/LaunchAgents/dev.openab.computer.plist"
-/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -q 'fixture@example.invalid'
+grep -q 'fixture@example.invalid' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST")
 # A fresh install with no old token generates a private 64-hex token and hands exactly that file to the agent.
 TOKEN2="$HOME2/.config/oab-computer/token"
 [ "$(stat -f '%Lp' "$TOKEN2")" = 600 ]
 [ "$(wc -c <"$TOKEN2" | tr -d ' ')" = 65 ]
 grep -qE '^[0-9a-f]{64}$' "$TOKEN2"
-/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -A1 -x ' *--token-file' | grep -qx " *$TOKEN2"
-/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -A1 -x ' *--direct-bind-port' | grep -qx ' *8443'
-/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -q 'https://fixture.tail.example:8443/mcp'
+grep -qx " *$TOKEN2" < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -A1 -x ' *--token-file')
+grep -qx ' *8443' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -A1 -x ' *--direct-bind-port')
+grep -q 'https://fixture.tail.example:8443/mcp' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST")
 if grep -q '^serve' "$TS_LOG"; then
   echo "packaging test: fresh install on macOS 15+ must not invoke tailscale serve" >&2
   exit 1
@@ -310,8 +310,8 @@ fi
 HOME_DEP="$TMP/home-deprecated-port"
 DEP_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_DEP" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid --https-port 9443 2>&1 >/dev/null)
-echo "$DEP_ERR" | grep -q -- '--https-port is deprecated'
-/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$HOME_DEP/Library/LaunchAgents/dev.openab.computer.plist" | grep -A1 -x ' *--direct-bind-port' | grep -qx ' *9443'
+grep -q -- '--https-port is deprecated' <<<"$DEP_ERR"
+grep -qx ' *9443' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$HOME_DEP/Library/LaunchAgents/dev.openab.computer.plist" | grep -A1 -x ' *--direct-bind-port')
 # Invalid ports are rejected with exit 64, and DIRECT_PORT takes precedence over HTTPS_PORT with a warning.
 for bad_port in abc 0 65536 999999999999999999999; do
   if ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-bad-port" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
@@ -322,13 +322,13 @@ for bad_port in abc 0 65536 999999999999999999999; do
 done
 HTTPS_ENV_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-https-env" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
   HTTPS_PORT=9666 "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid 2>&1 >/dev/null)
-echo "$HTTPS_ENV_ERR" | grep -q 'HTTPS_PORT is deprecated'
-/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$TMP/home-https-env/Library/LaunchAgents/dev.openab.computer.plist" | grep -A1 -x ' *--direct-bind-port' | grep -qx ' *9666'
+grep -q 'HTTPS_PORT is deprecated' <<<"$HTTPS_ENV_ERR"
+grep -qx ' *9666' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$TMP/home-https-env/Library/LaunchAgents/dev.openab.computer.plist" | grep -A1 -x ' *--direct-bind-port')
 PREC_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-prec" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
   DIRECT_PORT=9555 HTTPS_PORT=9444 \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid 2>&1 >/dev/null)
-echo "$PREC_ERR" | grep -q 'HTTPS_PORT is ignored because DIRECT_PORT is set'
-/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$TMP/home-prec/Library/LaunchAgents/dev.openab.computer.plist" | grep -A1 -x ' *--direct-bind-port' | grep -qx ' *9555'
+grep -q 'HTTPS_PORT is ignored because DIRECT_PORT is set' <<<"$PREC_ERR"
+grep -qx ' *9555' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$TMP/home-prec/Library/LaunchAgents/dev.openab.computer.plist" | grep -A1 -x ' *--direct-bind-port')
 if ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-bad-ts" SKIP_LAUNCH=1 \
      TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG" FAKE_TS_BAD=1 \
      "$ROOT/scripts/install-prebuilt.sh" "$APP" >"$TMP/bad-ts.out" 2>&1; then
@@ -345,8 +345,8 @@ ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_NULL" SKIP_LAUNCH=1 \
   TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_NULL" FAKE_TS_USER_NULL=1 \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" >/dev/null
 NULL_ARGS=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$HOME_NULL/Library/LaunchAgents/dev.openab.computer.plist")
-echo "$NULL_ARGS" | grep -qx ' *fixture@example.invalid'
-if echo "$NULL_ARGS" | grep -q 'peer@example.invalid'; then echo "packaging test: took a peer's login" >&2; exit 1; fi
+grep -qx ' *fixture@example.invalid' <<<"$NULL_ARGS"
+if grep -q 'peer@example.invalid' <<<"$NULL_ARGS"; then echo "packaging test: took a peer's login" >&2; exit 1; fi
 [ "$(grep '^status' "$TS_LOG_NULL")" = "status --self --peers=false --json
 status --json" ]
 if ALLOW_UNSIGNED=1 INSTALL_HOME="$TMP/home-full-null" SKIP_LAUNCH=1 \
@@ -365,7 +365,7 @@ APP8444_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_APP8444" SKIP_LAUNCH=1 \
   TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_APP8444" \
   FAKE_TS_SERVE_STATUS=$'https://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://127.0.0.1:8795' \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1 >/dev/null)
-echo "$APP8444_ERR" | grep -q 'removed stale app-owned tailscale serve :8444 mapping'
+grep -q 'removed stale app-owned tailscale serve :8444 mapping' <<<"$APP8444_ERR"
 grep -qx 'serve --https=8444 off' "$TS_LOG_APP8444"
 AUDIT_APP8444="$HOME_APP8444/Library/Application Support/oab-computer/audit.jsonl"
 NOTES_APP8444="$HOME_APP8444/Library/Application Support/oab-computer/migration-notes.json"
@@ -400,7 +400,7 @@ for ms_idx in 1 2 3 4; do
     if grep -q '^serve' "$TS_LOG_MS"; then
       echo "packaging test: :443 backend on :8444 triggered serve command" >&2; exit 1
     fi
-    if echo "$MS_ERR" | grep -q 'WARNING: pre-existing tailscale serve :8444'; then
+    if grep -q 'WARNING: pre-existing tailscale serve :8444' <<<"$MS_ERR"; then
       echo "packaging test: :443 backend on :8444 triggered false :8444 warning" >&2; exit 1
     fi
     [ ! -e "$HOME_MS/Library/Application Support/oab-computer/audit.jsonl" ]
@@ -414,7 +414,7 @@ USR8444_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_USR8444" SKIP_LAUNCH=1 \
   TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_USR8444" \
   FAKE_TS_SERVE_STATUS=$'https://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://127.0.0.1:9999' \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1 >/dev/null)
-echo "$USR8444_ERR" | grep -q 'WARNING: pre-existing tailscale serve :8444 mapping'
+grep -q 'WARNING: pre-existing tailscale serve :8444 mapping' <<<"$USR8444_ERR"
 if grep -q '^serve --https=8444 off' "$TS_LOG_USR8444"; then
   echo "packaging test: user-managed :8444 serve mapping was removed" >&2
   exit 1
@@ -439,7 +439,7 @@ for case_idx in 1 2 3 4 5; do
     TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_CASE" \
     FAKE_TS_SERVE_STATUS="$SERVE_CASE" \
     "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1 >/dev/null)
-  echo "$CASE_ERR" | grep -q 'WARNING: pre-existing tailscale serve :8444 mapping'
+  grep -q 'WARNING: pre-existing tailscale serve :8444 mapping' <<<"$CASE_ERR"
   if grep -q '^serve --https=8444 off' "$TS_LOG_CASE"; then
     echo "packaging test: ambiguous :8444 case $case_idx was removed" >&2
     exit 1
@@ -530,7 +530,7 @@ grep -q 'WARNING: failed to update migration notes' "$FAIL_ERR"
 grep -q 'installed oab-computer' "$FAIL_OUT"
 [ -f "$HOME_FAIL/Library/LaunchAgents/dev.openab.computer.plist" ]
 [ -d "$HOME_FAIL/.local/oab-computer/oab-computer.app" ]
-if find "$SUP_FAIL" -maxdepth 1 -name '.migration-notes.*' | grep -q .; then
+if grep -q . < <(find "$SUP_FAIL" -maxdepth 1 -name '.migration-notes.*'); then
   echo "packaging test: leftover temp file after failed write_migration_notes" >&2
   exit 1
 fi
@@ -584,7 +584,7 @@ WANT=$(printf '%s\n' .local/oab-computer .config/oab-computer "Library/Applicati
 [ "$REPAIR" = "$WANT" ] || { echo "packaging test: move-aside paths are '$REPAIR', want '$WANT'" >&2; exit 1; }
 MOVE=$(sed -n '/^# MOVE-ASIDE-BEGIN/,/^# MOVE-ASIDE-END/p' "$EXPANDED/Scripts/install-prebuilt.sh")
 [ -n "$MOVE" ] || { echo "packaging test: move-aside block markers missing" >&2; exit 1; }
-if echo "$MOVE" | grep -qE 'chown|rm -r|cp -R|chmod'; then
+if grep -qE 'chown|rm -r|cp -R|chmod' <<<"$MOVE"; then
   echo "packaging test: move-aside block re-owns, deletes or copies" >&2
   exit 1
 fi
