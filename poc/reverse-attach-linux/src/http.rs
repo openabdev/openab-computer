@@ -40,7 +40,6 @@ pub fn serve() {
             std::process::exit(64);
         }
     };
-    let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:8790".to_string());
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
     match store::init_from_env() {
         Some(path) => eprintln!("grants: persisted at {}", path.display()),
@@ -63,7 +62,7 @@ pub fn serve() {
         Ok(p) => Arc::new(p),
         Err(e) => {
             eprintln!("{e}");
-            std::process::exit(2);
+            std::process::exit(64);
         }
     };
     eprintln!("auth: {}", policy.describe());
@@ -71,7 +70,7 @@ pub fn serve() {
         Ok(d) => d,
         Err(e) => {
             eprintln!("{e}");
-            std::process::exit(2);
+            std::process::exit(64);
         }
     };
     // The router picks the browser backend (managed child or external listener) and may exit 64.
@@ -80,14 +79,7 @@ pub fn serve() {
         *g = ups;
     }
 
-    let listener = match TcpListener::bind(&bind) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("failed to bind {bind}: {e}");
-            std::process::exit(1);
-        }
-    };
-    eprintln!("reverse-attach control server listening on {bind}");
+    eprintln!("reverse-attach control server: direct-bind only (no loopback listener)");
     // The owner route: a local Unix socket for the node CLI (`oab-computer owner create`). It is not on
     // the TCP listener, so `/attach` cannot reach it. A failure here leaves observe grants working.
     // The same table is used by the socket (insert), the dial loop (bind) and `DELETE /attach/{id}` (revoke).
@@ -106,30 +98,7 @@ pub fn serve() {
     resume_grants(&registry);
     let sessions = Arc::new(McpSessions::default());
     let table = owner_table();
-    if let Some(cfg) = direct {
-        start_direct(cfg, &registry, &policy, &sessions, lease, table.clone());
-    }
-
-    for stream in listener.incoming() {
-        match stream {
-            Ok(s) => {
-                let reg = registry.clone();
-                let pol = policy.clone();
-                let ses = sessions.clone();
-                let peer_is_loopback = s.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
-                let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
-                let tbl = table.clone();
-                thread::spawn(move || {
-                    if let Err(e) =
-                        handle_conn(s, reg, pol, &ses, peer_is_loopback, None, lease, &tbl)
-                    {
-                        eprintln!("connection error: {e}");
-                    }
-                });
-            }
-            Err(e) => eprintln!("accept error: {e}"),
-        }
-    }
+    run_direct(direct, registry, policy, sessions, lease, table);
 }
 
 /// Per-connection context for the standalone tailnet listener.
@@ -143,22 +112,31 @@ struct DirectCtx {
     allowed_hosts: Option<Vec<String>>,
 }
 
+const TLS_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Returns true only for transient bind failures (interface/address not assigned yet);
+/// permanent failures such as `AddrInUse` or `PermissionDenied` return false so the daemon
+/// fails closed instead of silently hanging with zero listeners.
+fn is_transient_bind_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::AddrNotAvailable
+}
+
 #[allow(clippy::too_many_arguments)]
-fn start_direct(
+fn run_direct(
     cfg: direct_bind::Config,
-    registry: &Registry,
-    policy: &Arc<AuthPolicy>,
-    sessions: &Arc<McpSessions>,
+    registry: Registry,
+    policy: Arc<AuthPolicy>,
+    sessions: Arc<McpSessions>,
     lease: crate::lease_cap::Config,
     table: Arc<OwnerTable>,
-) {
+) -> ! {
     let holder: TlsHolder = Arc::new(RwLock::new(None));
     let cli: Arc<CliFn> = Arc::new(direct_bind::tailscale_cli);
     let cert_dir = match direct_bind::cert_dir() {
         Ok(dir) => dir,
         Err(e) => {
-            eprintln!("direct-bind: disabled: {e}");
-            return;
+            eprintln!("direct-bind: fatal: {e}");
+            std::process::exit(64);
         }
     };
     direct_bind::spawn_renewal(holder.clone(), cli.clone(), cert_dir);
@@ -175,14 +153,10 @@ fn start_direct(
             WhoIsMode::Enforce => "enforce",
         }
     );
-    let registry = registry.clone();
-    let policy = policy.clone();
-    let sessions = sessions.clone();
-    thread::spawn(move || {
-        accept_direct(
-            cfg, holder, whois, audit_path, registry, policy, sessions, lease, table,
-        )
-    });
+    accept_direct(
+        cfg, holder, whois, audit_path, registry, policy, sessions, lease, table,
+    );
+    std::process::exit(1);
 }
 
 fn direct_allowed_hosts(ip: std::net::IpAddr) -> Vec<String> {
@@ -309,7 +283,7 @@ fn accept_direct(
     loop {
         let tls_ready = holder.read().unwrap_or_else(|p| p.into_inner()).is_some();
         if !tls_ready {
-            thread::sleep(DIRECT_BIND_RETRY);
+            thread::sleep(TLS_POLL_INTERVAL);
             continue;
         }
         let ip = match direct_bind::tailnet_ipv4(&*cli) {
@@ -323,10 +297,26 @@ fn accept_direct(
         let allowed_hosts = Some(direct_allowed_hosts(std::net::IpAddr::V4(ip)));
         let listener = match TcpListener::bind((ip, cfg.port)) {
             Ok(l) => l,
-            Err(e) => {
-                eprintln!("direct-bind: cannot bind {ip}:{}: {e}", cfg.port);
+            Err(e) if is_transient_bind_error(&e) => {
+                eprintln!("direct-bind: {ip}:{} not available yet: {e}", cfg.port);
                 thread::sleep(DIRECT_BIND_RETRY);
                 continue;
+            }
+            Err(e) => {
+                // Rationale (R2-F10): PermissionDenied (e.g. privileged port <1024) cannot be fixed
+                // by restarting, so exit 64 (RestartPreventExitStatus=64 78). AddrInUse exits 1 so
+                // systemd can self-heal across a transient restart overlap, bounded by
+                // StartLimitIntervalSec/StartLimitBurst in the unit file.
+                let code = if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    64
+                } else {
+                    1
+                };
+                eprintln!(
+                    "direct-bind: fatal bind error on {ip}:{}: {e}; exiting",
+                    cfg.port
+                );
+                std::process::exit(code);
             }
         };
         eprintln!("direct-bind: HTTPS listening on {ip}:{}", cfg.port);
@@ -342,6 +332,9 @@ fn accept_direct(
                     };
                     // Only tailnet peers may reach the direct listener. A LAN host that can route to
                     // the tailnet address is refused before TLS and before any WhoIs lookup.
+                    // Note (R2-F3): same-host processes connecting to the node's own tailnet IP
+                    // carry a CGNAT peer address and are treated as inside the host trust boundary;
+                    // the remote security boundary is bearer auth + first-hand WhoIs ownership.
                     let tailnet_peer = match peer.ip() {
                         std::net::IpAddr::V4(v4) => direct_bind::is_tailnet_ipv4(v4),
                         std::net::IpAddr::V6(_) => false,
@@ -1137,7 +1130,14 @@ fn handle_conn(
     let route = req.path.split('?').next().unwrap_or("").to_string();
 
     if req.method == "GET" && route == "/healthz" {
-        write_raw(&mut stream, 200, "OK", "text/plain", b"ok", &[]);
+        write_raw(
+            &mut stream,
+            200,
+            "OK",
+            "text/plain",
+            b"ok",
+            &[("X-OAB-Computer", "1")],
+        );
         return Ok(());
     }
 
@@ -3387,5 +3387,22 @@ mod direct_tests {
             (Some("allow"), Some("deny"), Some("deny"))
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod direct_only_bind_tests {
+    use super::is_transient_bind_error;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn addr_not_available_is_transient_while_addr_in_use_and_permission_denied_are_fatal() {
+        assert!(is_transient_bind_error(&Error::from(
+            ErrorKind::AddrNotAvailable
+        )));
+        assert!(!is_transient_bind_error(&Error::from(ErrorKind::AddrInUse)));
+        assert!(!is_transient_bind_error(&Error::from(
+            ErrorKind::PermissionDenied
+        )));
     }
 }

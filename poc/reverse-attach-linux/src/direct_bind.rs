@@ -1,9 +1,8 @@
 //! Direct-bind standalone access (openab-computer#257).
 //!
-//! Off unless `MCP_DIRECT_BIND=1` or `true`. When on, the daemon additionally binds the node's
-//! tailnet IPv4 address, terminates TLS in-process with a certificate obtained through
-//! `tailscale cert`, and resolves each caller first-hand with `tailscale whois`. The loopback
-//! listener used by a legacy `tailscale serve` mapping is independent and unchanged.
+//! The Linux daemon is direct-only: it binds the node's tailnet IPv4 address, terminates TLS
+//! in-process with a certificate obtained through `tailscale cert`, and resolves each caller
+//! first-hand with `tailscale whois`.
 //!
 //! The CLI is behind [`CliFn`] so tests never touch the host's Tailscale state.
 
@@ -65,7 +64,7 @@ pub(crate) struct Config {
 }
 
 impl Config {
-    pub(crate) fn from_env() -> Result<Option<Config>, String> {
+    pub(crate) fn from_env() -> Result<Config, String> {
         Self::from_values(
             std::env::var("MCP_DIRECT_BIND").ok().as_deref(),
             std::env::var("MCP_DIRECT_BIND_PORT").ok().as_deref(),
@@ -81,9 +80,15 @@ impl Config {
         mode: Option<&str>,
         users: Option<&str>,
         tags: Option<&str>,
-    ) -> Result<Option<Config>, String> {
-        if !matches!(on, Some("1") | Some("true")) {
-            return Ok(None);
+    ) -> Result<Config, String> {
+        match on.map(str::trim) {
+            None | Some("") | Some("1") => {}
+            Some(v) if v.eq_ignore_ascii_case("true") => {}
+            Some(v) => {
+                return Err(format!(
+                    "MCP_DIRECT_BIND={v} is not supported: this daemon is direct-only (loopback listener removed)"
+                ));
+            }
         }
         let port = match port {
             None | Some("") => DEFAULT_PORT,
@@ -105,12 +110,12 @@ impl Config {
                 "MCP_WHOIS_MODE=enforce requires MCP_REQUIRE_USER or MCP_REQUIRE_TAG".to_string(),
             );
         }
-        Ok(Some(Config {
+        Ok(Config {
             port,
             mode,
             require_users,
             require_tags,
-        }))
+        })
     }
 }
 
@@ -904,8 +909,25 @@ mod tests {
     }
 
     #[test]
-    fn config_defaults_to_off_and_audit_and_accepts_enforce() {
-        assert_eq!(Config::from_values(None, None, None, None, None), Ok(None));
+    fn config_defaults_to_direct_and_audit_and_accepts_enforce() {
+        let c = Config::from_values(None, None, None, None, None).unwrap();
+        assert_eq!(c.port, DEFAULT_PORT);
+        assert_eq!(c.mode, WhoIsMode::Audit);
+        assert!(Config::from_values(Some("0"), None, None, None, None).is_err());
+        assert!(Config::from_values(Some("false"), None, None, None, None).is_err());
+        assert!(Config::from_values(Some("off"), None, None, None, None).is_err());
+        assert_eq!(
+            Config::from_values(Some("TRUE"), None, None, None, None)
+                .unwrap()
+                .port,
+            DEFAULT_PORT
+        );
+        assert_eq!(
+            Config::from_values(Some(" 1 "), None, None, None, None)
+                .unwrap()
+                .port,
+            DEFAULT_PORT
+        );
         let c = Config::from_values(
             Some("1"),
             None,
@@ -913,7 +935,6 @@ mod tests {
             Some("User@Example.com"),
             Some("tag:example"),
         )
-        .unwrap()
         .unwrap();
         assert_eq!(c.port, DEFAULT_PORT);
         assert_eq!(c.mode, WhoIsMode::Audit);
@@ -925,12 +946,10 @@ mod tests {
             Some("User@Example.com"),
             None,
         )
-        .unwrap()
         .unwrap();
         assert_eq!(enforced_user.mode, WhoIsMode::Enforce);
         let enforced_tag =
             Config::from_values(Some("1"), None, Some("enforce"), None, Some("tag:example"))
-                .unwrap()
                 .unwrap();
         assert_eq!(enforced_tag.mode, WhoIsMode::Enforce);
         assert_eq!(WHOIS_TTL, Duration::from_secs(5));

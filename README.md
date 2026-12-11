@@ -209,7 +209,7 @@ tar xzf oab-computer-$V-linux-$A.tar.gz && cd oab-computer-$V-linux-$A
                                             # a box with no desktop: add --headless-seat
 ```
 
-On macOS (`0.14.0+`), the direct-bind URL is `https://<host>.<tailnet>.ts.net:8443/mcp` (on Linux, `https://<host>.<tailnet>.ts.net:8444/mcp` once `tailscale serve` has run) and the bearer token is in
+On both macOS and Linux, the direct-bind URL is `https://<host>.<tailnet>.ts.net:8443/mcp` and the bearer token is in
 `~/.config/oab-computer/token` on the node.
 
 ## Platforms
@@ -288,7 +288,7 @@ Configured checks are **AND**-combined: a request must pass every check that is 
 - `--allow-login <email>` — matches the caller's Tailscale login case-insensitively (both sides are
   lowercased; the principal logged is the lowercased login). On macOS direct-bind, the daemon strips
   any client-supplied identity headers and resolves the peer's login first-hand via `tailscale whois`
-  (on Linux via `tailscale serve` headers).
+  with a Tailscale WhoIs check against the caller's tailnet identity.
 - `--token <s>` / `--token-file <p>` — require `Authorization: Bearer`, constant-time
   compared (mandatory on macOS direct-bind). The token after the `Bearer` scheme (case-insensitive) must match byte for byte;
   whitespace around the whole header value is stripped by the HTTP parser, nothing inside it is.
@@ -469,15 +469,13 @@ stay in the menu after the permissions block.
 
 ### macOS app and Linux node
 
-The Linux node (`poc/reverse-attach-linux/`) has one daemon listener (`127.0.0.1:8795` when installed
-by `install-linux.sh`). After 0.12.0 the browser is a managed child with no TCP or UDP port of its own (it holds
+The Linux node (`poc/reverse-attach-linux/`) is direct-only, matching macOS: direct tailnet HTTPS on port `8443` (`MCP_DIRECT_BIND_PORT`, default `8443`, `tailscale cert` TLS, first-hand `tailscale whois`) is its sole network listener, with no loopback HTTP listener and no `tailscale serve` `:8444` proxy. After 0.12.0 the browser is a managed child with no TCP or UDP port of its own (it holds
 two private Unix sockets in its own `0700` temporary directory, which the status self-check and the release smoke hold to the rule in
-[Linux setup](docs/linux-setup.md#ports)); 0.12.0 and earlier, and any host that still runs the old
-browser unit, also have a Playwright listener on `8794` with no authentication. The differences from
+[Linux setup](docs/linux-setup.md#ports)); historical `0.12.0` and earlier, and any host that still runs the old
+browser unit, also had a Playwright listener on `8794` with no authentication. The differences from
 macOS:
 
-- It reads `BIND` from the environment, not flags. A bare binary listens on `127.0.0.1:8790`.
-  `scripts/install-linux.sh` sets `127.0.0.1:8795`.
+- It is direct-only (configured via `MCP_DIRECT_BIND_PORT`, default `8443`). Passing `MCP_DIRECT_BIND=off` or `--access-mode serve` is refused with exit 64, and permanent bind errors (`EADDRINUSE`, `EACCES`) exit non-zero.
 - `/attach` is always on. There is no `--no-attach`.
 - There is no switchboard and no menu bar.
 - The Linux node does use a Unix domain socket: it connects, as a client, to the Wayland socket for
@@ -499,9 +497,7 @@ macOS:
 
 After 0.12.0 (`main`, the first release that contains these; 0.12.0 does not):
 
-- After 0.12.0, `install-linux.sh` never runs `sudo` on its own. It prints each root action (linger,
-  `tailscale serve` for `:8444`, the AppArmor profile, missing libraries, fonts) with its exact
-  command and reason, and runs them only with `--apply-system-changes`.
+- Historical (`0.12.0`–`0.15.0`): `0.12.0` and earlier ran `sudo tailscale serve` and installed `oab-computer-pw-mcp.service`; `0.13`–`0.15.0` defaulted to `tailscale serve` `:8444` with `--access-mode direct` opt-in. Starting with direct-only Linux, `install-linux.sh` prints each root action (`tailscale set --operator`, removing any stale `tailscale serve` mapping, `loginctl enable-linger`, the AppArmor profile, missing libraries, fonts) with its exact command and reason, runs them only with `--apply-system-changes`, and blocks if a stale `tailscale serve` mapping is present without `--apply-system-changes`.
 - After 0.12.0, `install-linux.sh` downloads nothing without consent. On a terminal it shows what the browser
   install downloads and asks `[Y/n]`; with no terminal it downloads only with `--browser managed` or
   `--yes`; `--browser none` (or `--no-browser`) skips it. It writes no browser unit and no
@@ -864,7 +860,7 @@ To upgrade:
    # the unit file stays until the soak is over; then remove it, see
    # docs/linux-setup.md#removing-the-old-browser-setup-after-the-soak
    systemctl --user daemon-reload
-   # then restart the new unit, which could not bind port 8795 while the old one held it:
+   # then restart the new unit:
    systemctl --user enable oab-computer.service   # restart alone does not enable it for the next login
    systemctl --user restart oab-computer.service
    ```

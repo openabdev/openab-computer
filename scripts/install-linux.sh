@@ -17,11 +17,11 @@
 #                         means nothing is downloaded.
 # --no-browser            same as --browser none (kept for existing automation)
 # --yes                   agree to the browser download without asking. Runs no root action.
-# --access-mode direct|serve  serve (legacy serve mode, the default): the daemon listens on loopback and `tailscale serve`
-#                         publishes it on port 8444. direct: the daemon binds the tailnet address and
-#                         terminates TLS itself on port 8443 (opt-in; WhoIs is recorded in audit mode only).
+# --access-mode direct    direct-only: the daemon binds the tailnet address and terminates TLS itself
+#                         on port 8443 (`serve` mode was removed; passing `serve` exits 64).
 # --apply-system-changes  run the root actions this script prints, each with sudo (linger,
-#                         `tailscale serve` in legacy serve mode, `tailscale set --operator` in direct mode, the AppArmor profile, missing libraries, fonts).
+#                         `tailscale set --operator`, removing stale `tailscale serve` mappings,
+#                         the AppArmor profile, missing libraries, fonts).
 #                         Without it they are only printed. Nothing here runs sudo by itself.
 # --headless-seat         for a server install with no desktop (Ubuntu Server, a mini PC in a
 #                         closet): needs sway already installed (apt-get install sway; exit 78
@@ -33,7 +33,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 BASE="$HOME/.local/oab-computer"
 CFG="$HOME/.config/oab-computer"
 UNITS="$HOME/.config/systemd/user"
-ALLOW_LOGIN=""; BROWSER_MODE=""; NO_BROWSER=0; YES=0; APPLY=0; PORT=8795; SERVE_PORT=""; SERVE_PORT_SET=0; HEADLESS_SEAT=0; ACCESS_MODE=serve
+# Deprecation shim: accept --access-mode direct and reject serve with exit 64.
+ALLOW_LOGIN=""; BROWSER_MODE=""; NO_BROWSER=0; YES=0; APPLY=0; SERVE_PORT=8443; HEADLESS_SEAT=0; ACCESS_MODE=direct
 USER="${USER:-$(id -un)}"
 
 usage_err() { echo "install-linux.sh: $*" >&2; exit 64; }
@@ -47,29 +48,26 @@ while [ $# -gt 0 ]; do
     --apply-system-changes) APPLY=1; shift;;
     --access-mode) val $# "$1"; ACCESS_MODE="$2"; shift 2;;
     --headless-seat) HEADLESS_SEAT=1; shift;;   # no desktop on this box: run a headless sway as the seat
-    --port) val $# "$1"; PORT="$2"; shift 2;;
-    --serve-port) val $# "$1"; SERVE_PORT="$2"; SERVE_PORT_SET=1; shift 2;;
+    --serve-port) val $# "$1"; SERVE_PORT="$2"; shift 2;;
     *) echo "unknown arg: $1" >&2; exit 64;;
   esac
 done
 case "$BROWSER_MODE" in ""|managed|none) ;; *) usage_err "--browser takes managed or none, not '$BROWSER_MODE'";; esac
-case "$ACCESS_MODE" in direct|serve) ;; *) usage_err "--access-mode takes direct or serve, not '$ACCESS_MODE'";; esac
-if [ "$SERVE_PORT_SET" = 0 ]; then
-  if [ "$ACCESS_MODE" = direct ]; then SERVE_PORT=8443; else SERVE_PORT=8444; fi
-fi
+case "$ACCESS_MODE" in
+  direct) ;;
+  serve) usage_err "--access-mode serve was removed; oab-computer is direct-only on tailnet port $SERVE_PORT (see docs/linux-setup.md)";;
+  *) usage_err "--access-mode only supports direct, not '$ACCESS_MODE'";;
+esac
 [ "$NO_BROWSER" = 0 ] || [ "$BROWSER_MODE" != managed ] || usage_err "--no-browser and --browser managed contradict each other"
 [ "$NO_BROWSER" = 0 ] || [ "$YES" = 0 ] || usage_err "--no-browser and --yes contradict each other"
 [ "$BROWSER_MODE" != none ] || [ "$YES" = 0 ] || usage_err "--browser none and --yes contradict each other"
 [ "$NO_BROWSER" = 0 ] || BROWSER_MODE=none
-# These values are written into unit files and shell commands: digits and a plain login only. Each
-# port on its own: an empty one must not hide behind the other (it would write `BIND=127.0.0.1:`).
+# These values are written into unit files and shell commands: digits and a plain login only.
 valid_port() {
   case "$1" in ""|*[!0-9]*) return 1;; esac
   [ "${#1}" -le 5 ] && [ "$((10#$1))" -ge 1 ] && [ "$((10#$1))" -le 65535 ]
 }
-case "$PORT" in ""|*[!0-9]*) usage_err "--port and --serve-port take numbers";; esac
-case "$SERVE_PORT" in ""|*[!0-9]*) usage_err "--port and --serve-port take numbers";; esac
-valid_port "$PORT" || usage_err "--port takes a port number from 1 to 65535"
+case "$SERVE_PORT" in ""|*[!0-9]*) usage_err "--serve-port takes a number";; esac
 valid_port "$SERVE_PORT" || usage_err "--serve-port takes a port number from 1 to 65535"
 case "$ALLOW_LOGIN" in *[[:space:]]*|*[\"\'\\\$\`]*) usage_err "--allow-login must not contain spaces or quotes";; esac
 case "$USER" in *[!A-Za-z0-9_.-]*|"") usage_err "unexpected user name '$USER'";; esac
@@ -107,6 +105,111 @@ run_root() {
   echo "  refused: not a plain command, and not the AppArmor profile load: $cmd" >&2
   return 126
 }
+
+# Inspect pre-existing tailscale serve mappings BEFORE any file/unit/daemon mutation (R2-F2, R2-F4, R2-F5, R2-F7, R3-S1, R3-F4).
+# Fails closed if `tailscale serve status --json` fails or emits invalid JSON.
+# Only the historical :8444 tailnet-only `/` handler targeting a known app loopback port (8795, or a
+# marked installer unit's BIND=127.0.0.1:<port>) is app-owned; unrelated ports, Funnel, subpaths,
+# TCP, or Services mappings are left untouched with a warning. Same-port sibling handlers (e.g.
+# /grafana) are preserved via `--set-path=/ off`.
+APP_OWNED_SERVE_PORTS=()
+LEGACY_UNIT_BIND_OFF=0
+LEGACY_LOOPBACK_PORTS="8795"
+
+compute_legacy_loopback_ports() {
+  local kept_bind
+  if [ -f "$UNITS/oab-computer.service" ]; then
+    if grep -qiE '^Environment="?BIND=off"?$' "$UNITS/oab-computer.service"; then
+      LEGACY_UNIT_BIND_OFF=1
+    elif grep -qF '# oab-computer-installer:' "$UNITS/oab-computer.service"; then
+      kept_bind="$(sed -nE 's/^Environment="?BIND=127\.0\.0\.1:([0-9]+)"?$/\1/p' "$UNITS/oab-computer.service" | tail -1)"
+      if [ -n "$kept_bind" ] && [ "$kept_bind" != "8795" ]; then
+        LEGACY_LOOPBACK_PORTS="8795,$kept_bind"
+      fi
+    fi
+  fi
+}
+
+parse_stale_serve_json() {
+  local serve_json
+  if ! serve_json="$(tailscale serve status --json 2>/dev/null)"; then
+    echo "install: ERROR: could not verify stale serve mappings (tailscale serve status failed)" >&2
+    return 1
+  fi
+  printf '%s' "$serve_json" | python3 -c '
+import sys, json, re
+legacy = set(sys.argv[1].split(","))
+try:
+    d = json.load(sys.stdin)
+except Exception as e:
+    sys.stderr.write(f"invalid JSON from tailscale serve status: {e}\n")
+    sys.exit(2)
+if not isinstance(d, dict):
+    sys.exit(2)
+loop_re = re.compile(r"^(?:https?|tcp)://(127\.0\.0\.1|localhost|\[::1\]):(\d+)/?$")
+any_loop_re = re.compile(r"(127\.0\.0\.1|localhost|\[::1\])")
+funnel_map = d.get("AllowFunnel") or {}
+for host, entry in (d.get("Web") or {}).items():
+    if not isinstance(entry, dict):
+        continue
+    handlers = entry.get("Handlers") or {}
+    is_funnel = bool(funnel_map.get(host))
+    m_port = re.search(r":(\d+)$", host)
+    port = m_port.group(1) if m_port else ""
+    for path, h in handlers.items():
+        proxy = (h.get("Proxy") or "").strip() if isinstance(h, dict) else ""
+        if (not is_funnel) and port == "8444" and path == "/":
+            m_tgt = loop_re.match(proxy)
+            if m_tgt and m_tgt.group(2) in legacy:
+                print(f"APP\t{port}")
+                continue
+        if any_loop_re.search(proxy):
+            print(f"WARN\tWeb {host} {path} -> {proxy} (funnel={is_funnel})")
+for p, entry in (d.get("TCP") or {}).items():
+    s = json.dumps(entry)
+    if any_loop_re.search(s):
+        print(f"WARN\tTCP :{p} -> {s}")
+for svc, entry in (d.get("Services") or {}).items():
+    s = json.dumps(entry)
+    if any_loop_re.search(s):
+        print(f"WARN\tServices {svc} -> {s}")
+' "$LEGACY_LOOPBACK_PORTS"
+}
+
+inspect_stale_serve() {
+  local parsed kind val
+  compute_legacy_loopback_ports
+  if ! parsed="$(parse_stale_serve_json)"; then
+    echo "install: ERROR: could not verify stale serve mappings (invalid JSON)" >&2
+    exit 1
+  fi
+  while IFS=$'\t' read -r kind val; do
+    [ -n "$kind" ] || continue
+    case "$kind" in
+      APP) APP_OWNED_SERVE_PORTS+=("$val") ;;
+      WARN) echo "install: WARNING: leaving non-app-owned tailscale serve mapping untouched: $val" >&2 ;;
+    esac
+  done <<<"$parsed"
+  if [ "$LEGACY_UNIT_BIND_OFF" = 1 ]; then
+    echo "install: note: kept unit has BIND=off (custom legacy loopback ports are no longer recorded); verify and remove any custom app serve mapping manually with sudo tailscale serve --https=<port> off" >&2
+  fi
+  if [ "${#APP_OWNED_SERVE_PORTS[@]}" -gt 0 ] && [ "$APPLY" = 0 ]; then
+    echo "install: ERROR: stale app-owned tailscale serve mapping detected; remove it before installing or re-run with --apply-system-changes:" >&2
+    for p in "${APP_OWNED_SERVE_PORTS[@]}"; do
+      echo "  sudo tailscale serve --https=$p --set-path=/ off" >&2
+    done
+    exit 1
+  fi
+}
+inspect_stale_serve
+
+ensure_tailscale_operator() {
+  local op
+  op="$(tailscale debug prefs 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("OperatorUser", ""))' 2>/dev/null || true)"
+  if [ "$op" != "$USER" ]; then
+    want_root "sudo tailscale set --operator=$USER" "lets the unprivileged daemon fetch and renew its own tailscale HTTPS certificate"
+  fi
+}
 flush_root() {
   local i rc
   [ "${#ROOT_CMDS[@]}" -gt 0 ] || return 0
@@ -136,7 +239,7 @@ unit_live() { systemctl --user is-active --quiet "$1" >/dev/null 2>&1 || systemc
 if unit_live oab-instance-mcp.service; then
   {
     echo "install: WARNING: the old unit oab-instance-mcp.service (0.11 or earlier) is still active or enabled."
-    echo "It listens on port 8795 (the default); if the new oab-computer.service uses the same port ($PORT), they would fight over it."
+    echo "It uses the same tailnet node identity; turn it off before enabling the new oab-computer.service."
     echo "So this installer writes the new unit but does NOT enable, start or restart oab-computer.service while that old unit is live."
     echo "This installer does not touch it. To stop it for good, run: systemctl --user disable --now oab-instance-mcp.service"
     echo "(a plain stop is not enough: it comes back at the next login or boot)."
@@ -251,6 +354,11 @@ if [ -z "$ALLOW_LOGIN" ]; then
   case "$ALLOW_LOGIN" in *[[:space:]]*|*[\"\'\\\$\`]*) echo "unexpected Tailscale login; pass --allow-login" >&2; exit 78;; esac
 fi
 
+BIN_BAK=""
+if [ "$INSTANCE_UNIT_LIVE" = 0 ] && [ -f "$BASE/oab-computer" ]; then
+  BIN_BAK="$(mktemp)"
+  cp -p "$BASE/oab-computer" "$BIN_BAK"
+fi
 install -m 755 "$HERE/oab-computer" "$BASE/oab-computer"
 # 0.11 and earlier kept the token under ~/.config/oab-instance-mcp. Copy it (source only, the old file
 # stays) so existing clients keep working; generate a token only when neither file has one.
@@ -322,19 +430,12 @@ with_token_flock "$CFG/token" /bin/bash -c '
   fi
 ' _ "$CFG" "$OLD_TOKEN"
 
-# Serve is the default: the daemon listens on loopback and `tailscale serve` forwards to it, with
-# forwarded-header identity. Direct bind is opt-in (`--access-mode direct`): the daemon binds the
-# tailnet address itself and records first-hand WhoIs in audit mode only.
-if [ "$ACCESS_MODE" = direct ]; then
-  ACCESS_ENV="# With MCP_WHOIS_MODE=audit (installer default), MCP_REQUIRE_USER labels the audit decision only; set MCP_WHOIS_MODE=enforce to gate access.
+# Direct-only: the daemon binds the tailnet address itself and records first-hand WhoIs in audit mode by default.
+ACCESS_ENV="# With MCP_WHOIS_MODE=audit (installer default), MCP_REQUIRE_USER labels the audit decision only; set MCP_WHOIS_MODE=enforce to gate access.
 Environment=MCP_DIRECT_BIND=1
 Environment=MCP_DIRECT_BIND_PORT=$SERVE_PORT
 Environment=MCP_REQUIRE_USER=$ALLOW_LOGIN
-Environment=MCP_WHOIS_MODE=audit
-Environment=MCP_SERVE_IDENTITY=off"
-else
-  ACCESS_ENV="Environment=MCP_ALLOW_LOGIN=$ALLOW_LOGIN"
-fi
+Environment=MCP_WHOIS_MODE=audit"
 
 # The daemon unit. It carries no MCP_UPSTREAM line and there is no browser unit: the managed browser
 # is started by the daemon as a transient unit. A unit from an older install that still has the line
@@ -353,10 +454,11 @@ $OWNER_MARK
 [Unit]
 Description=oab-computer (Linux hands node: /mcp + /attach)
 After=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 ExecStart=$BASE/oab-computer
-Environment=BIND=127.0.0.1:$PORT
 Environment=MCP_TOKEN_FILE=$CFG/token
 $ACCESS_ENV
 Environment=WAYLAND_DISPLAY=$WL
@@ -377,23 +479,27 @@ UNIT
   if unit_is_foreign "$UNITS/oab-computer.service"; then
     DAEMON_FOREIGN=1
     place_proposed "$UNIT_TMP" "$UNITS/oab-computer.service"
-    echo "install: note: $UNITS/oab-computer.service was not written by this installer, so it was left as it is (so --port and --allow-login did not change it)." >&2
-    # The health check and the tailscale serve line must follow the unit that actually runs.
-    KEPT_BIND="$(sed -n 's/^Environment=BIND=127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p' "$UNITS/oab-computer.service" | tail -1)"
-    if [ -n "$KEPT_BIND" ] && [ "$KEPT_BIND" != "$PORT" ]; then
-      echo "install: note: the kept unit listens on port $KEPT_BIND, so the health check and the tailscale serve command below use $KEPT_BIND, not --port $PORT." >&2
-      PORT="$KEPT_BIND"
-    elif [ -z "$KEPT_BIND" ]; then
-      echo "install: note: could not read a 127.0.0.1 BIND port from the kept unit; the health check and tailscale serve command use port $PORT and may not match it." >&2
-    fi
+    echo "install: note: $UNITS/oab-computer.service was not written by this installer, so it was left as it is (so --serve-port and --allow-login did not change it)." >&2
+    KEPT_DIRECT_PORT="$(sed -n 's/^Environment=MCP_DIRECT_BIND_PORT=\([0-9][0-9]*\)$/\1/p' "$UNITS/oab-computer.service" | tail -1)"
+    if [ -n "$KEPT_DIRECT_PORT" ]; then SERVE_PORT="$KEPT_DIRECT_PORT"; fi
     echo "The unit this run would have written is $PROPOSED. To adopt it: review it, move it over oab-computer.service, then daemon-reload and restart." >&2
     if grep -qE 'MCP_UPSTREAM=' "$UNITS/oab-computer.service"; then
       echo "That unit still sets MCP_UPSTREAM; a managed browser wins over it (D5). Remove the line at cutover (docs/linux-setup.md)." >&2
     fi
   else
+    UNIT_BAK=""
+    if [ -f "$UNITS/oab-computer.service" ]; then
+      UNIT_BAK="$(mktemp)"
+      cp -f "$UNITS/oab-computer.service" "$UNIT_BAK"
+    fi
     mv -f "$UNIT_TMP" "$UNITS/oab-computer.service"
   fi
 }
+
+ensure_tailscale_operator
+if [ "$APPLY" = 1 ]; then
+  flush_root
+fi
 
 systemctl --user daemon-reload
 if [ "$INSTANCE_UNIT_LIVE" = 1 ]; then
@@ -480,35 +586,97 @@ if [ "$BROWSER_READY" = 1 ] && [ "$INSTANCE_UNIT_LIVE" = 0 ]; then
 fi
 
 # ---- the remaining root actions: printed, or run with --apply-system-changes -----------------------
-if [ "$ACCESS_MODE" = direct ]; then
-  OPERATOR=$(tailscale debug prefs 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("OperatorUser", ""))' 2>/dev/null || true)
-  if [ "$OPERATOR" != "$USER" ]; then
-    want_root "sudo tailscale set --operator=$USER" "lets the unprivileged daemon fetch and renew its own tailscale HTTPS certificate"
-  fi
-fi
 if [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null || true)" != yes ]; then
   want_root "sudo loginctl enable-linger $USER" "the daemon (and the browser it starts) keep running after you log out and start again at boot"
 fi
-if [ "$ACCESS_MODE" = serve ]; then
-  want_root "sudo tailscale serve --bg --https=$SERVE_PORT http://127.0.0.1:$PORT" "publishes the daemon to your tailnet over HTTPS (tailnet only; legacy forwarded identity mode)"
-else
-  echo "direct-bind: the daemon publishes HTTPS on tailnet port $SERVE_PORT itself; no tailscale serve root action is needed"
-fi
+echo "direct-bind: the daemon publishes HTTPS on tailnet port $SERVE_PORT itself; no tailscale serve root action is needed"
 flush_root
 
-sleep 1
-if [ "$INSTANCE_UNIT_LIVE" = 1 ]; then
-  echo "daemon: not started and not checked. The old unit oab-instance-mcp.service may hold port $PORT; turn it off as warned above, then run: systemctl --user enable --now oab-computer.service" >&2
-else
-  if curl -fsS "127.0.0.1:$PORT/healthz" >/dev/null; then echo "daemon: ok"
-  else echo "daemon: NOT answering on 127.0.0.1:$PORT; see: journalctl --user -u oab-computer.service -n 50" >&2; fi
-fi
 DNS=$(tailscale status --json | python3 -c 'import sys,json;print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
+TS_IP=$(tailscale ip -4 2>/dev/null | head -1 || true)
+RESOLVE_ARG=()
+if [ -n "$TS_IP" ]; then RESOLVE_ARG=(--resolve "$DNS:$SERVE_PORT:$TS_IP"); fi
+HEALTH_FAILED=0
+if [ "$INSTANCE_UNIT_LIVE" = 1 ]; then
+  echo "daemon: not started and not checked. The old unit oab-instance-mcp.service is live; turn it off as warned above, then run: systemctl --user enable --now oab-computer.service" >&2
+elif [ "$DAEMON_FOREIGN" = 1 ] && ! systemctl --user is-active --quiet oab-computer.service; then
+  echo "daemon: not started (unmarked unit was not running) and not checked." >&2
+else
+  # Same-host processes are inside the trust boundary (R2-F3): healthz over the node's tailnet IP
+  # checks daemon readiness and X-OAB-Computer: 1, not local-process isolation.
+  DAEMON_OK=0
+  for _ in $(seq 1 "${OAB_HEALTH_RETRIES:-30}"); do
+    if resp="$(curl -fsSi ${RESOLVE_ARG[@]+"${RESOLVE_ARG[@]}"} "https://$DNS:$SERVE_PORT/healthz" 2>/dev/null)" \
+       && printf '%s\n' "$resp" | grep -qi '^x-oab-computer:[[:space:]]*1'; then
+      DAEMON_OK=1; break
+    fi
+    sleep 1
+  done
+  if [ "$DAEMON_OK" = 1 ]; then
+    echo "daemon: ok (answering on https://$DNS:$SERVE_PORT/healthz)"
+    [ -n "${UNIT_BAK:-}" ] && rm -f "$UNIT_BAK" || true
+    [ -n "${BIN_BAK:-}" ] && rm -f "$BIN_BAK" || true
+    # Re-validate live serve status right before destructive removal (R3-S3), and use
+    # `--set-path=/ off` so any sibling handlers on :8444 are preserved (R3-F4).
+    if [ "${#APP_OWNED_SERVE_PORTS[@]}" -gt 0 ]; then
+      if fresh_parsed="$(parse_stale_serve_json)"; then
+        fresh_ports=()
+        while IFS=$'\t' read -r kind val; do
+          [ "$kind" = APP ] && fresh_ports+=("$val")
+        done <<<"$fresh_parsed"
+        for sp in "${APP_OWNED_SERVE_PORTS[@]}"; do
+          still_app=0
+          for fp in ${fresh_ports[@]+"${fresh_ports[@]}"}; do
+            [ "$fp" = "$sp" ] && still_app=1
+          done
+          if [ "$still_app" = 1 ]; then
+            want_root "sudo tailscale serve --https=$sp --set-path=/ off" "removes stale app-owned tailscale serve / proxy after direct health succeeded"
+          else
+            echo "install: WARNING: tailscale serve :$sp changed before removal and is no longer app-owned; skipping serve off" >&2
+          fi
+        done
+        flush_root
+      else
+        echo "install: WARNING: could not revalidate tailscale serve status before removal; skipping serve off" >&2
+      fi
+    fi
+  else
+    echo "daemon: NOT answering on https://$DNS:$SERVE_PORT/healthz; see: journalctl --user -u oab-computer.service -n 50" >&2
+    BIN_RESTORED=0
+    if [ -n "${BIN_BAK:-}" ]; then
+      if install -m 755 "$BIN_BAK" "$BASE/oab-computer"; then
+        rm -f "$BIN_BAK"
+        BIN_RESTORED=1
+      else
+        echo "install: WARNING: failed to restore oab-computer binary from $BIN_BAK to $BASE/oab-computer; backup kept." >&2
+      fi
+    fi
+    if [ -n "${UNIT_BAK:-}" ] && [ "$DAEMON_FOREIGN" = 0 ]; then
+      cp -f "$UNIT_BAK" "$UNITS/oab-computer.service"
+      rm -f "$UNIT_BAK"
+      systemctl --user daemon-reload
+      systemctl --user restart oab-computer.service || true
+      if [ "$BIN_RESTORED" = 1 ]; then
+        echo "install: rolled back oab-computer binary and unit to previous version so legacy serve path remains active." >&2
+      else
+        echo "install: rolled back oab-computer unit to previous version (see binary restore warning above)." >&2
+      fi
+    else
+      if [ "$BIN_RESTORED" = 1 ]; then
+        echo "install: restored previous oab-computer binary." >&2
+      fi
+      if [ "${#APP_OWNED_SERVE_PORTS[@]}" -gt 0 ]; then
+        echo "install: keeping existing tailscale serve mapping intact because direct health did not succeed." >&2
+      fi
+    fi
+    HEALTH_FAILED=1
+  fi
+fi
 echo "MCP URL : https://$DNS:$SERVE_PORT/mcp"
-if [ "$ACCESS_MODE" = direct ]; then echo "token   : $CFG/token   (require-user: $ALLOW_LOGIN)"; else echo "token   : $CFG/token   (allow-login: $ALLOW_LOGIN)"; fi
+echo "token   : $CFG/token   (require-user: $ALLOW_LOGIN)"
 echo "lend    : POST https://$DNS:$SERVE_PORT/attach   (see docs/linux-setup.md)"
 if [ "$BROWSER_READY" = 1 ]; then
   echo "Sign in once (a login that the browser keeps): ssh -t <this node> '$BASE/oab-computer browser signin'   (see docs/linux-setup.md)"
 fi
-if [ "$ROOT_FAILED" = 1 ]; then exit 1; fi
+if [ "$ROOT_FAILED" = 1 ] || [ "$HEALTH_FAILED" = 1 ]; then exit 1; fi
 if [ "$BROWSER_WANTED" = 1 ] && [ "$BROWSER_FAILED" = 1 ]; then exit 1; fi

@@ -347,8 +347,7 @@ A drop-in the `grep` did not list may belong to something else. Do not delete it
 
 A unit that carries no installer marker (`# oab-computer-installer:`) is never rewritten by the
 installer, which leaves the text it would have written beside it as `oab-computer.service.proposed`.
-If one exists, review it, check that its `BIND` port matches the port `tailscale serve` maps (it carries
-the `--port` of the run that wrote it, not the kept unit's), and adopt it only then:
+If one exists, review it, check that its `MCP_DIRECT_BIND_PORT` (default `8443`) matches what you intend to expose, and adopt it only then:
 `mv ~/.config/systemd/user/oab-computer.service.proposed ~/.config/systemd/user/oab-computer.service`.
 It has no `MCP_UPSTREAM` line and carries the marker, so later installer runs keep the unit current.
 This guide never creates that file.
@@ -365,11 +364,11 @@ mv -f ~/.local/oab-computer/oab-computer.new ~/.local/oab-computer/oab-computer
 systemctl --user daemon-reload
 systemctl --user restart oab-computer.service
 systemctl --user is-active oab-computer.service
-curl -fsS 127.0.0.1:8795/healthz
+curl -fsS "https://<host>.<tailnet>.ts.net:8443/healthz"
 ```
 
 Renaming over a running executable is allowed on Linux; the restart starts the new one. If the unit's
-`BIND` port is not 8795, use that port in the `curl`. The daemon chooses its browser backend when it
+`MCP_DIRECT_BIND_PORT` is not `8443`, use that port in the `curl`. The daemon chooses its browser backend when it
 starts, which is why the restart is needed.
 
 **Verify.** `is-active` prints `active` and `healthz` answers.
@@ -406,7 +405,7 @@ alarm that fails closed; close the sign-in window and run `status` again.
 
 ```sh
 TOKEN=$(ssh <host> 'cat ~/.config/oab-computer/token')
-U=https://<host>.<tailnet>.ts.net:8444
+U=https://<host>.<tailnet>.ts.net:8443
 H='Content-Type: application/json'
 # 1. the tool list: prints 32 (the browser_* names)
 curl -s -X POST $U/mcp -H "Authorization: Bearer $TOKEN" -H "$H" \
@@ -462,7 +461,7 @@ sleep 10
 for p in /proc/[0-9]*; do e=$(readlink "$p/exe" 2>/dev/null) || continue
   case "$e" in "$D"/playwright/*) echo "SURVIVOR ${p#/proc/} $e" ;; esac; done
 systemctl --user is-active oab-computer.service
-curl -fsS 127.0.0.1:8795/healthz
+curl -fsS "https://<host>.<tailnet>.ts.net:8443/healthz"
 ```
 
 **Verify.** No `SURVIVOR` line, `active`, and `healthz` answers. Repeat check 1 and 2 of step 6 once.

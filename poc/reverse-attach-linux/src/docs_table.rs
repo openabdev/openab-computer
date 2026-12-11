@@ -47,15 +47,14 @@ const fn f(
 }
 
 const FLAGS: &[Flag] = &[
-    f(INSTALLER, "`--allow-login LOGIN`", "The Tailscale login that may use this node. In direct mode it becomes the first-hand WhoIs user binding; in legacy serve mode it is matched against the forwarded header. Default: the login this node is signed in with.", &[]),
-    f(INSTALLER, "`--access-mode MODE`", "`serve` (the default) keeps the legacy `tailscale serve` forwarding path on port 8444. `direct` makes the daemon bind the tailnet address and terminate TLS itself on port 8443 (opt-in; WhoIs supports `audit` and `enforce`).", &[]),
+    f(INSTALLER, "`--allow-login LOGIN`", "The Tailscale login that may use this node (recorded as `MCP_REQUIRE_USER` for first-hand WhoIs). Default: the login this node is signed in with.", &[]),
+    f(INSTALLER, "`--access-mode MODE`", "Direct-only (`direct` is the only supported mode; `serve` was removed and exits 64).", &[]),
     f(INSTALLER, "`--browser MODE`", "`managed` shows what is downloaded and then downloads and installs the pinned browser without asking (the flag is the consent); `none` skips it. Without either, a terminal gets the question and no terminal means nothing is downloaded: the installer prints the command to run later.", &[]),
     f(INSTALLER, "`--no-browser`", "Same as `--browser none`. Cannot be combined with `--browser managed` or `--yes`.", &[]),
     f(INSTALLER, "`--yes`", "Agrees to the browser download without asking. It runs no root action.", &[]),
-    f(INSTALLER, "`--apply-system-changes`", "Runs the root actions the installer prints (linger, `tailscale serve` in legacy serve mode, `tailscale set --operator` in direct mode, the AppArmor profile, missing libraries, fonts), each with `sudo`. Without it they are only printed.", &[]),
+    f(INSTALLER, "`--apply-system-changes`", "Runs the root actions the installer prints (linger, `tailscale set --operator`, removing any stale `tailscale serve` mapping, the AppArmor profile, missing libraries, fonts), each with `sudo`. Without it they are only printed.", &[]),
     f(INSTALLER, "`--headless-seat`", "No desktop on this node: run sway headless as the user unit `oab-seat.service`. sway must already be installed (`apt-get install sway`); the installer exits 78 if it is missing.", &[]),
-    f(INSTALLER, "`--port N`", "The daemon's loopback port. Default 8795.", &[]),
-    f(INSTALLER, "`--serve-port N`", "The tailnet HTTPS port: direct-bind uses it directly, legacy `tailscale serve` publishes it. Default 8443 in direct mode and 8444 in legacy serve mode.", &[]),
+    f(INSTALLER, "`--serve-port N`", "The tailnet HTTPS port for direct-bind. Default 8443.", &[]),
     f(DAEMON, "`--switchboard URL`", "Dial outward to a Switchboard `/vm/attach` endpoint instead of starting the HTTP listener. TLS is required except on loopback.", &[]),
     f(DAEMON, "`--switchboard-secret-file FILE`", "Private attach-secret file, required in switchboard mode. Read again before each dial.", &[]),
     f(DAEMON, "`--switchboard-profile PROFILE`", "Defaults to `observe`. Select `owner` explicitly for shell-equivalent access.", &[]),
@@ -76,18 +75,15 @@ const FLAGS: &[Flag] = &[
 
 /// `(name, read by, meaning)`.
 const ENV: &[(&str, &str, &str)] = &[
-    ("BIND", "daemon", "Loopback control-server listen address. The unit sets `127.0.0.1:8795`; direct tailnet access is configured separately with `MCP_DIRECT_BIND`."),
     ("MCP_TOKEN", "daemon", "The bearer token, inline. Mutually exclusive with `MCP_TOKEN_FILE` (refused if both are set; prefer `MCP_TOKEN_FILE` for `rotate-token` live reload)."),
     ("MCP_TOKEN_FILE", "daemon", "A file that holds the bearer token and reloads live on `oab-computer rotate-token` without restart. The installer writes a 256-bit hex token with mode 600. Mutually exclusive with `MCP_TOKEN`."),
-    ("MCP_ALLOW_LOGIN", "daemon", "Comma list of Tailscale logins, matched against the `Tailscale-User-Login` header that legacy `tailscale serve` adds. Every check that is configured must pass: with a token and a login set, a call needs both."),
-    ("MCP_SERVE_IDENTITY", "daemon", "`off`, `0` or `false` stops the loopback serve path from trusting forwarded Tailscale identity headers, leaving bearer-token or explicitly local authentication. Forwarded identity is on by default, as on main. The installer's direct unit writes `off` explicitly."),
-    ("MCP_DIRECT_BIND", "daemon", "`1` or `true` enables the standalone tailnet listener: the daemon binds the node's tailnet IPv4, terminates TLS with a `tailscale cert` certificate, and identifies callers with first-hand WhoIs."),
+    ("MCP_DIRECT_BIND", "daemon", "Direct-only build: enabled by default (`1`, `true`, or unset). Setting `0`, `false`, or `off` is refused with exit 64."),
     ("MCP_DIRECT_BIND_PORT", "daemon", "Tailnet HTTPS port for direct bind. Default 8443."),
     ("MCP_WHOIS_MODE", "daemon", "`audit` (default) records the first-hand WhoIs decision without enforcing it; `enforce` requires `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG` and rejects callers that do not match with HTTP 403 after bearer authentication."),
     ("MCP_REQUIRE_USER", "daemon", "Comma list of Tailscale user logins for the direct-bind listener (records the WhoIs binding under `MCP_WHOIS_MODE=audit`; enforced under `MCP_WHOIS_MODE=enforce`). Users and tags are alternatives: one match is enough."),
     ("MCP_REQUIRE_TAG", "daemon", "Comma list of Tailscale tags for the direct-bind listener (records the WhoIs binding under `MCP_WHOIS_MODE=audit`; enforced under `MCP_WHOIS_MODE=enforce`)."),
     ("MCP_DIRECT_AUDIT_FILE", "daemon", "Bounded JSONL WhoIs audit file for direct-bind requests (applies to both the default path and custom paths). Rotates the active file to `<path>.1` once it reaches `10 MiB` (keeping one prior `.1` generation and overwriting older `.1` files; each file stays under `10 MiB` + 1 record, so the pair stays under `20 MiB` + 2 records in steady state; follow with `tail -F` rather than `tail -f` across rotations). Pre-auth audit is bounded and lossy by design: cache misses record `null` identity with `reason=no-whois` when a user/tag binding is configured (`reason=no-binding` otherwise) without spawning `tailscale whois`, and records beyond the per-peer pre-auth window are dropped without a drop marker. `off` disables the file; stderr audit logging remains. Default: `$XDG_CONFIG_HOME` or `~/.config` under `oab-computer/direct-whois.jsonl`."),
-    ("MCP_INSECURE_LOCAL", "daemon", "`1` or `true` lets the daemon start with no token and no login set. It is for loopback debugging only; never set it on a node reachable through `tailscale serve`."),
+    ("MCP_INSECURE_LOCAL", "daemon", "Deprecated in direct-only mode: refused at startup with exit 64 because there is no loopback listener and direct-bind requires `MCP_TOKEN` or `MCP_TOKEN_FILE`."),
     ("MCP_AUDIT_FILE", "daemon", "Where the audit log is written. Default: `$XDG_STATE_HOME` or `~/.local/state`."),
     ("MCP_GRANTS_FILE", "daemon", "Where lend grants are stored. Same default directory."),
     ("MCP_MAX_LEASE", "daemon", "Longest lease `POST /attach` accepts for `observe`, a whole number plus `s`, `m`, `h` or `d` from `1h` to `365d` (for example `7d`). Default `24h`. Remote `owner` requests are refused over `/attach` (`owner_max_lease_secs` ceiling is `30d`); local memory-only `owner` grants created via `oab-computer owner create` allow up to `365d`. Anything else stops the daemon with exit 64. `GET /attach` reports it as `max_lease_secs`, and `owner_max_lease_secs` for `owner`."),
