@@ -62,6 +62,34 @@ jobs:
       - name: No tailscale serve for 8794/8443, and the read-only check against a stub CLI
         run: bash scripts/test-pw-mcp-check.sh
 
+  shellcheck-012:
+    name: ShellCheck 0.12.0 (SC2337 coverage)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install pinned ShellCheck v0.12.0
+        run: |
+          set -euo pipefail
+          archive="shellcheck-v0.12.0.linux.x86_64.tar.xz"
+          url="https://github.com/koalaman/shellcheck/releases/download/v0.12.0/${archive}"
+          expected_sha256="28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754"
+          tmp="$(mktemp -d)"
+          curl -fsSL --proto '=https' --tlsv1.2 "$url" -o "$tmp/$archive"
+          printf '%s  %s\n' "$expected_sha256" "$tmp/$archive" | sha256sum -c -
+          tar -xJf "$tmp/$archive" -C "$tmp" shellcheck-v0.12.0/shellcheck
+          install -m 0755 "$tmp/shellcheck-v0.12.0/shellcheck" "$RUNNER_TEMP/shellcheck"
+          rm -rf "$tmp"
+          "$RUNNER_TEMP/shellcheck" --version
+          "$RUNNER_TEMP/shellcheck" --version | grep -q '^version: 0\.12\.0$'
+      - name: ShellCheck 0.12.0 across PR #314 scripts
+        run: |
+          "$RUNNER_TEMP/shellcheck" -S warning -x --source-path=SCRIPTDIR \
+            scripts/test-packaging.sh \
+            scripts/test-legacy-agent.sh \
+            scripts/test-name-consistency.sh \
+            scripts/test-pw-mcp-deprecated.sh \
+            scripts/test-pw-mcp-check.sh
+
   swift:
     name: Swift build & test
     runs-on: macos-15
