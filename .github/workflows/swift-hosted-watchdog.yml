@@ -1,0 +1,27 @@
+name: Hosted Swift watchdog
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+  pull-requests: write
+
+concurrency:
+  group: swift-hosted-watchdog
+  cancel-in-progress: false
+
+jobs:
+  watchdog:
+    name: Check hosted macOS queue / cancellations
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Evaluate open PRs & apply ci-selfhosted on Gate A pass
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: python3 .github/scripts/swift_watchdog.py watch --repo "$REPO"
