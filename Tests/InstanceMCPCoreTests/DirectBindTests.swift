@@ -1506,9 +1506,72 @@ final class DirectBindTests: XCTestCase {
         let sClientErr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
         p.waitUntilExit()
         XCTAssertEqual(p.terminationStatus, 0, "s_client failed:\n\(sClientErr)\n\(sClientOut)")
+        // The bundle holds leaf + intermediate + root. The wire must carry exactly leaf and intermediate:
+        // no duplicated leaf and no self-signed root.
+        let chainLines = sClientOut.split(separator: "\n").map(String.init)
+            .filter { $0.range(of: #"^\s*\d+ s:"#, options: .regularExpression) != nil }
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        XCTAssertEqual(chainLines, ["0 s:/CN=localhost", "1 s:/CN=TestIntermediateCA"], "Unexpected Certificate chain:\n\(sClientOut)")
         let presentedCerts = sClientOut.components(separatedBy: "-----BEGIN CERTIFICATE-----").count - 1
-        XCTAssertGreaterThanOrEqual(presentedCerts, 2, "Expected leaf + intermediate certificates over TLS, got \(presentedCerts):\n\(sClientOut)")
+        XCTAssertEqual(presentedCerts, 2, "Expected exactly leaf + intermediate on the wire:\n\(sClientOut)")
         XCTAssertTrue(sClientOut.contains("Verify return code: 0 (ok)"), "Expected strict chain verification to succeed:\n\(sClientOut)")
+    }
+
+    /// `chainTail` keeps cross-signed intermediates (subject != issuer) and drops only the identity's leaf
+    /// and self-signed roots; `localIdentity` falls back to the plain identity when the chain constructor
+    /// returns nil.
+    func testChainTailKeepsCrossSignedIntermediatesAndFallsBackWhenChainIdentityIsNil() throws {
+        guard #available(macOS 15.0, *) else { return }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("oab-tail-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let script = """
+        set -e
+        printf 'basicConstraints=critical,CA:TRUE\\nkeyUsage=critical,keyCertSign,cRLSign\\n' > ca.ext
+        printf 'basicConstraints=CA:FALSE\\nsubjectAltName=DNS:localhost\\n' > leaf.ext
+        openssl req -x509 -newkey rsa:2048 -nodes -keyout rootA.key -out rootA.crt -days 1 -subj /CN=RootA -addext basicConstraints=critical,CA:TRUE
+        openssl req -x509 -newkey rsa:2048 -nodes -keyout rootB.key -out rootB.crt -days 1 -subj /CN=RootB -addext basicConstraints=critical,CA:TRUE
+        openssl req -new -newkey rsa:2048 -nodes -keyout inter.key -out inter.csr -subj /CN=Inter
+        openssl x509 -req -in inter.csr -CA rootA.crt -CAkey rootA.key -CAcreateserial -out inter.crt -days 1 -extfile ca.ext
+        openssl x509 -req -in inter.csr -CA rootB.crt -CAkey rootB.key -CAcreateserial -out interCross.crt -days 1 -extfile ca.ext
+        openssl req -new -newkey rsa:2048 -nodes -keyout leaf.key -out leaf.csr -subj /CN=localhost
+        openssl x509 -req -in leaf.csr -CA inter.crt -CAkey inter.key -CAcreateserial -out leaf.crt -days 1 -extfile leaf.ext
+        cat leaf.crt inter.crt interCross.crt rootA.crt leaf.key > bundle.pem
+        """
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/bash")
+        p.arguments = ["-c", script]
+        p.currentDirectoryURL = dir
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        p.waitUntilExit()
+        XCTAssertEqual(p.terminationStatus, 0)
+
+        let loaded = try DirectBindCertificate.identityAndChain(bundleURL: dir.appendingPathComponent("bundle.pem"))
+        XCTAssertEqual(loaded.certificates.count, 4)
+        let tail = DirectBindTLS.chainTail(identity: loaded.identity, certificates: loaded.certificates)
+        func subjectAndIssuerDiffer(_ c: SecCertificate) -> Bool {
+            (SecCertificateCopyNormalizedSubjectSequence(c) as Data?) != (SecCertificateCopyNormalizedIssuerSequence(c) as Data?)
+        }
+        // leaf and self-signed RootA are dropped; Inter (signed by RootA) and its cross-signed twin (signed by RootB) stay, in order.
+        XCTAssertEqual(tail.count, 2)
+        XCTAssertTrue(tail.allSatisfy(subjectAndIssuerDiffer))
+        let tailSubjects = tail.compactMap { SecCertificateCopySubjectSummary($0) as String? }
+        XCTAssertEqual(tailSubjects, ["Inter", "Inter"])
+        XCTAssertEqual(tail.map { SecCertificateCopyData($0) as Data },
+                       [loaded.certificates[1], loaded.certificates[2]].map { SecCertificateCopyData($0) as Data })
+
+        // A leaf-only bundle has an empty tail, so the plain identity is used.
+        XCTAssertTrue(DirectBindTLS.chainTail(identity: loaded.identity, certificates: [loaded.certificates[0]]).isEmpty)
+
+        // F3: the chain constructor returning nil still yields a local identity.
+        var called = false
+        let fallback = DirectBindTLS.localIdentity(identity: loaded.identity, certificates: loaded.certificates,
+                                                   createWithCertificates: { _, _ in called = true; return nil })
+        XCTAssertTrue(called)
+        XCTAssertNotNil(fallback)
     }
 }
 

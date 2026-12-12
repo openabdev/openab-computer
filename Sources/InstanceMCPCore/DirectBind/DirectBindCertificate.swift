@@ -369,15 +369,49 @@ public enum DirectBindTLS {
         options(identity: identity.identity, certificates: identity.certificates)
     }
 
+    /// The certificates to send after the identity's leaf: the bundle without that leaf (the TLS stack
+    /// already presents it) and without self-signed roots (subject == issuer; clients hold their own
+    /// trust anchors). Order is preserved. Cross-signed intermediates (subject != issuer, such as
+    /// an intermediate signed by a second root) stay, so this is not "drop the last certificate".
+    static func chainTail(identity: SecIdentity, certificates: [SecCertificate]) -> [SecCertificate] {
+        var leafDER: Data?
+        var leaf: SecCertificate?
+        if SecIdentityCopyCertificate(identity, &leaf) == errSecSuccess, let leaf {
+            leafDER = SecCertificateCopyData(leaf) as Data
+        }
+        func isSelfSigned(_ c: SecCertificate) -> Bool {
+            guard let subject = SecCertificateCopyNormalizedSubjectSequence(c) as Data?,
+                  let issuer = SecCertificateCopyNormalizedIssuerSequence(c) as Data? else { return false }
+            return subject == issuer
+        }
+        var out: [SecCertificate] = []
+        for (i, c) in certificates.enumerated() {
+            let isLeaf: Bool
+            if let leafDER { isLeaf = (SecCertificateCopyData(c) as Data) == leafDER } else { isLeaf = i == 0 }
+            if isLeaf || isSelfSigned(c) { continue }
+            out.append(c)
+        }
+        return out
+    }
+
+    /// `sec_identity_create_with_certificates` can return nil; the plain identity is the fallback so the
+    /// listener never starts without a local identity.
+    static func localIdentity(
+        identity: SecIdentity,
+        certificates: [SecCertificate],
+        createWithCertificates: (SecIdentity, CFArray) -> sec_identity_t? = { sec_identity_create_with_certificates($0, $1) }
+    ) -> sec_identity_t? {
+        let tail = chainTail(identity: identity, certificates: certificates)
+        if !tail.isEmpty, let withChain = createWithCertificates(identity, tail as CFArray) {
+            return withChain
+        }
+        return sec_identity_create(identity)
+    }
+
     public static func options(identity: SecIdentity, certificates: [SecCertificate] = []) -> NWProtocolTLS.Options {
         let tls = NWProtocolTLS.Options()
         let secOptions = tls.securityProtocolOptions
-        let local: sec_identity_t? = if !certificates.isEmpty {
-            sec_identity_create_with_certificates(identity, certificates as CFArray)
-        } else {
-            sec_identity_create(identity)
-        }
-        if let local {
+        if let local = localIdentity(identity: identity, certificates: certificates) {
             sec_protocol_options_set_local_identity(secOptions, local)
         }
         sec_protocol_options_set_min_tls_protocol_version(secOptions, .TLSv12)
