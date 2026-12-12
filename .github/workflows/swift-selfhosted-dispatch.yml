@@ -16,7 +16,9 @@ permissions:
 jobs:
   dispatch:
     name: Gate A check & dispatch self-hosted Swift
-    if: (github.event.action != 'labeled' || github.event.label.name == 'ci-selfhosted') && contains(github.event.pull_request.labels.*.name, 'ci-selfhosted')
+    if: >-
+      (github.event.action != 'labeled' && !contains(github.event.pull_request.labels.*.name, 'ci-hosted'))
+      || (github.event.action == 'labeled' && github.event.label.name == 'ci-selfhosted')
     runs-on: ubuntu-latest
     steps:
       - name: Enforce Gate A and dispatch bound to head SHA
@@ -47,3 +49,23 @@ jobs:
             -f pr_number="$PR_NUMBER" \
             -f head_sha="$HEAD_SHA"
           echo "Dispatched swift-selfhosted.yml for PR #${PR_NUMBER} at ${HEAD_SHA}"
+
+  dispatch-hosted:
+    name: Dispatch hosted Swift fallback on ci-hosted label
+    if: github.event.action == 'labeled' && github.event.label.name == 'ci-hosted'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch hosted Swift bound to head SHA
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          gh workflow run swift-hosted-fallback.yml \
+            --repo "$REPO" \
+            --ref main \
+            -f pr_number="$PR_NUMBER" \
+            -f head_sha="$HEAD_SHA"
+          echo "Dispatched swift-hosted-fallback.yml for PR #${PR_NUMBER} at ${HEAD_SHA}"
