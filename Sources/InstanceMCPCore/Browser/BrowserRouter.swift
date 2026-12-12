@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Per-request connection context: a key that identifies the connection (MCP session id, or a
@@ -61,9 +62,9 @@ public actor BrowserRouter {
     }
 
     public func releaseOwner(_ ownerKey: String) async {
-        await withCallGate {
-            tabCoordinator.releaseOwner(ownerKey)
-        }
+        // Run directly on the actor without waiting on `callGate` so a hung backend call
+        // never blocks disconnect/release (F1).
+        tabCoordinator.releaseOwner(ownerKey)
     }
 
     enum Selection {
@@ -136,7 +137,7 @@ public actor BrowserRouter {
         if props["group"] == nil {
             props["group"] = [
                 "type": "string",
-                "description": "Optional logical tab group name/ID for group-scoped tab lease and per-group cursor.",
+                "description": "Optional logical tab group name/ID for per-group cursor and tab organization.",
             ]
         }
         schema["properties"] = .object(props)
@@ -145,6 +146,10 @@ public actor BrowserRouter {
     }
 
     public func call(_ name: String, arguments: JSONValue, _ conn: BrowserConnection) async -> JSONValue {
+        let entryEpoch = tabCoordinator.releaseEpoch(forOwner: conn.key)
+        if Task.isCancelled {
+            return Self.errorResult("Request cancelled.", backend: nil)
+        }
         let backend: any BrowserBackend
         prune()
         switch await select(conn) {
@@ -162,6 +167,12 @@ public actor BrowserRouter {
         case .active(let b): backend = b
         }
         let served = await backend.tools().filter { UpstreamTool.refusal($0) == nil }.compactMap { $0["name"]?.stringValue }
+        if Task.isCancelled {
+            return Self.errorResult("Request cancelled.", backend: backend.id)
+        }
+        if tabCoordinator.releaseEpoch(forOwner: conn.key) != entryEpoch {
+            return Self.errorResult("Session disconnected.", backend: backend.id)
+        }
         guard served.contains(name) else {
             return Self.errorResult("\(name) is not available with the \(backend.id.rawValue) backend. "
                 + "Install Playwright or select it in OpenAB Computer, Browser tools.", backend: backend.id)
@@ -169,9 +180,13 @@ public actor BrowserRouter {
         if let why = UpstreamTool.nullOverrideRefusal(name, arguments) {
             return Self.errorResult(why, backend: backend.id)
         }
+        // Fail fast before queuing on `callGate` or mutating `last[conn.key]`.
+        if let busy = tabCoordinator.checkDriverBusy(holderKey: conn.key, now: clock()) {
+            return Self.busyResult(holder: busy.holderKey, expiresInSeconds: busy.expiresInSeconds, backend: backend.id)
+        }
         last[conn.key] = (backend.id, clock())
         return await withCallGate {
-            await executeLocked(name, arguments: arguments, conn: conn, backend: backend)
+            await executeLocked(name, arguments: arguments, conn: conn, backend: backend, entryEpoch: entryEpoch)
         }
     }
 
@@ -179,8 +194,15 @@ public actor BrowserRouter {
         _ name: String,
         arguments: JSONValue,
         conn: BrowserConnection,
-        backend: any BrowserBackend
+        backend: any BrowserBackend,
+        entryEpoch: UInt64
     ) async -> JSONValue {
+        if Task.isCancelled {
+            return Self.errorResult("Request cancelled.", backend: backend.id)
+        }
+        if tabCoordinator.releaseEpoch(forOwner: conn.key) != entryEpoch {
+            return Self.errorResult("Session disconnected.", backend: backend.id)
+        }
         if let busy = tabCoordinator.acquireOrRenewDriverLease(holderKey: conn.key, now: clock()) {
             return Self.busyResult(holder: busy.holderKey, expiresInSeconds: busy.expiresInSeconds, backend: backend.id)
         }
@@ -266,7 +288,7 @@ public actor BrowserRouter {
             let r = try await backend.call(name, arguments: forwardedArgs)
 
             if (name == "browser_navigate" || name == "browser_navigate_back"),
-               r["isError"]?.boolValue != true, actingTab != nil {
+               r["isError"]?.boolValue != true, (actingTab != nil || tabCoordinator.hasActiveGroups) {
                 if case .failure(let err) = try await listAndReconcile(backend: backend) {
                     return err
                 }
@@ -552,13 +574,13 @@ public actor BrowserRouter {
     ) -> JSONValue {
         var o = result.objectValue ?? [:]
         let summaryLines = records.map { r -> String in
-            let g = r.group ?? "unowned"
+            let g = r.group ?? "ungrouped"
             let urlPart = r.url.map { " (\($0))" } ?? ""
             return "- \(r.index) [tab=\(r.tabId), group=\(g)]\(urlPart)"
         }
         var content = o["content"]?.arrayValue ?? []
         if !summaryLines.isEmpty {
-            content.append(["type": "text", "text": .string("\nTab Leases:\n" + summaryLines.joined(separator: "\n"))])
+            content.append(["type": "text", "text": .string("\nTab Groups:\n" + summaryLines.joined(separator: "\n"))])
             o["content"] = .array(content)
         }
         var sc = o["structuredContent"]?.objectValue ?? [:]
@@ -619,13 +641,25 @@ public actor BrowserRouter {
         tag(["content": [["type": "text", "text": .string(text)]], "isError": true], backend: backend)
     }
 
+    /// Redacts raw caller keys (`Mcp-Session-Id`, `attach:<session>`) into a non-replayable
+    /// label so `BROWSER_BUSY` never leaks a session token that could be used to hijack `DELETE /mcp`.
+    static func redactedHolderLabel(_ holderKey: String) -> String {
+        let digest = SHA256.hash(data: Data(holderKey.utf8))
+        let short = digest.prefix(4).map { String(format: "%02x", $0) }.joined()
+        if holderKey.hasPrefix("attach:") {
+            return "attach-\(short)"
+        }
+        return "client-\(short)"
+    }
+
     static func busyResult(holder: String, expiresInSeconds: Int, backend: BrowserBackendID?) -> JSONValue {
-        tag(
+        let safeHolder = redactedHolderLabel(holder)
+        return tag(
             [
-                "content": [["type": "text", "text": .string("Browser is busy: exclusively leased by '\(holder)' (expires in \(expiresInSeconds)s). Retry after disconnect or lease expiry.")]],
+                "content": [["type": "text", "text": .string("Browser is busy: exclusively leased by '\(safeHolder)' (expires in \(expiresInSeconds)s). Retry after disconnect or lease expiry.")]],
                 "structuredContent": [
                     "code": "BROWSER_BUSY",
-                    "holder": .string(holder),
+                    "holder": .string(safeHolder),
                     "expiresInSeconds": .number(Double(expiresInSeconds)),
                 ],
                 "isError": true,

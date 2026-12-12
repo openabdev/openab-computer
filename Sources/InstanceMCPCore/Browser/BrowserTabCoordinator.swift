@@ -48,6 +48,11 @@ struct BrowserTabCoordinator: Sendable {
     private var currentGroup: String?
     private var driverLease: DriverLease?
     private var activeBackendIndex: Int?
+    private var releaseEpochByOwner: [String: UInt64] = [:]
+
+    func releaseEpoch(forOwner ownerKey: String) -> UInt64 {
+        releaseEpochByOwner[ownerKey, default: 0]
+    }
 
     let leaseTTL: TimeInterval
 
@@ -77,6 +82,18 @@ struct BrowserTabCoordinator: Sendable {
         }
     }
 
+    /// Non-mutating pre-check used before acquiring `callGate` so a second caller fails fast
+    /// without queuing behind an active long-running call or polluting router state.
+    func checkDriverBusy(holderKey: String, now: Date) -> BusyInfo? {
+        guard let lease = driverLease,
+              now.timeIntervalSince(lease.lastActivity) < leaseTTL,
+              lease.holderKey != holderKey else {
+            return nil
+        }
+        let remaining = max(0, leaseTTL - now.timeIntervalSince(lease.lastActivity))
+        return BusyInfo(holderKey: lease.holderKey, expiresInSeconds: Int(ceil(remaining)))
+    }
+
     /// Acquire or renew the global exclusive driver lease for `holderKey`.
     /// Returns `nil` if `holderKey` holds the lease, or `BusyInfo` if another caller holds it.
     mutating func acquireOrRenewDriverLease(holderKey: String, now: Date) -> BusyInfo? {
@@ -95,6 +112,7 @@ struct BrowserTabCoordinator: Sendable {
     }
 
     mutating func releaseOwner(_ ownerKey: String) {
+        releaseEpochByOwner[ownerKey, default: 0] &+= 1
         if driverLease?.holderKey == ownerKey {
             releaseAllGroupsAndDriver()
         }
@@ -224,6 +242,16 @@ struct BrowserTabCoordinator: Sendable {
             }
         }
         tabsById = updated
+        reconcileGroupsAndActiveIndex(parsed: parsed)
+        return .ok(tabsById.values.sorted { $0.index < $1.index })
+    }
+
+    private mutating func reconcileGroupsAndActiveIndex(parsed: [ParsedTab]) {
+        if let cur = parsed.first(where: { $0.isCurrent }) {
+            activeBackendIndex = cur.index
+        } else {
+            activeBackendIndex = nil
+        }
         for g in Array(groups.keys) {
             guard var grp = groups[g] else { continue }
             grp.tabIds = grp.tabIds.filter { tabsById[$0] != nil }
@@ -237,7 +265,6 @@ struct BrowserTabCoordinator: Sendable {
                 groups[g] = grp
             }
         }
-        return .ok(tabsById.values.sorted { $0.index < $1.index })
     }
 
     /// Claim newly spawned tab(s) into `group` within the active driver.
@@ -291,6 +318,7 @@ struct BrowserTabCoordinator: Sendable {
             }
             groups[group] = grp
         }
+        reconcileGroupsAndActiveIndex(parsed: parsedAfter)
         return ClaimOutcome(spawned: newRecords, error: nil)
     }
 
@@ -337,8 +365,8 @@ struct BrowserTabCoordinator: Sendable {
             }
             if let g = rec.group {
                 groups[g]?.currentTabId = rec.tabId
-                currentGroup = g
             }
+            currentGroup = rec.group
             return .tab(rec)
         }
 
@@ -349,10 +377,11 @@ struct BrowserTabCoordinator: Sendable {
                 }
                 if let g = rec.group {
                     groups[g]?.currentTabId = rec.tabId
-                    currentGroup = g
                 }
+                currentGroup = rec.group
                 return .tab(rec)
             }
+            currentGroup = nil
             return .legacyNoTarget
         }
 

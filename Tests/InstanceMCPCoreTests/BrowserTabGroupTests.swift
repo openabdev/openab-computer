@@ -158,11 +158,17 @@ final class BrowserTabGroupTests: XCTestCase {
         let connA = BrowserConnection(key: "alice")
         let connB = BrowserConnection(key: "bob")
 
+        let toolsBefore = await router.tools(connB)
+        XCTAssertEqual(toolsBefore.count, 32)
+
         let created = await router.call("browser_tabs", arguments: ["action": "new", "group": "work"], connA)
         let tabA = created["structuredContent"]?["tabId"]?.stringValue ?? ""
         XCTAssertFalse(tabA.isEmpty)
         let holder1 = await router.driverLeaseHolder
         XCTAssertEqual(holder1, "alice")
+        let expectedRedactedAlice = BrowserRouter.redactedHolderLabel("alice")
+        let toolsDuringLease = await router.tools(connB)
+        XCTAssertEqual(toolsDuringLease.count, 32)
 
         // Second client (bob) gets fail-fast BROWSER_BUSY on any browser tool call while alice holds the exclusive driver lease.
         let busyCalls: [JSONValue] = [
@@ -176,8 +182,12 @@ final class BrowserTabGroupTests: XCTestCase {
         for err in busyCalls {
             XCTAssertEqual(err["isError"], true, "\(err)")
             XCTAssertEqual(err["structuredContent"]?["code"]?.stringValue, "BROWSER_BUSY", "\(err)")
-            XCTAssertEqual(err["structuredContent"]?["holder"]?.stringValue, "alice", "\(err)")
-            XCTAssertTrue(text(err).contains("alice"), "\(err)")
+            XCTAssertEqual(err["structuredContent"]?["holder"]?.stringValue, expectedRedactedAlice, "\(err)")
+            XCTAssertEqual(err["structuredContent"]?["backend"]?.stringValue, "playwright", "\(err)")
+            let expSecs = err["structuredContent"]?["expiresInSeconds"]?.intValue ?? 0
+            XCTAssertGreaterThan(expSecs, 0, "\(err)")
+            XCTAssertFalse(text(err).contains("alice"), "raw holder key leaked: \(err)")
+            XCTAssertTrue(text(err).contains(expectedRedactedAlice), "\(err)")
             XCTAssertTrue(text(err).contains("expires in"), "\(err)")
         }
 
@@ -190,8 +200,11 @@ final class BrowserTabGroupTests: XCTestCase {
         let holderBob = await router.driverLeaseHolder
         XCTAssertEqual(holderBob, "bob")
 
-        // Advance clock past TTL (61s > 60s): bob's exclusive driver lease expires and alice can take over cleanly.
-        clock.advance(61)
+        // F6: A rejected BROWSER_BUSY call at +40s must NOT renew bob's 60s lease; +21s later (61s total) it expires.
+        clock.advance(40)
+        let busyAt40 = await router.call("browser_snapshot", arguments: ["tab": .string(tabA)], connA)
+        XCTAssertEqual(busyAt40["structuredContent"]?["code"]?.stringValue, "BROWSER_BUSY")
+        clock.advance(21)
         let aliceTakeover = await router.call("browser_snapshot", arguments: ["tab": .string(tabA)], connA)
         XCTAssertNotEqual(aliceTakeover["isError"], true, "\(aliceTakeover)")
         let holderAliceAgain = await router.driverLeaseHolder
@@ -656,7 +669,7 @@ final class BrowserTabGroupTests: XCTestCase {
         let aliceTab = aNew["structuredContent"]?["tabId"]?.stringValue ?? ""
         _ = await router.call("browser_tabs", arguments: ["action": "new", "group": "g2"], alice)
         _ = await router.call("browser_tabs", arguments: ["action": "select", "index": 0], alice)
-        let legacyClose = await router.call("browser_close", arguments: ["tab": "0"], alice)
+        let legacyClose = await router.call("browser_close", arguments: [:], alice)
         XCTAssertNotEqual(legacyClose["isError"], true)
 
         let snap = await router.call("browser_snapshot", arguments: ["tab": .string(aliceTab)], alice)
@@ -667,11 +680,295 @@ final class BrowserTabGroupTests: XCTestCase {
     }
 
     func testN5_NavigateBackReconcilesAndN6_ParseTabsBracketsInTitle() async {
+        // N6: nested brackets in title parse cleanly.
         let parsed = BrowserTabCoordinator.parseTabs(from: [
             "content": [["type": "text", "text": "- 0: (current) [My [Nested] Title] (https://nested.example)"]],
         ])
         XCTAssertEqual(parsed.count, 1)
         XCTAssertEqual(parsed[0].title, "My [Nested] Title")
         XCTAssertEqual(parsed[0].url, "https://nested.example")
+
+        // N5: end-to-end navigate -> url2 -> navigate_back -> external tab shift -> snapshot hits url1 with tabId & group intact.
+        final class NavBackBackend: BrowserBackend, @unchecked Sendable {
+            let id: BrowserBackendID = .playwright
+            var tabs: [(title: String, url: String)] = [("U", "https://u.example")]
+            var history: [String] = []
+            var activeIdx = 0
+            func status() async -> BrowserBackendStatus { .ready }
+            func tools() async -> [JSONValue] {
+                BrowserToolCatalog.allNames.map { ["name": .string($0), "inputSchema": ["type": "object", "properties": [:]]] }
+            }
+            func call(_ name: String, arguments: JSONValue) async throws -> JSONValue {
+                let args = arguments.objectValue ?? [:]
+                if name == "browser_tabs" {
+                    let action = args["action"]?.stringValue ?? "list"
+                    if action == "list" {
+                        let lines = tabs.enumerated().map { idx, t in
+                            "- \(idx): \(idx == activeIdx ? "(current) " : "")[\(t.title)] (\(t.url))"
+                        }.joined(separator: "\n")
+                        return ["content": [["type": "text", "text": .string(lines)]]]
+                    }
+                    if action == "new" {
+                        let url = args["url"]?.stringValue ?? "about:blank"
+                        tabs.append(("G1", url))
+                        activeIdx = tabs.count - 1
+                        history = [url]
+                        return ["content": [["type": "text", "text": "Opened"]]]
+                    }
+                    if action == "select", let idx = args["index"]?.intValue, tabs.indices.contains(idx) {
+                        activeIdx = idx
+                        return ["content": [["type": "text", "text": "Selected"]]]
+                    }
+                }
+                if name == "browser_navigate", let url = args["url"]?.stringValue {
+                    tabs[activeIdx].url = url
+                    history.append(url)
+                    return ["content": [["type": "text", "text": .string("Navigated \(url)")]]]
+                }
+                if name == "browser_navigate_back" {
+                    if history.count >= 2 { history.removeLast() }
+                    tabs[activeIdx].url = history.last ?? tabs[activeIdx].url
+                    return ["content": [["type": "text", "text": .string("Back \(tabs[activeIdx].url)")]]]
+                }
+                if name == "browser_snapshot" {
+                    return ["content": [["type": "text", "text": .string("url=\(tabs[activeIdx].url)")]]]
+                }
+                return ["content": [["type": "text", "text": "ok"]]]
+            }
+        }
+        let nb = NavBackBackend()
+        let router = BrowserRouter(playwright: nb, store: MemoryPreferenceStore())
+        let alice = BrowserConnection(key: "alice")
+
+        let created = await router.call("browser_tabs", arguments: ["action": "new", "group": "g1", "url": "https://url1.example"], alice)
+        let tabId = created["structuredContent"]?["tabId"]?.stringValue ?? ""
+        XCTAssertFalse(tabId.isEmpty)
+        _ = await router.call("browser_navigate", arguments: ["group": "g1", "url": "https://url2.example"], alice)
+        let back = await router.call("browser_navigate_back", arguments: ["group": "g1"], alice)
+        XCTAssertNotEqual(back["isError"], true)
+        // External removal of tab 0 shifts g1 tab from index 1 -> 0.
+        nb.tabs.remove(at: 0)
+        nb.activeIdx = 0
+        let listAfter = await router.call("browser_tabs", arguments: ["action": "list"], alice)
+        XCTAssertEqual(listAfter["structuredContent"]?["tabs"]?.arrayValue?.first?["tabId"]?.stringValue, tabId)
+        XCTAssertEqual(listAfter["structuredContent"]?["tabs"]?.arrayValue?.first?["group"]?.stringValue, "g1")
+        let snap = await router.call("browser_snapshot", arguments: ["group": "g1"], alice)
+        XCTAssertEqual(text(snap), "url=https://url1.example")
+    }
+
+    func testSecurityDeleteForgeryAndPreGateFailFastAndSelfClosingPopupAndConcurrentRace() async {
+        // (1a)(1b) DELETE /mcp with unowned Mcp-Session-Id must not release attach/http lease, and BUSY hides raw UUID/key.
+        do {
+            let backend = StatefulFakeBackend(yieldNanos: 0)
+            let router = BrowserRouter(playwright: backend, store: MemoryPreferenceStore())
+            let srv = MCPServer(name: "test", version: "1", tools: [], browser: router)
+            let ep = MCPHTTPEndpoint(server: srv, auth: AuthPolicy(allowedLogins: ["a@b"]))
+
+            let attachConn = BrowserConnection(key: "attach:sess-1")
+            _ = await router.call("browser_tabs", arguments: ["action": "new", "group": "g1"], attachConn)
+
+            // Forged DELETE using "attach:sess-1" (not in HTTP sessions) must NOT release attach lease.
+            let forgedDel = HTTPRequest(method: "DELETE", path: "/mcp", headers: ["mcp-session-id": "attach:sess-1", "tailscale-user-login": "a@b"], body: Data())
+            let delResp = await ep.handle(forgedDel, remoteIsLoopback: true)
+            XCTAssertEqual(delResp.status, 204)
+            let holderStillAttach = await router.driverLeaseHolder
+            XCTAssertEqual(holderStillAttach, "attach:sess-1")
+
+            // Real HTTP session holding lease: BUSY must not leak raw Mcp-Session-Id UUID.
+            await router.releaseOwner("attach:sess-1")
+            let secretUUID = "11111111-2222-3333-4444-555555555555"
+            let busyFromUUID = await router.call("browser_tabs", arguments: ["action": "new", "group": "g2"], BrowserConnection(key: secretUUID))
+            XCTAssertNotEqual(busyFromUUID["isError"], true)
+            let denied = await router.call("browser_snapshot", arguments: [:], BrowserConnection(key: "attacker"))
+            XCTAssertEqual(denied["isError"], true)
+            XCTAssertEqual(denied["structuredContent"]?["code"]?.stringValue, "BROWSER_BUSY")
+            let holderLabel = denied["structuredContent"]?["holder"]?.stringValue ?? ""
+            XCTAssertFalse(holderLabel.isEmpty)
+            XCTAssertFalse(holderLabel.contains(secretUUID))
+            XCTAssertFalse(text(denied).contains(secretUUID))
+        }
+
+        // (2) Pre-gate fail-fast: B gets BROWSER_BUSY BEFORE A's 500ms in-flight backend call finishes.
+        do {
+            actor SlowSignal {
+                var aCompleted = false
+                var bReturnedBeforeA = false
+                func markACompleted() { aCompleted = true }
+                func markBReturned() { if !aCompleted { bReturnedBeforeA = true } }
+            }
+            final class SlowBackend: BrowserBackend, @unchecked Sendable {
+                let id: BrowserBackendID = .playwright
+                let enteredA = AsyncStream<Void>.makeStream()
+                func status() async -> BrowserBackendStatus { .ready }
+                func tools() async -> [JSONValue] {
+                    [["name": "browser_snapshot", "inputSchema": ["type": "object", "properties": [:]]]]
+                }
+                func call(_ name: String, arguments: JSONValue) async throws -> JSONValue {
+                    enteredA.continuation.yield()
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    return ["content": [["type": "text", "text": "ok"]]]
+                }
+            }
+            let sb = SlowBackend()
+            let router = BrowserRouter(playwright: sb, store: MemoryPreferenceStore())
+            let sig = SlowSignal()
+            let aTask = Task {
+                let res = await router.call("browser_snapshot", arguments: [:], BrowserConnection(key: "alice"))
+                await sig.markACompleted()
+                return res
+            }
+            var it = sb.enteredA.stream.makeAsyncIterator()
+            _ = await it.next()
+            let bRes = await router.call("browser_snapshot", arguments: [:], BrowserConnection(key: "bob"))
+            await sig.markBReturned()
+            XCTAssertEqual(bRes["isError"], true)
+            XCTAssertEqual(bRes["structuredContent"]?["code"]?.stringValue, "BROWSER_BUSY")
+            // F1: releaseOwner must clear driverLeaseHolder immediately without waiting for alice's 500ms call.
+            await router.releaseOwner("alice")
+            let holderClearedWhileInFlight = await router.driverLeaseHolder
+            XCTAssertNil(holderClearedWhileInFlight)
+            _ = await aTask.value
+            let fast = await sig.bReturnedBeforeA
+            XCTAssertTrue(fast, "bob should receive BROWSER_BUSY before alice's 500ms call finishes")
+        }
+
+        // (F3) Delayed tools() after releaseOwner and cancelled in-flight call must NOT resurrect lease or call backend.
+        do {
+            actor CallTracker {
+                var backendCalled = false
+                func markCalled() { backendCalled = true }
+            }
+            final class DelayedToolsBackend: BrowserBackend, @unchecked Sendable {
+                let id: BrowserBackendID = .playwright
+                let tracker = CallTracker()
+                let enteredTools = AsyncStream<Void>.makeStream()
+                let releaseTools = AsyncStream<Void>.makeStream()
+                func status() async -> BrowserBackendStatus { .ready }
+                func tools() async -> [JSONValue] {
+                    enteredTools.continuation.yield()
+                    var it = releaseTools.stream.makeAsyncIterator()
+                    _ = await it.next()
+                    return [["name": "browser_snapshot", "inputSchema": ["type": "object", "properties": [:]]]]
+                }
+                func call(_ name: String, arguments: JSONValue) async throws -> JSONValue {
+                    await tracker.markCalled()
+                    return ["content": [["type": "text", "text": "ok"]]]
+                }
+            }
+
+            // (F3a) Delayed tools() across releaseOwner: holder stays nil, backend.call is never invoked.
+            do {
+                let db = DelayedToolsBackend()
+                let router = BrowserRouter(playwright: db, store: MemoryPreferenceStore())
+                let alice = BrowserConnection(key: "alice")
+                let task = Task { await router.call("browser_snapshot", arguments: [:], alice) }
+                var it = db.enteredTools.stream.makeAsyncIterator()
+                _ = await it.next()
+                await router.releaseOwner("alice")
+                db.releaseTools.continuation.yield()
+                let res = await task.value
+                XCTAssertEqual(res["isError"], true)
+                let holder = await router.driverLeaseHolder
+                let called = await db.tracker.backendCalled
+                XCTAssertNil(holder)
+                XCTAssertFalse(called)
+            }
+
+            // (F3b) Cancelled in-flight call: holder stays nil, backend.call is never invoked.
+            do {
+                let db = DelayedToolsBackend()
+                let router = BrowserRouter(playwright: db, store: MemoryPreferenceStore())
+                let alice = BrowserConnection(key: "alice")
+                let task = Task { await router.call("browser_snapshot", arguments: [:], alice) }
+                var it = db.enteredTools.stream.makeAsyncIterator()
+                _ = await it.next()
+                task.cancel()
+                db.releaseTools.continuation.yield()
+                let res = await task.value
+                XCTAssertEqual(res["isError"], true)
+                let holder = await router.driverLeaseHolder
+                let called = await db.tracker.backendCalled
+                XCTAssertNil(holder)
+                XCTAssertFalse(called)
+            }
+        }
+
+        // (3) Self-closing popup (window.close during tabSpawningTool) prunes dead tabId and empty group.
+        do {
+            final class SelfCloseBackend: BrowserBackend, @unchecked Sendable {
+                let id: BrowserBackendID = .playwright
+                var tabs: [(title: String, url: String)] = [("U", "https://u.example")]
+                var activeIdx = 0
+                func status() async -> BrowserBackendStatus { .ready }
+                func tools() async -> [JSONValue] {
+                    BrowserToolCatalog.allNames.map { ["name": .string($0), "inputSchema": ["type": "object", "properties": [:]]] }
+                }
+                func call(_ name: String, arguments: JSONValue) async throws -> JSONValue {
+                    let args = arguments.objectValue ?? [:]
+                    if name == "browser_tabs" {
+                        let action = args["action"]?.stringValue ?? "list"
+                        if action == "list" {
+                            let lines = tabs.enumerated().map { idx, t in
+                                "- \(idx): \(idx == activeIdx ? "(current) " : "")[\(t.title)] (\(t.url))"
+                            }.joined(separator: "\n")
+                            return ["content": [["type": "text", "text": .string(lines)]]]
+                        }
+                        if action == "new" {
+                            tabs.append(("T\(tabs.count)", args["url"]?.stringValue ?? "https://t1.example"))
+                            activeIdx = tabs.count - 1
+                            return ["content": [["type": "text", "text": "Opened"]]]
+                        }
+                        if action == "select", let idx = args["index"]?.intValue, tabs.indices.contains(idx) {
+                            activeIdx = idx
+                            return ["content": [["type": "text", "text": "Selected"]]]
+                        }
+                    }
+                    if name == "browser_click" {
+                        let el = args["element"]?.stringValue ?? ""
+                        if el == "open-popup" {
+                            tabs.append(("Popup", "https://popup.example"))
+                            activeIdx = tabs.count - 1
+                        } else if el == "close-self" {
+                            tabs.remove(at: activeIdx)
+                            activeIdx = max(0, min(activeIdx, tabs.count - 1))
+                        }
+                        return ["content": [["type": "text", "text": "clicked"]]]
+                    }
+                    if name == "browser_snapshot" {
+                        return ["content": [["type": "text", "text": .string("url=\(tabs[activeIdx].url)")]]]
+                    }
+                    return ["content": [["type": "text", "text": "ok"]]]
+                }
+            }
+            let scb = SelfCloseBackend()
+            let router = BrowserRouter(playwright: scb, store: MemoryPreferenceStore())
+            let alice = BrowserConnection(key: "alice")
+            _ = await router.call("browser_tabs", arguments: ["action": "new", "group": "g1", "url": "https://t1.example"], alice)
+            _ = await router.call("browser_click", arguments: ["group": "g1", "element": "open-popup"], alice)
+            _ = await router.call("browser_click", arguments: ["group": "g1", "element": "close-self"], alice)
+            let snapT1 = await router.call("browser_snapshot", arguments: ["group": "g1"], alice)
+            XCTAssertNotEqual(snapT1["isError"], true, "\(snapT1)")
+            XCTAssertEqual(text(snapT1), "url=https://t1.example")
+            _ = await router.call("browser_click", arguments: ["group": "g1", "element": "close-self"], alice)
+            let countAfterAllClosed = await router.activeLeaseGroupCount
+            XCTAssertEqual(countAfterAllClosed, 0)
+        }
+
+        // (6) Concurrent first-call lease race: 2 callers race on unleased router -> 1 wins, 1 gets BROWSER_BUSY.
+        do {
+            let backend = StatefulFakeBackend(yieldNanos: 20_000_000)
+            let router = BrowserRouter(playwright: backend, store: MemoryPreferenceStore())
+            let results: [(String, JSONValue)] = await withTaskGroup(of: (String, JSONValue).self) { group in
+                group.addTask { ("alice", await router.call("browser_snapshot", arguments: [:], BrowserConnection(key: "alice"))) }
+                group.addTask { ("bob", await router.call("browser_snapshot", arguments: [:], BrowserConnection(key: "bob"))) }
+                var out: [(String, JSONValue)] = []
+                for await r in group { out.append(r) }
+                return out
+            }
+            let okCount = results.filter { $0.1["isError"] != true }.count
+            let busyCount = results.filter { $0.1["structuredContent"]?["code"]?.stringValue == "BROWSER_BUSY" }.count
+            XCTAssertEqual(okCount, 1, "\(results)")
+            XCTAssertEqual(busyCount, 1, "\(results)")
+        }
     }
 }

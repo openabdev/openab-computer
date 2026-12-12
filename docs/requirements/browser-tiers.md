@@ -212,9 +212,11 @@ callers written for Playwright work unchanged. Unsupported options (for example
     Phase 2 `BrowserContext` is intentionally out of scope). Any call from a second caller while a
     driver lease is active fails fast with `isError: true`, structured error `code: "BROWSER_BUSY"`,
     and a message naming the current `holder` and remaining expiry seconds (`expires in Ns`).
-  - **Lease renewal & release:** The exclusive driver lease renews on every successful call with a
-    **15-minute (900 s) sliding idle TTL**, and releases immediately on owner disconnect
-    (`releaseOwner`) or idle expiry so another caller can take over.
+  - **Lease renewal & release:** The exclusive driver lease renews on every call from the holder with a
+    **15-minute (900 s) sliding idle TTL** (checked on call admission; rejected `BROWSER_BUSY` calls
+    from non-holders do not renew it, and calls exceeding 900 s do not refresh on completion), and
+    releases immediately on owner disconnect (`releaseOwner`) or idle expiry so another caller can
+    take over.
   - **Logical tab groups & opener inheritance:** `browser_tabs new` accepts an optional `group`
     tag (auto-generated `grp-N` if omitted) to organize tabs. Each group tracks its own
     `currentTabId` cursor independently so one driver using multiple groups never cross-contaminates

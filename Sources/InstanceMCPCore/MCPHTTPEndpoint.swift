@@ -100,8 +100,7 @@ public actor MCPHTTPEndpoint {
             auditLabel?("allow")
             switch req.method {
             case "DELETE":
-                if let sid = req.header("mcp-session-id") {
-                    sessions.remove(sid)
+                if let sid = req.header("mcp-session-id"), sessions.remove(sid) != nil {
                     await server.browser?.releaseOwner(sid)
                 }
                 return .init(status: 204)
