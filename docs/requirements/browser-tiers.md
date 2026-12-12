@@ -197,12 +197,31 @@ callers written for Playwright work unchanged. Unsupported options (for example
 | Several Chrome profiles | Possibly bound to one profile (V5); noted in the wizard and the manual checklist |
 
 - R4.10 **Targeting.** One target browser, chosen in the wizard (default: the system default
-  browser if ready), stored as `browserTools.targetBrowser.v1`. An action with no tab choice
-  acts on the front window's active tab. `browser_tabs select` records a current tab that later
-  calls use until it disappears, and does not raise the window. Chrome tabs are addressed by
-  window id and tab id. Safari has no stable tab id, so tabs are re-validated against URL, title
-  and `performance.timeOrigin` before each action; two indistinguishable tabs are a documented
-  limit.
+  browser if ready), stored as `browserTools.targetBrowser.v1`. Every `browser_*` tool accepts
+  optional `tab` (opaque `tab-N` id returned by `browser_tabs list/new`, or 0-based positional
+  index) and `group` (logical tab group name/id) parameters without adding required arguments.
+  When `tab` or `group` is passed, `BrowserRouter` executes `lease check → select target tab →
+  forward call → post-action opener diff` atomically under a browser-wide FIFO mutex so
+  concurrent callers never interleave on the shared physical current page. When omitted, a call
+  uses the caller's own recorded current tab/group if any, or falls back to the unowned active
+  tab (`browser_tabs select` updates per-caller/per-group state, not a global shared cursor).
+  Chrome tabs are addressed by window id and tab id; Safari re-validates URL, title, and
+  `performance.timeOrigin` before each action.
+- R4.10a **Logical tab groups, leases, inheritance, and TTL (#344).**
+  - `browser_tabs new` accepts an optional `group` tag (auto-generated `grp-N` if omitted) and
+    creates a group lease keyed by `(ownerKey, group)` where `ownerKey` is the authenticated
+    caller/session (`BrowserConnection.key`).
+  - **Opener / popup inheritance:** any new tab spawned while acting inside a leased group (e.g.
+    `browser_click`, `browser_press_key`, `browser_evaluate`, `browser_mouse_click_xy`) is
+    assigned to that group immediately inside the atomic lock (zero unowned window).
+  - **Per-group cursor:** each group tracks its own `currentTabId` independently, so one caller
+    using multiple groups never cross-contaminates cursors.
+  - **Unowned default pool:** pre-existing tabs (such as the user's own tabs in Tier A) belong
+    to no group (`unowned`) and are never silently claimed.
+  - **Isolation & release:** calls (including `browser_close` and `browser_tabs close`) from a
+    non-owner targeting a leased tab or group are refused with a clear error. Group leases
+    release atomically on explicit `close` (`browser_tabs close` with `group`), owner
+    disconnect, or **15-minute (900 s) sliding idle TTL** expiry, leaving zero orphan leases.
 - R4.11 **Other behaviour.** `browser_navigate` refuses `javascript:`, `data:`, `file:`,
   `chrome:`, `view-source:` and every non-allowed scheme with `unsupported_scheme`.
   `browser_fill_form` and `browser_type` never echo values. `browser_wait_for` is host-side

@@ -290,7 +290,12 @@ Rejected:
 #### Q10. Which browser and tab does a Tier A call act on by default?
 
 **Chosen: one target browser chosen in the wizard,** defaulting to the system default browser if
-it is ready, acting on the front window's active tab or the tab chosen by `browser_tabs select`.
+it is ready, with per-caller / per-group cursor tracking and optional per-call `tab` and `group`
+parameters (#344). Calls with `tab` or `group` serialize `select -> act -> post-act tab diff`
+atomically under a browser-wide FIFO mutex in `BrowserRouter`; `browser_tabs new` leases a logical
+tab group to `(ownerKey, group)` with a 15-minute idle TTL, opener/popup inheritance, and an
+unowned default pool for pre-existing tabs. Calls with no `tab`/`group` act on the caller's own
+current tab/group (or the unowned active tab), keeping single-client compatibility.
 
 Rationale: acting on the wrong browser or tab means acting in the wrong session. A single
 target makes the identity predictable.

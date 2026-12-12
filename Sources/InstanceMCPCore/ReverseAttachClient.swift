@@ -293,6 +293,7 @@ public actor ReverseAttachClient {
             if Date() >= config.deadline { set(.ended(.deadline)); return }
             set(.dialing)
             let (outcome, attachedDuration) = await dialOnce()
+            await server.browser?.releaseOwner("attach:\(config.session)")
             if Task.isCancelled { return }
             // Reset backoff only when the socket actually attached and stayed healthy long enough,
             // never because a stalled dial attempt timed out after `stableAfter`.

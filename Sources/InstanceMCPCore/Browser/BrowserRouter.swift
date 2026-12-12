@@ -21,12 +21,23 @@ public actor BrowserRouter {
     private let clock: @Sendable () -> Date
     private let log: @Sendable (String) -> Void
     private var last: [String: (id: BrowserBackendID, at: Date)] = [:]
+    private let callGate = BrowserCallGate()
+    private var tabCoordinator: BrowserTabCoordinator
 
     public init(appleEvents: (any BrowserBackend)? = nil, playwright: (any BrowserBackend)? = nil,
                 store: any BrowserPreferenceStore, clock: @escaping @Sendable () -> Date = { Date() },
+                leaseTTL: TimeInterval = 15 * 60,
                 log: @escaping @Sendable (String) -> Void = { _ in }) {
         self.appleEvents = appleEvents; self.playwright = playwright
-        self.store = store; self.clock = clock; self.log = log
+        self.store = store; self.clock = clock
+        self.tabCoordinator = BrowserTabCoordinator(leaseTTL: leaseTTL)
+        self.log = log
+    }
+
+    public func releaseOwner(_ ownerKey: String) async {
+        await callGate.withLock {
+            tabCoordinator.releaseOwner(ownerKey)
+        }
     }
 
     enum Selection {
@@ -80,8 +91,31 @@ public actor BrowserRouter {
                 log("browser backend \(b.id.rawValue): tool \(n) is not served: \(why)")
                 return nil
             }
-            return UpstreamTool.forwardedDescriptor($0)
+            return Self.withTabGroupSchema(UpstreamTool.forwardedDescriptor($0))
         }
+    }
+
+    /// Injects optional `tab` and `group` parameters into every `browser_*` descriptor (#344).
+    /// Neither parameter is added to `required`, preserving backward compatibility.
+    static func withTabGroupSchema(_ descriptor: JSONValue) -> JSONValue {
+        guard var o = descriptor.objectValue else { return descriptor }
+        var schema = o["inputSchema"]?.objectValue ?? ["type": "object"]
+        var props = schema["properties"]?.objectValue ?? [:]
+        if props["tab"] == nil {
+            props["tab"] = [
+                "type": "string",
+                "description": "Optional target tab ID (from browser_tabs list/new) or 0-based index for this call only.",
+            ]
+        }
+        if props["group"] == nil {
+            props["group"] = [
+                "type": "string",
+                "description": "Optional logical tab group name/ID for group-scoped tab lease and per-group cursor.",
+            ]
+        }
+        schema["properties"] = .object(props)
+        o["inputSchema"] = .object(schema)
+        return .object(o)
     }
 
     public func call(_ name: String, arguments: JSONValue, _ conn: BrowserConnection) async -> JSONValue {
@@ -110,8 +144,100 @@ public actor BrowserRouter {
             return Self.errorResult(why, backend: backend.id)
         }
         last[conn.key] = (backend.id, clock())
+        return await callGate.withLock {
+            await executeLocked(name, arguments: arguments, conn: conn, backend: backend)
+        }
+    }
+
+    private func executeLocked(
+        _ name: String,
+        arguments: JSONValue,
+        conn: BrowserConnection,
+        backend: any BrowserBackend
+    ) async -> JSONValue {
+        tabCoordinator.sweepExpired(now: clock())
+
+        var rawArgs = arguments.objectValue ?? [:]
+        let tabArg = rawArgs["tab"]?.stringValue ?? rawArgs["tab"]?.intValue.map(String.init)
+        let groupArg = rawArgs["group"]?.stringValue.flatMap {
+            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        rawArgs.removeValue(forKey: "tab")
+        rawArgs.removeValue(forKey: "group")
+        let forwardedArgs = JSONValue.object(rawArgs)
+
         do {
-            let r = try await backend.call(name, arguments: arguments)
+            if name == "browser_tabs" {
+                return try await handleBrowserTabs(
+                    rawArgs: rawArgs,
+                    forwardedArgs: forwardedArgs,
+                    tabArg: tabArg,
+                    groupArg: groupArg,
+                    conn: conn,
+                    backend: backend
+                )
+            }
+            if name == "browser_close" {
+                return try await handleBrowserClose(
+                    forwardedArgs: forwardedArgs,
+                    tabArg: tabArg,
+                    groupArg: groupArg,
+                    conn: conn,
+                    backend: backend
+                )
+            }
+
+            let indexArg = rawArgs["index"]?.intValue
+            let resolution = tabCoordinator.resolveTarget(
+                tabArg: tabArg,
+                groupArg: groupArg,
+                indexArg: indexArg,
+                callerKey: conn.key,
+                now: clock()
+            )
+            let actingTab: BrowserTabCoordinator.TabRecord?
+            switch resolution {
+            case .error(let msg):
+                return Self.errorResult(msg, backend: backend.id)
+            case .legacyNoTarget:
+                actingTab = nil
+            case .tab(let rec):
+                actingTab = rec
+                if tabCoordinator.currentActiveIndex() != rec.index {
+                    _ = try await backend.call(
+                        "browser_tabs",
+                        arguments: ["action": "select", "index": .number(Double(rec.index))]
+                    )
+                    tabCoordinator.recordActiveIndex(rec.index)
+                }
+            }
+
+            let canSpawnTab = Self.tabSpawningTools.contains(name)
+            var beforeIndices: Set<Int>?
+            if canSpawnTab, let actingTab, actingTab.group != nil {
+                let listRes = try await backend.call("browser_tabs", arguments: ["action": "list"])
+                let parsed = BrowserTabCoordinator.parseTabs(from: listRes)
+                tabCoordinator.reconcile(parsed: parsed)
+                beforeIndices = Set(parsed.map(\.index))
+            }
+
+            let r = try await backend.call(name, arguments: forwardedArgs)
+
+            if let beforeIndices, let actingGroup = actingTab?.group, r["isError"]?.boolValue != true {
+                let listAfter = try await backend.call("browser_tabs", arguments: ["action": "list"])
+                let parsedAfter = BrowserTabCoordinator.parseTabs(from: listAfter)
+                let claimed = tabCoordinator.claimNewTabs(
+                    parsedAfter: parsedAfter,
+                    beforeIndices: beforeIndices,
+                    group: actingGroup,
+                    ownerKey: conn.key,
+                    now: clock()
+                )
+                if !claimed.isEmpty {
+                    return Self.annotateSpawned(r, spawned: claimed, group: actingGroup, backend: backend.id)
+                }
+            }
             return Self.tag(r, backend: backend.id)
         } catch let e as BrowserBackendError {
             if e.setupLost { log("browser backend \(backend.id.rawValue): setup lost (\(e.errorClass))") }
@@ -119,6 +245,262 @@ public actor BrowserRouter {
         } catch {
             return Self.errorResult("Browser call failed: backend_error", backend: backend.id)
         }
+    }
+
+    private static let tabSpawningTools: Set<String> = [
+        "browser_click", "browser_press_key", "browser_evaluate",
+        "browser_run_code_unsafe", "browser_mouse_click_xy",
+    ]
+
+    private func handleBrowserTabs(
+        rawArgs: [String: JSONValue],
+        forwardedArgs: JSONValue,
+        tabArg: String?,
+        groupArg: String?,
+        conn: BrowserConnection,
+        backend: any BrowserBackend
+    ) async throws -> JSONValue {
+        let action = rawArgs["action"]?.stringValue ?? "list"
+        switch action {
+        case "list":
+            let r = try await backend.call("browser_tabs", arguments: forwardedArgs)
+            let parsed = BrowserTabCoordinator.parseTabs(from: r)
+            let records = tabCoordinator.reconcile(parsed: parsed)
+            return Self.annotateTabList(r, records: records, backend: backend.id)
+
+        case "new":
+            let targetGroup = groupArg ?? tabCoordinator.nextGroupId()
+            if let existingOwner = tabCoordinator.owner(forGroup: targetGroup), existingOwner != conn.key {
+                return Self.errorResult("Tab group '\(targetGroup)' is leased by another caller.", backend: backend.id)
+            }
+            let beforeRes = try await backend.call("browser_tabs", arguments: ["action": "list"])
+            let beforeParsed = BrowserTabCoordinator.parseTabs(from: beforeRes)
+            tabCoordinator.reconcile(parsed: beforeParsed)
+            let beforeIndices = Set(beforeParsed.map(\.index))
+
+            let r = try await backend.call("browser_tabs", arguments: forwardedArgs)
+            if r["isError"]?.boolValue == true {
+                return Self.tag(r, backend: backend.id)
+            }
+            let afterRes = try await backend.call("browser_tabs", arguments: ["action": "list"])
+            let afterParsed = BrowserTabCoordinator.parseTabs(from: afterRes)
+            let claimed = tabCoordinator.claimNewTabs(
+                parsedAfter: afterParsed,
+                beforeIndices: beforeIndices,
+                group: targetGroup,
+                ownerKey: conn.key,
+                now: clock()
+            )
+            return Self.annotateNewTab(r, created: claimed.last, group: targetGroup, backend: backend.id)
+
+        case "select":
+            let indexArg = rawArgs["index"]?.intValue
+            switch tabCoordinator.resolveTarget(
+                tabArg: tabArg,
+                groupArg: groupArg,
+                indexArg: indexArg,
+                callerKey: conn.key,
+                now: clock()
+            ) {
+            case .error(let msg):
+                return Self.errorResult(msg, backend: backend.id)
+            case .legacyNoTarget:
+                let r = try await backend.call("browser_tabs", arguments: forwardedArgs)
+                if r["isError"]?.boolValue != true, let idx = indexArg {
+                    tabCoordinator.recordActiveIndex(idx)
+                }
+                return Self.tag(r, backend: backend.id)
+            case .tab(let rec):
+                var selectArgs = rawArgs
+                selectArgs["action"] = "select"
+                selectArgs["index"] = .number(Double(rec.index))
+                let r = try await backend.call("browser_tabs", arguments: .object(selectArgs))
+                if r["isError"]?.boolValue != true {
+                    tabCoordinator.recordActiveIndex(rec.index)
+                }
+                return Self.tag(r, backend: backend.id)
+            }
+
+        case "close":
+            let indexArg = rawArgs["index"]?.intValue
+            if let groupArg, tabArg == nil, indexArg == nil {
+                guard let owner = tabCoordinator.owner(forGroup: groupArg) else {
+                    return Self.errorResult("Unknown or expired tab group '\(groupArg)'.", backend: backend.id)
+                }
+                guard owner == conn.key else {
+                    return Self.errorResult("Cannot close group '\(groupArg)': leased by another caller.", backend: backend.id)
+                }
+                let listRes = try await backend.call("browser_tabs", arguments: ["action": "list"])
+                let records = tabCoordinator.reconcile(parsed: BrowserTabCoordinator.parseTabs(from: listRes))
+                let groupTabs = records.filter { $0.group == groupArg }
+                let indices = groupTabs.map(\.index).sorted(by: >)
+                for idx in indices {
+                    _ = try await backend.call(
+                        "browser_tabs",
+                        arguments: ["action": "close", "index": .number(Double(idx))]
+                    )
+                }
+                for r in groupTabs {
+                    tabCoordinator.removeTab(r.tabId)
+                }
+                tabCoordinator.releaseGroup(groupArg)
+                tabCoordinator.recordActiveIndex(nil)
+                let summary: JSONValue = [
+                    "content": [["type": "text", "text": .string("Closed group '\(groupArg)' (\(indices.count) tab(s)).")]],
+                    "structuredContent": ["closedGroup": .string(groupArg), "closedCount": .number(Double(indices.count))],
+                ]
+                return Self.tag(summary, backend: backend.id)
+            }
+            return try await handleSingleClose(
+                toolName: "browser_tabs",
+                rawArgs: rawArgs,
+                forwardedArgs: forwardedArgs,
+                tabArg: tabArg,
+                groupArg: groupArg,
+                indexArg: indexArg,
+                conn: conn,
+                backend: backend
+            )
+
+        default:
+            let r = try await backend.call("browser_tabs", arguments: forwardedArgs)
+            return Self.tag(r, backend: backend.id)
+        }
+    }
+
+    private func handleBrowserClose(
+        forwardedArgs: JSONValue,
+        tabArg: String?,
+        groupArg: String?,
+        conn: BrowserConnection,
+        backend: any BrowserBackend
+    ) async throws -> JSONValue {
+        try await handleSingleClose(
+            toolName: "browser_close",
+            rawArgs: [:],
+            forwardedArgs: forwardedArgs,
+            tabArg: tabArg,
+            groupArg: groupArg,
+            indexArg: nil,
+            conn: conn,
+            backend: backend
+        )
+    }
+
+    private func handleSingleClose(
+        toolName: String,
+        rawArgs: [String: JSONValue],
+        forwardedArgs: JSONValue,
+        tabArg: String?,
+        groupArg: String?,
+        indexArg: Int?,
+        conn: BrowserConnection,
+        backend: any BrowserBackend
+    ) async throws -> JSONValue {
+        switch tabCoordinator.resolveTarget(
+            tabArg: tabArg,
+            groupArg: groupArg,
+            indexArg: indexArg,
+            callerKey: conn.key,
+            now: clock()
+        ) {
+        case .error(let msg):
+            return Self.errorResult(msg, backend: backend.id)
+        case .legacyNoTarget:
+            let r = try await backend.call(toolName, arguments: forwardedArgs)
+            if r["isError"]?.boolValue != true {
+                tabCoordinator.recordActiveIndex(nil)
+            }
+            return Self.tag(r, backend: backend.id)
+        case .tab(let rec):
+            let r: JSONValue
+            if toolName == "browser_tabs" {
+                var closeArgs = rawArgs
+                closeArgs["action"] = "close"
+                closeArgs["index"] = .number(Double(rec.index))
+                r = try await backend.call("browser_tabs", arguments: .object(closeArgs))
+            } else {
+                if tabCoordinator.currentActiveIndex() != rec.index {
+                    _ = try await backend.call(
+                        "browser_tabs",
+                        arguments: ["action": "select", "index": .number(Double(rec.index))]
+                    )
+                }
+                r = try await backend.call("browser_close", arguments: forwardedArgs)
+            }
+            if r["isError"]?.boolValue != true {
+                tabCoordinator.removeTab(rec.tabId)
+            }
+            return Self.tag(r, backend: backend.id)
+        }
+    }
+
+    static func annotateTabList(
+        _ result: JSONValue,
+        records: [BrowserTabCoordinator.TabRecord],
+        backend: BrowserBackendID
+    ) -> JSONValue {
+        var o = result.objectValue ?? [:]
+        let summaryLines = records.map { r -> String in
+            let g = r.group ?? "unowned"
+            let urlPart = r.url.map { " (\($0))" } ?? ""
+            return "- \(r.index) [tab=\(r.tabId), group=\(g)]\(urlPart)"
+        }
+        var content = o["content"]?.arrayValue ?? []
+        if !summaryLines.isEmpty {
+            content.append(["type": "text", "text": .string("\nTab Leases:\n" + summaryLines.joined(separator: "\n"))])
+            o["content"] = .array(content)
+        }
+        var sc = o["structuredContent"]?.objectValue ?? [:]
+        sc["tabs"] = .array(records.map { r in
+            var item: [String: JSONValue] = [
+                "tabId": .string(r.tabId),
+                "index": .number(Double(r.index)),
+                "group": r.group.map { .string($0) } ?? .null,
+            ]
+            if let u = r.url { item["url"] = .string(u) }
+            if let t = r.title { item["title"] = .string(t) }
+            return .object(item)
+        })
+        o["structuredContent"] = .object(sc)
+        return tag(.object(o), backend: backend)
+    }
+
+    static func annotateNewTab(
+        _ result: JSONValue,
+        created: BrowserTabCoordinator.TabRecord?,
+        group: String,
+        backend: BrowserBackendID
+    ) -> JSONValue {
+        var o = result.objectValue ?? [:]
+        var sc = o["structuredContent"]?.objectValue ?? [:]
+        sc["group"] = .string(group)
+        if let created {
+            sc["tabId"] = .string(created.tabId)
+            sc["index"] = .number(Double(created.index))
+            var content = o["content"]?.arrayValue ?? []
+            content.append([
+                "type": "text",
+                "text": .string("Assigned tabId=\(created.tabId) group=\(group) (index=\(created.index))"),
+            ])
+            o["content"] = .array(content)
+        }
+        o["structuredContent"] = .object(sc)
+        return tag(.object(o), backend: backend)
+    }
+
+    static func annotateSpawned(
+        _ result: JSONValue,
+        spawned: [BrowserTabCoordinator.TabRecord],
+        group: String,
+        backend: BrowserBackendID
+    ) -> JSONValue {
+        var o = result.objectValue ?? [:]
+        var sc = o["structuredContent"]?.objectValue ?? [:]
+        sc["group"] = .string(group)
+        sc["spawnedTabs"] = .array(spawned.map { .string($0.tabId) })
+        o["structuredContent"] = .object(sc)
+        return tag(.object(o), backend: backend)
     }
 
     // MARK: result shaping
