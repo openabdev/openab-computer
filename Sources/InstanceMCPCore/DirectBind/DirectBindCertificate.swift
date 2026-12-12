@@ -171,10 +171,15 @@ public enum DirectBindCertificate {
         let options: [String: Any] = [kSecImportExportPassphrase as String: pass, kSecImportToMemoryOnly as String: true]
         guard SecPKCS12Import(data as CFData, options as CFDictionary, &items) == errSecSuccess,
               let array = items as? [[String: Any]],
-              let identity = array.first?[kSecImportItemIdentity as String] else {
+              let item = array.first,
+              let identity = item[kSecImportItemIdentity as String] else {
             throw Failure.importFailed
         }
-        return identity as! SecIdentity
+        let secIdentity = identity as! SecIdentity
+        if let chain = item[kSecImportItemCertChain as String] as? [SecCertificate], !chain.isEmpty {
+            DirectBindTLS.storeCertificateChain(chain, for: secIdentity)
+        }
+        return secIdentity
     }
 
     // MARK: - files
@@ -319,11 +324,34 @@ public enum DirectBindCertificate {
 
 /// The TLS options of the direct listener: the identity and TLS 1.2 or later.
 public enum DirectBindTLS {
+    private static let chainLock = NSLock()
+    private static var chainsByIdentityHash: [CFHashCode: [SecCertificate]] = [:]
+
+    static func storeCertificateChain(_ chain: [SecCertificate], for identity: SecIdentity) {
+        chainLock.lock()
+        chainsByIdentityHash[CFHash(identity)] = chain
+        chainLock.unlock()
+    }
+
+    private static func certificateChain(for identity: SecIdentity) -> [SecCertificate]? {
+        chainLock.lock()
+        let chain = chainsByIdentityHash[CFHash(identity)]
+        chainLock.unlock()
+        return chain
+    }
+
     public static func options(identity: SecIdentity) -> NWProtocolTLS.Options {
         let tls = NWProtocolTLS.Options()
         let secOptions = tls.securityProtocolOptions
         if let local = sec_identity_create(identity) {
-            sec_protocol_options_set_local_identity(secOptions, local)
+            if #available(macOS 15.0, *),
+               let chain = certificateChain(for: identity),
+               !chain.isEmpty,
+               let localWithChain = sec_identity_create_with_certificates(identity, chain as CFArray) {
+                sec_protocol_options_set_local_identity(secOptions, localWithChain)
+            } else {
+                sec_protocol_options_set_local_identity(secOptions, local)
+            }
         }
         sec_protocol_options_set_min_tls_protocol_version(secOptions, .TLSv12)
         return tls
