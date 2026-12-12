@@ -101,7 +101,12 @@ def has_existing_fallback(
     pr_number: int,
     head_sha: str,
 ) -> bool:
-    """Return True if hosted fallback already ran or is active for (pr_number, head_sha)."""
+    """One-shot per head: return True if hosted fallback is active or has already reported for (pr_number, head_sha).
+
+    Once a fallback run is active or has posted any CI/Swift build & test (hosted fallback) status (including
+    failure), cmd_watch only reconciles the ci-hosted label and never re-dispatches for that head SHA.
+    Recovery paths: push a new commit (new head SHA) or remove ci-hosted to re-arm self-hosted via H5.
+    """
     for st in statuses:
         if st.get("context") == HOSTED_CONTEXT:
             return True
@@ -117,9 +122,13 @@ def has_existing_fallback(
 
 
 def has_legacy_hosted_check(check_runs: list[dict[str, Any]]) -> bool:
-    """Return True if pre-flip ci.yml 'Swift build & test' already ran on this head SHA."""
+    """Return True only if pre-flip ci.yml 'Swift build & test' completed with a terminal result (success/failure)."""
     for cr in check_runs:
-        if cr.get("name") == LEGACY_CI_CHECK_NAME and cr.get("conclusion") != "skipped":
+        if (
+            cr.get("name") == LEGACY_CI_CHECK_NAME
+            and cr.get("status") == "completed"
+            and cr.get("conclusion") in {"success", "failure"}
+        ):
             return True
     return False
 

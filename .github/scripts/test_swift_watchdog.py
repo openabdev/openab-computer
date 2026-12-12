@@ -376,6 +376,89 @@ class SwiftWatchdogTests(unittest.TestCase):
         self.assertIn("/dispatches", gh.posts[2][0])
         self.assertIn("/issues/302/labels", gh.posts[3][0])
 
+    def test_b11_f1_non_terminal_legacy_check_runs_still_reach_fallback(self) -> None:
+        stale_ts = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fixtures = [
+            {"name": "Swift build & test", "status": "in_progress", "conclusion": None},
+            {"name": "Swift build & test", "status": "completed", "conclusion": "cancelled"},
+        ]
+        for cr in fixtures:
+            class NonTerminalLegacyGH:
+                def __init__(self, check_run: dict) -> None:
+                    self.check_run = check_run
+                    self.posts: list[tuple[str, dict]] = []
+
+                def request(self, method: str, path: str, body: dict | None = None):
+                    if method == "GET" and "/pulls?" in path:
+                        return [make_pr(num=401, assoc="OWNER", sha="sha401")]
+                    if method == "GET" and path.endswith("/commits/sha401/status"):
+                        return {"statuses": []}
+                    if method == "GET" and "swift-selfhosted.yml/runs" in path:
+                        return {"workflow_runs": []}
+                    if method == "GET" and path.endswith("/commits/sha401/check-runs?per_page=50"):
+                        return {"check_runs": [self.check_run]}
+                    if method == "GET" and path.endswith("/commits/sha401"):
+                        return {"commit": {"committer": {"date": stale_ts}}}
+                    if method == "GET" and "swift-hosted-fallback.yml/runs" in path:
+                        return {"workflow_runs": []}
+                    if method == "POST":
+                        self.posts.append((path, body or {}))
+                        return {}
+                    raise AssertionError(f"unexpected {method} {path}")
+
+            gh = NonTerminalLegacyGH(cr)
+            self.assertEqual(sw.cmd_watch(gh, REPO), 0)
+            self.assertEqual(len(gh.posts), 2, f"expected dispatch+label for {cr}")
+            self.assertIn("/dispatches", gh.posts[0][0])
+            self.assertIn("/issues/401/labels", gh.posts[1][0])
+
+    def test_er_b4_1_failed_fallback_status_reconciles_label_without_redispatch(self) -> None:
+        class FailedFallbackGH:
+            def __init__(self) -> None:
+                self.dispatches: list[tuple[str, dict]] = []
+                self.labels: list[tuple[str, dict]] = []
+
+            def request(self, method: str, path: str, body: dict | None = None):
+                if method == "GET" and "/pulls?" in path:
+                    return [make_pr(num=501, assoc="OWNER", sha="sha501", labels=[])]
+                if method == "GET" and path.endswith("/commits/sha501/status"):
+                    return {
+                        "statuses": [
+                            {
+                                "context": "CI/Swift build & test (self-hosted)",
+                                "target_url": "https://github.com/openabdev/openab-computer/actions/runs/901",
+                            },
+                            {
+                                "context": "CI/Swift build & test (hosted fallback)",
+                                "state": "failure",
+                                "target_url": "https://github.com/openabdev/openab-computer/actions/runs/902",
+                            },
+                        ]
+                    }
+                if method == "GET" and "/actions/runs/901/jobs" in path:
+                    return {"jobs": [{"name": "Swift build & test (Tart)", "status": "completed", "conclusion": "failure"}]}
+                if method == "GET" and "swift-hosted-fallback.yml/runs" in path:
+                    return {
+                        "workflow_runs": [{
+                            "id": 902,
+                            "display_title": "Swift hosted fallback PR #501 (sha501)",
+                            "status": "completed",
+                            "conclusion": "failure",
+                        }]
+                    }
+                if method == "POST" and "/dispatches" in path:
+                    self.dispatches.append((path, body or {}))
+                    return {}
+                if method == "POST" and "/labels" in path:
+                    self.labels.append((path, body or {}))
+                    return {}
+                raise AssertionError(f"unexpected {method} {path}")
+
+        gh = FailedFallbackGH()
+        self.assertEqual(sw.cmd_watch(gh, REPO), 0)
+        self.assertEqual(gh.dispatches, [])
+        self.assertEqual(gh.labels, [(f"/repos/{REPO}/issues/501/labels", {"labels": ["ci-hosted"]})])
+
 
 if __name__ == "__main__":
     unittest.main()
