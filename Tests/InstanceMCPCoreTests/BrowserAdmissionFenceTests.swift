@@ -19,13 +19,24 @@ final class BrowserAdmissionFenceTests: XCTestCase {
         let clickEntered = AsyncStream<Void>.makeStream()
         let clickRelease = AsyncStream<Void>.makeStream()
         var suspendClick = false
+        var suspendStatus = false
+        let statusEntered = AsyncStream<Void>.makeStream()
+        let statusRelease = AsyncStream<Void>.makeStream()
 
         var statusCalls: Int { lock.withLock { _statusCalls } }
         var toolsCalls: Int { lock.withLock { _toolsCalls } }
         var calls: [String] { lock.withLock { _calls } }
         func resetCounters() { lock.withLock { _statusCalls = 0; _toolsCalls = 0; _calls = [] } }
 
-        func status() async -> BrowserBackendStatus { lock.withLock { _statusCalls += 1 }; return .ready }
+        func status() async -> BrowserBackendStatus {
+            lock.withLock { _statusCalls += 1 }
+            if suspendStatus {
+                statusEntered.continuation.yield()
+                var it = statusRelease.stream.makeAsyncIterator()
+                _ = await it.next()
+            }
+            return .ready
+        }
         func tools() async -> [JSONValue] {
             lock.withLock { _toolsCalls += 1 }
             return BrowserToolCatalog.allNames.map { ["name": .string($0), "inputSchema": ["type": "object", "properties": [:]]] }
@@ -79,6 +90,7 @@ final class BrowserAdmissionFenceTests: XCTestCase {
         let res = await router.call("browser_snapshot", arguments: [:], BrowserConnection(key: "sid-1", admission: stamp))
         XCTAssertEqual(res["isError"], true)
         XCTAssertTrue(text(res).contains("Session disconnected."), "\(res)")
+        XCTAssertEqual(res["structuredContent"]?["code"]?.stringValue, "SESSION_DISCONNECTED", "\(res)")
         let holder = await router.driverLeaseHolder
         XCTAssertNil(holder)
         XCTAssertFalse(backend.calls.contains("browser_snapshot"))
@@ -104,6 +116,8 @@ final class BrowserAdmissionFenceTests: XCTestCase {
         let res = await task.value
         XCTAssertEqual(res["isError"], true, "\(res)")
         XCTAssertTrue(text(res).contains("Session disconnected."), "\(res)")
+        XCTAssertEqual(res["structuredContent"]?["code"]?.stringValue, "SESSION_DISCONNECTED", "\(res)")
+        XCTAssertEqual(res["structuredContent"]?["backend"]?.stringValue, "playwright", "\(res)")
         let groups = await router.activeLeaseGroupCount
         let holder = await router.driverLeaseHolder
         XCTAssertEqual(groups, 0)
@@ -176,5 +190,68 @@ final class BrowserAdmissionFenceTests: XCTestCase {
         XCTAssertEqual(fence.count, 0)
         XCTAssertFalse(fence.isStale("live-session", stamp: fence.stamp()))
         XCTAssertFalse(fence.isStale("sid-1499", stamp: fence.stamp()))
+    }
+
+    // F3(a): real MCPHTTPEndpoint path. The POST is admitted, suspends inside the backend status()
+    // RPC (after the endpoint stamped it), a DELETE /mcp for the same session lands, then the POST
+    // resumes. No cancellation is involved; only the fence can stop it.
+    func testHTTPPostAdmittedBeforeDeleteIsFencedAfterItResumes() async throws {
+        let backend = FenceBackend()
+        let router = BrowserRouter(playwright: backend, store: MemoryPreferenceStore())
+        let srv = MCPServer(name: "t", version: "0", tools: [], browser: router)
+        let ep = MCPHTTPEndpoint(server: srv, auth: AuthPolicy(allowedLogins: ["a@b"]))
+        func req(_ method: String, body: JSONValue? = nil, sid: String? = nil) -> HTTPRequest {
+            var h = ["content-type": "application/json", "tailscale-user-login": "a@b", "x-forwarded-for": "100.1.1.1"]
+            if let sid { h["mcp-session-id"] = sid }
+            let data = body.map { try! JSONCoding.encoder.encode($0) } ?? Data()
+            return HTTPRequest(method: method, path: "/mcp", query: nil, headers: h, body: data)
+        }
+        let initResp = await ep.handle(req("POST", body: ["jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": ["protocolVersion": "2024-11-05", "capabilities": [:], "clientInfo": ["name": "t", "version": "1"]]]), remoteIsLoopback: true)
+        XCTAssertEqual(initResp.status, 200)
+        let sid = try XCTUnwrap(initResp.headers.first { $0.0.lowercased() == "mcp-session-id" }?.1)
+
+        backend.suspendStatus = true
+        let call = Task { await ep.handle(req("POST", body: ["jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": ["name": "browser_snapshot", "arguments": [:]]], sid: sid), remoteIsLoopback: true) }
+        var it = backend.statusEntered.stream.makeAsyncIterator()
+        _ = await it.next()                               // POST is past the endpoint stamp, parked in the backend
+        let del = await ep.handle(req("DELETE", sid: sid), remoteIsLoopback: true)
+        XCTAssertEqual(del.status, 204)
+        backend.statusRelease.continuation.yield()
+        let resp = await call.value
+        let body = String(decoding: resp.body, as: UTF8.self)
+        XCTAssertTrue(body.contains("SESSION_DISCONNECTED"), body)
+        XCTAssertFalse(backend.calls.contains("browser_snapshot"))
+        let holder = await router.driverLeaseHolder
+        XCTAssertNil(holder)
+    }
+
+    // F1 / F3(b): attach path. The frame was stamped at receipt; the socket closes (release) before
+    // the answer runs. `answer` is called directly with the injected stamp, outside any inflight
+    // task, so cancellation cannot be what stops it.
+    func testAttachFrameStampedAtReceiptIsFencedByReleaseBeforeAnswerRuns() async throws {
+        let backend = FenceBackend()
+        let router = BrowserRouter(playwright: backend, store: MemoryPreferenceStore())
+        let srv = MCPServer(name: "t", version: "0", tools: [], browser: router)
+        let cfg = ReverseAttachClient.Config(runtime: URL(string: "ws://h:1")!, session: "s1", secret: "x",
+                                             profile: .owner, deadline: .distantFuture)
+        let client = ReverseAttachClient(config: cfg, server: srv)
+
+        let stamp = router.fence.stamp()                   // what the receive loop takes at frame receipt
+        await router.releaseOwner("attach:s1")             // socket closes before the answer task runs
+        let frame = #"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"browser_snapshot","arguments":{}}}"#
+        let replyOpt = await client.answer(frame, admission: stamp)
+        let reply = try XCTUnwrap(replyOpt)
+        XCTAssertTrue(reply.contains("SESSION_DISCONNECTED"), reply)
+        XCTAssertFalse(backend.calls.contains("browser_snapshot"))
+        let holder = await router.driverLeaseHolder
+        XCTAssertNil(holder)
+
+        // Control: a frame stamped after the release goes through.
+        let okOpt = await client.answer(frame, admission: router.fence.stamp())
+        let ok = try XCTUnwrap(okOpt)
+        XCTAssertFalse(ok.contains("SESSION_DISCONNECTED"), ok)
+        XCTAssertTrue(backend.calls.contains("browser_snapshot"))
     }
 }

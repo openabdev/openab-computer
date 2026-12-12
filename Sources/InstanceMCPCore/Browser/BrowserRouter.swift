@@ -7,8 +7,9 @@ public struct BrowserConnection: Sendable, Equatable {
     public var key: String
     public var override: BrowserPreference?
     /// Admission stamp taken by the transport (`AdmissionFence.stamp()`) at the moment the request
-    /// was admitted (HTTP: before the session lookup; attach: on frame receipt). nil ⇒ the router
-    /// stamps at `call` entry (direct callers and tests).
+    /// was admitted (HTTP: before the session lookup; attach: on frame receipt). Production
+    /// transports must always supply it (`withBrowserConnection` has no default). nil is a
+    /// test-only seam: debug builds stamp at `call` entry, release builds refuse the call.
     public var admission: UInt64?
     public init(key: String, override: BrowserPreference? = nil, admission: UInt64? = nil) {
         self.key = key; self.override = override; self.admission = admission
@@ -206,13 +207,22 @@ public actor BrowserRouter {
 
     public func call(_ name: String, arguments: JSONValue, _ conn: BrowserConnection) async -> JSONValue {
         var conn = conn
-        let stamp = conn.admission ?? fence.stamp()
+        let stamp: UInt64
+        if let a = conn.admission {
+            stamp = a
+        } else {
+            #if DEBUG
+            stamp = fence.stamp()   // test-only seam; not fencing for the pre-entry window
+            #else
+            return Self.errorResult("Internal error: browser call without a transport admission stamp.", backend: nil)
+            #endif
+        }
         conn.admission = stamp
         if Task.isCancelled {
             return Self.errorResult("Request cancelled.", backend: nil)
         }
         if fence.isStale(conn.key, stamp: stamp) {
-            return Self.errorResult("Session disconnected.", backend: nil)
+            return Self.disconnected(nil)
         }
         // Fail fast before select()/tools() RPCs, queuing on `callGate`, or mutating `last` (F-B).
         if let busy = tabCoordinator.checkDriverBusy(holderKey: conn.key, now: clock()) {
@@ -239,7 +249,7 @@ public actor BrowserRouter {
             return Self.errorResult("Request cancelled.", backend: backend.id)
         }
         if fence.isStale(conn.key, stamp: stamp) {
-            return Self.errorResult("Session disconnected.", backend: backend.id)
+            return Self.disconnected(backend.id)
         }
         guard served.contains(name) else {
             return Self.errorResult("\(name) is not available with the \(backend.id.rawValue) backend. "
@@ -265,8 +275,17 @@ public actor BrowserRouter {
         return Task.isCancelled || fence.isStale(a.key, stamp: a.stamp)
     }
 
-    private static func disconnected(_ backend: BrowserBackendID) -> JSONValue {
-        errorResult("Session disconnected.", backend: backend)
+    /// `Session disconnected.` with a stable `structuredContent.code` (same shape family as BUSY).
+    /// Built with the code already inside so it survives `tag(_:backend: nil)`.
+    private static func disconnected(_ backend: BrowserBackendID?) -> JSONValue {
+        tag(
+            [
+                "content": [["type": "text", "text": "Session disconnected."]],
+                "structuredContent": ["code": "SESSION_DISCONNECTED"],
+                "isError": true,
+            ],
+            backend: backend
+        )
     }
 
     private func executeLocked(
@@ -275,6 +294,8 @@ public actor BrowserRouter {
         conn: BrowserConnection,
         backend: any BrowserBackend
     ) async -> JSONValue {
+        // Convention: every `await` added below this point must be followed by a `fenceBroken()`
+        // check before any state write-back or further backend call.
         activeCall = (conn.key, conn.admission ?? 0)
         defer { activeCall = nil }
         if fenceBroken() {

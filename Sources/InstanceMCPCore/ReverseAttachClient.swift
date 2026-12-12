@@ -524,9 +524,12 @@ public actor ReverseAttachClient {
             // socket may finish out of order (each reply carries its id), so a
             // caller that needs UI steps in order must wait for each reply.
             let id = UUID()
+            // Admission stamp at frame receipt: taken here, synchronously, before the inflight task
+            // exists, so a release that lands between receipt and the task running fences this frame.
+            let admission = server.browser?.fence.stamp()
             inflight[id] = Task { [weak self] in
                 guard let self else { return }
-                let reply = await self.answer(text)
+                let reply = await self.answer(text, admission: admission)
                 await self.deliver(reply, to: outboxIn, binding: binding)
                 await self.inflightDone(id)
             }
@@ -652,9 +655,10 @@ public actor ReverseAttachClient {
     /// One inbound frame → one reply (nil for notifications). Exactly the HTTP
     /// endpoint's dispatch, minus sessions and auth: the socket *is* the session,
     /// and the grant *is* the auth. No header on this socket is trusted.
-    func answer(_ text: String) async -> String? {
-        // Stamp at frame receipt, before any await (admission fencing for browser calls).
-        let admission = server.browser?.fence.stamp()
+    /// `admission` is the stamp the receive loop took at frame receipt. nil only for direct callers
+    /// (tests), which stamp here; the receive loop always passes one.
+    func answer(_ text: String, admission: UInt64? = nil) async -> String? {
+        let admission = admission ?? server.browser?.fence.stamp()
         let rpc: JSONRPCRequest
         switch MCPServer.parse(Data(text.utf8)) {
         case .failure(let e):

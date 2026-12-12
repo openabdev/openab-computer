@@ -44,7 +44,7 @@ public struct MCPServer: Sendable {
 
     /// The same server for one connection: the key identifies it for the router's identity guard,
     /// `override` is the `OAB-Browser-Backend` header (nil on paths that carry none).
-    public func withBrowserConnection(key: String, override: BrowserPreference? = nil, admission: UInt64? = nil) -> MCPServer {
+    public func withBrowserConnection(key: String, override: BrowserPreference? = nil, admission: UInt64?) -> MCPServer {
         MCPServer(name: serverName, version: serverVersion, instructions: instructions, tools: allTools,
                   upstreams: upstreams, upstreamFilter: upstreamFilter, browser: browser,
                   browserConnection: BrowserConnection(key: key, override: override, admission: admission))

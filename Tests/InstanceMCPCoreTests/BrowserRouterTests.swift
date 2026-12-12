@@ -207,7 +207,7 @@ final class BrowserServerWiringTests: XCTestCase {
                              browser: BrowserRouter(playwright: b, store: MemoryPreferenceStore()))
         XCTAssertNotNil(base.scoped(to: .owner).browser)
         XCTAssertNotNil(base.mappingTools { $0 }.browser)
-        XCTAssertNotNil(base.withBrowserConnection(key: "k").browser)
+        XCTAssertNotNil(base.withBrowserConnection(key: "k", admission: nil).browser)
         XCTAssertNotNil(Switchboard.server(base, profile: .owner).browser)
     }
 }
