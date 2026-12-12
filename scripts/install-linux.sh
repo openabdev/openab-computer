@@ -116,9 +116,10 @@ APP_OWNED_SERVE_PORTS=()
 SERVE_REMOVED_PORTS=()
 LEGACY_UNIT_BIND_OFF=0
 LEGACY_LOOPBACK_PORTS="8795"
+EFFECTIVE_SERVE_PORT="$SERVE_PORT"
 
 compute_legacy_loopback_ports() {
-  local kept_bind
+  local kept_bind kept_direct
   if [ -f "$UNITS/oab-computer.service" ]; then
     if grep -qiE '^Environment="?BIND=off"?$' "$UNITS/oab-computer.service"; then
       LEGACY_UNIT_BIND_OFF=1
@@ -126,6 +127,11 @@ compute_legacy_loopback_ports() {
       kept_bind="$(sed -nE 's/^Environment="?BIND=127\.0\.0\.1:([0-9]+)"?$/\1/p' "$UNITS/oab-computer.service" | tail -1)"
       if [ -n "$kept_bind" ] && [ "$kept_bind" != "8795" ]; then
         LEGACY_LOOPBACK_PORTS="8795,$kept_bind"
+      fi
+    else
+      kept_direct="$(sed -n 's/^Environment=MCP_DIRECT_BIND_PORT=\([0-9][0-9]*\)$/\1/p' "$UNITS/oab-computer.service" | tail -1)"
+      if [ -n "$kept_direct" ]; then
+        EFFECTIVE_SERVE_PORT="$kept_direct"
       fi
     fi
   fi
@@ -179,7 +185,7 @@ for svc, entry in (d.get("Services") or {}).items():
     s = json.dumps(entry)
     if any_loop_re.search(s):
         print(f"WARN\tServices {svc} -> {s}")
-' "$LEGACY_LOOPBACK_PORTS" "$SERVE_PORT"
+' "$LEGACY_LOOPBACK_PORTS" "$EFFECTIVE_SERVE_PORT"
 }
 
 inspect_stale_serve() {
@@ -194,7 +200,7 @@ inspect_stale_serve() {
     case "$kind" in
       APP) APP_OWNED_SERVE_PORTS+=("$val") ;;
       BLOCK)
-        echo "install: ERROR: tailscale serve is holding :$SERVE_PORT ($val); remove or move it before installing (e.g. sudo tailscale serve --https=$SERVE_PORT off) or set SERVE_PORT=<other>" >&2
+        echo "install: ERROR: tailscale serve is holding :$EFFECTIVE_SERVE_PORT ($val); remove or move it before installing (e.g. sudo tailscale serve --https=$EFFECTIVE_SERVE_PORT off) or set SERVE_PORT=<other>" >&2
         blocked=1
         ;;
       WARN) echo "install: WARNING: leaving non-app-owned tailscale serve mapping untouched: $val" >&2 ;;
@@ -520,11 +526,12 @@ if [ "${#APP_OWNED_SERVE_PORTS[@]}" -gt 0 ]; then
   if fresh_parsed="$(parse_stale_serve_json)"; then
     fresh_ports=()
     fresh_blocked=0
+    candidate_removed=()
     while IFS=$'\t' read -r kind val; do
       case "$kind" in
         APP) fresh_ports+=("$val") ;;
         BLOCK)
-          echo "install: ERROR: tailscale serve is still holding :$SERVE_PORT ($val); aborting before starting daemon (remove it with sudo tailscale serve --https=$SERVE_PORT off)" >&2
+          echo "install: ERROR: tailscale serve is still holding :$EFFECTIVE_SERVE_PORT ($val); aborting before starting daemon (remove it with sudo tailscale serve --https=$EFFECTIVE_SERVE_PORT off)" >&2
           fresh_blocked=1
           ;;
       esac
@@ -538,15 +545,26 @@ if [ "${#APP_OWNED_SERVE_PORTS[@]}" -gt 0 ]; then
         [ "$fp" = "$sp" ] && still_app=1
       done
       if [ "$still_app" = 1 ]; then
-        want_root "sudo tailscale serve --https=$sp --set-path=/ off" "removes stale app-owned tailscale serve / proxy before direct-bind starts on :$SERVE_PORT"
-        SERVE_REMOVED_PORTS+=("$sp")
+        want_root "sudo tailscale serve --https=$sp --set-path=/ off" "removes stale app-owned tailscale serve / proxy before direct-bind starts on :$EFFECTIVE_SERVE_PORT"
+        candidate_removed+=("$sp")
       else
         echo "install: ERROR: tailscale serve :$sp changed before removal and is no longer safely removable; aborting before starting daemon (remove manually with sudo tailscale serve --https=$sp off)" >&2
         exit 1
       fi
     done
     if [ "$APPLY" = 1 ]; then
+      pre_serve_root_failed="$ROOT_FAILED"
+      ROOT_FAILED=0
       flush_root
+      serve_flush_failed="$ROOT_FAILED"
+      ROOT_FAILED=$((pre_serve_root_failed | serve_flush_failed))
+      if [ "$serve_flush_failed" = 1 ]; then
+        echo "install: ERROR: failed to remove stale tailscale serve :$EFFECTIVE_SERVE_PORT; aborting before starting daemon." >&2
+        [ -n "${BIN_BAK:-}" ] && install -m 755 "$BIN_BAK" "$BASE/oab-computer" && rm -f "$BIN_BAK" || true
+        [ -n "${UNIT_BAK:-}" ] && [ "$DAEMON_FOREIGN" = 0 ] && cp -f "$UNIT_BAK" "$UNITS/oab-computer.service" && rm -f "$UNIT_BAK" || true
+        exit 1
+      fi
+      SERVE_REMOVED_PORTS+=("${candidate_removed[@]}")
     fi
   else
     echo "install: ERROR: could not revalidate tailscale serve status before starting daemon" >&2

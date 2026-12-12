@@ -361,6 +361,40 @@ export STUB_SERVE_JSON='{"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Pr
 run headlessstale --browser none --headless-seat --apply-system-changes
 [ "$(grep -c 'sudo tailscale set --operator=' "$T/headlessstale/calls")" = 1 ] || fail "headlessstale: expected 1 set --operator call"
 [ "$(grep -c 'sudo tailscale serve --https=8444 --set-path=/ off' "$T/headlessstale/calls")" = 1 ] || fail "headlessstale: expected 1 serve off call"
+# R3-F4 (ER-B6-R3-2): raw non-HTTPS TCP :8444 and initial pure non-app-owned Web :8444 both fail closed pre-mutation.
+export STUB_SERVE_JSON='{"TCP":{"8444":{"TCPForward":"127.0.0.1:9999"}}}'
+run_rc rawtcp8444 1 --browser none --apply-system-changes
+has rawtcp8444 "tailscale serve is holding :8444" err
+[ ! -e "$T/rawtcp8444/home/.config/systemd/user/oab-computer.service" ] || fail "rawtcp8444: unit written"
+lacks rawtcp8444 "systemctl --user" calls
+lacks rawtcp8444 "sudo tailscale serve" calls
+
+export STUB_SERVE_JSON='{"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9999"}}}}}'
+run_rc purenonapp8444 1 --browser none --apply-system-changes
+has purenonapp8444 "tailscale serve is holding :8444" err
+[ ! -e "$T/purenonapp8444/home/.config/systemd/user/oab-computer.service" ] || fail "purenonapp8444: unit written"
+lacks purenonapp8444 "systemctl --user" calls
+lacks purenonapp8444 "sudo tailscale serve" calls
+
+# R3-F2 (ER-B10-R3-2): --headless-seat + foreign unit retained MCP_DIRECT_BIND_PORT=9443 + serve :9443 conflict fails pre-mutation.
+mkdir -p "$T/foreign9443/home/.config/systemd/user"
+printf '[Service]\nExecStart=/foreign\nEnvironment=MCP_DIRECT_BIND_PORT=9443\n' >"$T/foreign9443/home/.config/systemd/user/oab-computer.service"
+export STUB_SERVE_JSON='{"Web":{"node.example.ts.net:9443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}}}}'
+run_rc foreign9443 1 --browser none --headless-seat --apply-system-changes
+has foreign9443 "tailscale serve is holding :9443" err
+[ ! -e "$T/foreign9443/home/.config/systemd/user/oab-seat.service" ] || fail "foreign9443: seat unit written despite :9443 conflict"
+[ ! -e "$T/foreign9443/home/.local/oab-computer/oab-computer" ] || fail "foreign9443: binary written despite :9443 conflict"
+[ ! -e "$T/foreign9443/home/.config/systemd/user/oab-computer.service.proposed" ] || fail "foreign9443: proposed unit written despite :9443 conflict"
+
+# R3-F1 (ER-B10-R3-1): stub sudo failing serve off (exit 3) aborts before daemon enable/restart & never prints 'already removed'.
+stub sudo 'case "$*" in *serve*off*) exit 3;; esac; exit 0'
+export STUB_SERVE_JSON='{"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}}}}'
+run_rc serveofffail 1 --browser none --apply-system-changes
+has serveofffail "failed to remove stale tailscale serve :8444; aborting before starting daemon" err
+lacks serveofffail "systemctl --user enable --now oab-computer.service" calls
+lacks serveofffail "systemctl --user restart oab-computer.service" calls
+lacks serveofffail "already removed" err
+stub sudo 'exit 0'
 unset STUB_SERVE_JSON
 # 6) ER-B11-3: invalid JSON from tailscale serve status fails closed before unit/daemon.
 export STUB_SERVE_JSON='{not-json'

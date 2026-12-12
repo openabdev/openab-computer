@@ -658,7 +658,10 @@ rollback() {
 }
 classify_serve_8444() {
   local serve_status
-  serve_status=$("$TS" serve status 2>/dev/null || true)
+  if ! serve_status=$("$TS" serve status 2>/dev/null); then
+    echo "installer: ERROR: could not check tailscale serve status; aborting before modifying installation." >&2
+    return 1
+  fi
   # Only remove :8444 when it matches the historical app-created invariant:
   # single (tailnet only) stanza, never Funnel, single `|-- / proxy http://(127.0.0.1|[::1]|localhost):8795` handler with no subpath.
   printf '%s\n' "$serve_status" | /usr/bin/awk '
@@ -708,7 +711,9 @@ classify_serve_8444() {
 # Pre-mutation check (R2-F3): abort cleanly before bootout / app replace / plist rewrite
 # if a non-app-owned tailscale serve :8444 mapping conflicts with direct-bind port 8444.
 if [ "${SKIP_TAILSCALE:-0}" != "1" ] && [ "$DIRECT_PORT" = "8444" ]; then
-  PRE_SERVE_RESULT=$(classify_serve_8444)
+  if ! PRE_SERVE_RESULT=$(classify_serve_8444); then
+    exit 1
+  fi
   IFS='|' read -r PRE_SERVE_KIND _ _ <<<"$PRE_SERVE_RESULT"
   if [ "$PRE_SERVE_KIND" = "other" ]; then
     echo "installer: ERROR: tailscale serve :8444 conflicts with direct-bind port $DIRECT_PORT; remove it first (tailscale serve --https=8444 off) or set DIRECT_PORT=<other> and re-run." >&2
@@ -828,7 +833,9 @@ if is_pre_0_14 "$OLD_VERSION" || [ -n "$OLD_PLIST_RETIRED_FLAGS" ]; then
 fi
 
 if [ "${SKIP_TAILSCALE:-0}" != "1" ]; then
-  SERVE_8444_RESULT=$(classify_serve_8444)
+  if ! SERVE_8444_RESULT=$(classify_serve_8444); then
+    rollback 1
+  fi
   IFS='|' read -r SERVE_8444_KIND SERVE_STANZA_8444 SERVE_TARGET_8444 <<<"$SERVE_8444_RESULT"
   if [ "$SERVE_8444_KIND" = "owned" ] && "$TS" serve --https=8444 off >/dev/null 2>&1; then
     echo "installer: removed stale app-owned tailscale serve :8444 mapping ($SERVE_TARGET_8444)" >&2

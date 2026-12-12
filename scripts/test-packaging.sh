@@ -427,21 +427,42 @@ if grep -q '^serve --https=8444 off' "$TS_LOG_USR8444"; then
   echo "packaging test: user-managed :8444 serve mapping was removed" >&2
   exit 1
 fi
-[ ! -e "$HOME_USR8444/Applications/OpenAB Computer.app" ]
+[ ! -e "$HOME_USR8444/.local/oab-computer/oab-computer.app" ]
+[ ! -e "$HOME_USR8444/Library/LaunchAgents/dev.openab.computer.plist" ]
 [ ! -e "$HOME_USR8444/Library/Application Support/oab-computer/audit.jsonl" ]
 
-# R2-F3: without SKIP_LAUNCH=1, conflicting user-managed :8444 must exit 1 BEFORE bootout / app replace / plist rewrite.
+# R3-F3: without SKIP_LAUNCH=1 and with pre-existing old app/plist, conflicting user-managed :8444
+# must exit 1 BEFORE OAB_TEST_LAUNCHCTL bootout / app replace / plist rewrite (ER-B6-R3-1 / ER-B10-R3-4).
 LCTL_LOG_USR8444="$TMP/lctl-usr-8444.log"
 FAKE_LCTL="$TMP/fake-launchctl"
 cat > "$FAKE_LCTL" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$TEST_LCTL_LOG"
+if [ "$1" = "bootout" ] && [ -n "${TEST_LCTL_STATE:-}" ]; then
+  rm -f "$TEST_LCTL_STATE"
+  exit 0
+fi
+if [ "$1" = "print" ]; then
+  if [ -n "${TEST_LCTL_STATE:-}" ] && [ -e "$TEST_LCTL_STATE" ]; then
+    exit 0
+  fi
+  exit 1
+fi
 exit 0
 SH
 chmod +x "$FAKE_LCTL"
 HOME_USR8444_LIVE="$TMP/home-usr-8444-live"
+OLD_APP_DIR="$HOME_USR8444_LIVE/.local/oab-computer/oab-computer.app/Contents/MacOS"
+OLD_PLIST="$HOME_USR8444_LIVE/Library/LaunchAgents/dev.openab.computer.plist"
+mkdir -p "$OLD_APP_DIR" "$(dirname "$OLD_PLIST")"
+printf '#!/bin/sh\necho OLD_V0151\n' > "$OLD_APP_DIR/oab-computer"
+chmod +x "$OLD_APP_DIR/oab-computer"
+printf '<plist>OLD_PLIST_V0151</plist>\n' > "$OLD_PLIST"
+cp "$OLD_APP_DIR/oab-computer" "$TMP/old_app.orig"
+cp "$OLD_PLIST" "$TMP/old_plist.orig"
+
 if USR8444_LIVE_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_USR8444_LIVE" \
-  LAUNCHCTL_BIN="$FAKE_LCTL" TEST_LCTL_LOG="$LCTL_LOG_USR8444" \
+  OAB_TEST_LAUNCHCTL="$FAKE_LCTL" LEGACY_LAUNCHCTL=/usr/bin/false TEST_LCTL_LOG="$LCTL_LOG_USR8444" \
   TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_USR8444" \
   FAKE_TS_SERVE_STATUS=$'https://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://127.0.0.1:9999' \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1); then
@@ -450,7 +471,59 @@ if USR8444_LIVE_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_USR8444_LIVE" \
 fi
 grep -q 'ERROR: tailscale serve :8444 conflicts with direct-bind port 8444' <<<"$USR8444_LIVE_ERR"
 [ ! -e "$LCTL_LOG_USR8444" ]
-[ ! -e "$HOME_USR8444_LIVE/Applications/OpenAB Computer.app" ]
+cmp -s "$TMP/old_app.orig" "$OLD_APP_DIR/oab-computer"
+cmp -s "$TMP/old_plist.orig" "$OLD_PLIST"
+
+# R3-F3 / B10-R3-4: tailscale serve status command failure must fail closed BEFORE any mutation.
+FAKE_TS_FAIL="$TMP/fake-ts-fail"
+cat > "$FAKE_TS_FAIL" <<SH
+#!/usr/bin/env bash
+if [ "\$1" = "serve" ] && [ "\$2" = "status" ]; then
+  exit 2
+fi
+exec "$FAKE_TS" "\$@"
+SH
+chmod +x "$FAKE_TS_FAIL"
+if TS_STATUS_FAIL_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_USR8444_LIVE" \
+  OAB_TEST_LAUNCHCTL="$FAKE_LCTL" LEGACY_LAUNCHCTL=/usr/bin/false TEST_LCTL_LOG="$LCTL_LOG_USR8444" \
+  TAILSCALE_CLI="$FAKE_TS_FAIL" TEST_TS_LOG="$TS_LOG_USR8444" \
+  "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1); then
+  echo "packaging test: expected fail closed when tailscale serve status fails" >&2
+  exit 1
+fi
+grep -q 'ERROR: could not check tailscale serve status' <<<"$TS_STATUS_FAIL_ERR"
+[ ! -e "$LCTL_LOG_USR8444" ]
+cmp -s "$TMP/old_app.orig" "$OLD_APP_DIR/oab-computer"
+cmp -s "$TMP/old_plist.orig" "$OLD_PLIST"
+
+# R3-F3 / B6 #4: owned :8444 removal failing late triggers rollback 1, restoring old app/plist & re-bootstrapping.
+FAKE_TS_OFF_FAIL="$TMP/fake-ts-off-fail"
+cat > "$FAKE_TS_OFF_FAIL" <<SH
+#!/usr/bin/env bash
+if [ "\$1" = "serve" ] && [ "\$2" = "status" ]; then
+  printf 'https://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://127.0.0.1:8795\n'
+  exit 0
+fi
+if [ "\$1" = "serve" ] && [ "\$2" = "--https=8444" ] && [ "\$3" = "off" ]; then
+  exit 3
+fi
+exec "$FAKE_TS" "\$@"
+SH
+chmod +x "$FAKE_TS_OFF_FAIL"
+LCTL_LOG_RB="$TMP/lctl-rb.log"
+LCTL_STATE_RB="$TMP/lctl-rb.loaded"
+: > "$LCTL_STATE_RB"
+if RB_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_USR8444_LIVE" \
+  OAB_TEST_LAUNCHCTL="$FAKE_LCTL" LEGACY_LAUNCHCTL=/usr/bin/false TEST_LCTL_LOG="$LCTL_LOG_RB" TEST_LCTL_STATE="$LCTL_STATE_RB" \
+  TAILSCALE_CLI="$FAKE_TS_OFF_FAIL" TEST_TS_LOG="$TS_LOG_USR8444" \
+  "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1); then
+  echo "packaging test: expected rollback failure when owned serve off fails" >&2
+  exit 1
+fi
+grep -q 'bootstrapping the previous agent again' <<<"$RB_ERR"
+grep -q 'bootstrap ' "$LCTL_LOG_RB"
+cmp -s "$TMP/old_app.orig" "$OLD_APP_DIR/oab-computer"
+cmp -s "$TMP/old_plist.orig" "$OLD_PLIST"
 
 # Non-app-owned or ambiguous :8444 shapes must be left untouched with a warning (when DIRECT_PORT != 8444):
 # 1) Funnel stanza, 2) subpath mount, 3) backend subpath, 4) non-`|--` handler line, 5) mixed backends.
