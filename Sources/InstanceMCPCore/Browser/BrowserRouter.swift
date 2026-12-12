@@ -211,9 +211,10 @@ public actor BrowserRouter {
                 )
             }
 
-            if tabArg == nil, groupArg == nil, tabCoordinator.currentActiveIndex() == nil, tabCoordinator.hasActiveLeases {
-                let listRes = try await backend.call("browser_tabs", arguments: ["action": "list"])
-                tabCoordinator.reconcile(parsed: BrowserTabCoordinator.parseTabs(from: listRes))
+            if tabCoordinator.currentActiveIndex() == nil, tabCoordinator.hasActiveLeases {
+                if case .failure(let err) = try await listAndReconcile(backend: backend) {
+                    return err
+                }
             }
 
             // Only browser_tabs uses `index` as a tab selector; other tools (e.g. browser_network_request)
@@ -248,31 +249,44 @@ public actor BrowserRouter {
             let canSpawnTab = Self.tabSpawningTools.contains(name)
             var beforeTabs: [BrowserTabCoordinator.ParsedTab]?
             if canSpawnTab, let actingTab, actingTab.group != nil {
-                let listRes = try await backend.call("browser_tabs", arguments: ["action": "list"])
-                let parsed = BrowserTabCoordinator.parseTabs(from: listRes)
-                tabCoordinator.reconcile(parsed: parsed)
-                beforeTabs = parsed
+                switch try await fetchTabsChecked(backend: backend) {
+                case .failure(let err):
+                    return err
+                case .success(let fetched):
+                    if case .failed(let msg) = tabCoordinator.reconcile(parsed: fetched.parsed) {
+                        return Self.errorResult(msg, backend: backend.id)
+                    }
+                    beforeTabs = fetched.parsed
+                }
             }
 
             let r = try await backend.call(name, arguments: forwardedArgs)
 
-            if name == "browser_navigate", r["isError"]?.boolValue != true, actingTab != nil {
-                let listAfter = try await backend.call("browser_tabs", arguments: ["action": "list"])
-                tabCoordinator.reconcile(parsed: BrowserTabCoordinator.parseTabs(from: listAfter))
+            if (name == "browser_navigate" || name == "browser_navigate_back"),
+               r["isError"]?.boolValue != true, actingTab != nil {
+                if case .failure(let err) = try await listAndReconcile(backend: backend) {
+                    return err
+                }
             }
 
             if let beforeTabs, let actingGroup = actingTab?.group, r["isError"]?.boolValue != true {
-                let listAfter = try await backend.call("browser_tabs", arguments: ["action": "list"])
-                let parsedAfter = BrowserTabCoordinator.parseTabs(from: listAfter)
-                let claimed = tabCoordinator.claimNewTabs(
-                    parsedAfter: parsedAfter,
-                    beforeTabs: beforeTabs,
-                    group: actingGroup,
-                    ownerKey: conn.key,
-                    now: clock()
-                )
-                if !claimed.isEmpty {
-                    return Self.annotateSpawned(r, spawned: claimed, group: actingGroup, backend: backend.id)
+                switch try await fetchTabsChecked(backend: backend) {
+                case .failure(let err):
+                    return err
+                case .success(let fetchedAfter):
+                    let outcome = tabCoordinator.claimNewTabs(
+                        parsedAfter: fetchedAfter.parsed,
+                        beforeTabs: beforeTabs,
+                        group: actingGroup,
+                        ownerKey: conn.key,
+                        now: clock()
+                    )
+                    if let errMsg = outcome.error {
+                        return Self.errorResult(errMsg, backend: backend.id)
+                    }
+                    if !outcome.spawned.isEmpty {
+                        return Self.annotateSpawned(r, spawned: outcome.spawned, group: actingGroup, backend: backend.id)
+                    }
                 }
             }
             return Self.tag(r, backend: backend.id)
@@ -281,6 +295,39 @@ public actor BrowserRouter {
             return Self.errorResult("Browser call failed: \(e.errorClass)", backend: backend.id)
         } catch {
             return Self.errorResult("Browser call failed: backend_error", backend: backend.id)
+        }
+    }
+
+    private enum CheckedOutcome<T> {
+        case success(T)
+        case failure(JSONValue)
+    }
+
+    private func fetchTabsChecked(
+        backend: any BrowserBackend,
+        arguments: JSONValue = ["action": "list"]
+    ) async throws -> CheckedOutcome<(raw: JSONValue, parsed: [BrowserTabCoordinator.ParsedTab])> {
+        let listRes = try await backend.call("browser_tabs", arguments: arguments)
+        if listRes["isError"]?.boolValue == true {
+            return .failure(Self.tag(listRes, backend: backend.id))
+        }
+        return .success((listRes, BrowserTabCoordinator.parseTabs(from: listRes)))
+    }
+
+    private func listAndReconcile(
+        backend: any BrowserBackend,
+        forwardedArgs: JSONValue = ["action": "list"]
+    ) async throws -> CheckedOutcome<(raw: JSONValue, records: [BrowserTabCoordinator.TabRecord])> {
+        switch try await fetchTabsChecked(backend: backend, arguments: forwardedArgs) {
+        case .failure(let err):
+            return .failure(err)
+        case .success(let fetched):
+            switch tabCoordinator.reconcile(parsed: fetched.parsed) {
+            case .ok(let records):
+                return .success((fetched.raw, records))
+            case .failed(let msg):
+                return .failure(Self.errorResult(msg, backend: backend.id))
+            }
         }
     }
 
@@ -300,34 +347,49 @@ public actor BrowserRouter {
         let action = rawArgs["action"]?.stringValue ?? "list"
         switch action {
         case "list":
-            let r = try await backend.call("browser_tabs", arguments: forwardedArgs)
-            let parsed = BrowserTabCoordinator.parseTabs(from: r)
-            let records = tabCoordinator.reconcile(parsed: parsed)
-            return Self.annotateTabList(r, records: records, backend: backend.id)
+            switch try await listAndReconcile(backend: backend, forwardedArgs: forwardedArgs) {
+            case .failure(let err):
+                return err
+            case .success(let res):
+                return Self.annotateTabList(res.raw, records: res.records, backend: backend.id)
+            }
 
         case "new":
             let targetGroup = groupArg ?? tabCoordinator.nextGroupId()
             if let existingOwner = tabCoordinator.owner(forGroup: targetGroup), existingOwner != conn.key {
                 return Self.errorResult("Tab group '\(targetGroup)' is leased by another caller.", backend: backend.id)
             }
-            let beforeRes = try await backend.call("browser_tabs", arguments: ["action": "list"])
-            let beforeParsed = BrowserTabCoordinator.parseTabs(from: beforeRes)
-            tabCoordinator.reconcile(parsed: beforeParsed)
+            let beforeParsed: [BrowserTabCoordinator.ParsedTab]
+            switch try await fetchTabsChecked(backend: backend) {
+            case .failure(let err):
+                return err
+            case .success(let fetched):
+                if case .failed(let msg) = tabCoordinator.reconcile(parsed: fetched.parsed) {
+                    return Self.errorResult(msg, backend: backend.id)
+                }
+                beforeParsed = fetched.parsed
+            }
 
             let r = try await backend.call("browser_tabs", arguments: forwardedArgs)
             if r["isError"]?.boolValue == true {
                 return Self.tag(r, backend: backend.id)
             }
-            let afterRes = try await backend.call("browser_tabs", arguments: ["action": "list"])
-            let afterParsed = BrowserTabCoordinator.parseTabs(from: afterRes)
-            let claimed = tabCoordinator.claimNewTabs(
-                parsedAfter: afterParsed,
-                beforeTabs: beforeParsed,
-                group: targetGroup,
-                ownerKey: conn.key,
-                now: clock()
-            )
-            return Self.annotateNewTab(r, created: claimed.last, group: targetGroup, backend: backend.id)
+            switch try await fetchTabsChecked(backend: backend) {
+            case .failure(let err):
+                return err
+            case .success(let fetchedAfter):
+                let outcome = tabCoordinator.claimNewTabs(
+                    parsedAfter: fetchedAfter.parsed,
+                    beforeTabs: beforeParsed,
+                    group: targetGroup,
+                    ownerKey: conn.key,
+                    now: clock()
+                )
+                if let errMsg = outcome.error {
+                    return Self.errorResult(errMsg, backend: backend.id)
+                }
+                return Self.annotateNewTab(r, created: outcome.spawned.last, group: targetGroup, backend: backend.id)
+            }
 
         case "select":
             let indexArg = rawArgs["index"]?.intValue
@@ -366,8 +428,13 @@ public actor BrowserRouter {
                 guard owner == conn.key else {
                     return Self.errorResult("Cannot close group '\(groupArg)': leased by another caller.", backend: backend.id)
                 }
-                let listRes = try await backend.call("browser_tabs", arguments: ["action": "list"])
-                let records = tabCoordinator.reconcile(parsed: BrowserTabCoordinator.parseTabs(from: listRes))
+                let records: [BrowserTabCoordinator.TabRecord]
+                switch try await listAndReconcile(backend: backend) {
+                case .failure(let err):
+                    return err
+                case .success(let res):
+                    records = res.records
+                }
                 let groupTabs = records
                     .filter { $0.group == groupArg }
                     .sorted { $0.index > $1.index }
@@ -437,10 +504,10 @@ public actor BrowserRouter {
         conn: BrowserConnection,
         backend: any BrowserBackend
     ) async throws -> JSONValue {
-        if tabArg == nil, groupArg == nil, indexArg == nil,
-           tabCoordinator.currentActiveIndex() == nil, tabCoordinator.hasActiveLeases {
-            let listRes = try await backend.call("browser_tabs", arguments: ["action": "list"])
-            tabCoordinator.reconcile(parsed: BrowserTabCoordinator.parseTabs(from: listRes))
+        if tabCoordinator.currentActiveIndex() == nil, tabCoordinator.hasActiveLeases {
+            if case .failure(let err) = try await listAndReconcile(backend: backend) {
+                return err
+            }
         }
         switch tabCoordinator.resolveTarget(
             tabArg: tabArg,
@@ -455,6 +522,11 @@ public actor BrowserRouter {
             let r = try await backend.call(toolName, arguments: forwardedArgs)
             if r["isError"]?.boolValue != true {
                 tabCoordinator.recordActiveIndex(nil)
+                if tabCoordinator.hasActiveLeases {
+                    if case .failure(let err) = try await listAndReconcile(backend: backend) {
+                        return err
+                    }
+                }
             }
             return Self.tag(r, backend: backend.id)
         case .tab(let rec):

@@ -114,21 +114,84 @@ struct BrowserTabCoordinator: Sendable {
         activeBackendIndex
     }
 
-    /// Reconcile a fresh `browser_tabs list` snapshot with tracked tabs without claiming unowned tabs.
-    /// Matches by URL+index first, then unique URL (handling mid-insert/close index shifts, F2),
-    /// then positional index fallback for blank/untitled tabs.
-    @discardableResult
-    mutating func reconcile(parsed: [ParsedTab]) -> [TabRecord] {
-        if let cur = parsed.first(where: { $0.isCurrent }) {
-            activeBackendIndex = cur.index
+    enum ReconcileOutcome: Equatable {
+        case ok([TabRecord])
+        case failed(String)
+    }
+
+    struct ClaimOutcome: Equatable {
+        let spawned: [TabRecord]
+        let error: String?
+    }
+
+    private static func isDistinctURL(_ url: String?) -> Bool {
+        guard let url else { return false }
+        return !url.isEmpty && url != "about:blank"
+    }
+
+    /// Check for ambiguous shifts involving leased tabs (duplicate URLs or blank/about:blank tabs, N2).
+    private func checkAmbiguity(for parsed: [ParsedTab], allowNewSpawn: Bool = false) -> String? {
+        if parsed.isEmpty && hasActiveLeases {
+            return "Browser returned an empty tab list while active tab leases exist; preserving leases."
         }
+        // Check duplicate non-blank URLs involving at least one leased tab.
+        let trackedDistinctURLs = Set(tabsById.values.compactMap { Self.isDistinctURL($0.url) ? $0.url : nil })
+        for url in trackedDistinctURLs {
+            let tracked = tabsById.values.filter { $0.url == url }
+            let incoming = parsed.filter { $0.url == url }
+            guard tracked.contains(where: { $0.group != nil }),
+                  tracked.count > 1 || incoming.count > 1 else { continue }
+            let allTrackedAligned = tracked.allSatisfy { rec in
+                incoming.contains { $0.index == rec.index }
+            }
+            if allTrackedAligned && (tracked.count == incoming.count || (allowNewSpawn && incoming.count >= tracked.count)) {
+                continue
+            }
+            // Title disambiguation only if non-empty and unique on both sides.
+            let trackedTitles = tracked.compactMap(\.title).filter { !$0.isEmpty }
+            let incomingTitles = incoming.compactMap(\.title).filter { !$0.isEmpty }
+            let canDisambiguateByTitle = trackedTitles.count == tracked.count
+                && incomingTitles.count == incoming.count
+                && Set(trackedTitles).count == tracked.count
+                && Set(incomingTitles).count == incoming.count
+            if !canDisambiguateByTitle {
+                return "Ambiguous tab shift for duplicate URL '\(url)' across leased tabs; preserving existing leases."
+            }
+        }
+        // Check blank / about:blank leased tabs when tab count changed (shift/close/insert).
+        let trackedBlanks = tabsById.values.filter { !Self.isDistinctURL($0.url) }
+        if trackedBlanks.contains(where: { $0.group != nil }), parsed.count != tabsById.count {
+            let incomingBlanks = parsed.filter { !Self.isDistinctURL($0.url) }
+            let allLeasedBlanksAligned = allowNewSpawn && parsed.count >= tabsById.count && trackedBlanks
+                .filter { $0.group != nil }
+                .allSatisfy { rec in incomingBlanks.contains { $0.index == rec.index } }
+            if allLeasedBlanksAligned {
+                return nil
+            }
+            let trackedTitles = trackedBlanks.compactMap(\.title).filter { !$0.isEmpty }
+            let incomingTitles = incomingBlanks.compactMap(\.title).filter { !$0.isEmpty }
+            let canDisambiguateByTitle = trackedTitles.count == trackedBlanks.count
+                && incomingTitles.count == incomingBlanks.count
+                && Set(trackedTitles).count == trackedBlanks.count
+                && Set(incomingTitles).count == incomingBlanks.count
+            if !canDisambiguateByTitle {
+                return "Ambiguous tab shift for blank/untitled leased tab; preserving existing leases."
+            }
+        }
+        return nil
+    }
+
+    /// Shared matching core (N7): preserves existing `TabRecord` identities across `reconcile` and `claimNewTabs`.
+    private func matchTrackedTabs(
+        parsed: [ParsedTab]
+    ) -> (updated: [String: TabRecord], usedIds: Set<String>, matchedIndices: Set<Int>) {
         var updated: [String: TabRecord] = [:]
         var usedIds = Set<String>()
-        var matchedParsedIndices = Set<Int>()
+        var matchedIndices = Set<Int>()
 
-        // Pass 1: exact (index, url) match
+        // Pass 1: exact (index, url) match for distinct URLs.
         for p in parsed {
-            if let url = p.url, !url.isEmpty, url != "about:blank",
+            if Self.isDistinctURL(p.url), let url = p.url,
                let match = tabsById.values.first(where: {
                    !usedIds.contains($0.tabId) && $0.index == p.index && $0.url == url
                }) {
@@ -138,26 +201,66 @@ struct BrowserTabCoordinator: Sendable {
                 rec.title = p.title ?? rec.title
                 updated[rec.tabId] = rec
                 usedIds.insert(rec.tabId)
-                matchedParsedIndices.insert(p.index)
+                matchedIndices.insert(p.index)
             }
         }
-        // Pass 2: URL match (handles close/reorder/mid-insert index shifts)
-        for p in parsed where !matchedParsedIndices.contains(p.index) {
-            if let url = p.url, !url.isEmpty, url != "about:blank",
-               let match = tabsById.values.first(where: {
-                   !usedIds.contains($0.tabId) && $0.url == url
-               }) {
-                var rec = match
-                rec.index = p.index
-                rec.url = url
-                rec.title = p.title ?? rec.title
-                updated[rec.tabId] = rec
-                usedIds.insert(rec.tabId)
-                matchedParsedIndices.insert(p.index)
+        // Pass 2: unique URL match (handles mid-insert / close index shifts), disambiguating by title when needed.
+        for p in parsed where !matchedIndices.contains(p.index) {
+            if Self.isDistinctURL(p.url), let url = p.url {
+                let candidates = tabsById.values.filter { !usedIds.contains($0.tabId) && $0.url == url }
+                let match: TabRecord?
+                if candidates.count == 1 {
+                    match = candidates[0]
+                } else if let title = p.title, !title.isEmpty {
+                    match = candidates.first { $0.title == title }
+                } else {
+                    match = nil
+                }
+                if let match {
+                    var rec = match
+                    rec.index = p.index
+                    rec.url = url
+                    rec.title = p.title ?? rec.title
+                    updated[rec.tabId] = rec
+                    usedIds.insert(rec.tabId)
+                    matchedIndices.insert(p.index)
+                }
             }
         }
-        // Pass 3: index fallback for tabs without distinct URLs, or mint new unowned tabId
-        for p in parsed where !matchedParsedIndices.contains(p.index) {
+        // Pass 3: unique non-empty title match for blank/untitled tabs.
+        for p in parsed where !matchedIndices.contains(p.index) && !Self.isDistinctURL(p.url) {
+            if let title = p.title, !title.isEmpty {
+                let candidates = tabsById.values.filter {
+                    !usedIds.contains($0.tabId) && !Self.isDistinctURL($0.url) && $0.title == title
+                }
+                if candidates.count == 1, let match = candidates.first {
+                    var rec = match
+                    rec.index = p.index
+                    rec.url = p.url ?? rec.url
+                    rec.title = title
+                    updated[rec.tabId] = rec
+                    usedIds.insert(rec.tabId)
+                    matchedIndices.insert(p.index)
+                }
+            }
+        }
+        return (updated, usedIds, matchedIndices)
+    }
+
+    /// Reconcile a fresh `browser_tabs list` snapshot with tracked tabs without claiming unowned tabs.
+    /// Fails closed on empty snapshots while leases exist (N3) or ambiguous shifts across leased tabs (N2).
+    @discardableResult
+    mutating func reconcile(parsed: [ParsedTab]) -> ReconcileOutcome {
+        if let err = checkAmbiguity(for: parsed) {
+            return .failed(err)
+        }
+        if let cur = parsed.first(where: { $0.isCurrent }) {
+            activeBackendIndex = cur.index
+        }
+        var (updated, usedIds, matchedIndices) = matchTrackedTabs(parsed: parsed)
+
+        // Pass 4: positional index fallback for remaining tabs (safe because ambiguity check passed), or mint new unowned tabId.
+        for p in parsed where !matchedIndices.contains(p.index) {
             if let match = tabsById.values.first(where: { !usedIds.contains($0.tabId) && $0.index == p.index }) {
                 var rec = match
                 rec.index = p.index
@@ -185,11 +288,12 @@ struct BrowserTabCoordinator: Sendable {
                 leases[g] = lease
             }
         }
-        return tabsById.values.sorted { $0.index < $1.index }
+        return .ok(tabsById.values.sorted { $0.index < $1.index })
     }
 
-    /// Claim newly spawned tab(s) into `group` owned by `ownerKey`, preserving existing tabs across
-    /// mid-list inserts or index shifts (F2).
+    /// Claim newly spawned tab(s) into `group` owned by `ownerKey` (N1).
+    /// Only net-new tabs (when `parsedAfter.count > beforeTabs.count`) are minted and leased;
+    /// in-place URL changes update the existing `TabRecord` without re-minting or capturing others' tabs.
     @discardableResult
     mutating func claimNewTabs(
         parsedAfter: [ParsedTab],
@@ -198,55 +302,29 @@ struct BrowserTabCoordinator: Sendable {
         ownerKey: String,
         now: Date,
         makeCurrent: Bool = true
-    ) -> [TabRecord] {
+    ) -> ClaimOutcome {
+        let hasNetNewTabs = parsedAfter.count > beforeTabs.count
+        if let err = checkAmbiguity(for: parsedAfter, allowNewSpawn: hasNetNewTabs) {
+            return ClaimOutcome(spawned: [], error: err)
+        }
+        var (updated, usedIds, matchedIndices) = matchTrackedTabs(parsed: parsedAfter)
         var newRecords: [TabRecord] = []
-        var usedIds = Set<String>()
-        var matchedAfterIndices = Set<Int>()
-        var updated: [String: TabRecord] = [:]
 
-        // Pass 1: preserve existing tracked tabs by (index, url) then by url (for mid-insert shifts).
-        for p in parsedAfter {
-            if let url = p.url, !url.isEmpty, url != "about:blank",
-               let match = tabsById.values.first(where: {
-                   !usedIds.contains($0.tabId) && $0.index == p.index && $0.url == url
-               }) {
-                var rec = match
-                rec.index = p.index
-                rec.url = url
-                rec.title = p.title ?? rec.title
-                updated[rec.tabId] = rec
-                usedIds.insert(rec.tabId)
-                matchedAfterIndices.insert(p.index)
-            }
-        }
-        for p in parsedAfter where !matchedAfterIndices.contains(p.index) {
-            if let url = p.url, !url.isEmpty, url != "about:blank",
-               let match = tabsById.values.first(where: {
-                   !usedIds.contains($0.tabId) && $0.url == url
-               }) {
-                var rec = match
-                rec.index = p.index
-                rec.url = url
-                rec.title = p.title ?? rec.title
-                updated[rec.tabId] = rec
-                usedIds.insert(rec.tabId)
-                matchedAfterIndices.insert(p.index)
-            }
-        }
-        // Pass 2: for remaining entries, any index beyond beforeTabs count or unmatched by beforeTabs is new.
-        let beforeIndices = Set(beforeTabs.map(\.index))
-        for p in parsedAfter where !matchedAfterIndices.contains(p.index) {
-            if beforeIndices.contains(p.index),
-               let match = tabsById.values.first(where: { !usedIds.contains($0.tabId) && $0.index == p.index }),
-               let beforeMatch = beforeTabs.first(where: { $0.index == p.index }),
-               beforeMatch.url == p.url {
+        // Preserve any existing tracked tabs at their index (e.g. in-place navigation),
+        // and only mint new tabs when tab count increased.
+        for p in parsedAfter where !matchedIndices.contains(p.index) {
+            if let match = tabsById.values.first(where: { !usedIds.contains($0.tabId) && $0.index == p.index }) {
                 var rec = match
                 rec.index = p.index
                 rec.url = p.url ?? rec.url
                 rec.title = p.title ?? rec.title
                 updated[rec.tabId] = rec
                 usedIds.insert(rec.tabId)
-            } else {
+                matchedIndices.insert(p.index)
+            }
+        }
+        if hasNetNewTabs {
+            for p in parsedAfter where !matchedIndices.contains(p.index) {
                 let tid = nextTabId()
                 let rec = TabRecord(tabId: tid, index: p.index, group: group, url: p.url, title: p.title)
                 updated[tid] = rec
@@ -275,7 +353,7 @@ struct BrowserTabCoordinator: Sendable {
             lease.lastActivity = now
             leases[group] = lease
         }
-        return newRecords
+        return ClaimOutcome(spawned: newRecords, error: nil)
     }
 
     mutating func removeTab(_ tabId: String) {
@@ -433,9 +511,13 @@ struct BrowserTabCoordinator: Sendable {
             }
             var title: String?
             var url: String?
-            if body.hasPrefix("["), let closeBracket = body.firstIndex(of: "]") {
-                title = String(body[body.index(after: body.startIndex)..<closeBracket])
-                body = String(body[body.index(after: closeBracket)...]).trimmingCharacters(in: .whitespaces)
+            if body.hasPrefix("[") {
+                let closeBracket = body.range(of: "] (", options: .backwards)?.lowerBound
+                    ?? body.lastIndex(of: "]")
+                if let closeBracket {
+                    title = String(body[body.index(after: body.startIndex)..<closeBracket])
+                    body = String(body[body.index(after: closeBracket)...]).trimmingCharacters(in: .whitespaces)
+                }
             }
             if body.hasPrefix("("), body.hasSuffix(")"), body.count >= 2 {
                 url = String(body.dropFirst().dropLast())
