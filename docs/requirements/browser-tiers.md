@@ -228,6 +228,17 @@ callers written for Playwright work unchanged. Unsupported options (for example
     nothing admitted before an evicted release is ever un-fenced. A caller refused with
     `BROWSER_BUSY` triggers no backend `status()`/`tools()` RPC, and a newly granted lease clears
     any residual groups.
+  - **Fenced-call error shape:** every `Session disconnected.` result carries
+    `structuredContent.code = "SESSION_DISCONNECTED"` (the same shape family as `BROWSER_BUSY`),
+    including the path that fails before a backend is selected, where `structuredContent.backend`
+    is absent. All of them are built by one shared helper in `BrowserRouter`, so the code cannot
+    drift between call sites.
+  - **Admission stamp is mandatory (fail-closed):** every production transport must pass the stamp it
+    took at admission (`MCPServer.withBrowserConnection(admission:)` has no default). A call that
+    reaches `BrowserRouter.call` with a nil `admission` is not fenced for the window before router
+    entry. In a debug build the router stamps at entry, which exists only for tests. A release
+    build refuses the call with an internal error before touching any backend (fail-closed).
+    Production transports never take this path, so it is unreachable in production.
   - **Logical tab groups & opener inheritance:** `browser_tabs new` accepts an optional `group`
     tag (auto-generated `grp-N` if omitted) to organize tabs. Each group tracks its own
     `currentTabId` cursor independently so one driver using multiple groups never cross-contaminates
