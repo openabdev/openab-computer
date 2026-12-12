@@ -143,7 +143,10 @@ final class BrowserRouterLazinessTests: XCTestCase {
     func testLastMapShrinksAfterTheGuardWindow() async {
         let clock = TestClock()
         let r = BrowserRouter(playwright: FakeBrowserBackend(.playwright), store: MemoryPreferenceStore(), clock: { clock.date() })
-        for i in 0..<10 { _ = await r.call("browser_navigate", arguments: [:], BrowserConnection(key: "k\(i)")) }
+        for i in 0..<10 {
+            _ = await r.call("browser_navigate", arguments: [:], BrowserConnection(key: "k\(i)"))
+            await r.releaseOwner("k\(i)")
+        }
         let before = await r.trackedConnections
         XCTAssertEqual(before, 10)
         clock.advance(31 * 60)
@@ -204,7 +207,7 @@ final class BrowserServerWiringTests: XCTestCase {
                              browser: BrowserRouter(playwright: b, store: MemoryPreferenceStore()))
         XCTAssertNotNil(base.scoped(to: .owner).browser)
         XCTAssertNotNil(base.mappingTools { $0 }.browser)
-        XCTAssertNotNil(base.withBrowserConnection(key: "k").browser)
+        XCTAssertNotNil(base.withBrowserConnection(key: "k", admission: nil).browser)
         XCTAssertNotNil(Switchboard.server(base, profile: .owner).browser)
     }
 }

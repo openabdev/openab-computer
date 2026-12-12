@@ -197,12 +197,45 @@ callers written for Playwright work unchanged. Unsupported options (for example
 | Several Chrome profiles | Possibly bound to one profile (V5); noted in the wizard and the manual checklist |
 
 - R4.10 **Targeting.** One target browser, chosen in the wizard (default: the system default
-  browser if ready), stored as `browserTools.targetBrowser.v1`. An action with no tab choice
-  acts on the front window's active tab. `browser_tabs select` records a current tab that later
-  calls use until it disappears, and does not raise the window. Chrome tabs are addressed by
-  window id and tab id. Safari has no stable tab id, so tabs are re-validated against URL, title
-  and `performance.timeOrigin` before each action; two indistinguishable tabs are a documented
-  limit.
+  browser if ready), stored as `browserTools.targetBrowser.v1`. Every `browser_*` tool accepts
+  optional `tab` (opaque `tab-N` id returned by `browser_tabs list/new`, or 0-based positional
+  index) and `group` (logical tab group name/id) parameters without adding required arguments.
+  All `browser_*` calls serialize unconditionally through `BrowserRouter`'s actor-isolated FIFO
+  mutex (`driver lease check → select target tab → forward call → post-action opener diff`) so even
+  parameterless calls cannot race against `select → act` on the shared physical current page.
+  When omitted, a call uses the active driver's current tab/group if any, or falls back to
+  the active tab (`browser_tabs select` updates group/current tab state). Chrome tabs are addressed
+  by window id and tab id; Safari re-validates URL, title, and `performance.timeOrigin` before each action.
+- R4.10a **Single-driver exclusive lease and logical tab groups (#344).**
+  - **Single-driver exclusive lease (`DriverLease`):** A shared browser session supports one active
+    driver (`ownerKey` from `BrowserConnection.key`) at a time (multi-tenant parallel browsing /
+    Phase 2 `BrowserContext` is intentionally out of scope). Any call from a second caller while a
+    driver lease is active fails fast with `isError: true`, structured error `code: "BROWSER_BUSY"`,
+    and a message naming the current `holder` and remaining expiry seconds (`expires in Ns`).
+  - **Lease renewal & release:** The exclusive driver lease renews on every call from the holder with a
+    **15-minute (900 s) sliding idle TTL** (checked on call admission; rejected `BROWSER_BUSY` calls
+    from non-holders do not renew it, and calls exceeding 900 s do not refresh on completion), and
+    releases immediately on owner disconnect (`releaseOwner`) or idle expiry so another caller can
+    take over.
+  - **Admission fencing:** the transport stamps each request with an admission sequence
+    (`AdmissionFence.stamp()`) before any await (HTTP: before the session lookup; attach: on frame
+    receipt). A release (disconnect, `DELETE /mcp`) fences every request admitted before it: such
+    a request is refused with `Session disconnected.` at call entry, before the lease is taken,
+    after every backend await, and before any write-back (`reconcile`, `claimNewTabs`,
+    `removeTab`), so it can neither re-acquire the lease nor rebuild released group state. Backend
+    side effects that already happened before the release cannot be rolled back. Release records are
+    pruned after the 30-minute guard window and capped at 1024 entries; pruning raises a floor so
+    nothing admitted before an evicted release is ever un-fenced. A caller refused with
+    `BROWSER_BUSY` triggers no backend `status()`/`tools()` RPC, and a newly granted lease clears
+    any residual groups.
+  - **Logical tab groups & opener inheritance:** `browser_tabs new` accepts an optional `group`
+    tag (auto-generated `grp-N` if omitted) to organize tabs. Each group tracks its own
+    `currentTabId` cursor independently so one driver using multiple groups never cross-contaminates
+    cursors. Any new tab spawned while acting inside a group via `browser_click`,
+    `browser_press_key`, `browser_evaluate`, `browser_run_code_unsafe`, or
+    `browser_mouse_click_xy` inherits that group automatically inside the atomic lock; pre-existing
+    tabs remain ungrouped until explicitly placed in a group, and `browser_tabs close` with `group`
+    closes all tabs in that group cleanly.
 - R4.11 **Other behaviour.** `browser_navigate` refuses `javascript:`, `data:`, `file:`,
   `chrome:`, `view-source:` and every non-allowed scheme with `unsupported_scheme`.
   `browser_fill_form` and `browser_type` never echo values. `browser_wait_for` is host-side

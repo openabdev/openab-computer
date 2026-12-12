@@ -290,7 +290,15 @@ Rejected:
 #### Q10. Which browser and tab does a Tier A call act on by default?
 
 **Chosen: one target browser chosen in the wizard,** defaulting to the system default browser if
-it is ready, acting on the front window's active tab or the tab chosen by `browser_tabs select`.
+it is ready, guarded by a **single-driver exclusive lease** (`DriverLease`, 15-minute sliding idle
+TTL) plus logical `group` organization and optional per-call `tab` and `group` parameters (#344).
+All `browser_*` calls serialize unconditionally through `BrowserRouter`'s actor-isolated FIFO mutex
+(`driver lease check -> select -> act -> post-act tab diff`); while an active driver holds the
+lease, any second caller fails fast with `BROWSER_BUSY` naming the current holder and remaining
+expiry seconds. Within the active driver's session, `browser_tabs new` organizes tabs into logical
+groups with per-group cursors and opener/popup inheritance, while pre-existing tabs stay ungrouped.
+Multi-tenant parallel browsing (`BrowserContext` isolation) was explicitly rejected for this single
+browser runtime.
 
 Rationale: acting on the wrong browser or tab means acting in the wrong session. A single
 target makes the identity predictable.

@@ -293,6 +293,7 @@ public actor ReverseAttachClient {
             if Date() >= config.deadline { set(.ended(.deadline)); return }
             set(.dialing)
             let (outcome, attachedDuration) = await dialOnce()
+            await server.browser?.releaseOwner("attach:\(config.session)")
             if Task.isCancelled { return }
             // Reset backoff only when the socket actually attached and stayed healthy long enough,
             // never because a stalled dial attempt timed out after `stableAfter`.
@@ -523,9 +524,12 @@ public actor ReverseAttachClient {
             // socket may finish out of order (each reply carries its id), so a
             // caller that needs UI steps in order must wait for each reply.
             let id = UUID()
+            // Admission stamp at frame receipt: taken here, synchronously, before the inflight task
+            // exists, so a release that lands between receipt and the task running fences this frame.
+            let admission = server.browser?.fence.stamp()
             inflight[id] = Task { [weak self] in
                 guard let self else { return }
-                let reply = await self.answer(text)
+                let reply = await self.answer(text, admission: admission)
                 await self.deliver(reply, to: outboxIn, binding: binding)
                 await self.inflightDone(id)
             }
@@ -651,7 +655,10 @@ public actor ReverseAttachClient {
     /// One inbound frame → one reply (nil for notifications). Exactly the HTTP
     /// endpoint's dispatch, minus sessions and auth: the socket *is* the session,
     /// and the grant *is* the auth. No header on this socket is trusted.
-    func answer(_ text: String) async -> String? {
+    /// `admission` is the stamp the receive loop took at frame receipt. nil only for direct callers
+    /// (tests), which stamp here; the receive loop always passes one.
+    func answer(_ text: String, admission: UInt64? = nil) async -> String? {
+        let admission = admission ?? server.browser?.fence.stamp()
         let rpc: JSONRPCRequest
         switch MCPServer.parse(Data(text.utf8)) {
         case .failure(let e):
@@ -659,7 +666,7 @@ public actor ReverseAttachClient {
         case .success(let r): rpc = r
         }
         if let refusal = refuseLongExec(rpc) { return encode(refusal) }
-        guard let response = await server.withBrowserConnection(key: "attach:\(config.session)").handle(rpc) else { return nil }
+        guard let response = await server.withBrowserConnection(key: "attach:\(config.session)", admission: admission).handle(rpc) else { return nil }
         if rpc.method == "tools/call" {
             let name = rpc.params?["name"]?.stringValue ?? "?"
             log("sandbox[\(config.session)] tools/call \(name)\(response.error != nil ? " -> rpc error" : "")")
