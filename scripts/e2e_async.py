@@ -2,7 +2,7 @@
 # End-to-end driver: exec_start a build on the RAID path, poll incrementally, print result.
 import json, os, subprocess, sys, time, urllib.request
 
-BASE = os.environ.get("OAB_MCP_URL", "https://<host>.<tailnet>.ts.net:8443/mcp")
+BASE = os.environ.get("OAB_MCP_URL", "https://<host>.<tailnet>.ts.net:8444/mcp")
 TOKEN = os.environ.get("OAB_MCP_TOKEN", "")
 HDR = ["-H", "Content-Type: application/json", "-H", "Connection: close"]
 if TOKEN:

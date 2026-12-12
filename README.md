@@ -955,7 +955,7 @@ ssh <mac> 'launchctl print gui/$(id -u)/dev.openab.computer | grep -E "state|pid
 ssh <mac> 'tail -20 ~/Library/Logs/oab-computer/agent.log'      # one line per session open / tools/call / deny
 ssh <mac> 'launchctl kickstart -k gui/$(id -u)/dev.openab.computer'  # restart
 ssh <mac> '/Applications/Tailscale.app/Contents/MacOS/Tailscale ip -4'
-curl -s https://<host>.<tailnet>.ts.net:8443/healthz
+curl -s https://<host>.<tailnet>.ts.net:8444/healthz
 ssh <mac> 'ls -lt ~/Library/Logs/oab-computer/jobs/'             # exec_start job logs (<id>.out/.err), GC'd after 7 days
 ssh <mac> 'tail -f ~/Library/Logs/oab-computer/jobs/<job_id>.out'  # follow a background build live
 ```

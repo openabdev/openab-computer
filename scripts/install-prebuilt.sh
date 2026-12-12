@@ -832,6 +832,10 @@ if [ "${SKIP_TAILSCALE:-0}" != "1" ]; then
       "warning" \
       "Pre-existing tailscale serve :8444 mapping left untouched" \
       "A pre-existing tailscale serve :8444 mapping did not match the retired app-owned loopback route (or could not be removed) and was left untouched. If it is leftover from an earlier OpenAB Computer install, remove it manually: tailscale serve --https=8444 off"
+    if [ "$DIRECT_PORT" = "8444" ]; then
+      echo "installer: ERROR: tailscale serve :8444 conflicts with direct-bind port $DIRECT_PORT; remove it first (tailscale serve --https=8444 off) or set DIRECT_PORT=<other> and re-run." >&2
+      exit 1
+    fi
   fi
 fi
 

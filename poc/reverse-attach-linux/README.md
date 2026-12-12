@@ -81,7 +81,7 @@ bash smoke.sh                  # RESULT: 55 passed, 0 failed
 ## Direct `/mcp` for OpenAB Connect's Screens pane (added 2026-09-28; direct-only since 0.15.1)
 
 The same binary serves MCP Streamable-HTTP (JSON mode) on `POST /mcp` over direct tailnet TLS
-(`MCP_DIRECT_BIND_PORT`, default `8443`), gated by `MCP_TOKEN` / `MCP_TOKEN_FILE` (bearer,
+(`MCP_DIRECT_BIND_PORT`, default `8444`), gated by `MCP_TOKEN` / `MCP_TOKEN_FILE` (bearer,
 constant-time) and first-hand `tailscale whois` (`MCP_WHOIS_MODE=audit|enforce`, `MCP_REQUIRE_USER`,
 `MCP_REQUIRE_TAG`). *(Historical note: prior to direct-only Linux, `MCP_ALLOW_LOGIN`,
 `MCP_INSECURE_LOCAL=1`, `BIND 127.0.0.1:8795`, and `tailscale serve --https=8444` were used; those
@@ -101,8 +101,8 @@ JPEG in 0.07 s vs a 2.0 MB PNG in 1.0 s.
 `sys_info` carries the `host` / `displays` / `permissions.screen_recording` / `agent.version`
 fields the Screens pane reads.
 
-On a Raspberry Pi (historical 2026-09-28 note; current direct-only installs use `MCP_DIRECT_BIND_PORT=8443` with no `BIND` and no `tailscale serve` mapping): systemd user unit `oab-computer.service` (seat env
-`WAYLAND_DISPLAY=wayland-0`, linger on) → `https://<node>.<tailnet>.ts.net:8443/mcp`. Verified from the laptop: wrong token 401,
+On a Raspberry Pi (historical 2026-09-28 note; current direct-only installs use `MCP_DIRECT_BIND_PORT=8444` with no `BIND` and no `tailscale serve` mapping): systemd user unit `oab-computer.service` (seat env
+`WAYLAND_DISPLAY=wayland-0`, linger on) → `https://<node>.<tailnet>.ts.net:8444/mcp`. Verified from the laptop: wrong token 401,
 initialize 200 with `Mcp-Session-Id`, `sys_info` host=<node> displays=1, Connect-shaped screenshot
 call (`display 0, scale 1, quality 0.6, format jpeg`) → a 1920×1080 image (PNG at the time, 1.35 s; it is JPEG since #32 item 5, see above). Pi OS's labwc
 desktop keeps a 1920×1080 headless output alive with no monitor attached, so no sway needed.

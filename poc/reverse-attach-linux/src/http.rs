@@ -2844,43 +2844,50 @@ mod direct_tests {
             origin: origin.map(str::to_string),
         };
         let allowed = vec!["node.tail.ts.net".to_string(), "100.64.0.1".to_string()];
-        assert_eq!(
-            direct_request_rejection(
-                &make(Some("node.tail.ts.net:8443"), None),
-                Some(&allowed),
-                8443
-            ),
-            None
-        );
-        assert_eq!(
-            direct_request_rejection(&make(Some("node.tail.ts.net"), None), Some(&allowed), 8443),
-            None
-        );
-        assert_eq!(
-            direct_request_rejection(&make(Some("100.64.0.1:8443"), None), Some(&allowed), 8443),
-            None
-        );
-        assert_eq!(
-            direct_request_rejection(&make(Some("127.0.0.1:8443"), None), Some(&allowed), 8443),
-            Some("host not allowed\n")
-        );
+        let default_port = crate::direct_bind::DEFAULT_PORT;
+        assert_eq!(default_port, 8444);
         assert_eq!(
             direct_request_rejection(
                 &make(Some("node.tail.ts.net:8444"), None),
                 Some(&allowed),
-                8443
+                default_port
             ),
+            None
+        );
+        assert_eq!(
+            direct_request_rejection(&make(Some("node.tail.ts.net"), None), Some(&allowed), default_port),
+            None
+        );
+        assert_eq!(
+            direct_request_rejection(&make(Some("100.64.0.1:8444"), None), Some(&allowed), default_port),
+            None
+        );
+        assert_eq!(
+            direct_request_rejection(&make(Some("127.0.0.1:8444"), None), Some(&allowed), default_port),
             Some("host not allowed\n")
         );
         assert_eq!(
-            direct_request_rejection(&make(None, None), Some(&allowed), 8443),
+            direct_request_rejection(
+                &make(Some("node.tail.ts.net:8443"), None),
+                Some(&allowed),
+                default_port
+            ),
+            Some("host not allowed\n")
+        );
+        // Explicit custom-port fixture (non-default :8443) accepts :8443 and rejects :8444.
+        assert_eq!(
+            direct_request_rejection(&make(Some("node.tail.ts.net:8443"), None), Some(&allowed), 8443),
+            None
+        );
+        assert_eq!(
+            direct_request_rejection(&make(None, None), Some(&allowed), default_port),
             Some("missing Host\n")
         );
         assert_eq!(
             direct_request_rejection(
-                &make(Some("node.tail.ts.net:8443"), Some("https://evil.test")),
+                &make(Some("node.tail.ts.net:8444"), Some("https://evil.test")),
                 Some(&allowed),
-                8443,
+                default_port,
             ),
             Some("origin not allowed\n")
         );

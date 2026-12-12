@@ -501,6 +501,34 @@ if [ "$APPLY" = 1 ]; then
   flush_root
 fi
 
+# Remove stale app-owned tailscale serve mappings BEFORE starting/restarting the daemon (#333 F1),
+# otherwise tailscaled holds :8444 and the new direct-bind listener fails with EADDRINUSE.
+if [ "${#APP_OWNED_SERVE_PORTS[@]}" -gt 0 ]; then
+  if fresh_parsed="$(parse_stale_serve_json)"; then
+    fresh_ports=()
+    while IFS=$'\t' read -r kind val; do
+      [ "$kind" = APP ] && fresh_ports+=("$val")
+    done <<<"$fresh_parsed"
+    for sp in "${APP_OWNED_SERVE_PORTS[@]}"; do
+      still_app=0
+      for fp in ${fresh_ports[@]+"${fresh_ports[@]}"}; do
+        [ "$fp" = "$sp" ] && still_app=1
+      done
+      if [ "$still_app" = 1 ]; then
+        want_root "sudo tailscale serve --https=$sp --set-path=/ off" "removes stale app-owned tailscale serve / proxy before direct-bind starts on :$SERVE_PORT"
+      else
+        echo "install: WARNING: tailscale serve :$sp changed before removal and is no longer app-owned; skipping serve off" >&2
+      fi
+    done
+    if [ "$APPLY" = 1 ]; then
+      flush_root
+    fi
+  else
+    echo "install: ERROR: could not revalidate tailscale serve status before starting daemon" >&2
+    exit 1
+  fi
+fi
+
 systemctl --user daemon-reload
 if [ "$INSTANCE_UNIT_LIVE" = 1 ]; then
   echo "install: oab-computer.service was NOT enabled or started: the old oab-instance-mcp.service is live (see the warning above). After turning it off: systemctl --user enable --now oab-computer.service" >&2
@@ -616,30 +644,6 @@ else
     echo "daemon: ok (answering on https://$DNS:$SERVE_PORT/healthz)"
     [ -n "${UNIT_BAK:-}" ] && rm -f "$UNIT_BAK" || true
     [ -n "${BIN_BAK:-}" ] && rm -f "$BIN_BAK" || true
-    # Re-validate live serve status right before destructive removal (R3-S3), and use
-    # `--set-path=/ off` so any sibling handlers on :8444 are preserved (R3-F4).
-    if [ "${#APP_OWNED_SERVE_PORTS[@]}" -gt 0 ]; then
-      if fresh_parsed="$(parse_stale_serve_json)"; then
-        fresh_ports=()
-        while IFS=$'\t' read -r kind val; do
-          [ "$kind" = APP ] && fresh_ports+=("$val")
-        done <<<"$fresh_parsed"
-        for sp in "${APP_OWNED_SERVE_PORTS[@]}"; do
-          still_app=0
-          for fp in ${fresh_ports[@]+"${fresh_ports[@]}"}; do
-            [ "$fp" = "$sp" ] && still_app=1
-          done
-          if [ "$still_app" = 1 ]; then
-            want_root "sudo tailscale serve --https=$sp --set-path=/ off" "removes stale app-owned tailscale serve / proxy after direct health succeeded"
-          else
-            echo "install: WARNING: tailscale serve :$sp changed before removal and is no longer app-owned; skipping serve off" >&2
-          fi
-        done
-        flush_root
-      else
-        echo "install: WARNING: could not revalidate tailscale serve status before removal; skipping serve off" >&2
-      fi
-    fi
   else
     echo "daemon: NOT answering on https://$DNS:$SERVE_PORT/healthz; see: journalctl --user -u oab-computer.service -n 50" >&2
     BIN_RESTORED=0

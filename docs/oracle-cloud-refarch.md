@@ -1,6 +1,6 @@
 # Reference architecture: instance-mcp on an Oracle Cloud Ubuntu VM
 
-> **Archived: describes the hand-installed 0.8.0 setup (superseded by direct-only Linux on `:8443`).** The commands, unit names, release asset names
+> **Archived: describes the hand-installed 0.8.0 setup (superseded by direct-only Linux on `:8444`).** The commands, unit names, release asset names
 > and SHA-256 values below are from 0.8.0 and no longer work for 0.12.0 or later. For a current
 > install, use [`docs/linux-setup.md`](linux-setup.md) (it has the `install-linux.sh` path). To upgrade
 > an existing node, see the README section

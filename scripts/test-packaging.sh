@@ -410,20 +410,26 @@ done
 
 TS_LOG_USR8444="$TMP/ts-usr-8444.log"
 HOME_USR8444="$TMP/home-usr-8444"
-USR8444_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_USR8444" SKIP_LAUNCH=1 \
+# With default DIRECT_PORT=8444, a user-managed :8444 serve mapping fails closed before launch/success (#333 F1).
+if USR8444_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_USR8444" SKIP_LAUNCH=1 \
   TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_USR8444" \
   FAKE_TS_SERVE_STATUS=$'https://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://127.0.0.1:9999' \
-  "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1 >/dev/null)
-grep -q 'WARNING: pre-existing tailscale serve :8444 mapping' <<<"$USR8444_ERR"
+  "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1); then
+  echo "packaging test: expected fail closed on user-managed :8444 conflict" >&2
+  exit 1
+fi
+grep -q 'ERROR: tailscale serve :8444 conflicts with direct-bind port 8444' <<<"$USR8444_ERR"
+if grep -q 'installed oab-computer' <<<"$USR8444_ERR"; then
+  echo "packaging test: printed installed success despite :8444 conflict" >&2
+  exit 1
+fi
 if grep -q '^serve --https=8444 off' "$TS_LOG_USR8444"; then
   echo "packaging test: user-managed :8444 serve mapping was removed" >&2
   exit 1
 fi
 [ ! -e "$HOME_USR8444/Library/Application Support/oab-computer/audit.jsonl" ]
-jq -e '.pending == true and (.notes | any(.id == "tailscale-serve-8444-untouched" and .severity == "warning"))' \
-  "$HOME_USR8444/Library/Application Support/oab-computer/migration-notes.json" >/dev/null
 
-# Non-app-owned or ambiguous :8444 shapes must be left untouched with a warning:
+# Non-app-owned or ambiguous :8444 shapes must be left untouched with a warning (when DIRECT_PORT != 8444):
 # 1) Funnel stanza, 2) subpath mount, 3) backend subpath, 4) non-`|--` handler line, 5) mixed backends.
 for case_idx in 1 2 3 4 5; do
   case "$case_idx" in
@@ -435,7 +441,7 @@ for case_idx in 1 2 3 4 5; do
   esac
   TS_LOG_CASE="$TMP/ts-8444-case-$case_idx.log"
   HOME_CASE="$TMP/home-8444-case-$case_idx"
-  CASE_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_CASE" SKIP_LAUNCH=1 \
+  CASE_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_CASE" SKIP_LAUNCH=1 DIRECT_PORT=18444 \
     TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_CASE" \
     FAKE_TS_SERVE_STATUS="$SERVE_CASE" \
     "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1 >/dev/null)
