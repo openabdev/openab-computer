@@ -1,4 +1,5 @@
 name: Swift build & test (self-hosted)
+run-name: "Swift self-hosted PR #${{ inputs.pr_number }} (${{ inputs.head_sha }})"
 
 on:
   workflow_dispatch:

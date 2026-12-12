@@ -1,13 +1,14 @@
-name: Hosted Swift watchdog
+name: Swift CI fallback watchdog
 
 on:
   schedule:
-    - cron: '*/15 * * * *'
+    - cron: '*/5 * * * *'
   workflow_dispatch:
 
 permissions:
   contents: read
   actions: write
+  issues: write
   pull-requests: write
 
 concurrency:
@@ -16,11 +17,11 @@ concurrency:
 
 jobs:
   watchdog:
-    name: Check hosted macOS queue / cancellations
+    name: Evaluate self-hosted Swift queue & failures
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Evaluate open PRs & apply ci-selfhosted on Gate A pass
+      - name: Evaluate open PRs & dispatch hosted fallback when self-hosted stalls or fails
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
