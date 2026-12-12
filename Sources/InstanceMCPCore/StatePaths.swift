@@ -35,6 +35,23 @@ public enum StatePaths {
         return home.map { FirstRunSetup.grantsURL(home: $0) } ?? FileGrantStore.defaultURL
     }
 
+    /// The connect-room config (`#330`): `<state>/connect-room.json`, or the default under Application Support.
+    public static func connectRoomConfigURL(stateDirectory: String?,
+                                            home: String = FirstRunSetup.homeDirectory()) -> URL {
+        base(stateDirectory: stateDirectory, home: home).appendingPathComponent("connect-room.json")
+    }
+
+    /// Where connect-room remembers live connections so a restart can still tear them down.
+    public static func connectRoomStateURL(stateDirectory: String?,
+                                           home: String = FirstRunSetup.homeDirectory()) -> URL {
+        base(stateDirectory: stateDirectory, home: home).appendingPathComponent("connect-room-state.json")
+    }
+
+    private static func base(stateDirectory: String?, home: String) -> URL {
+        if let stateDirectory { return URL(fileURLWithPath: stateDirectory) }
+        return URL(fileURLWithPath: home).appendingPathComponent("Library/Application Support/oab-computer")
+    }
+
     /// The installer migration notes file (`#285`): `<state>/migration-notes.json`, or the default
     /// `~/Library/Application Support/oab-computer/migration-notes.json` (respecting `HOME` for isolated tests).
     public static func migrationNotesURL(stateDirectory: String?,
