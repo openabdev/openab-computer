@@ -55,7 +55,10 @@ public actor BrowserRouter {
     }
 
     var activeLeaseGroupCount: Int { tabCoordinator.activeGroupCount }
-    func ownerForGroup(_ group: String) -> String? { tabCoordinator.owner(forGroup: group) }
+    var driverLeaseHolder: String? { tabCoordinator.activeDriverHolder }
+    func ownerForGroup(_ group: String) -> String? {
+        tabCoordinator.hasGroup(group) ? tabCoordinator.activeDriverHolder : nil
+    }
 
     public func releaseOwner(_ ownerKey: String) async {
         await withCallGate {
@@ -178,7 +181,9 @@ public actor BrowserRouter {
         conn: BrowserConnection,
         backend: any BrowserBackend
     ) async -> JSONValue {
-        tabCoordinator.sweepExpired(now: clock())
+        if let busy = tabCoordinator.acquireOrRenewDriverLease(holderKey: conn.key, now: clock()) {
+            return Self.busyResult(holder: busy.holderKey, expiresInSeconds: busy.expiresInSeconds, backend: backend.id)
+        }
 
         var rawArgs = arguments.objectValue ?? [:]
         let tabArg = rawArgs["tab"]?.stringValue ?? rawArgs["tab"]?.intValue.map(String.init)
@@ -211,7 +216,7 @@ public actor BrowserRouter {
                 )
             }
 
-            if tabCoordinator.currentActiveIndex() == nil, tabCoordinator.hasActiveLeases {
+            if tabCoordinator.currentActiveIndex() == nil, tabCoordinator.hasActiveGroups {
                 if case .failure(let err) = try await listAndReconcile(backend: backend) {
                     return err
                 }
@@ -222,9 +227,7 @@ public actor BrowserRouter {
             let resolution = tabCoordinator.resolveTarget(
                 tabArg: tabArg,
                 groupArg: groupArg,
-                indexArg: nil,
-                callerKey: conn.key,
-                now: clock()
+                indexArg: nil
             )
             let actingTab: BrowserTabCoordinator.TabRecord?
             switch resolution {
@@ -277,9 +280,7 @@ public actor BrowserRouter {
                     let outcome = tabCoordinator.claimNewTabs(
                         parsedAfter: fetchedAfter.parsed,
                         beforeTabs: beforeTabs,
-                        group: actingGroup,
-                        ownerKey: conn.key,
-                        now: clock()
+                        group: actingGroup
                     )
                     if let errMsg = outcome.error {
                         return Self.errorResult(errMsg, backend: backend.id)
@@ -356,9 +357,6 @@ public actor BrowserRouter {
 
         case "new":
             let targetGroup = groupArg ?? tabCoordinator.nextGroupId()
-            if let existingOwner = tabCoordinator.owner(forGroup: targetGroup), existingOwner != conn.key {
-                return Self.errorResult("Tab group '\(targetGroup)' is leased by another caller.", backend: backend.id)
-            }
             let beforeParsed: [BrowserTabCoordinator.ParsedTab]
             switch try await fetchTabsChecked(backend: backend) {
             case .failure(let err):
@@ -381,9 +379,7 @@ public actor BrowserRouter {
                 let outcome = tabCoordinator.claimNewTabs(
                     parsedAfter: fetchedAfter.parsed,
                     beforeTabs: beforeParsed,
-                    group: targetGroup,
-                    ownerKey: conn.key,
-                    now: clock()
+                    group: targetGroup
                 )
                 if let errMsg = outcome.error {
                     return Self.errorResult(errMsg, backend: backend.id)
@@ -396,9 +392,7 @@ public actor BrowserRouter {
             switch tabCoordinator.resolveTarget(
                 tabArg: tabArg,
                 groupArg: groupArg,
-                indexArg: indexArg,
-                callerKey: conn.key,
-                now: clock()
+                indexArg: indexArg
             ) {
             case .error(let msg):
                 return Self.errorResult(msg, backend: backend.id)
@@ -422,11 +416,8 @@ public actor BrowserRouter {
         case "close":
             let indexArg = rawArgs["index"]?.intValue
             if let groupArg, tabArg == nil, indexArg == nil {
-                guard let owner = tabCoordinator.owner(forGroup: groupArg) else {
-                    return Self.errorResult("Unknown or expired tab group '\(groupArg)'.", backend: backend.id)
-                }
-                guard owner == conn.key else {
-                    return Self.errorResult("Cannot close group '\(groupArg)': leased by another caller.", backend: backend.id)
+                guard tabCoordinator.hasGroup(groupArg) else {
+                    return Self.errorResult("Unknown tab group '\(groupArg)'.", backend: backend.id)
                 }
                 let records: [BrowserTabCoordinator.TabRecord]
                 switch try await listAndReconcile(backend: backend) {
@@ -504,7 +495,7 @@ public actor BrowserRouter {
         conn: BrowserConnection,
         backend: any BrowserBackend
     ) async throws -> JSONValue {
-        if tabCoordinator.currentActiveIndex() == nil, tabCoordinator.hasActiveLeases {
+        if tabCoordinator.currentActiveIndex() == nil, tabCoordinator.hasActiveGroups {
             if case .failure(let err) = try await listAndReconcile(backend: backend) {
                 return err
             }
@@ -512,9 +503,7 @@ public actor BrowserRouter {
         switch tabCoordinator.resolveTarget(
             tabArg: tabArg,
             groupArg: groupArg,
-            indexArg: indexArg,
-            callerKey: conn.key,
-            now: clock()
+            indexArg: indexArg
         ) {
         case .error(let msg):
             return Self.errorResult(msg, backend: backend.id)
@@ -522,7 +511,7 @@ public actor BrowserRouter {
             let r = try await backend.call(toolName, arguments: forwardedArgs)
             if r["isError"]?.boolValue != true {
                 tabCoordinator.recordActiveIndex(nil)
-                if tabCoordinator.hasActiveLeases {
+                if tabCoordinator.hasActiveGroups {
                     if case .failure(let err) = try await listAndReconcile(backend: backend) {
                         return err
                     }
@@ -628,6 +617,21 @@ public actor BrowserRouter {
 
     static func errorResult(_ text: String, backend: BrowserBackendID?) -> JSONValue {
         tag(["content": [["type": "text", "text": .string(text)]], "isError": true], backend: backend)
+    }
+
+    static func busyResult(holder: String, expiresInSeconds: Int, backend: BrowserBackendID?) -> JSONValue {
+        tag(
+            [
+                "content": [["type": "text", "text": .string("Browser is busy: exclusively leased by '\(holder)' (expires in \(expiresInSeconds)s). Retry after disconnect or lease expiry.")]],
+                "structuredContent": [
+                    "code": "BROWSER_BUSY",
+                    "holder": .string(holder),
+                    "expiresInSeconds": .number(Double(expiresInSeconds)),
+                ],
+                "isError": true,
+            ],
+            backend: backend
+        )
     }
 
     /// Adds `structuredContent.backend`, merging into an existing object and keeping every

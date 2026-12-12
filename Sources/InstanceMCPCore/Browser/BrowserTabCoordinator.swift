@@ -1,9 +1,11 @@
 import Foundation
 
-/// Logical tab & group lease coordinator for `BrowserRouter` (#344).
+/// Logical tab & group coordinator with a single exclusive driver lease (#344).
 ///
 /// Mutex/gate state (`gateLocked` / `gateWaiters`) lives directly inside `actor BrowserRouter`
 /// so all gate transitions are actor-isolated with zero `@unchecked Sendable` shared state (F1).
+/// `TabGroup` organizes tabs inside the single active driver; concurrency between clients is
+/// governed by one global `DriverLease` (fail-fast `BROWSER_BUSY` for non-holders).
 struct BrowserTabCoordinator: Sendable {
     static let defaultLeaseTTL: TimeInterval = 15 * 60
 
@@ -15,12 +17,21 @@ struct BrowserTabCoordinator: Sendable {
         var title: String?
     }
 
-    struct GroupLease: Equatable, Sendable {
+    struct TabGroup: Equatable, Sendable {
         let group: String
-        let ownerKey: String
         var currentTabId: String?
-        var lastActivity: Date
         var tabIds: [String]
+    }
+
+    struct DriverLease: Equatable, Sendable {
+        let holderKey: String
+        let acquiredAt: Date
+        var lastActivity: Date
+    }
+
+    struct BusyInfo: Equatable, Sendable {
+        let holderKey: String
+        let expiresInSeconds: Int
     }
 
     struct ParsedTab: Equatable, Sendable {
@@ -33,8 +44,9 @@ struct BrowserTabCoordinator: Sendable {
     private var nextTabSeq: Int = 1
     private var nextGroupSeq: Int = 1
     private var tabsById: [String: TabRecord] = [:]
-    private var leases: [String: GroupLease] = [:]
-    private var callerCurrentGroup: [String: String] = [:]
+    private var groups: [String: TabGroup] = [:]
+    private var currentGroup: String?
+    private var driverLease: DriverLease?
     private var activeBackendIndex: Int?
 
     let leaseTTL: TimeInterval
@@ -43,50 +55,66 @@ struct BrowserTabCoordinator: Sendable {
         self.leaseTTL = leaseTTL
     }
 
-    var hasActiveLeases: Bool { !leases.isEmpty }
-    var activeGroupCount: Int { leases.count }
+    var hasActiveGroups: Bool { !groups.isEmpty }
+    var activeGroupCount: Int { groups.count }
+    var activeDriverHolder: String? { driverLease?.holderKey }
 
-    func owner(forTabId tabId: String) -> String? {
-        guard let g = tabsById[tabId]?.group else { return nil }
-        return leases[g]?.ownerKey
-    }
-
-    func owner(forGroup group: String) -> String? {
-        leases[group]?.ownerKey
+    func hasGroup(_ group: String) -> Bool {
+        groups[group] != nil
     }
 
     func tabs(inGroup group: String) -> [String] {
-        leases[group]?.tabIds ?? []
+        groups[group]?.tabIds ?? []
     }
 
     func currentTab(forGroup group: String) -> String? {
-        leases[group]?.currentTabId
+        groups[group]?.currentTabId
     }
 
     mutating func sweepExpired(now: Date) {
-        let expired = leases.values
-            .filter { now.timeIntervalSince($0.lastActivity) >= leaseTTL }
-            .map(\.group)
-        for g in expired {
-            releaseGroup(g)
+        if let lease = driverLease, now.timeIntervalSince(lease.lastActivity) >= leaseTTL {
+            releaseAllGroupsAndDriver()
         }
+    }
+
+    /// Acquire or renew the global exclusive driver lease for `holderKey`.
+    /// Returns `nil` if `holderKey` holds the lease, or `BusyInfo` if another caller holds it.
+    mutating func acquireOrRenewDriverLease(holderKey: String, now: Date) -> BusyInfo? {
+        sweepExpired(now: now)
+        if var lease = driverLease {
+            if lease.holderKey == holderKey {
+                lease.lastActivity = now
+                driverLease = lease
+                return nil
+            }
+            let remaining = max(0, leaseTTL - now.timeIntervalSince(lease.lastActivity))
+            return BusyInfo(holderKey: lease.holderKey, expiresInSeconds: Int(ceil(remaining)))
+        }
+        driverLease = DriverLease(holderKey: holderKey, acquiredAt: now, lastActivity: now)
+        return nil
     }
 
     mutating func releaseOwner(_ ownerKey: String) {
-        let owned = leases.values.filter { $0.ownerKey == ownerKey }.map(\.group)
-        for g in owned {
+        if driverLease?.holderKey == ownerKey {
+            releaseAllGroupsAndDriver()
+        }
+    }
+
+    private mutating func releaseAllGroupsAndDriver() {
+        driverLease = nil
+        currentGroup = nil
+        for g in Array(groups.keys) {
             releaseGroup(g)
         }
-        callerCurrentGroup.removeValue(forKey: ownerKey)
     }
 
     mutating func releaseGroup(_ group: String) {
-        if let lease = leases.removeValue(forKey: group) {
-            for tid in lease.tabIds {
+        if let grp = groups.removeValue(forKey: group) {
+            for tid in grp.tabIds {
                 tabsById[tid]?.group = nil
             }
-            for (k, v) in callerCurrentGroup where v == group {
-                callerCurrentGroup.removeValue(forKey: k)
+            if currentGroup == group {
+                currentGroup = nil
             }
         }
     }
@@ -100,7 +128,7 @@ struct BrowserTabCoordinator: Sendable {
         while true {
             let candidate = "grp-\(nextGroupSeq)"
             nextGroupSeq += 1
-            if leases[candidate] == nil {
+            if groups[candidate] == nil {
                 return candidate
             }
         }
@@ -129,59 +157,7 @@ struct BrowserTabCoordinator: Sendable {
         return !url.isEmpty && url != "about:blank"
     }
 
-    /// Check for ambiguous shifts involving leased tabs (duplicate URLs or blank/about:blank tabs, N2).
-    private func checkAmbiguity(for parsed: [ParsedTab], allowNewSpawn: Bool = false) -> String? {
-        if parsed.isEmpty && hasActiveLeases {
-            return "Browser returned an empty tab list while active tab leases exist; preserving leases."
-        }
-        // Check duplicate non-blank URLs involving at least one leased tab.
-        let trackedDistinctURLs = Set(tabsById.values.compactMap { Self.isDistinctURL($0.url) ? $0.url : nil })
-        for url in trackedDistinctURLs {
-            let tracked = tabsById.values.filter { $0.url == url }
-            let incoming = parsed.filter { $0.url == url }
-            guard tracked.contains(where: { $0.group != nil }),
-                  tracked.count > 1 || incoming.count > 1 else { continue }
-            let allTrackedAligned = tracked.allSatisfy { rec in
-                incoming.contains { $0.index == rec.index }
-            }
-            if allTrackedAligned && (tracked.count == incoming.count || (allowNewSpawn && incoming.count >= tracked.count)) {
-                continue
-            }
-            // Title disambiguation only if non-empty and unique on both sides.
-            let trackedTitles = tracked.compactMap(\.title).filter { !$0.isEmpty }
-            let incomingTitles = incoming.compactMap(\.title).filter { !$0.isEmpty }
-            let canDisambiguateByTitle = trackedTitles.count == tracked.count
-                && incomingTitles.count == incoming.count
-                && Set(trackedTitles).count == tracked.count
-                && Set(incomingTitles).count == incoming.count
-            if !canDisambiguateByTitle {
-                return "Ambiguous tab shift for duplicate URL '\(url)' across leased tabs; preserving existing leases."
-            }
-        }
-        // Check blank / about:blank leased tabs when tab count changed (shift/close/insert).
-        let trackedBlanks = tabsById.values.filter { !Self.isDistinctURL($0.url) }
-        if trackedBlanks.contains(where: { $0.group != nil }), parsed.count != tabsById.count {
-            let incomingBlanks = parsed.filter { !Self.isDistinctURL($0.url) }
-            let allLeasedBlanksAligned = allowNewSpawn && parsed.count >= tabsById.count && trackedBlanks
-                .filter { $0.group != nil }
-                .allSatisfy { rec in incomingBlanks.contains { $0.index == rec.index } }
-            if allLeasedBlanksAligned {
-                return nil
-            }
-            let trackedTitles = trackedBlanks.compactMap(\.title).filter { !$0.isEmpty }
-            let incomingTitles = incomingBlanks.compactMap(\.title).filter { !$0.isEmpty }
-            let canDisambiguateByTitle = trackedTitles.count == trackedBlanks.count
-                && incomingTitles.count == incomingBlanks.count
-                && Set(trackedTitles).count == trackedBlanks.count
-                && Set(incomingTitles).count == incomingBlanks.count
-            if !canDisambiguateByTitle {
-                return "Ambiguous tab shift for blank/untitled leased tab; preserving existing leases."
-            }
-        }
-        return nil
-    }
-
-    /// Shared matching core (N7): preserves existing `TabRecord` identities across `reconcile` and `claimNewTabs`.
+    /// Shared matching core: preserves existing `TabRecord` identities within the single driver.
     private func matchTrackedTabs(
         parsed: [ParsedTab]
     ) -> (updated: [String: TabRecord], usedIds: Set<String>, matchedIndices: Set<Int>) {
@@ -204,62 +180,35 @@ struct BrowserTabCoordinator: Sendable {
                 matchedIndices.insert(p.index)
             }
         }
-        // Pass 2: unique URL match (handles mid-insert / close index shifts), disambiguating by title when needed.
+        // Pass 2: URL match (handles mid-insert / close index shifts).
         for p in parsed where !matchedIndices.contains(p.index) {
-            if Self.isDistinctURL(p.url), let url = p.url {
-                let candidates = tabsById.values.filter { !usedIds.contains($0.tabId) && $0.url == url }
-                let match: TabRecord?
-                if candidates.count == 1 {
-                    match = candidates[0]
-                } else if let title = p.title, !title.isEmpty {
-                    match = candidates.first { $0.title == title }
-                } else {
-                    match = nil
-                }
-                if let match {
-                    var rec = match
-                    rec.index = p.index
-                    rec.url = url
-                    rec.title = p.title ?? rec.title
-                    updated[rec.tabId] = rec
-                    usedIds.insert(rec.tabId)
-                    matchedIndices.insert(p.index)
-                }
-            }
-        }
-        // Pass 3: unique non-empty title match for blank/untitled tabs.
-        for p in parsed where !matchedIndices.contains(p.index) && !Self.isDistinctURL(p.url) {
-            if let title = p.title, !title.isEmpty {
-                let candidates = tabsById.values.filter {
-                    !usedIds.contains($0.tabId) && !Self.isDistinctURL($0.url) && $0.title == title
-                }
-                if candidates.count == 1, let match = candidates.first {
-                    var rec = match
-                    rec.index = p.index
-                    rec.url = p.url ?? rec.url
-                    rec.title = title
-                    updated[rec.tabId] = rec
-                    usedIds.insert(rec.tabId)
-                    matchedIndices.insert(p.index)
-                }
+            if Self.isDistinctURL(p.url), let url = p.url,
+               let match = tabsById.values.first(where: { !usedIds.contains($0.tabId) && $0.url == url }) {
+                var rec = match
+                rec.index = p.index
+                rec.url = url
+                rec.title = p.title ?? rec.title
+                updated[rec.tabId] = rec
+                usedIds.insert(rec.tabId)
+                matchedIndices.insert(p.index)
             }
         }
         return (updated, usedIds, matchedIndices)
     }
 
     /// Reconcile a fresh `browser_tabs list` snapshot with tracked tabs without claiming unowned tabs.
-    /// Fails closed on empty snapshots while leases exist (N3) or ambiguous shifts across leased tabs (N2).
+    /// Rejects empty snapshots while active groups exist so transient `list` glitches never wipe state.
     @discardableResult
     mutating func reconcile(parsed: [ParsedTab]) -> ReconcileOutcome {
-        if let err = checkAmbiguity(for: parsed) {
-            return .failed(err)
+        if parsed.isEmpty && !groups.isEmpty {
+            return .failed("Browser returned an empty tab list while active tab groups exist; preserving state.")
         }
         if let cur = parsed.first(where: { $0.isCurrent }) {
             activeBackendIndex = cur.index
         }
         var (updated, usedIds, matchedIndices) = matchTrackedTabs(parsed: parsed)
 
-        // Pass 4: positional index fallback for remaining tabs (safe because ambiguity check passed), or mint new unowned tabId.
+        // Pass 3: positional index fallback for blank/untitled tabs, or mint new ungrouped tabId.
         for p in parsed where !matchedIndices.contains(p.index) {
             if let match = tabsById.values.first(where: { !usedIds.contains($0.tabId) && $0.index == p.index }) {
                 var rec = match
@@ -275,43 +224,39 @@ struct BrowserTabCoordinator: Sendable {
             }
         }
         tabsById = updated
-        // Prune closed tabs from group leases.
-        for g in Array(leases.keys) {
-            guard var lease = leases[g] else { continue }
-            lease.tabIds = lease.tabIds.filter { tabsById[$0] != nil }
-            if let cur = lease.currentTabId, tabsById[cur] == nil {
-                lease.currentTabId = lease.tabIds.first
+        for g in Array(groups.keys) {
+            guard var grp = groups[g] else { continue }
+            grp.tabIds = grp.tabIds.filter { tabsById[$0] != nil }
+            if let cur = grp.currentTabId, tabsById[cur] == nil {
+                grp.currentTabId = grp.tabIds.first
             }
-            if lease.tabIds.isEmpty {
-                leases.removeValue(forKey: g)
+            if grp.tabIds.isEmpty {
+                groups.removeValue(forKey: g)
+                if currentGroup == g { currentGroup = nil }
             } else {
-                leases[g] = lease
+                groups[g] = grp
             }
         }
         return .ok(tabsById.values.sorted { $0.index < $1.index })
     }
 
-    /// Claim newly spawned tab(s) into `group` owned by `ownerKey` (N1).
-    /// Only net-new tabs (when `parsedAfter.count > beforeTabs.count`) are minted and leased;
-    /// in-place URL changes update the existing `TabRecord` without re-minting or capturing others' tabs.
+    /// Claim newly spawned tab(s) into `group` within the active driver.
+    /// Only net-new tabs (`parsedAfter.count > beforeTabs.count`) are minted; in-place URL changes
+    /// update the existing `TabRecord` without re-minting its `tabId`.
     @discardableResult
     mutating func claimNewTabs(
         parsedAfter: [ParsedTab],
         beforeTabs: [ParsedTab],
         group: String,
-        ownerKey: String,
-        now: Date,
         makeCurrent: Bool = true
     ) -> ClaimOutcome {
-        let hasNetNewTabs = parsedAfter.count > beforeTabs.count
-        if let err = checkAmbiguity(for: parsedAfter, allowNewSpawn: hasNetNewTabs) {
-            return ClaimOutcome(spawned: [], error: err)
+        if parsedAfter.isEmpty && !groups.isEmpty {
+            return ClaimOutcome(spawned: [], error: "Browser returned an empty tab list while active tab groups exist; preserving state.")
         }
+        let hasNetNewTabs = parsedAfter.count > beforeTabs.count
         var (updated, usedIds, matchedIndices) = matchTrackedTabs(parsed: parsedAfter)
         var newRecords: [TabRecord] = []
 
-        // Preserve any existing tracked tabs at their index (e.g. in-place navigation),
-        // and only mint new tabs when tab count increased.
         for p in parsedAfter where !matchedIndices.contains(p.index) {
             if let match = tabsById.values.first(where: { !usedIds.contains($0.tabId) && $0.index == p.index }) {
                 var rec = match
@@ -335,23 +280,16 @@ struct BrowserTabCoordinator: Sendable {
         tabsById = updated
 
         if !newRecords.isEmpty {
-            var lease = leases[group] ?? GroupLease(
-                group: group,
-                ownerKey: ownerKey,
-                currentTabId: newRecords.last?.tabId,
-                lastActivity: now,
-                tabIds: []
-            )
-            for r in newRecords where !lease.tabIds.contains(r.tabId) {
-                lease.tabIds.append(r.tabId)
+            var grp = groups[group] ?? TabGroup(group: group, currentTabId: newRecords.last?.tabId, tabIds: [])
+            for r in newRecords where !grp.tabIds.contains(r.tabId) {
+                grp.tabIds.append(r.tabId)
             }
             if makeCurrent, let last = newRecords.last {
-                lease.currentTabId = last.tabId
-                callerCurrentGroup[ownerKey] = group
+                grp.currentTabId = last.tabId
+                currentGroup = group
                 activeBackendIndex = last.index
             }
-            lease.lastActivity = now
-            leases[group] = lease
+            groups[group] = grp
         }
         return ClaimOutcome(spawned: newRecords, error: nil)
     }
@@ -364,18 +302,16 @@ struct BrowserTabCoordinator: Sendable {
                 tabsById[id]?.index = idx - 1
             }
         }
-        if let g = rec.group, var lease = leases[g] {
-            lease.tabIds.removeAll { $0 == tabId }
-            if lease.currentTabId == tabId {
-                lease.currentTabId = lease.tabIds.first
+        if let g = rec.group, var grp = groups[g] {
+            grp.tabIds.removeAll { $0 == tabId }
+            if grp.currentTabId == tabId {
+                grp.currentTabId = grp.tabIds.first
             }
-            if lease.tabIds.isEmpty {
-                leases.removeValue(forKey: g)
-                for (k, v) in callerCurrentGroup where v == g {
-                    callerCurrentGroup.removeValue(forKey: k)
-                }
+            if grp.tabIds.isEmpty {
+                groups.removeValue(forKey: g)
+                if currentGroup == g { currentGroup = nil }
             } else {
-                leases[g] = lease
+                groups[g] = grp
             }
         }
         activeBackendIndex = nil
@@ -390,9 +326,7 @@ struct BrowserTabCoordinator: Sendable {
     mutating func resolveTarget(
         tabArg: String?,
         groupArg: String?,
-        indexArg: Int?,
-        callerKey: String,
-        now: Date
+        indexArg: Int?
     ) -> Resolution {
         if let tabArg {
             guard let rec = lookupTab(tabArg) else {
@@ -401,13 +335,9 @@ struct BrowserTabCoordinator: Sendable {
             if let groupArg, rec.group != groupArg {
                 return .error("Tab '\(tabArg)' does not belong to group '\(groupArg)'.")
             }
-            if let g = rec.group, let lease = leases[g], lease.ownerKey != callerKey {
-                return .error("Tab '\(rec.tabId)' in group '\(g)' is leased by another caller.")
-            }
             if let g = rec.group {
-                leases[g]?.currentTabId = rec.tabId
-                leases[g]?.lastActivity = now
-                callerCurrentGroup[callerKey] = g
+                groups[g]?.currentTabId = rec.tabId
+                currentGroup = g
             }
             return .tab(rec)
         }
@@ -417,13 +347,9 @@ struct BrowserTabCoordinator: Sendable {
                 if let groupArg, rec.group != groupArg {
                     return .error("Tab index \(indexArg) does not belong to group '\(groupArg)'.")
                 }
-                if let g = rec.group, let lease = leases[g], lease.ownerKey != callerKey {
-                    return .error("Tab '\(rec.tabId)' in group '\(g)' is leased by another caller.")
-                }
                 if let g = rec.group {
-                    leases[g]?.currentTabId = rec.tabId
-                    leases[g]?.lastActivity = now
-                    callerCurrentGroup[callerKey] = g
+                    groups[g]?.currentTabId = rec.tabId
+                    currentGroup = g
                 }
                 return .tab(rec)
             }
@@ -431,40 +357,23 @@ struct BrowserTabCoordinator: Sendable {
         }
 
         if let groupArg {
-            guard var lease = leases[groupArg] else {
-                return .error("Unknown or expired tab group '\(groupArg)'.")
+            guard let grp = groups[groupArg] else {
+                return .error("Unknown tab group '\(groupArg)'.")
             }
-            guard lease.ownerKey == callerKey else {
-                return .error("Tab group '\(groupArg)' is leased by another caller.")
-            }
-            guard let curId = lease.currentTabId, let rec = tabsById[curId] else {
+            guard let curId = grp.currentTabId, let rec = tabsById[curId] else {
                 return .error("Tab group '\(groupArg)' has no active tab.")
             }
-            lease.lastActivity = now
-            leases[groupArg] = lease
-            callerCurrentGroup[callerKey] = groupArg
+            currentGroup = groupArg
             return .tab(rec)
         }
 
-        // Neither tab nor group specified: use caller's recorded current group tab if present.
-        if let g = callerCurrentGroup[callerKey],
-           var lease = leases[g],
-           lease.ownerKey == callerKey,
-           let curId = lease.currentTabId,
+        if let g = currentGroup,
+           let grp = groups[g],
+           let curId = grp.currentTabId,
            let rec = tabsById[curId] {
-            lease.lastActivity = now
-            leases[g] = lease
             return .tab(rec)
         }
 
-        // Legacy unowned path: check if the currently active backend tab is leased by someone else.
-        if let activeIdx = activeBackendIndex,
-           let rec = tabsById.values.first(where: { $0.index == activeIdx }),
-           let g = rec.group,
-           let lease = leases[g],
-           lease.ownerKey != callerKey {
-            return .error("Active tab '\(rec.tabId)' in group '\(g)' is leased by another caller. Pass your own tab or group.")
-        }
         return .legacyNoTarget
     }
 

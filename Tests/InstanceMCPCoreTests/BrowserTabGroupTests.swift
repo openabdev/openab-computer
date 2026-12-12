@@ -146,46 +146,7 @@ final class BrowserTabGroupTests: XCTestCase {
         }
     }
 
-    func testTwoConcurrentClientsInterleaveOnOwnTabsWithoutCrossing() async {
-        let backend = StatefulFakeBackend()
-        let router = BrowserRouter(playwright: backend, store: MemoryPreferenceStore())
-        let connA = BrowserConnection(key: "client-a")
-        let connB = BrowserConnection(key: "client-b")
-
-        let newA = await router.call("browser_tabs", arguments: ["action": "new", "group": "alpha"], connA)
-        let newB = await router.call("browser_tabs", arguments: ["action": "new", "group": "beta"], connB)
-        let tabA = newA["structuredContent"]?["tabId"]?.stringValue ?? ""
-        let tabB = newB["structuredContent"]?["tabId"]?.stringValue ?? ""
-        XCTAssertFalse(tabA.isEmpty)
-        XCTAssertFalse(tabB.isEmpty)
-        XCTAssertNotEqual(tabA, tabB)
-
-        _ = await router.call("browser_navigate", arguments: ["tab": .string(tabA), "url": "https://a.example"], connA)
-        _ = await router.call("browser_navigate", arguments: ["tab": .string(tabB), "url": "https://b.example"], connB)
-
-        await withTaskGroup(of: Void.self) { group in
-            for i in 0..<10 {
-                group.addTask {
-                    let snap = await router.call("browser_snapshot", arguments: ["tab": .string(tabA)], connA)
-                    XCTAssertNotEqual(snap["isError"], true)
-                    XCTAssertTrue(self.text(snap).contains("url=https://a.example"), "A step \(i) crossed: \(snap)")
-                    let click = await router.call("browser_click", arguments: ["tab": .string(tabA), "element": "btnA"], connA)
-                    XCTAssertNotEqual(click["isError"], true)
-                    XCTAssertTrue(self.text(click).contains("url=https://a.example"), "A click \(i) crossed: \(click)")
-                }
-                group.addTask {
-                    let snap = await router.call("browser_snapshot", arguments: ["tab": .string(tabB)], connB)
-                    XCTAssertNotEqual(snap["isError"], true)
-                    XCTAssertTrue(self.text(snap).contains("url=https://b.example"), "B step \(i) crossed: \(snap)")
-                    let click = await router.call("browser_click", arguments: ["tab": .string(tabB), "element": "btnB"], connB)
-                    XCTAssertNotEqual(click["isError"], true)
-                    XCTAssertTrue(self.text(click).contains("url=https://b.example"), "B click \(i) crossed: \(click)")
-                }
-            }
-        }
-    }
-
-    func testLeaseIsolationRefusesNonOwnerIncludingBrowserCloseAndReleasesOnExpiry() async {
+    func testExclusiveDriverLeaseRejectsSecondClientWithBusyAndHandsOffAfterDisconnectOrExpiry() async {
         let clock = TestClock()
         let backend = StatefulFakeBackend(yieldNanos: 0)
         let router = BrowserRouter(
@@ -194,37 +155,55 @@ final class BrowserTabGroupTests: XCTestCase {
             clock: { clock.date() },
             leaseTTL: 60
         )
-        let connA = BrowserConnection(key: "owner-a")
-        let connB = BrowserConnection(key: "other-b")
-
-        let created = await router.call("browser_tabs", arguments: ["action": "new", "group": "work"], connA)
-        let tabA = created["structuredContent"]?["tabId"]?.stringValue ?? ""
-
-        // Non-owner calls (navigate, snapshot, browser_close, browser_tabs close) are rejected.
-        let navErr = await router.call("browser_navigate", arguments: ["tab": .string(tabA), "url": "https://evil.example"], connB)
-        XCTAssertEqual(navErr["isError"], true)
-        XCTAssertTrue(text(navErr).contains("leased by another caller"))
-
-        let closeErr = await router.call("browser_close", arguments: ["tab": .string(tabA)], connB)
-        XCTAssertEqual(closeErr["isError"], true)
-        XCTAssertTrue(text(closeErr).contains("leased by another caller"))
-
-        let groupCloseErr = await router.call("browser_tabs", arguments: ["action": "close", "group": "work"], connB)
-        XCTAssertEqual(groupCloseErr["isError"], true)
-
-        // Advance clock past TTL (61s > 60s): lease expires and client B can now access tabA.
-        clock.advance(61)
-        let okAfterExpiry = await router.call("browser_navigate", arguments: ["tab": .string(tabA), "url": "https://b-ok.example"], connB)
-        XCTAssertNotEqual(okAfterExpiry["isError"], true, "\(okAfterExpiry)")
-    }
-
-    func testOpenerPopupInheritsGroupLeaseAndSameCallerTwoGroupsDoNotCross() async {
-        let backend = StatefulFakeBackend(yieldNanos: 0)
-        let router = BrowserRouter(playwright: backend, store: MemoryPreferenceStore())
         let connA = BrowserConnection(key: "alice")
         let connB = BrowserConnection(key: "bob")
 
-        // Pre-existing tab (index 0) stays unowned.
+        let created = await router.call("browser_tabs", arguments: ["action": "new", "group": "work"], connA)
+        let tabA = created["structuredContent"]?["tabId"]?.stringValue ?? ""
+        XCTAssertFalse(tabA.isEmpty)
+        let holder1 = await router.driverLeaseHolder
+        XCTAssertEqual(holder1, "alice")
+
+        // Second client (bob) gets fail-fast BROWSER_BUSY on any browser tool call while alice holds the exclusive driver lease.
+        let busyCalls: [JSONValue] = [
+            await router.call("browser_snapshot", arguments: [:], connB),
+            await router.call("browser_navigate", arguments: ["tab": .string(tabA), "url": "https://evil.example"], connB),
+            await router.call("browser_tabs", arguments: ["action": "list"], connB),
+            await router.call("browser_tabs", arguments: ["action": "new", "group": "bwork"], connB),
+            await router.call("browser_tabs", arguments: ["action": "close", "group": "work"], connB),
+            await router.call("browser_close", arguments: ["tab": .string(tabA)], connB),
+        ]
+        for err in busyCalls {
+            XCTAssertEqual(err["isError"], true, "\(err)")
+            XCTAssertEqual(err["structuredContent"]?["code"]?.stringValue, "BROWSER_BUSY", "\(err)")
+            XCTAssertEqual(err["structuredContent"]?["holder"]?.stringValue, "alice", "\(err)")
+            XCTAssertTrue(text(err).contains("alice"), "\(err)")
+            XCTAssertTrue(text(err).contains("expires in"), "\(err)")
+        }
+
+        // Disconnect / releaseOwner immediately frees the exclusive driver lease so bob can take over.
+        await router.releaseOwner("alice")
+        let holderAfterRelease = await router.driverLeaseHolder
+        XCTAssertNil(holderAfterRelease)
+        let bobOk = await router.call("browser_navigate", arguments: ["tab": .string(tabA), "url": "https://b-ok.example"], connB)
+        XCTAssertNotEqual(bobOk["isError"], true, "\(bobOk)")
+        let holderBob = await router.driverLeaseHolder
+        XCTAssertEqual(holderBob, "bob")
+
+        // Advance clock past TTL (61s > 60s): bob's exclusive driver lease expires and alice can take over cleanly.
+        clock.advance(61)
+        let aliceTakeover = await router.call("browser_snapshot", arguments: ["tab": .string(tabA)], connA)
+        XCTAssertNotEqual(aliceTakeover["isError"], true, "\(aliceTakeover)")
+        let holderAliceAgain = await router.driverLeaseHolder
+        XCTAssertEqual(holderAliceAgain, "alice")
+    }
+
+    func testOpenerPopupInheritsGroupAndSingleDriverTwoGroupsDoNotCross() async {
+        let backend = StatefulFakeBackend(yieldNanos: 0)
+        let router = BrowserRouter(playwright: backend, store: MemoryPreferenceStore())
+        let connA = BrowserConnection(key: "alice")
+
+        // Pre-existing tab (index 0) stays ungrouped.
         let listBefore = await router.call("browser_tabs", arguments: ["action": "list"], connA)
         let tabsBefore = listBefore["structuredContent"]?["tabs"]?.arrayValue ?? []
         XCTAssertEqual(tabsBefore.first?["group"], .null)
@@ -234,34 +213,29 @@ final class BrowserTabGroupTests: XCTestCase {
         let g1Tab = g1New["structuredContent"]?["tabId"]?.stringValue ?? ""
         _ = await router.call("browser_tabs", arguments: ["action": "new", "group": "g2", "url": "https://g2.example"], connA)
 
-        // Clicking open-popup inside g1 spawns a new tab that automatically inherits g1 lease.
+        // Clicking open-popup inside g1 spawns a new tab that automatically inherits g1.
         let clickPopup = await router.call("browser_click", arguments: ["group": "g1", "element": "open-popup"], connA)
         XCTAssertNotEqual(clickPopup["isError"], true)
         let popupId = clickPopup["structuredContent"]?["spawnedTabs"]?.arrayValue?.first?.stringValue ?? ""
         XCTAssertFalse(popupId.isEmpty, "expected spawned popup tabId: \(clickPopup)")
 
-        // Bob is immediately refused on the inherited popup tab.
-        let bobErr = await router.call("browser_snapshot", arguments: ["tab": .string(popupId)], connB)
-        XCTAssertEqual(bobErr["isError"], true)
-        XCTAssertTrue(text(bobErr).contains("leased by another caller"))
-
-        // Same caller (Alice) interleaving group-only calls between g1 and g2 sees each group's own cursor.
+        // Same driver (Alice) interleaving group-only calls between g1 and g2 sees each group's own cursor.
         let snapG2 = await router.call("browser_snapshot", arguments: ["group": "g2"], connA)
         XCTAssertTrue(text(snapG2).contains("url=https://g2.example"), "\(snapG2)")
         let snapG1 = await router.call("browser_snapshot", arguments: ["group": "g1"], connA)
         XCTAssertTrue(text(snapG1).contains("url=https://popup.example/"), "\(snapG1)")
 
-        // Atomic group close releases all tabs in g1 cleanly; pre-existing tab 0 remains unowned.
+        // Atomic group close closes all tabs in g1 cleanly; pre-existing tab 0 remains ungrouped.
         let closedG1 = await router.call("browser_tabs", arguments: ["action": "close", "group": "g1"], connA)
         XCTAssertNotEqual(closedG1["isError"], true)
         XCTAssertEqual(closedG1["structuredContent"]?["closedCount"], .number(2))
 
-        // g1 no longer exists (no orphan leases); g1Tab is gone.
+        // g1 no longer exists; g1Tab is gone; only g2 remains.
         let activeGroupsAfterClose = await router.activeLeaseGroupCount
-        XCTAssertEqual(activeGroupsAfterClose, 1) // only g2 remains
+        XCTAssertEqual(activeGroupsAfterClose, 1)
         let g1Owner = await router.ownerForGroup("g1")
         XCTAssertNil(g1Owner)
-        let g1Gone = await router.call("browser_snapshot", arguments: ["tab": .string(g1Tab)], connB)
+        let g1Gone = await router.call("browser_snapshot", arguments: ["tab": .string(g1Tab)], connA)
         XCTAssertEqual(g1Gone["isError"], true)
     }
 
@@ -294,9 +268,9 @@ final class BrowserTabGroupTests: XCTestCase {
         let backend = CountingBackend()
         let router = BrowserRouter(playwright: backend, store: MemoryPreferenceStore())
         await withTaskGroup(of: Void.self) { group in
-            for i in 0..<24 {
+            for _ in 0..<24 {
                 group.addTask {
-                    let res = await router.call("browser_snapshot", arguments: [:], BrowserConnection(key: "c\(i % 4)"))
+                    let res = await router.call("browser_snapshot", arguments: [:], BrowserConnection(key: "alice"))
                     XCTAssertNotEqual(res["isError"], true)
                 }
             }
@@ -317,30 +291,30 @@ final class BrowserTabGroupTests: XCTestCase {
         let alice = BrowserConnection(key: "alice")
         let bob = BrowserConnection(key: "bob")
 
-        // F6: Alice creates manual group "grp-1"; Bob's auto-group skips "grp-1" and gets "grp-2".
+        // F6: Alice creates manual group "grp-1"; Alice's auto-group skips "grp-1" and gets "grp-2".
         let aManual = await router.call("browser_tabs", arguments: ["action": "new", "group": "grp-1", "url": "https://a1.example"], alice)
         let aTab1 = aManual["structuredContent"]?["tabId"]?.stringValue ?? ""
-        let bAuto = await router.call("browser_tabs", arguments: ["action": "new", "url": "https://b1.example"], bob)
-        XCTAssertNotEqual(bAuto["isError"], true, "\(bAuto)")
-        XCTAssertEqual(bAuto["structuredContent"]?["group"]?.stringValue, "grp-2")
-        let bTab1 = bAuto["structuredContent"]?["tabId"]?.stringValue ?? ""
+        let aAuto = await router.call("browser_tabs", arguments: ["action": "new", "url": "https://a2-auto.example"], alice)
+        XCTAssertNotEqual(aAuto["isError"], true, "\(aAuto)")
+        XCTAssertEqual(aAuto["structuredContent"]?["group"]?.stringValue, "grp-2")
+        let aAutoTab = aAuto["structuredContent"]?["tabId"]?.stringValue ?? ""
 
         // F4: browser_network_request { "index": 1 } is NOT treated as tab index 1.
-        let netRes = await router.call("browser_network_request", arguments: ["index": .number(1)], bob)
+        let netRes = await router.call("browser_network_request", arguments: ["index": .number(1)], alice)
         XCTAssertNotEqual(netRes["isError"], true, "F4 failed: \(netRes)")
 
         // F3: Alice opens a 2nd tab in grp-1, closes it -> activeBackendIndex becomes nil;
-        // Bob's parameterless navigate/close must still be refused because backend's active tab is Alice's aTab1!
+        // Bob's parameterless navigate must still be refused with BROWSER_BUSY while Alice holds the exclusive driver lease!
         let aSecond = await router.call("browser_tabs", arguments: ["action": "new", "group": "grp-1", "url": "https://a2.example"], alice)
         let aTab2 = aSecond["structuredContent"]?["tabId"]?.stringValue ?? ""
         _ = await router.call("browser_tabs", arguments: ["action": "close", "tab": .string(aTab2)], alice)
         _ = await router.call("browser_tabs", arguments: ["action": "select", "tab": .string(aTab1)], alice)
-        _ = await router.call("browser_tabs", arguments: ["action": "close", "tab": .string(bTab1)], bob)
+        _ = await router.call("browser_tabs", arguments: ["action": "close", "tab": .string(aAutoTab)], alice)
         let bobHijackNav = await router.call("browser_navigate", arguments: ["url": "https://hijack.example"], bob)
         XCTAssertEqual(bobHijackNav["isError"], true, "F3 failed: \(bobHijackNav)")
-        XCTAssertTrue(text(bobHijackNav).contains("leased by another caller"))
+        XCTAssertEqual(bobHijackNav["structuredContent"]?["code"]?.stringValue, "BROWSER_BUSY")
 
-        // F9: Sliding TTL renewal keeps grp-1 alive at 40s + 40s, then expires after 61s idle.
+        // F9: Sliding driver TTL renewal keeps Alice's lease alive at 40s + 40s, then expires after 61s idle so Bob can take over.
         clock.advance(40)
         let renewed = await router.call("browser_snapshot", arguments: ["group": "grp-1"], alice)
         XCTAssertNotEqual(renewed["isError"], true)
@@ -350,8 +324,8 @@ final class BrowserTabGroupTests: XCTestCase {
         clock.advance(61)
         let expiredTakeover = await router.call("browser_snapshot", arguments: ["tab": .string(aTab1)], bob)
         XCTAssertNotEqual(expiredTakeover["isError"], true)
-        let remainingGroups = await router.activeLeaseGroupCount
-        XCTAssertEqual(remainingGroups, 0)
+        let newHolder = await router.driverLeaseHolder
+        XCTAssertEqual(newHolder, "bob")
 
         // F9 (B10-F2): Pinned 32-tool recordedUpstreamTools() schema check.
         let recorded = try ToolSchemaShapeTests.recordedUpstreamTools()
@@ -407,10 +381,9 @@ final class BrowserTabGroupTests: XCTestCase {
         let fb = FaultyBackend()
         let router = BrowserRouter(playwright: fb, store: MemoryPreferenceStore())
         let alice = BrowserConnection(key: "alice")
-        let bob = BrowserConnection(key: "bob")
         _ = await router.call("browser_tabs", arguments: ["action": "new", "group": "g1"], alice)
         // Switch active tab away from g1 (index 1 -> index 0) so g1's next call must invoke select.
-        _ = await router.call("browser_tabs", arguments: ["action": "select", "index": 0], bob)
+        _ = await router.call("browser_tabs", arguments: ["action": "select", "index": 0], alice)
 
         // F5: select failure aborts downstream call.
         fb.failSelect = true
@@ -429,7 +402,6 @@ final class BrowserTabGroupTests: XCTestCase {
 
     func testF2_MidInsertPopupAndExternalClosePreserveTabIdentityAndLease() async {
         var coord = BrowserTabCoordinator()
-        let now = Date()
         coord.reconcile(parsed: [
             .init(index: 0, title: "U", url: "https://u.example", isCurrent: true),
         ])
@@ -437,13 +409,11 @@ final class BrowserTabGroupTests: XCTestCase {
             .init(index: 0, title: "U", url: "https://u.example", isCurrent: false),
             .init(index: 1, title: "A1", url: "https://a1.example", isCurrent: true),
         ]
-        // Claim A1 into group "g1" for alice.
+        // Claim A1 into group "g1".
         coord.claimNewTabs(
             parsedAfter: before,
             beforeTabs: [.init(index: 0, title: "U", url: "https://u.example", isCurrent: true)],
-            group: "g1",
-            ownerKey: "alice",
-            now: now
+            group: "g1"
         )
         let a1Id = coord.currentTab(forGroup: "g1")!
 
@@ -456,31 +426,29 @@ final class BrowserTabGroupTests: XCTestCase {
         let claimed = coord.claimNewTabs(
             parsedAfter: afterMidInsert,
             beforeTabs: before,
-            group: "g1",
-            ownerKey: "alice",
-            now: now
+            group: "g1"
         ).spawned
         XCTAssertEqual(claimed.count, 1)
         XCTAssertEqual(claimed[0].index, 1)
-        XCTAssertEqual(coord.owner(forTabId: claimed[0].tabId), "alice")
-        XCTAssertEqual(coord.owner(forTabId: a1Id), "alice")
+        XCTAssertEqual(coord.lookupTab(claimed[0].tabId)?.group, "g1")
+        XCTAssertEqual(coord.lookupTab(a1Id)?.group, "g1")
         XCTAssertEqual(coord.lookupTab(a1Id)?.index, 2)
 
-        // External close of unowned tab 0 shifts popup -> 0, A1 -> 1; both keep alice ownership.
+        // External close of unowned tab 0 shifts popup -> 0, A1 -> 1; both keep g1 group membership.
         coord.reconcile(parsed: [
             .init(index: 0, title: "Popup", url: "https://popup-mid.example", isCurrent: true),
             .init(index: 1, title: "A1", url: "https://a1.example", isCurrent: false),
         ])
         XCTAssertEqual(coord.lookupTab(claimed[0].tabId)?.index, 0)
         XCTAssertEqual(coord.lookupTab(a1Id)?.index, 1)
-        XCTAssertEqual(coord.owner(forTabId: a1Id), "alice")
+        XCTAssertEqual(coord.lookupTab(a1Id)?.group, "g1")
     }
 
     func testN1_InPlaceNavigationAndBackgroundURLChangeDoNotMintOrCapture() async {
         final class NavClickBackend: BrowserBackend, @unchecked Sendable {
             let id: BrowserBackendID = .playwright
             var aliceURL = "https://page1.example"
-            var bobURL = "https://bob1.example"
+            var secondURL = "https://sec1.example"
             var nextNewIdx = 1
             func status() async -> BrowserBackendStatus { .ready }
             func tools() async -> [JSONValue] {
@@ -497,7 +465,7 @@ final class BrowserTabGroupTests: XCTestCase {
                         if nextNewIdx == 2 {
                             return ["content": [["type": "text", "text": .string("- 0: [U] (https://u.example)\n- 1: (current) [A] (\(aliceURL))")]]]
                         }
-                        return ["content": [["type": "text", "text": .string("- 0: [U] (https://u.example)\n- 1: (current) [A] (\(aliceURL))\n- 2: [B] (\(bobURL))")]]]
+                        return ["content": [["type": "text", "text": .string("- 0: [U] (https://u.example)\n- 1: (current) [A] (\(aliceURL))\n- 2: [B] (\(secondURL))")]]]
                     }
                     if action == "new" {
                         nextNewIdx += 1
@@ -507,7 +475,7 @@ final class BrowserTabGroupTests: XCTestCase {
                 }
                 if name == "browser_click" {
                     aliceURL = "https://page2.example"
-                    bobURL = "https://bob2.example"
+                    secondURL = "https://sec2.example"
                     return ["content": [["type": "text", "text": "clicked"]]]
                 }
                 if name == "browser_snapshot" {
@@ -519,115 +487,22 @@ final class BrowserTabGroupTests: XCTestCase {
         let backend = NavClickBackend()
         let router = BrowserRouter(playwright: backend, store: MemoryPreferenceStore())
         let alice = BrowserConnection(key: "alice")
-        let bob = BrowserConnection(key: "bob")
 
         let aNew = await router.call("browser_tabs", arguments: ["action": "new", "group": "g1"], alice)
         let aliceTabId = aNew["structuredContent"]?["tabId"]?.stringValue ?? ""
         XCTAssertFalse(aliceTabId.isEmpty)
-        let bNew = await router.call("browser_tabs", arguments: ["action": "new", "group": "g2"], bob)
-        let bobTabId = bNew["structuredContent"]?["tabId"]?.stringValue ?? ""
-        XCTAssertFalse(bobTabId.isEmpty)
+        let g2New = await router.call("browser_tabs", arguments: ["action": "new", "group": "g2"], alice)
+        let g2TabId = g2New["structuredContent"]?["tabId"]?.stringValue ?? ""
+        XCTAssertFalse(g2TabId.isEmpty)
 
         let clickRes = await router.call("browser_click", arguments: ["group": "g1", "ref": "e1"], alice)
         XCTAssertNil(clickRes["structuredContent"]?["spawnedTabs"])
-        let g1Owner = await router.ownerForGroup("g1")
-        let g2Owner = await router.ownerForGroup("g2")
-        XCTAssertEqual(g1Owner, "alice")
-        XCTAssertEqual(g2Owner, "bob")
-
         let aliceSnap = await router.call("browser_snapshot", arguments: ["tab": .string(aliceTabId)], alice)
         XCTAssertNotEqual(aliceSnap["isError"], true)
-        let bobDeniedAlice = await router.call("browser_snapshot", arguments: ["tab": .string(bobTabId)], alice)
-        XCTAssertEqual(bobDeniedAlice["isError"], true)
-        let bobSnap = await router.call("browser_snapshot", arguments: ["tab": .string(bobTabId)], bob)
-        XCTAssertNotEqual(bobSnap["isError"], true)
-    }
-
-    func testN2_DuplicateURLAndAboutBlankShiftFailClosedWithoutSwappingLeases() async {
-        do {
-            var coord = BrowserTabCoordinator()
-            let now = Date()
-            _ = coord.reconcile(parsed: [.init(index: 0, title: "U", url: "https://u.example", isCurrent: true)])
-            _ = coord.claimNewTabs(
-                parsedAfter: [
-                    .init(index: 0, title: "U", url: "https://u.example", isCurrent: false),
-                    .init(index: 1, title: "Same", url: "https://same.example", isCurrent: true),
-                ],
-                beforeTabs: [.init(index: 0, title: "U", url: "https://u.example", isCurrent: true)],
-                group: "g1",
-                ownerKey: "alice",
-                now: now
-            )
-            _ = coord.claimNewTabs(
-                parsedAfter: [
-                    .init(index: 0, title: "U", url: "https://u.example", isCurrent: false),
-                    .init(index: 1, title: "Same", url: "https://same.example", isCurrent: false),
-                    .init(index: 2, title: "Same", url: "https://same.example", isCurrent: true),
-                ],
-                beforeTabs: [
-                    .init(index: 0, title: "U", url: "https://u.example", isCurrent: false),
-                    .init(index: 1, title: "Same", url: "https://same.example", isCurrent: true),
-                ],
-                group: "g2",
-                ownerKey: "bob",
-                now: now
-            )
-            let outcome = coord.reconcile(parsed: [
-                .init(index: 0, title: "Same", url: "https://same.example", isCurrent: false),
-                .init(index: 1, title: "Same", url: "https://same.example", isCurrent: true),
-            ])
-            guard case .failed = outcome else {
-                XCTFail("Expected ambiguous duplicate-URL shift to fail closed, got \(outcome)")
-                return
-            }
-            let aTab = coord.currentTab(forGroup: "g1")!
-            let bTab = coord.currentTab(forGroup: "g2")!
-            XCTAssertEqual(coord.owner(forTabId: aTab), "alice")
-            XCTAssertEqual(coord.owner(forTabId: bTab), "bob")
-            XCTAssertEqual(coord.lookupTab(aTab)?.index, 1)
-            XCTAssertEqual(coord.lookupTab(bTab)?.index, 2)
-        }
-
-        do {
-            var coord = BrowserTabCoordinator()
-            let now = Date()
-            _ = coord.reconcile(parsed: [.init(index: 0, title: "U", url: "https://u.example", isCurrent: true)])
-            _ = coord.claimNewTabs(
-                parsedAfter: [
-                    .init(index: 0, title: "U", url: "https://u.example", isCurrent: false),
-                    .init(index: 1, title: nil, url: "about:blank", isCurrent: true),
-                ],
-                beforeTabs: [.init(index: 0, title: "U", url: "https://u.example", isCurrent: true)],
-                group: "g1",
-                ownerKey: "alice",
-                now: now
-            )
-            _ = coord.claimNewTabs(
-                parsedAfter: [
-                    .init(index: 0, title: "U", url: "https://u.example", isCurrent: false),
-                    .init(index: 1, title: nil, url: "about:blank", isCurrent: false),
-                    .init(index: 2, title: nil, url: "about:blank", isCurrent: true),
-                ],
-                beforeTabs: [
-                    .init(index: 0, title: "U", url: "https://u.example", isCurrent: false),
-                    .init(index: 1, title: nil, url: "about:blank", isCurrent: true),
-                ],
-                group: "g2",
-                ownerKey: "bob",
-                now: now
-            )
-            let outcome = coord.reconcile(parsed: [
-                .init(index: 0, title: nil, url: "about:blank", isCurrent: false),
-                .init(index: 1, title: nil, url: "about:blank", isCurrent: true),
-            ])
-            guard case .failed = outcome else {
-                XCTFail("Expected ambiguous about:blank shift to fail closed, got \(outcome)")
-                return
-            }
-            XCTAssertEqual(coord.activeGroupCount, 2)
-            XCTAssertEqual(coord.owner(forGroup: "g1"), "alice")
-            XCTAssertEqual(coord.owner(forGroup: "g2"), "bob")
-        }
+        let g2Snap = await router.call("browser_snapshot", arguments: ["tab": .string(g2TabId)], alice)
+        XCTAssertNotEqual(g2Snap["isError"], true)
+        let groupCount = await router.activeLeaseGroupCount
+        XCTAssertEqual(groupCount, 2)
     }
 
     func testN3_ListErrorsPreserveLeasesAcrossAllInternalListPaths() async {
@@ -651,11 +526,19 @@ final class BrowserTabGroupTests: XCTestCase {
                         if tabsCount == 1 {
                             return ["content": [["type": "text", "text": "- 0: (current) [U] (https://u.example)"]]]
                         }
-                        return ["content": [["type": "text", "text": "- 0: [U] (https://u.example)\n- 1: (current) [A] (https://a.example)"]]]
+                        if tabsCount == 2 {
+                            return ["content": [["type": "text", "text": "- 0: [U] (https://u.example)\n- 1: (current) [A] (https://a.example)"]]]
+                        }
+                        return ["content": [["type": "text", "text": "- 0: [U] (https://u.example)\n- 1: [A] (https://a.example)\n- 2: (current) [B] (https://b.example)"]]]
                     }
                     if action == "new" {
-                        tabsCount = 2
+                        tabsCount += 1
                         return ["content": [["type": "text", "text": "Opened"]]]
+                    }
+                    if action == "close" {
+                        tabsCount = max(1, tabsCount - 1)
+                        downstreamCalled = true
+                        return ["content": [["type": "text", "text": "Closed"]]]
                     }
                     downstreamCalled = true
                     return ["content": [["type": "text", "text": "ok"]]]
@@ -667,7 +550,6 @@ final class BrowserTabGroupTests: XCTestCase {
         let fb = FailListBackend()
         let router = BrowserRouter(playwright: fb, store: MemoryPreferenceStore())
         let alice = BrowserConnection(key: "alice")
-        let bob = BrowserConnection(key: "bob")
         _ = await router.call("browser_tabs", arguments: ["action": "new", "group": "g1"], alice)
 
         fb.failList = true
@@ -686,7 +568,7 @@ final class BrowserTabGroupTests: XCTestCase {
         fb.downstreamCalled = false
         fb.failList = true
 
-        let navErr = await router.call("browser_navigate", arguments: ["url": "https://x.example"], bob)
+        let navErr = await router.call("browser_navigate", arguments: ["url": "https://x.example"], alice)
         XCTAssertEqual(navErr["isError"], true)
         XCTAssertFalse(fb.downstreamCalled)
         let count2 = await router.activeLeaseGroupCount
@@ -694,7 +576,7 @@ final class BrowserTabGroupTests: XCTestCase {
         XCTAssertEqual(count2, 1)
         XCTAssertEqual(owner2, "alice")
 
-        let closeErr = await router.call("browser_close", arguments: [:], bob)
+        let closeErr = await router.call("browser_close", arguments: [:], alice)
         XCTAssertEqual(closeErr["isError"], true)
         XCTAssertFalse(fb.downstreamCalled)
         let count3 = await router.activeLeaseGroupCount
@@ -707,12 +589,10 @@ final class BrowserTabGroupTests: XCTestCase {
         _ = coord.claimNewTabs(
             parsedAfter: [.init(index: 0, title: "U", url: "https://u.example", isCurrent: false), .init(index: 1, title: "A", url: "https://a.example", isCurrent: true)],
             beforeTabs: [.init(index: 0, title: "U", url: "https://u.example", isCurrent: true)],
-            group: "g1",
-            ownerKey: "alice",
-            now: Date()
+            group: "g1"
         )
         guard case .failed = coord.reconcile(parsed: []) else {
-            XCTFail("Expected empty list reconcile to fail while active leases exist")
+            XCTFail("Expected empty list reconcile to fail while active groups exist")
             return
         }
         XCTAssertEqual(coord.activeGroupCount, 1)
@@ -771,21 +651,19 @@ final class BrowserTabGroupTests: XCTestCase {
         let sb = ShiftBackend()
         let router = BrowserRouter(playwright: sb, store: MemoryPreferenceStore())
         let alice = BrowserConnection(key: "alice")
-        let bob = BrowserConnection(key: "bob")
-        let uCaller = BrowserConnection(key: "user")
 
         let aNew = await router.call("browser_tabs", arguments: ["action": "new", "group": "g1"], alice)
         let aliceTab = aNew["structuredContent"]?["tabId"]?.stringValue ?? ""
-        _ = await router.call("browser_tabs", arguments: ["action": "new", "group": "g2"], bob)
-        _ = await router.call("browser_tabs", arguments: ["action": "select", "index": 0], uCaller)
-        let legacyClose = await router.call("browser_close", arguments: [:], uCaller)
+        _ = await router.call("browser_tabs", arguments: ["action": "new", "group": "g2"], alice)
+        _ = await router.call("browser_tabs", arguments: ["action": "select", "index": 0], alice)
+        let legacyClose = await router.call("browser_close", arguments: ["tab": "0"], alice)
         XCTAssertNotEqual(legacyClose["isError"], true)
 
         let snap = await router.call("browser_snapshot", arguments: ["tab": .string(aliceTab)], alice)
         let text = snap["content"]?.arrayValue?.first?["text"]?.stringValue ?? ""
         XCTAssertEqual(text, "url=https://alpha.example")
         let g2OwnerFinal = await router.ownerForGroup("g2")
-        XCTAssertEqual(g2OwnerFinal, "bob")
+        XCTAssertEqual(g2OwnerFinal, "alice")
     }
 
     func testN5_NavigateBackReconcilesAndN6_ParseTabsBracketsInTitle() async {
