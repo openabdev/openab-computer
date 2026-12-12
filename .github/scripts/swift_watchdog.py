@@ -24,7 +24,8 @@ def parse_iso(ts: str) -> dt.datetime:
 
 
 def gate_a_eligible(pr: dict[str, Any], repo: str) -> tuple[bool, str]:
-    """Return (eligible, reason) enforcing Gate A: same-repo branch + trusted author."""
+    """Authoritative Gate A check (shared by watchdog and gate job; dispatcher bash is fail-fast pre-filter).
+    Return (eligible, reason) enforcing Gate A: same-repo branch + trusted author."""
     if pr.get("state") != "open":
         return False, f"PR state is {pr.get('state')!r}, not 'open'"
     head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
@@ -131,6 +132,12 @@ def cmd_watch(gh: GitHubClient, repo: str) -> int:
         print(f"PR #{num} ({sha[:7]}): fallback={trigger} ({reason})")
         if trigger:
             gh.request("POST", f"/repos/{repo}/issues/{num}/labels", {"labels": [FALLBACK_LABEL]})
+            # GITHUB_TOKEN label events do not cascade to pull_request_target(labeled); dispatch directly (F1).
+            gh.request(
+                "POST",
+                f"/repos/{repo}/actions/workflows/swift-selfhosted.yml/dispatches",
+                {"ref": "main", "inputs": {"pr_number": str(num), "head_sha": sha}},
+            )
     return 0
 
 

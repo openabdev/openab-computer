@@ -84,6 +84,43 @@ class SwiftWatchdogTests(unittest.TestCase):
         labelled_trigger, _ = sw.needs_hosted_fallback(now=NOW, pr=make_pr(labels=["ci-selfhosted"]), repo=REPO, jobs=jobs)
         self.assertFalse(labelled_trigger)
 
+        for ext_assoc in ("NONE", "FIRST_TIME_CONTRIBUTOR"):
+            ext_trigger, _ = sw.needs_hosted_fallback(now=NOW, pr=make_pr(assoc=ext_assoc), repo=REPO, jobs=jobs)
+            self.assertFalse(ext_trigger)
+
+    def test_watchdog_z_suffix_queued_over_15m_f3(self) -> None:
+        pr = make_pr(assoc="OWNER")
+        # GitHub API returns Z-suffixed UTC timestamps; 16m before NOW (02:00Z -> 01:44:00Z).
+        z_jobs = [{"name": "Swift build & test", "status": "queued", "created_at": "2026-12-12T01:44:00Z"}]
+        trigger, reason = sw.needs_hosted_fallback(now=NOW, pr=pr, repo=REPO, jobs=z_jobs)
+        self.assertTrue(trigger, reason)
+
+    def test_cmd_watch_labels_and_directly_dispatches_selfhosted_f1(self) -> None:
+        class FakeGH:
+            def __init__(self) -> None:
+                self.posts: list[tuple[str, dict]] = []
+
+            def request(self, method: str, path: str, body: dict | None = None):
+                if method == "GET" and "/pulls?" in path:
+                    return [make_pr(assoc="OWNER", sha="abc1234")]
+                if method == "GET" and "/actions/workflows/ci.yml/runs" in path:
+                    return {"workflow_runs": [{"id": 555}]}
+                if method == "GET" and "/actions/runs/555/jobs" in path:
+                    return {"jobs": [{"name": "Swift build & test", "status": "completed", "conclusion": "cancelled"}]}
+                if method == "POST":
+                    self.posts.append((path, body or {}))
+                    return {}
+                raise AssertionError(f"unexpected {method} {path}")
+
+        gh = FakeGH()
+        rc = sw.cmd_watch(gh, REPO)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(gh.posts), 2)
+        self.assertEqual(gh.posts[0][0], f"/repos/{REPO}/issues/999/labels")
+        self.assertEqual(gh.posts[0][1], {"labels": ["ci-selfhosted"]})
+        self.assertEqual(gh.posts[1][0], f"/repos/{REPO}/actions/workflows/swift-selfhosted.yml/dispatches")
+        self.assertEqual(gh.posts[1][1], {"ref": "main", "inputs": {"pr_number": "999", "head_sha": "abc1234"}})
+
 
 if __name__ == "__main__":
     unittest.main()
