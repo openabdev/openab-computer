@@ -14,7 +14,7 @@ from typing import Any
 ALLOWED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 FALLBACK_LABEL = "ci-selfhosted"
 HOSTED_SWIFT_JOB_NAME = "Swift build & test"
-QUEUE_FALLBACK_SECS = 15 * 60
+QUEUE_FALLBACK_SECS = 5 * 60
 
 
 def parse_iso(ts: str) -> dt.datetime:
@@ -58,7 +58,7 @@ def needs_hosted_fallback(
     repo: str,
     jobs: list[dict[str, Any]],
 ) -> tuple[bool, str]:
-    """Decide whether an open PR's hosted Swift job stalled (>15m queued) or was cancelled."""
+    """Decide whether an open PR's hosted Swift job stalled (>5m queued) or was cancelled."""
     labels = {lbl.get("name") for lbl in pr.get("labels") or []}
     if FALLBACK_LABEL in labels:
         return False, "already labelled ci-selfhosted"

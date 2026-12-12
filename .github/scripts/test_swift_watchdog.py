@@ -66,13 +66,13 @@ class SwiftWatchdogTests(unittest.TestCase):
         trigger, _ = sw.needs_hosted_fallback(now=NOW, pr=pr, repo=REPO, jobs=jobs)
         self.assertTrue(trigger)
 
-    def test_watchdog_triggers_on_queued_over_15m_and_ignores_under_15m(self) -> None:
+    def test_watchdog_triggers_on_queued_over_5m_and_ignores_under_5m(self) -> None:
         pr = make_pr()
-        too_short = [{"name": "Swift build & test", "status": "queued", "created_at": (NOW - dt.timedelta(minutes=10)).isoformat()}]
+        too_short = [{"name": "Swift build & test", "status": "queued", "created_at": (NOW - dt.timedelta(minutes=4)).isoformat()}]
         trigger_short, _ = sw.needs_hosted_fallback(now=NOW, pr=pr, repo=REPO, jobs=too_short)
         self.assertFalse(trigger_short)
 
-        too_long = [{"name": "Swift build & test", "status": "queued", "created_at": (NOW - dt.timedelta(minutes=16)).isoformat()}]
+        too_long = [{"name": "Swift build & test", "status": "queued", "created_at": (NOW - dt.timedelta(minutes=6)).isoformat()}]
         trigger_long, _ = sw.needs_hosted_fallback(now=NOW, pr=pr, repo=REPO, jobs=too_long)
         self.assertTrue(trigger_long)
 
@@ -88,10 +88,10 @@ class SwiftWatchdogTests(unittest.TestCase):
             ext_trigger, _ = sw.needs_hosted_fallback(now=NOW, pr=make_pr(assoc=ext_assoc), repo=REPO, jobs=jobs)
             self.assertFalse(ext_trigger)
 
-    def test_watchdog_z_suffix_queued_over_15m_f3(self) -> None:
+    def test_watchdog_z_suffix_queued_over_5m_f3(self) -> None:
         pr = make_pr(assoc="OWNER")
-        # GitHub API returns Z-suffixed UTC timestamps; 16m before NOW (02:00Z -> 01:44:00Z).
-        z_jobs = [{"name": "Swift build & test", "status": "queued", "created_at": "2026-12-12T01:44:00Z"}]
+        # GitHub API returns Z-suffixed UTC timestamps; 6m before NOW (02:00Z -> 01:54:00Z).
+        z_jobs = [{"name": "Swift build & test", "status": "queued", "created_at": "2026-12-12T01:54:00Z"}]
         trigger, reason = sw.needs_hosted_fallback(now=NOW, pr=pr, repo=REPO, jobs=z_jobs)
         self.assertTrue(trigger, reason)
 
