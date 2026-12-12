@@ -202,7 +202,7 @@ final class MCPRequestGuardSocketTests: XCTestCase {
         let mgr = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate(.allowed), mint: MintCounter().mint)
         let port = try startServer(attach: mgr, seedHosts: true, allowLoopback: false)
         let body = #"{"runtime":"wss://127.0.0.1:9","session":"s1","profile":"observe","admin_credential":"fake-admin"}"#
-        let created = await status(port: port, raw: attachRequest("POST", "/attach", host: "host.example.ts.net:8443", body: body))
+        let created = await status(port: port, raw: attachRequest("POST", "/attach", host: "host.example.ts.net:8444", body: body))
         XCTAssertEqual(created, 202)
         let postHealth = await status(port: port, raw: "POST /healthz HTTP/1.1\r\nHost: evil.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         XCTAssertEqual(postHealth, 403)
