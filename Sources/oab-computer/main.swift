@@ -413,7 +413,23 @@ let tailnetDisabledForTests = false
 let expandedTokenFile = opts.tokenFile.map { ($0 as NSString).expandingTildeInPath }
 let tokenMonitor = expandedTokenFile.map { TokenFileMonitor(path: $0) }
 let liveTokenProvider = LiveTokenProvider(monitor: tokenMonitor, fallback: opts.token)
+/// `connect-room` (#330): on only when `<state>/connect-room.json` exists. A bad file is logged and leaves the action off.
+let connectRoomManager: ConnectRoomManager? = {
+    let configURL = StatePaths.connectRoomConfigURL(stateDirectory: opts.stateDirectory, home: firstRunHome ?? FirstRunSetup.homeDirectory())
+    guard FileManager.default.fileExists(atPath: configURL.path) else { return nil }
+    do {
+        let cfg = try ConnectRoomConfig.load(from: configURL)
+        log("connect-room: enabled for \(cfg.clients.count) pre-provisioned room client(s)")
+        return ConnectRoomManager(config: cfg,
+                                  stateURL: StatePaths.connectRoomStateURL(stateDirectory: opts.stateDirectory, home: firstRunHome ?? FirstRunSetup.homeDirectory()),
+                                  log: log)
+    } catch {
+        log("connect-room: disabled, \(error)")
+        return nil
+    }
+}()
 let endpoint = MCPHTTPEndpoint(path: opts.path, server: server, auth: auth, attach: attachManager,
+                               connectRoom: connectRoomManager,
                                tokenFile: expandedTokenFile, tokenMonitor: tokenMonitor, log: log)
 
 // Tailnet direct-bind (openabdev/openab-computer#288) is the sole network listener.

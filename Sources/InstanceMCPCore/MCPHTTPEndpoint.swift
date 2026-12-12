@@ -18,11 +18,14 @@ public actor MCPHTTPEndpoint {
     private let log: @Sendable (String) -> Void
     /// Reverse-attach grants (`/attach`). nil ⇒ the routes answer 404.
     private let attach: AttachManager?
+    /// The `connect-room` action (`/connect-room`, #330). nil ⇒ the routes answer 404.
+    private let connectRoom: ConnectRoomManager?
 
     public init(path: String = "/mcp", server: MCPServer, auth: AuthPolicy, attach: AttachManager? = nil,
+                connectRoom: ConnectRoomManager? = nil,
                 tokenFile: String? = nil, tokenMonitor: TokenFileMonitor? = nil,
                 log: @escaping @Sendable (String) -> Void = { _ in }) {
-        self.path = path; self.server = server; self.auth = auth; self.attach = attach
+        self.path = path; self.server = server; self.auth = auth; self.attach = attach; self.connectRoom = connectRoom
         self.tokenFile = tokenMonitor ?? tokenFile.map { TokenFileMonitor(path: $0) }
         self.log = log
     }
@@ -50,7 +53,8 @@ public actor MCPHTTPEndpoint {
         if req.path == "/healthz" { return .text(200, "ok\n") }
         let isAttach = attach != nil && (req.path == "/attach" || req.path.hasPrefix("/attach/"))
         let effectiveAuth = currentAuth()
-        guard req.path == path || isAttach else {
+        let isConnectRoom = connectRoom != nil && (req.path == "/connect-room" || req.path.hasPrefix("/connect-room/"))
+        guard req.path == path || isAttach || isConnectRoom else {
             if let auditLabel {
                 switch effectiveAuth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback,
                                             direct: direct, peerNode: peerNode) {
@@ -91,6 +95,10 @@ public actor MCPHTTPEndpoint {
             if isAttach {
                 auditLabel?("allow")
                 return await attachRoute(req, principal: who)
+            }
+            if isConnectRoom, let connectRoom {
+                auditLabel?("allow")
+                return await connectRoomRoute(req, manager: connectRoom, principal: who)
             }
             if req.method == "POST" {
                 let (resp, label) = await post(req, principal: who)

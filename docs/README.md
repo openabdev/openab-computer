@@ -15,6 +15,7 @@ and its status. Status is as of v0.12.0, except the Linux browser tier rows, whi
 | [UI tools](ui-tools.md) | `ui_snapshot` and `ui_action` (macOS only) | Current |
 | [Operator notes and gotchas](operators.md) | Lessons from deploys and operation | Current |
 | [Using with Antigravity (`agy`)](agy.md) | Configure `mcp_config.json` or use injected `OPENAB_TOOLS_MCP_URL` session grants | Current |
+| [Connect a session agent to a room](connect-room.md) | The `connect-room` action: connect, switch and disconnect a same-host agent, with agent kinds and the config file | Current |
 | [Releasing](releasing.md) | Artifacts, signing, notarization, Playwright pins, cutting a release | Current (maintainers) |
 
 ## Design records
