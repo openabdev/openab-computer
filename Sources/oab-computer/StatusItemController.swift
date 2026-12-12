@@ -762,23 +762,37 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         return (rawSession.isEmpty ? nil : rawSession, TimeInterval(lifetime.selectedItem?.tag ?? Int(AttachManager.defaultTTL)))
     }
 
-    private func showPairingCodeAlert(_ pairing: AttachManager.PairingCode) {
+    static func maskedPairingCode(_ code: String) -> String {
+        String(repeating: "•", count: min(max(code.count, 8), 16))
+    }
+
+    static func copyPairingCode(_ code: String, to pasteboard: NSPasteboard = .general) {
+        pasteboard.clearContents()
+        pasteboard.setString(code, forType: .string)
+    }
+
+    static func makePairingCodeAlert(_ pairing: AttachManager.PairingCode) -> (alert: NSAlert, codeField: NSTextField) {
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = "Owner pairing code ready"
         let ttlMinutes = max(1, Int(pairing.expiresAt.timeIntervalSinceNow.rounded() / 60))
-        alert.informativeText = "Give this single-use code to the agent to redeem via POST /attach on :8444. It expires in about \(ttlMinutes) minutes and is stored in memory only."
+        alert.informativeText = "Click Copy Code to copy this single-use code (kept masked on screen) and redeem via POST /attach on :8444. It expires in about \(ttlMinutes) minutes and is stored in memory only."
         let codeField = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
-        codeField.stringValue = pairing.code
+        codeField.stringValue = maskedPairingCode(pairing.code)
         codeField.isEditable = false
-        codeField.isSelectable = true
+        codeField.isSelectable = false
+        codeField.font = .monospacedSystemFont(ofSize: 13, weight: .medium)
         alert.accessoryView = codeField
         alert.addButton(withTitle: "Copy Code")
         alert.addButton(withTitle: "Done")
+        return (alert, codeField)
+    }
+
+    private func showPairingCodeAlert(_ pairing: AttachManager.PairingCode) {
+        let (alert, _) = Self.makePairingCodeAlert(pairing)
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertFirstButtonReturn {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(pairing.code, forType: .string)
+            Self.copyPairingCode(pairing.code)
         }
     }
 
