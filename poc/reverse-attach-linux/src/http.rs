@@ -2855,15 +2855,27 @@ mod direct_tests {
             None
         );
         assert_eq!(
-            direct_request_rejection(&make(Some("node.tail.ts.net"), None), Some(&allowed), default_port),
+            direct_request_rejection(
+                &make(Some("node.tail.ts.net"), None),
+                Some(&allowed),
+                default_port
+            ),
             None
         );
         assert_eq!(
-            direct_request_rejection(&make(Some("100.64.0.1:8444"), None), Some(&allowed), default_port),
+            direct_request_rejection(
+                &make(Some("100.64.0.1:8444"), None),
+                Some(&allowed),
+                default_port
+            ),
             None
         );
         assert_eq!(
-            direct_request_rejection(&make(Some("127.0.0.1:8444"), None), Some(&allowed), default_port),
+            direct_request_rejection(
+                &make(Some("127.0.0.1:8444"), None),
+                Some(&allowed),
+                default_port
+            ),
             Some("host not allowed\n")
         );
         assert_eq!(
@@ -2876,7 +2888,11 @@ mod direct_tests {
         );
         // Explicit custom-port fixture (non-default :8443) accepts :8443 and rejects :8444.
         assert_eq!(
-            direct_request_rejection(&make(Some("node.tail.ts.net:8443"), None), Some(&allowed), 8443),
+            direct_request_rejection(
+                &make(Some("node.tail.ts.net:8443"), None),
+                Some(&allowed),
+                8443
+            ),
             None
         );
         assert_eq!(
