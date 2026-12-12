@@ -21,7 +21,8 @@ public actor BrowserRouter {
     private let clock: @Sendable () -> Date
     private let log: @Sendable (String) -> Void
     private var last: [String: (id: BrowserBackendID, at: Date)] = [:]
-    private let callGate = BrowserCallGate()
+    private var gateLocked = false
+    private var gateWaiters: [CheckedContinuation<Void, Never>] = []
     private var tabCoordinator: BrowserTabCoordinator
 
     public init(appleEvents: (any BrowserBackend)? = nil, playwright: (any BrowserBackend)? = nil,
@@ -34,8 +35,30 @@ public actor BrowserRouter {
         self.log = log
     }
 
+    private func withCallGate<T: Sendable>(_ body: () async throws -> T) async rethrows -> T {
+        if gateLocked {
+            await withCheckedContinuation { cont in
+                gateWaiters.append(cont)
+            }
+        } else {
+            gateLocked = true
+        }
+        defer {
+            if gateWaiters.isEmpty {
+                gateLocked = false
+            } else {
+                let next = gateWaiters.removeFirst()
+                next.resume()
+            }
+        }
+        return try await body()
+    }
+
+    var activeLeaseGroupCount: Int { tabCoordinator.activeGroupCount }
+    func ownerForGroup(_ group: String) -> String? { tabCoordinator.owner(forGroup: group) }
+
     public func releaseOwner(_ ownerKey: String) async {
-        await callGate.withLock {
+        await withCallGate {
             tabCoordinator.releaseOwner(ownerKey)
         }
     }
@@ -144,7 +167,7 @@ public actor BrowserRouter {
             return Self.errorResult(why, backend: backend.id)
         }
         last[conn.key] = (backend.id, clock())
-        return await callGate.withLock {
+        return await withCallGate {
             await executeLocked(name, arguments: arguments, conn: conn, backend: backend)
         }
     }
@@ -188,11 +211,17 @@ public actor BrowserRouter {
                 )
             }
 
-            let indexArg = rawArgs["index"]?.intValue
+            if tabArg == nil, groupArg == nil, tabCoordinator.currentActiveIndex() == nil, tabCoordinator.hasActiveLeases {
+                let listRes = try await backend.call("browser_tabs", arguments: ["action": "list"])
+                tabCoordinator.reconcile(parsed: BrowserTabCoordinator.parseTabs(from: listRes))
+            }
+
+            // Only browser_tabs uses `index` as a tab selector; other tools (e.g. browser_network_request)
+            // have their own `index` semantics (F4).
             let resolution = tabCoordinator.resolveTarget(
                 tabArg: tabArg,
                 groupArg: groupArg,
-                indexArg: indexArg,
+                indexArg: nil,
                 callerKey: conn.key,
                 now: clock()
             )
@@ -205,31 +234,39 @@ public actor BrowserRouter {
             case .tab(let rec):
                 actingTab = rec
                 if tabCoordinator.currentActiveIndex() != rec.index {
-                    _ = try await backend.call(
+                    let selRes = try await backend.call(
                         "browser_tabs",
                         arguments: ["action": "select", "index": .number(Double(rec.index))]
                     )
+                    if selRes["isError"]?.boolValue == true {
+                        return Self.tag(selRes, backend: backend.id)
+                    }
                     tabCoordinator.recordActiveIndex(rec.index)
                 }
             }
 
             let canSpawnTab = Self.tabSpawningTools.contains(name)
-            var beforeIndices: Set<Int>?
+            var beforeTabs: [BrowserTabCoordinator.ParsedTab]?
             if canSpawnTab, let actingTab, actingTab.group != nil {
                 let listRes = try await backend.call("browser_tabs", arguments: ["action": "list"])
                 let parsed = BrowserTabCoordinator.parseTabs(from: listRes)
                 tabCoordinator.reconcile(parsed: parsed)
-                beforeIndices = Set(parsed.map(\.index))
+                beforeTabs = parsed
             }
 
             let r = try await backend.call(name, arguments: forwardedArgs)
 
-            if let beforeIndices, let actingGroup = actingTab?.group, r["isError"]?.boolValue != true {
+            if name == "browser_navigate", r["isError"]?.boolValue != true, actingTab != nil {
+                let listAfter = try await backend.call("browser_tabs", arguments: ["action": "list"])
+                tabCoordinator.reconcile(parsed: BrowserTabCoordinator.parseTabs(from: listAfter))
+            }
+
+            if let beforeTabs, let actingGroup = actingTab?.group, r["isError"]?.boolValue != true {
                 let listAfter = try await backend.call("browser_tabs", arguments: ["action": "list"])
                 let parsedAfter = BrowserTabCoordinator.parseTabs(from: listAfter)
                 let claimed = tabCoordinator.claimNewTabs(
                     parsedAfter: parsedAfter,
-                    beforeIndices: beforeIndices,
+                    beforeTabs: beforeTabs,
                     group: actingGroup,
                     ownerKey: conn.key,
                     now: clock()
@@ -276,7 +313,6 @@ public actor BrowserRouter {
             let beforeRes = try await backend.call("browser_tabs", arguments: ["action": "list"])
             let beforeParsed = BrowserTabCoordinator.parseTabs(from: beforeRes)
             tabCoordinator.reconcile(parsed: beforeParsed)
-            let beforeIndices = Set(beforeParsed.map(\.index))
 
             let r = try await backend.call("browser_tabs", arguments: forwardedArgs)
             if r["isError"]?.boolValue == true {
@@ -286,7 +322,7 @@ public actor BrowserRouter {
             let afterParsed = BrowserTabCoordinator.parseTabs(from: afterRes)
             let claimed = tabCoordinator.claimNewTabs(
                 parsedAfter: afterParsed,
-                beforeIndices: beforeIndices,
+                beforeTabs: beforeParsed,
                 group: targetGroup,
                 ownerKey: conn.key,
                 now: clock()
@@ -332,22 +368,26 @@ public actor BrowserRouter {
                 }
                 let listRes = try await backend.call("browser_tabs", arguments: ["action": "list"])
                 let records = tabCoordinator.reconcile(parsed: BrowserTabCoordinator.parseTabs(from: listRes))
-                let groupTabs = records.filter { $0.group == groupArg }
-                let indices = groupTabs.map(\.index).sorted(by: >)
-                for idx in indices {
-                    _ = try await backend.call(
+                let groupTabs = records
+                    .filter { $0.group == groupArg }
+                    .sorted { $0.index > $1.index }
+                var closedCount = 0
+                for member in groupTabs {
+                    let closeRes = try await backend.call(
                         "browser_tabs",
-                        arguments: ["action": "close", "index": .number(Double(idx))]
+                        arguments: ["action": "close", "index": .number(Double(member.index))]
                     )
-                }
-                for r in groupTabs {
-                    tabCoordinator.removeTab(r.tabId)
+                    if closeRes["isError"]?.boolValue == true {
+                        return Self.tag(closeRes, backend: backend.id)
+                    }
+                    tabCoordinator.removeTab(member.tabId)
+                    closedCount += 1
                 }
                 tabCoordinator.releaseGroup(groupArg)
                 tabCoordinator.recordActiveIndex(nil)
                 let summary: JSONValue = [
-                    "content": [["type": "text", "text": .string("Closed group '\(groupArg)' (\(indices.count) tab(s)).")]],
-                    "structuredContent": ["closedGroup": .string(groupArg), "closedCount": .number(Double(indices.count))],
+                    "content": [["type": "text", "text": .string("Closed group '\(groupArg)' (\(closedCount) tab(s)).")]],
+                    "structuredContent": ["closedGroup": .string(groupArg), "closedCount": .number(Double(closedCount))],
                 ]
                 return Self.tag(summary, backend: backend.id)
             }
@@ -397,6 +437,11 @@ public actor BrowserRouter {
         conn: BrowserConnection,
         backend: any BrowserBackend
     ) async throws -> JSONValue {
+        if tabArg == nil, groupArg == nil, indexArg == nil,
+           tabCoordinator.currentActiveIndex() == nil, tabCoordinator.hasActiveLeases {
+            let listRes = try await backend.call("browser_tabs", arguments: ["action": "list"])
+            tabCoordinator.reconcile(parsed: BrowserTabCoordinator.parseTabs(from: listRes))
+        }
         switch tabCoordinator.resolveTarget(
             tabArg: tabArg,
             groupArg: groupArg,
@@ -421,10 +466,14 @@ public actor BrowserRouter {
                 r = try await backend.call("browser_tabs", arguments: .object(closeArgs))
             } else {
                 if tabCoordinator.currentActiveIndex() != rec.index {
-                    _ = try await backend.call(
+                    let selRes = try await backend.call(
                         "browser_tabs",
                         arguments: ["action": "select", "index": .number(Double(rec.index))]
                     )
+                    if selRes["isError"]?.boolValue == true {
+                        return Self.tag(selRes, backend: backend.id)
+                    }
+                    tabCoordinator.recordActiveIndex(rec.index)
                 }
                 r = try await backend.call("browser_close", arguments: forwardedArgs)
             }

@@ -200,20 +200,21 @@ callers written for Playwright work unchanged. Unsupported options (for example
   browser if ready), stored as `browserTools.targetBrowser.v1`. Every `browser_*` tool accepts
   optional `tab` (opaque `tab-N` id returned by `browser_tabs list/new`, or 0-based positional
   index) and `group` (logical tab group name/id) parameters without adding required arguments.
-  When `tab` or `group` is passed, `BrowserRouter` executes `lease check → select target tab →
-  forward call → post-action opener diff` atomically under a browser-wide FIFO mutex so
-  concurrent callers never interleave on the shared physical current page. When omitted, a call
-  uses the caller's own recorded current tab/group if any, or falls back to the unowned active
-  tab (`browser_tabs select` updates per-caller/per-group state, not a global shared cursor).
-  Chrome tabs are addressed by window id and tab id; Safari re-validates URL, title, and
-  `performance.timeOrigin` before each action.
+  All `browser_*` calls serialize unconditionally through `BrowserRouter`'s actor-isolated FIFO
+  mutex (`lease check → select target tab → forward call → post-action opener diff`) so even
+  parameterless calls cannot race against `select → act` on the shared physical current page.
+  When omitted, a call uses the caller's own recorded current tab/group if any, or falls back to
+  the unowned active tab (`browser_tabs select` updates per-caller/per-group state, not a global
+  shared cursor). Chrome tabs are addressed by window id and tab id; Safari re-validates URL, title,
+  and `performance.timeOrigin` before each action.
 - R4.10a **Logical tab groups, leases, inheritance, and TTL (#344).**
   - `browser_tabs new` accepts an optional `group` tag (auto-generated `grp-N` if omitted) and
     creates a group lease keyed by `(ownerKey, group)` where `ownerKey` is the authenticated
     caller/session (`BrowserConnection.key`).
-  - **Opener / popup inheritance:** any new tab spawned while acting inside a leased group (e.g.
-    `browser_click`, `browser_press_key`, `browser_evaluate`, `browser_mouse_click_xy`) is
-    assigned to that group immediately inside the atomic lock (zero unowned window).
+  - **Opener / popup inheritance:** any new tab spawned while acting inside a leased group via
+    `browser_click`, `browser_press_key`, `browser_evaluate`, `browser_run_code_unsafe`, or
+    `browser_mouse_click_xy` is assigned to that group immediately inside the atomic lock (zero
+    unowned window).
   - **Per-group cursor:** each group tracks its own `currentTabId` independently, so one caller
     using multiple groups never cross-contaminates cursors.
   - **Unowned default pool:** pre-existing tabs (such as the user's own tabs in Tier A) belong

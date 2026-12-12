@@ -1,38 +1,9 @@
 import Foundation
 
-/// Async FIFO mutex to serialize `select -> act -> post-act tab diff` across Swift actor
-/// suspension points inside `BrowserRouter` (#344).
-final class BrowserCallGate: @unchecked Sendable {
-    private var locked = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
-
-    func withLock<T: Sendable>(_ body: () async throws -> T) async rethrows -> T {
-        await acquire()
-        defer { release() }
-        return try await body()
-    }
-
-    private func acquire() async {
-        if !locked {
-            locked = true
-            return
-        }
-        await withCheckedContinuation { cont in
-            waiters.append(cont)
-        }
-    }
-
-    private func release() {
-        if waiters.isEmpty {
-            locked = false
-        } else {
-            let next = waiters.removeFirst()
-            next.resume()
-        }
-    }
-}
-
 /// Logical tab & group lease coordinator for `BrowserRouter` (#344).
+///
+/// Mutex/gate state (`gateLocked` / `gateWaiters`) lives directly inside `actor BrowserRouter`
+/// so all gate transitions are actor-isolated with zero `@unchecked Sendable` shared state (F1).
 struct BrowserTabCoordinator: Sendable {
     static let defaultLeaseTTL: TimeInterval = 15 * 60
 
@@ -126,8 +97,13 @@ struct BrowserTabCoordinator: Sendable {
     }
 
     mutating func nextGroupId() -> String {
-        defer { nextGroupSeq += 1 }
-        return "grp-\(nextGroupSeq)"
+        while true {
+            let candidate = "grp-\(nextGroupSeq)"
+            nextGroupSeq += 1
+            if leases[candidate] == nil {
+                return candidate
+            }
+        }
     }
 
     mutating func recordActiveIndex(_ idx: Int?) {
@@ -139,6 +115,8 @@ struct BrowserTabCoordinator: Sendable {
     }
 
     /// Reconcile a fresh `browser_tabs list` snapshot with tracked tabs without claiming unowned tabs.
+    /// Matches by URL+index first, then unique URL (handling mid-insert/close index shifts, F2),
+    /// then positional index fallback for blank/untitled tabs.
     @discardableResult
     mutating func reconcile(parsed: [ParsedTab]) -> [TabRecord] {
         if let cur = parsed.first(where: { $0.isCurrent }) {
@@ -146,11 +124,43 @@ struct BrowserTabCoordinator: Sendable {
         }
         var updated: [String: TabRecord] = [:]
         var usedIds = Set<String>()
+        var matchedParsedIndices = Set<Int>()
 
-        // Match existing tracked tabs by exact index first (preserving leases).
+        // Pass 1: exact (index, url) match
         for p in parsed {
+            if let url = p.url, !url.isEmpty, url != "about:blank",
+               let match = tabsById.values.first(where: {
+                   !usedIds.contains($0.tabId) && $0.index == p.index && $0.url == url
+               }) {
+                var rec = match
+                rec.index = p.index
+                rec.url = url
+                rec.title = p.title ?? rec.title
+                updated[rec.tabId] = rec
+                usedIds.insert(rec.tabId)
+                matchedParsedIndices.insert(p.index)
+            }
+        }
+        // Pass 2: URL match (handles close/reorder/mid-insert index shifts)
+        for p in parsed where !matchedParsedIndices.contains(p.index) {
+            if let url = p.url, !url.isEmpty, url != "about:blank",
+               let match = tabsById.values.first(where: {
+                   !usedIds.contains($0.tabId) && $0.url == url
+               }) {
+                var rec = match
+                rec.index = p.index
+                rec.url = url
+                rec.title = p.title ?? rec.title
+                updated[rec.tabId] = rec
+                usedIds.insert(rec.tabId)
+                matchedParsedIndices.insert(p.index)
+            }
+        }
+        // Pass 3: index fallback for tabs without distinct URLs, or mint new unowned tabId
+        for p in parsed where !matchedParsedIndices.contains(p.index) {
             if let match = tabsById.values.first(where: { !usedIds.contains($0.tabId) && $0.index == p.index }) {
                 var rec = match
+                rec.index = p.index
                 rec.url = p.url ?? rec.url
                 rec.title = p.title ?? rec.title
                 updated[rec.tabId] = rec
@@ -178,39 +188,70 @@ struct BrowserTabCoordinator: Sendable {
         return tabsById.values.sorted { $0.index < $1.index }
     }
 
-    /// Claim newly spawned tab(s) (not in `beforeIndices`) into `group` owned by `ownerKey`.
+    /// Claim newly spawned tab(s) into `group` owned by `ownerKey`, preserving existing tabs across
+    /// mid-list inserts or index shifts (F2).
     @discardableResult
     mutating func claimNewTabs(
         parsedAfter: [ParsedTab],
-        beforeIndices: Set<Int>,
+        beforeTabs: [ParsedTab],
         group: String,
         ownerKey: String,
         now: Date,
         makeCurrent: Bool = true
     ) -> [TabRecord] {
-        // Shift or match existing tabs, then assign any new index to `group`.
         var newRecords: [TabRecord] = []
         var usedIds = Set<String>()
+        var matchedAfterIndices = Set<Int>()
         var updated: [String: TabRecord] = [:]
 
+        // Pass 1: preserve existing tracked tabs by (index, url) then by url (for mid-insert shifts).
         for p in parsedAfter {
-            if beforeIndices.contains(p.index),
-               let match = tabsById.values.first(where: { !usedIds.contains($0.tabId) && $0.index == p.index }) {
+            if let url = p.url, !url.isEmpty, url != "about:blank",
+               let match = tabsById.values.first(where: {
+                   !usedIds.contains($0.tabId) && $0.index == p.index && $0.url == url
+               }) {
                 var rec = match
+                rec.index = p.index
+                rec.url = url
+                rec.title = p.title ?? rec.title
+                updated[rec.tabId] = rec
+                usedIds.insert(rec.tabId)
+                matchedAfterIndices.insert(p.index)
+            }
+        }
+        for p in parsedAfter where !matchedAfterIndices.contains(p.index) {
+            if let url = p.url, !url.isEmpty, url != "about:blank",
+               let match = tabsById.values.first(where: {
+                   !usedIds.contains($0.tabId) && $0.url == url
+               }) {
+                var rec = match
+                rec.index = p.index
+                rec.url = url
+                rec.title = p.title ?? rec.title
+                updated[rec.tabId] = rec
+                usedIds.insert(rec.tabId)
+                matchedAfterIndices.insert(p.index)
+            }
+        }
+        // Pass 2: for remaining entries, any index beyond beforeTabs count or unmatched by beforeTabs is new.
+        let beforeIndices = Set(beforeTabs.map(\.index))
+        for p in parsedAfter where !matchedAfterIndices.contains(p.index) {
+            if beforeIndices.contains(p.index),
+               let match = tabsById.values.first(where: { !usedIds.contains($0.tabId) && $0.index == p.index }),
+               let beforeMatch = beforeTabs.first(where: { $0.index == p.index }),
+               beforeMatch.url == p.url {
+                var rec = match
+                rec.index = p.index
                 rec.url = p.url ?? rec.url
                 rec.title = p.title ?? rec.title
                 updated[rec.tabId] = rec
                 usedIds.insert(rec.tabId)
-            } else if !beforeIndices.contains(p.index) {
+            } else {
                 let tid = nextTabId()
                 let rec = TabRecord(tabId: tid, index: p.index, group: group, url: p.url, title: p.title)
                 updated[tid] = rec
                 usedIds.insert(tid)
                 newRecords.append(rec)
-            } else {
-                let tid = nextTabId()
-                updated[tid] = TabRecord(tabId: tid, index: p.index, group: nil, url: p.url, title: p.title)
-                usedIds.insert(tid)
             }
         }
         tabsById = updated
