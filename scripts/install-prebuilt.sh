@@ -656,6 +656,66 @@ rollback() {
   fi
   exit "$rc"
 }
+classify_serve_8444() {
+  local serve_status
+  serve_status=$("$TS" serve status 2>/dev/null || true)
+  # Only remove :8444 when it matches the historical app-created invariant:
+  # single (tailnet only) stanza, never Funnel, single `|-- / proxy http://(127.0.0.1|[::1]|localhost):8795` handler with no subpath.
+  printf '%s\n' "$serve_status" | /usr/bin/awk '
+    BEGIN { in_8444=0; stanzas=0; handlers=0; matched=0; bad=0; other_8444=0; stanza=""; target="" }
+    { sub(/\r$/, "") }
+    /^[[:space:]]*$/ { in_8444=0; next }
+    /^[^[:space:]|]/ {
+      if ($0 ~ /^https:\/\/[^[:space:]]+:8444[[:space:]]+\(tailnet only\)[[:space:]]*$/) {
+        stanzas++; in_8444=1
+        stanza = $1
+        next
+      } else {
+        in_8444=0
+        if ($0 ~ /(^|[[:space:]]|https?:\/\/[^[:space:]]*|tcp:\/\/[^[:space:]]*|tls-terminated-tcp:\/\/[^[:space:]]*):8444([[:space:]\/]|$)/) {
+          other_8444=1
+        }
+        next
+      }
+    }
+    in_8444 {
+      handlers++
+      if ($0 ~ /^[[:space:]]*\|--[[:space:]]+\/[[:space:]]+proxy[[:space:]]+http:\/\/(127\.0\.0\.1|\[::1\]|localhost):8795[[:space:]]*$/) {
+        matched++
+        target = $4
+      } else {
+        bad=1
+      }
+      next
+    }
+    {
+      if ($0 !~ /^[[:space:]]*\|--/ && $0 ~ /(^|[[:space:]]|https?:\/\/[^[:space:]]*|tcp:\/\/[^[:space:]]*|tls-terminated-tcp:\/\/[^[:space:]]*):8444([[:space:]\/]|$)/) {
+        other_8444=1
+      }
+    }
+    END {
+      if (stanzas == 1 && handlers == 1 && matched == 1 && bad == 0 && other_8444 == 0) {
+        print "owned|" stanza "|" target
+      } else if (stanzas > 0 || other_8444 > 0) {
+        print "other||"
+      } else {
+        print "none||"
+      }
+    }
+  '
+}
+
+# Pre-mutation check (R2-F3): abort cleanly before bootout / app replace / plist rewrite
+# if a non-app-owned tailscale serve :8444 mapping conflicts with direct-bind port 8444.
+if [ "${SKIP_TAILSCALE:-0}" != "1" ] && [ "$DIRECT_PORT" = "8444" ]; then
+  PRE_SERVE_RESULT=$(classify_serve_8444)
+  IFS='|' read -r PRE_SERVE_KIND _ _ <<<"$PRE_SERVE_RESULT"
+  if [ "$PRE_SERVE_KIND" = "other" ]; then
+    echo "installer: ERROR: tailscale serve :8444 conflicts with direct-bind port $DIRECT_PORT; remove it first (tailscale serve --https=8444 off) or set DIRECT_PORT=<other> and re-run." >&2
+    exit 1
+  fi
+fi
+
 trap rollback ERR
 trap 'rollback 130' INT
 trap 'rollback 143' TERM
@@ -768,51 +828,7 @@ if is_pre_0_14 "$OLD_VERSION" || [ -n "$OLD_PLIST_RETIRED_FLAGS" ]; then
 fi
 
 if [ "${SKIP_TAILSCALE:-0}" != "1" ]; then
-  SERVE_STATUS=$("$TS" serve status 2>/dev/null || true)
-  # Only remove :8444 when it matches the historical app-created invariant:
-  # single (tailnet only) stanza, never Funnel, single `|-- / proxy http://(127.0.0.1|[::1]|localhost):8795` handler with no subpath.
-  SERVE_8444_RESULT=$(printf '%s\n' "$SERVE_STATUS" | /usr/bin/awk '
-    BEGIN { in_8444=0; stanzas=0; handlers=0; matched=0; bad=0; other_8444=0; stanza=""; target="" }
-    { sub(/\r$/, "") }
-    /^[[:space:]]*$/ { in_8444=0; next }
-    /^[^[:space:]|]/ {
-      if ($0 ~ /^https:\/\/[^[:space:]]+:8444[[:space:]]+\(tailnet only\)[[:space:]]*$/) {
-        stanzas++; in_8444=1
-        stanza = $1
-        next
-      } else {
-        in_8444=0
-        if ($0 ~ /(^|[[:space:]]|https?:\/\/[^[:space:]]*|tcp:\/\/[^[:space:]]*|tls-terminated-tcp:\/\/[^[:space:]]*):8444([[:space:]\/]|$)/) {
-          other_8444=1
-        }
-        next
-      }
-    }
-    in_8444 {
-      handlers++
-      if ($0 ~ /^[[:space:]]*\|--[[:space:]]+\/[[:space:]]+proxy[[:space:]]+http:\/\/(127\.0\.0\.1|\[::1\]|localhost):8795[[:space:]]*$/) {
-        matched++
-        target = $4
-      } else {
-        bad=1
-      }
-      next
-    }
-    {
-      if ($0 !~ /^[[:space:]]*\|--/ && $0 ~ /(^|[[:space:]]|https?:\/\/[^[:space:]]*|tcp:\/\/[^[:space:]]*|tls-terminated-tcp:\/\/[^[:space:]]*):8444([[:space:]\/]|$)/) {
-        other_8444=1
-      }
-    }
-    END {
-      if (stanzas == 1 && handlers == 1 && matched == 1 && bad == 0 && other_8444 == 0) {
-        print "owned|" stanza "|" target
-      } else if (stanzas > 0 || other_8444 > 0) {
-        print "other||"
-      } else {
-        print "none||"
-      }
-    }
-  ')
+  SERVE_8444_RESULT=$(classify_serve_8444)
   IFS='|' read -r SERVE_8444_KIND SERVE_STANZA_8444 SERVE_TARGET_8444 <<<"$SERVE_8444_RESULT"
   if [ "$SERVE_8444_KIND" = "owned" ] && "$TS" serve --https=8444 off >/dev/null 2>&1; then
     echo "installer: removed stale app-owned tailscale serve :8444 mapping ($SERVE_TARGET_8444)" >&2
@@ -834,7 +850,7 @@ if [ "${SKIP_TAILSCALE:-0}" != "1" ]; then
       "A pre-existing tailscale serve :8444 mapping did not match the retired app-owned loopback route (or could not be removed) and was left untouched. If it is leftover from an earlier OpenAB Computer install, remove it manually: tailscale serve --https=8444 off"
     if [ "$DIRECT_PORT" = "8444" ]; then
       echo "installer: ERROR: tailscale serve :8444 conflicts with direct-bind port $DIRECT_PORT; remove it first (tailscale serve --https=8444 off) or set DIRECT_PORT=<other> and re-run." >&2
-      exit 1
+      rollback 1
     fi
   fi
 fi

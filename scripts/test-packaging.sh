@@ -427,7 +427,30 @@ if grep -q '^serve --https=8444 off' "$TS_LOG_USR8444"; then
   echo "packaging test: user-managed :8444 serve mapping was removed" >&2
   exit 1
 fi
+[ ! -e "$HOME_USR8444/Applications/OpenAB Computer.app" ]
 [ ! -e "$HOME_USR8444/Library/Application Support/oab-computer/audit.jsonl" ]
+
+# R2-F3: without SKIP_LAUNCH=1, conflicting user-managed :8444 must exit 1 BEFORE bootout / app replace / plist rewrite.
+LCTL_LOG_USR8444="$TMP/lctl-usr-8444.log"
+FAKE_LCTL="$TMP/fake-launchctl"
+cat > "$FAKE_LCTL" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$TEST_LCTL_LOG"
+exit 0
+SH
+chmod +x "$FAKE_LCTL"
+HOME_USR8444_LIVE="$TMP/home-usr-8444-live"
+if USR8444_LIVE_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_USR8444_LIVE" \
+  LAUNCHCTL_BIN="$FAKE_LCTL" TEST_LCTL_LOG="$LCTL_LOG_USR8444" \
+  TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_USR8444" \
+  FAKE_TS_SERVE_STATUS=$'https://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://127.0.0.1:9999' \
+  "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1); then
+  echo "packaging test: expected non-SKIP_LAUNCH fail closed on user-managed :8444" >&2
+  exit 1
+fi
+grep -q 'ERROR: tailscale serve :8444 conflicts with direct-bind port 8444' <<<"$USR8444_LIVE_ERR"
+[ ! -e "$LCTL_LOG_USR8444" ]
+[ ! -e "$HOME_USR8444_LIVE/Applications/OpenAB Computer.app" ]
 
 # Non-app-owned or ambiguous :8444 shapes must be left untouched with a warning (when DIRECT_PORT != 8444):
 # 1) Funnel stanza, 2) subpath mount, 3) backend subpath, 4) non-`|--` handler line, 5) mixed backends.

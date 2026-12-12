@@ -2896,6 +2896,14 @@ mod direct_tests {
             None
         );
         assert_eq!(
+            direct_request_rejection(
+                &make(Some("node.tail.ts.net:8444"), None),
+                Some(&allowed),
+                8443
+            ),
+            Some("host not allowed\n")
+        );
+        assert_eq!(
             direct_request_rejection(&make(None, None), Some(&allowed), default_port),
             Some("missing Host\n")
         );

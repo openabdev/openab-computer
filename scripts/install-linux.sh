@@ -113,6 +113,7 @@ run_root() {
 # TCP, or Services mappings are left untouched with a warning. Same-port sibling handlers (e.g.
 # /grafana) are preserved via `--set-path=/ off`.
 APP_OWNED_SERVE_PORTS=()
+SERVE_REMOVED_PORTS=()
 LEGACY_UNIT_BIND_OFF=0
 LEGACY_LOOPBACK_PORTS="8795"
 
@@ -139,6 +140,7 @@ parse_stale_serve_json() {
   printf '%s' "$serve_json" | python3 -c '
 import sys, json, re
 legacy = set(sys.argv[1].split(","))
+serve_port = sys.argv[2]
 try:
     d = json.load(sys.stdin)
 except Exception as e:
@@ -158,26 +160,30 @@ for host, entry in (d.get("Web") or {}).items():
     port = m_port.group(1) if m_port else ""
     for path, h in handlers.items():
         proxy = (h.get("Proxy") or "").strip() if isinstance(h, dict) else ""
-        if (not is_funnel) and port == "8444" and path == "/":
+        if (not is_funnel) and port == serve_port and path == "/":
             m_tgt = loop_re.match(proxy)
             if m_tgt and m_tgt.group(2) in legacy:
                 print(f"APP\t{port}")
                 continue
-        if any_loop_re.search(proxy):
+        if port == serve_port:
+            print(f"BLOCK\tWeb {host} {path} -> {proxy} (funnel={is_funnel})")
+        elif any_loop_re.search(proxy):
             print(f"WARN\tWeb {host} {path} -> {proxy} (funnel={is_funnel})")
 for p, entry in (d.get("TCP") or {}).items():
     s = json.dumps(entry)
-    if any_loop_re.search(s):
+    if str(p) == serve_port and entry != {"HTTPS": True}:
+        print(f"BLOCK\tTCP :{p} -> {s}")
+    elif any_loop_re.search(s):
         print(f"WARN\tTCP :{p} -> {s}")
 for svc, entry in (d.get("Services") or {}).items():
     s = json.dumps(entry)
     if any_loop_re.search(s):
         print(f"WARN\tServices {svc} -> {s}")
-' "$LEGACY_LOOPBACK_PORTS"
+' "$LEGACY_LOOPBACK_PORTS" "$SERVE_PORT"
 }
 
 inspect_stale_serve() {
-  local parsed kind val
+  local parsed kind val blocked=0
   compute_legacy_loopback_ports
   if ! parsed="$(parse_stale_serve_json)"; then
     echo "install: ERROR: could not verify stale serve mappings (invalid JSON)" >&2
@@ -187,9 +193,16 @@ inspect_stale_serve() {
     [ -n "$kind" ] || continue
     case "$kind" in
       APP) APP_OWNED_SERVE_PORTS+=("$val") ;;
+      BLOCK)
+        echo "install: ERROR: tailscale serve is holding :$SERVE_PORT ($val); remove or move it before installing (e.g. sudo tailscale serve --https=$SERVE_PORT off) or set SERVE_PORT=<other>" >&2
+        blocked=1
+        ;;
       WARN) echo "install: WARNING: leaving non-app-owned tailscale serve mapping untouched: $val" >&2 ;;
     esac
   done <<<"$parsed"
+  if [ "$blocked" = 1 ]; then
+    exit 1
+  fi
   if [ "$LEGACY_UNIT_BIND_OFF" = 1 ]; then
     echo "install: note: kept unit has BIND=off (custom legacy loopback ports are no longer recorded); verify and remove any custom app serve mapping manually with sudo tailscale serve --https=<port> off" >&2
   fi
@@ -506,9 +519,19 @@ fi
 if [ "${#APP_OWNED_SERVE_PORTS[@]}" -gt 0 ]; then
   if fresh_parsed="$(parse_stale_serve_json)"; then
     fresh_ports=()
+    fresh_blocked=0
     while IFS=$'\t' read -r kind val; do
-      [ "$kind" = APP ] && fresh_ports+=("$val")
+      case "$kind" in
+        APP) fresh_ports+=("$val") ;;
+        BLOCK)
+          echo "install: ERROR: tailscale serve is still holding :$SERVE_PORT ($val); aborting before starting daemon (remove it with sudo tailscale serve --https=$SERVE_PORT off)" >&2
+          fresh_blocked=1
+          ;;
+      esac
     done <<<"$fresh_parsed"
+    if [ "$fresh_blocked" = 1 ]; then
+      exit 1
+    fi
     for sp in "${APP_OWNED_SERVE_PORTS[@]}"; do
       still_app=0
       for fp in ${fresh_ports[@]+"${fresh_ports[@]}"}; do
@@ -516,8 +539,10 @@ if [ "${#APP_OWNED_SERVE_PORTS[@]}" -gt 0 ]; then
       done
       if [ "$still_app" = 1 ]; then
         want_root "sudo tailscale serve --https=$sp --set-path=/ off" "removes stale app-owned tailscale serve / proxy before direct-bind starts on :$SERVE_PORT"
+        SERVE_REMOVED_PORTS+=("$sp")
       else
-        echo "install: WARNING: tailscale serve :$sp changed before removal and is no longer app-owned; skipping serve off" >&2
+        echo "install: ERROR: tailscale serve :$sp changed before removal and is no longer safely removable; aborting before starting daemon (remove manually with sudo tailscale serve --https=$sp off)" >&2
+        exit 1
       fi
     done
     if [ "$APPLY" = 1 ]; then
@@ -660,8 +685,17 @@ else
       rm -f "$UNIT_BAK"
       systemctl --user daemon-reload
       systemctl --user restart oab-computer.service || true
-      if [ "$BIN_RESTORED" = 1 ]; then
-        echo "install: rolled back oab-computer binary and unit to previous version so legacy serve path remains active." >&2
+      if [ "${#SERVE_REMOVED_PORTS[@]}" -gt 0 ]; then
+        if [ "$BIN_RESTORED" = 1 ]; then
+          echo "install: rolled back oab-computer binary and unit to previous version; note: pre-start cleanup already removed tailscale serve on :${SERVE_REMOVED_PORTS[*]} (not auto-restored)." >&2
+        else
+          echo "install: rolled back oab-computer unit to previous version (see binary restore warning above); note: pre-start cleanup already removed tailscale serve on :${SERVE_REMOVED_PORTS[*]} (not auto-restored)." >&2
+        fi
+        for rsp in "${SERVE_REMOVED_PORTS[@]}"; do
+          echo "install: to manually restore the legacy serve proxy if needed: sudo tailscale serve --bg --https=$rsp http://127.0.0.1:8795" >&2
+        done
+      elif [ "$BIN_RESTORED" = 1 ]; then
+        echo "install: rolled back oab-computer binary and unit to previous version." >&2
       else
         echo "install: rolled back oab-computer unit to previous version (see binary restore warning above)." >&2
       fi
@@ -669,7 +703,9 @@ else
       if [ "$BIN_RESTORED" = 1 ]; then
         echo "install: restored previous oab-computer binary." >&2
       fi
-      if [ "${#APP_OWNED_SERVE_PORTS[@]}" -gt 0 ]; then
+      if [ "${#SERVE_REMOVED_PORTS[@]}" -gt 0 ]; then
+        echo "install: note: pre-start cleanup already removed tailscale serve on :${SERVE_REMOVED_PORTS[*]} (not auto-restored); to restore: sudo tailscale serve --bg --https=${SERVE_REMOVED_PORTS[0]} http://127.0.0.1:8795" >&2
+      elif [ "${#APP_OWNED_SERVE_PORTS[@]}" -gt 0 ]; then
         echo "install: keeping existing tailscale serve mapping intact because direct health did not succeed." >&2
       fi
     fi
