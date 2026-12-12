@@ -1409,6 +1409,107 @@ final class DirectBindTests: XCTestCase {
         conn.cancel()
         return String(decoding: collected, as: UTF8.self)
     }
+
+    func testDirectBindPresentsFullCertificateChainIncludingIntermediates() async throws {
+        guard #available(macOS 15.0, *) else { return }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("oab-chain-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        func runOpenSSL(_ args: [String]) throws -> String {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+            p.arguments = args
+            let out = Pipe()
+            let err = Pipe()
+            p.standardInput = FileHandle.nullDevice
+            p.standardOutput = out
+            p.standardError = err
+            try p.run()
+            p.waitUntilExit()
+            guard p.terminationStatus == 0 else {
+                let msg = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                XCTFail("openssl \(args.joined(separator: " ")) failed: \(msg)")
+                throw DirectBindCertificate.Failure.openssl(p.terminationStatus)
+            }
+            return String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        }
+
+        let caExt = dir.appendingPathComponent("ca.ext")
+        try "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n".write(to: caExt, atomically: true, encoding: .utf8)
+        let leafExt = dir.appendingPathComponent("leaf.ext")
+        try "basicConstraints=CA:FALSE\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n".write(to: leafExt, atomically: true, encoding: .utf8)
+
+        let rootKey = dir.appendingPathComponent("root.key")
+        let rootCrt = dir.appendingPathComponent("root.crt")
+        _ = try runOpenSSL(["req", "-x509", "-newkey", "rsa:2048",
+                            "-nodes", "-keyout", rootKey.path, "-out", rootCrt.path,
+                            "-days", "1", "-subj", "/CN=TestRootCA", "-addext", "basicConstraints=critical,CA:TRUE"])
+
+        let interKey = dir.appendingPathComponent("inter.key")
+        let interCsr = dir.appendingPathComponent("inter.csr")
+        let interCrt = dir.appendingPathComponent("inter.crt")
+        _ = try runOpenSSL(["req", "-new", "-newkey", "rsa:2048",
+                            "-nodes", "-keyout", interKey.path, "-out", interCsr.path, "-subj", "/CN=TestIntermediateCA"])
+        _ = try runOpenSSL(["x509", "-req", "-in", interCsr.path, "-CA", rootCrt.path, "-CAkey", rootKey.path,
+                            "-CAcreateserial", "-out", interCrt.path, "-days", "1", "-extfile", caExt.path])
+
+        let leafKey = dir.appendingPathComponent("leaf.key")
+        let leafCsr = dir.appendingPathComponent("leaf.csr")
+        let leafCrt = dir.appendingPathComponent("leaf.crt")
+        _ = try runOpenSSL(["req", "-new", "-newkey", "rsa:2048",
+                            "-nodes", "-keyout", leafKey.path, "-out", leafCsr.path, "-subj", "/CN=localhost"])
+        _ = try runOpenSSL(["x509", "-req", "-in", leafCsr.path, "-CA", interCrt.path, "-CAkey", interKey.path,
+                            "-CAcreateserial", "-out", leafCrt.path, "-days", "1", "-extfile", leafExt.path])
+
+        let bundleURL = dir.appendingPathComponent("chain.pem")
+        let bundleText = [
+            try String(contentsOf: leafCrt, encoding: .utf8),
+            try String(contentsOf: interCrt, encoding: .utf8),
+            try String(contentsOf: rootCrt, encoding: .utf8),
+            try String(contentsOf: leafKey, encoding: .utf8),
+        ].joined(separator: "\n")
+        try bundleText.write(to: bundleURL, atomically: true, encoding: .utf8)
+
+        let loaded = try DirectBindCertificate.identityAndChain(bundleURL: bundleURL)
+        XCTAssertEqual(loaded.certificates.count, 3)
+
+        let lines = LogLines()
+        let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []), auth: AuthPolicy(bearerToken: "x"))
+        let server = try LoopbackHTTPServer(
+            host: "127.0.0.1",
+            port: 0,
+            endpoint: endpoint,
+            log: { lines.add($0) },
+            identity: loaded.identity,
+            certificates: loaded.certificates
+        )
+        defer { server.stop() }
+        server.start()
+        let ready = await waitUntil { lines.contains("listening") }
+        XCTAssertTrue(ready)
+        let port = try XCTUnwrap(server.port)
+
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        p.arguments = ["s_client", "-connect", "127.0.0.1:\(port)", "-CAfile", rootCrt.path, "-showcerts", "-servername", "localhost"]
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        p.standardInput = inPipe
+        p.standardOutput = outPipe
+        p.standardError = errPipe
+        try p.run()
+        inPipe.fileHandleForWriting.write(Data("GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".utf8))
+        try inPipe.fileHandleForWriting.close()
+        let sClientOut = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let sClientErr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        p.waitUntilExit()
+        XCTAssertEqual(p.terminationStatus, 0, "s_client failed:\n\(sClientErr)\n\(sClientOut)")
+        let presentedCerts = sClientOut.components(separatedBy: "-----BEGIN CERTIFICATE-----").count - 1
+        XCTAssertGreaterThanOrEqual(presentedCerts, 2, "Expected leaf + intermediate certificates over TLS, got \(presentedCerts):\n\(sClientOut)")
+        XCTAssertTrue(sClientOut.contains("Verify return code: 0 (ok)"), "Expected strict chain verification to succeed:\n\(sClientOut)")
+    }
 }
 
 /// Resumes a continuation once: `take` is true for the first caller only.

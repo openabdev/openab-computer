@@ -139,10 +139,40 @@ public enum DirectBindCertificate {
         return changed
     }
 
-    /// The `SecIdentity` for the live bundle. The PKCS12 is made in `.staging/` with the system openssl, the passphrase
-    /// is random and reaches openssl only through its environment, and the file is deleted after the import. Refused
-    /// before macOS 15, where the import cannot keep the key out of the default keychain.
-    public static func identity(bundleURL: URL) throws -> SecIdentity {
+    /// Imported TLS identity paired with its full certificate chain from the PEM bundle (#328).
+    public struct DirectBindIdentity: @unchecked Sendable {
+        public let identity: SecIdentity
+        public let certificates: [SecCertificate]
+
+        public init(identity: SecIdentity, certificates: [SecCertificate] = []) {
+            self.identity = identity
+            self.certificates = certificates
+        }
+    }
+
+    /// Parses all PEM `CERTIFICATE` blocks from `data` in file order into `SecCertificate`s.
+    public static func parseCertificates(pemData: Data) -> [SecCertificate] {
+        guard let text = String(data: pemData, encoding: .utf8) else { return [] }
+        let beginMarker = "-----BEGIN CERTIFICATE-----"
+        let endMarker = "-----END CERTIFICATE-----"
+        var certs: [SecCertificate] = []
+        var searchStart = text.startIndex
+        while let beginRange = text.range(of: beginMarker, range: searchStart..<text.endIndex),
+              let endRange = text.range(of: endMarker, range: beginRange.upperBound..<text.endIndex) {
+            let b64 = text[beginRange.upperBound..<endRange.lowerBound]
+                .components(separatedBy: .whitespacesAndNewlines)
+                .joined()
+            if let der = Data(base64Encoded: b64),
+               let cert = SecCertificateCreateWithData(nil, der as CFData) {
+                certs.append(cert)
+            }
+            searchStart = endRange.upperBound
+        }
+        return certs
+    }
+
+    /// The `SecIdentity` and full certificate chain for the live bundle (#328).
+    public static func identityAndChain(bundleURL: URL) throws -> DirectBindIdentity {
         guard #available(macOS 15.0, *) else { throw Failure.requiresMacOS15 }
         let staging = bundleURL.deletingLastPathComponent().appendingPathComponent(".staging")
         try ensurePrivateDirectory(staging)
@@ -174,7 +204,23 @@ public enum DirectBindCertificate {
               let identity = array.first?[kSecImportItemIdentity as String] else {
             throw Failure.importFailed
         }
-        return identity as! SecIdentity
+        let pemCerts = (try? Data(contentsOf: bundleURL)).map(parseCertificates(pemData:)) ?? []
+        let chainCerts: [SecCertificate]
+        if pemCerts.count > 1 {
+            chainCerts = pemCerts
+        } else if let importedChain = array.first?[kSecImportItemCertChain as String] as? [SecCertificate], !importedChain.isEmpty {
+            chainCerts = importedChain
+        } else {
+            chainCerts = pemCerts
+        }
+        return DirectBindIdentity(identity: identity as! SecIdentity, certificates: chainCerts)
+    }
+
+    /// The `SecIdentity` for the live bundle. The PKCS12 is made in `.staging/` with the system openssl, the passphrase
+    /// is random and reaches openssl only through its environment, and the file is deleted after the import. Refused
+    /// before macOS 15, where the import cannot keep the key out of the default keychain.
+    public static func identity(bundleURL: URL) throws -> SecIdentity {
+        try identityAndChain(bundleURL: bundleURL).identity
     }
 
     // MARK: - files
@@ -317,12 +363,21 @@ public enum DirectBindCertificate {
     }
 }
 
-/// The TLS options of the direct listener: the identity and TLS 1.2 or later.
+/// The TLS options of the direct listener: the identity (with any intermediate chain certificates) and TLS 1.2 or later.
 public enum DirectBindTLS {
-    public static func options(identity: SecIdentity) -> NWProtocolTLS.Options {
+    public static func options(identity: DirectBindCertificate.DirectBindIdentity) -> NWProtocolTLS.Options {
+        options(identity: identity.identity, certificates: identity.certificates)
+    }
+
+    public static func options(identity: SecIdentity, certificates: [SecCertificate] = []) -> NWProtocolTLS.Options {
         let tls = NWProtocolTLS.Options()
         let secOptions = tls.securityProtocolOptions
-        if let local = sec_identity_create(identity) {
+        let local: sec_identity_t? = if !certificates.isEmpty {
+            sec_identity_create_with_certificates(identity, certificates as CFArray)
+        } else {
+            sec_identity_create(identity)
+        }
+        if let local {
             sec_protocol_options_set_local_identity(secOptions, local)
         }
         sec_protocol_options_set_min_tls_protocol_version(secOptions, .TLSv12)

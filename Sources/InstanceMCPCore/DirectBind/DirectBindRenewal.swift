@@ -21,28 +21,34 @@ public final class DirectBindRenewal: @unchecked Sendable {
     private let cliStaging: URL
     private let log: @Sendable (String) -> Void
     private let onIdentity: @Sendable (SecIdentity) -> Void
+    private let onIdentityChain: (@Sendable (DirectBindCertificate.DirectBindIdentity) -> Void)?
     private let onFQDN: @Sendable (String) -> Void
     private let onTick: @Sendable () -> Void
     private let addressEvery: TimeInterval
     private let loadIdentity: @Sendable (URL) throws -> SecIdentity
+    private let loadIdentityChain: (@Sendable (URL) throws -> DirectBindCertificate.DirectBindIdentity)?
     private var task: Task<Void, Never>?
 
     public init(cli: String, runner: @escaping FirstRunSetup.TailscaleCommandRunner, directory: URL, cliStaging: URL,
                 log: @escaping @Sendable (String) -> Void, onIdentity: @escaping @Sendable (SecIdentity) -> Void,
+                onIdentityChain: (@Sendable (DirectBindCertificate.DirectBindIdentity) -> Void)? = nil,
                 onFQDN: @escaping @Sendable (String) -> Void = { _ in },
                 onTick: @escaping @Sendable () -> Void = {},
                 addressEvery: TimeInterval = DirectBindRenewal.addressEvery,
-                loadIdentity: @escaping @Sendable (URL) throws -> SecIdentity = { try DirectBindCertificate.identity(bundleURL: $0) }) {
+                loadIdentity: @escaping @Sendable (URL) throws -> SecIdentity = { try DirectBindCertificate.identity(bundleURL: $0) },
+                loadIdentityChain: (@Sendable (URL) throws -> DirectBindCertificate.DirectBindIdentity)? = nil) {
         self.cli = cli
         self.runner = runner
         self.directory = directory
         self.cliStaging = cliStaging
         self.log = log
         self.onIdentity = onIdentity
+        self.onIdentityChain = onIdentityChain
         self.onFQDN = onFQDN
         self.onTick = onTick
         self.addressEvery = addressEvery
         self.loadIdentity = loadIdentity
+        self.loadIdentityChain = loadIdentityChain
     }
 
     /// Removes leftovers of a run that was killed between export and import, then starts the loop.
@@ -64,16 +70,40 @@ public final class DirectBindRenewal: @unchecked Sendable {
                                                                  cliStaging: cliStaging)
             let bundleURL = DirectBindCertificate.bundleURL(directory: directory, fqdn: name)
             let bytes = try Data(contentsOf: bundleURL)
-            let newIdentity = bytes != loaded ? try loadIdentity(bundleURL) : nil
-            if fqdn != name {
+            var updated = false
+            if bytes != loaded {
+                if let onIdentityChain {
+                    let loader = loadIdentityChain ?? { try DirectBindCertificate.identityAndChain(bundleURL: $0) }
+                    let loadedChain = try loader(bundleURL)
+                    if fqdn != name {
+                        if let old = fqdn {
+                            log("direct-bind: certificate name changed \(old) -> \(name)")
+                        }
+                        fqdn = name
+                        onFQDN(name)
+                    }
+                    onIdentityChain(loadedChain)
+                    updated = true
+                } else {
+                    let id = try loadIdentity(bundleURL)
+                    if fqdn != name {
+                        if let old = fqdn {
+                            log("direct-bind: certificate name changed \(old) -> \(name)")
+                        }
+                        fqdn = name
+                        onFQDN(name)
+                    }
+                    onIdentity(id)
+                    updated = true
+                }
+            } else if fqdn != name {
                 if let old = fqdn {
                     log("direct-bind: certificate name changed \(old) -> \(name)")
                 }
                 fqdn = name
                 onFQDN(name)
             }
-            if let identity = newIdentity {
-                onIdentity(identity)
+            if updated {
                 loaded = bytes
                 log("direct-bind: certificate \(changed ? "issued or renewed" : "loaded"); TLS identity ready")
             }

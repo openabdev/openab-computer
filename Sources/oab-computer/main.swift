@@ -444,6 +444,7 @@ if !tailnetDisabledForTests {
                                               directory: StatePaths.directBindDirectory(stateDirectory: opts.stateDirectory),
                                               cliStaging: DirectBindCertificate.cliStagingDirectory(), log: log,
                                               onIdentity: { directListener.install(identity: $0) },
+                                              onIdentityChain: { directListener.install($0) },
                                               onFQDN: { fqdn in
                                                   directListener.setAllowedHosts([fqdn.lowercased()])
                                                   let url = "https://\(fqdn):\(directPort)\(mcpPath)"

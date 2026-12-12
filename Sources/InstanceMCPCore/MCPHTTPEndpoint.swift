@@ -311,6 +311,7 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
                 tailnetPort: String = "8444",
                 allowLoopbackHosts: Bool = true,
                 identity: SecIdentity? = nil,
+                certificates: [SecCertificate] = [],
                 identify: (@Sendable (_ peerIP: String) async -> WhoIsIdentity?)? = nil,
                 whois: (@Sendable (_ peerIP: String, _ peerPort: UInt16, _ request: HTTPRequest, _ auditLabel: String, _ identity: WhoIsIdentity?) async -> String?)? = nil,
                 onAuditDrop: (@Sendable (Int) -> Void)? = nil,
@@ -327,7 +328,7 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
         self.onAuditDrop = onAuditDrop
         self.connectionLimit = connectionLimit
         self.idleTimeout = idleTimeout
-        self.listener = try LoopbackHTTPServer.makeListener(host: host, port: port, identity: identity)
+        self.listener = try LoopbackHTTPServer.makeListener(host: host, port: port, identity: identity, certificates: certificates)
     }
 
     /// Host names accepted by `MCPRequestGuard`. Updated when the tailnet FQDN is resolved or changes.
@@ -345,10 +346,10 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
     /// The bound port once the listener is ready. Differs from the requested one only when port 0 was asked for.
     public var port: UInt16? { listener.port?.rawValue }
 
-    private static func makeListener(host: String, port: UInt16, identity: SecIdentity?) throws -> NWListener {
+    private static func makeListener(host: String, port: UInt16, identity: SecIdentity?, certificates: [SecCertificate] = []) throws -> NWListener {
         let params: NWParameters
         if let identity {
-            params = NWParameters(tls: DirectBindTLS.options(identity: identity), tcp: NWProtocolTCP.Options())
+            params = NWParameters(tls: DirectBindTLS.options(identity: identity, certificates: certificates), tcp: NWProtocolTCP.Options())
         } else {
             params = NWParameters.tcp
         }

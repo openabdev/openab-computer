@@ -36,11 +36,11 @@ public final class DirectBindListener: @unchecked Sendable {
     /// Bumped for each identity from `install`. A bind for an older identity is abandoned.
     private var version = 0
     /// The identity to serve, set by `install` and kept until a newer one replaces it.
-    private var pending: (version: Int, identity: SecIdentity)?
+    private var pending: (version: Int, identity: DirectBindCertificate.DirectBindIdentity)?
     /// The listener that is serving now.
-    private var serving: (version: Int, identity: SecIdentity, ip: String, server: LoopbackHTTPServer)?
+    private var serving: (version: Int, identity: DirectBindCertificate.DirectBindIdentity, ip: String, server: LoopbackHTTPServer)?
     /// The listener that is binding now. At most one.
-    private var starting: (version: Int, identity: SecIdentity, ip: String, server: LoopbackHTTPServer)?
+    private var starting: (version: Int, identity: DirectBindCertificate.DirectBindIdentity, ip: String, server: LoopbackHTTPServer)?
     private var retryScheduled = false
 
     /// `address` returns the tailnet IPv4 address to bind. It is called on every bind and on every `tick`. When it
@@ -74,11 +74,16 @@ public final class DirectBindListener: @unchecked Sendable {
         }
     }
 
-    /// Serves `identity`: starts a listener for it, replacing the serving one.
-    public func install(identity: SecIdentity) {
+    /// Serves `identity` (and optional intermediate chain certificates): starts a listener for it, replacing the serving one.
+    public func install(identity: SecIdentity, certificates: [SecCertificate] = []) {
+        install(DirectBindCertificate.DirectBindIdentity(identity: identity, certificates: certificates))
+    }
+
+    /// Serves a loaded `DirectBindIdentity` (leaf + chain certificates): starts a listener for it, replacing the serving one (#328).
+    public func install(_ loaded: DirectBindCertificate.DirectBindIdentity) {
         queue.async {
             self.version += 1
-            self.pending = (self.version, identity)
+            self.pending = (self.version, loaded)
             self.triggerAddressRead()
         }
     }
@@ -138,7 +143,9 @@ public final class DirectBindListener: @unchecked Sendable {
             let server = try LoopbackHTTPServer(host: ip, port: port, endpoint: endpoint, log: log,
                                                 allowedHosts: allowedHosts, tailnetPort: String(port),
                                                 allowLoopbackHosts: allowLoopbackHosts,
-                                                identity: target.identity, identify: identify, whois: whois,
+                                                identity: target.identity.identity,
+                                                certificates: target.identity.certificates,
+                                                identify: identify, whois: whois,
                                                 onAuditDrop: onAuditDrop,
                                                 connectionLimit: DirectBindListener.connectionLimit)
             starting = (target.version, target.identity, ip, server)
