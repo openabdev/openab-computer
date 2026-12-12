@@ -740,7 +740,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         let alert = NSAlert()
         alert.alertStyle = .critical
         alert.messageText = "Create owner grant pairing code"
-        alert.informativeText = "Generates a one-time pairing code (valid 10 minutes) that an agent can redeem over direct :8443 /attach for full owner control of this Mac. Touch ID or your password is asked next."
+        alert.informativeText = "Generates a one-time pairing code (valid 10 minutes) that an agent can redeem over direct :8444 /attach for full owner control of this Mac. Touch ID or your password is asked next."
         let sessionField = NSTextField(frame: NSRect(x: 0, y: 30, width: 300, height: 24))
         sessionField.placeholderString = "Optional session name (e.g. b5-agy)"
         let lifetime = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 300, height: 26), pullsDown: false)
@@ -767,7 +767,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         alert.alertStyle = .informational
         alert.messageText = "Owner pairing code ready"
         let ttlMinutes = max(1, Int(pairing.expiresAt.timeIntervalSinceNow.rounded() / 60))
-        alert.informativeText = "Give this single-use code to the agent to redeem via POST /attach on :8443. It expires in about \(ttlMinutes) minutes and is stored in memory only."
+        alert.informativeText = "Give this single-use code to the agent to redeem via POST /attach on :8444. It expires in about \(ttlMinutes) minutes and is stored in memory only."
         let codeField = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
         codeField.stringValue = pairing.code
         codeField.isEditable = false

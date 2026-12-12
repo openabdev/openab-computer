@@ -84,7 +84,7 @@ expect() {
   local base="$home/.local/oab-computer" cfg="$home/.config/oab-computer"
   local got="$home/.config/systemd/user/$unit"
   [ -f "$got" ] || { fail "$name: $unit not written"; return; }
-  local serve="${5:-8443}" expected="${6:-$unit}"
+  local serve="${5:-8444}" expected="${6:-$unit}"
   sed -e "s|@BASE@|$base|g" -e "s|@CFG@|$cfg|g" -e "s|@LOGIN@|$login|g" -e "s|@PORT@|$port|g" -e "s|@SERVE@|$serve|g" \
       "$T/expected-$expected" >"$T/$name/want-$unit"
   diff -u "$T/$name/want-$unit" "$got" || fail "$name: $unit differs from the expected text"
@@ -166,9 +166,9 @@ has directdefault "To install the browser later: $T/directdefault/home/.local/oa
 has directdefault "sudo loginctl enable-linger" out
 has directdefault "sudo tailscale set --operator=$(id -un)" out
 lacks directdefault "sudo tailscale serve" out
-has directdefault "direct-bind: the daemon publishes HTTPS on tailnet port 8443 itself" out
+has directdefault "direct-bind: the daemon publishes HTTPS on tailnet port 8444 itself" out
 has directdefault "NOT run" out
-grep -qF "curl -fsSi --resolve node.example.ts.net:8443:100.64.0.1 https://node.example.ts.net:8443/healthz" "$T/directdefault/calls" || fail "directdefault: health check did not probe :8443"
+grep -qF "curl -fsSi --resolve node.example.ts.net:8444:100.64.0.1 https://node.example.ts.net:8444/healthz" "$T/directdefault/calls" || fail "directdefault: health check did not probe :8444"
 if grep -qF "127.0.0.1:8795/healthz" "$T/directdefault/calls"; then fail "directdefault: health check probed loopback in direct mode"; fi
 no_root_ran directdefault
 tok="$T/directdefault/home/.config/oab-computer/token"
@@ -273,7 +273,7 @@ p=$(line_of managed "oab-computer browser plan"); f=$(line_of managed "oab-compu
 if ! { [ -n "$p" ] && [ -n "$f" ] && [ -n "$i" ] && [ "$p" -lt "$f" ] && [ "$f" -lt "$i" ]; }; then fail "managed: plan, preflight, install not in that order ($p $f $i)"; fi
 lacks managed "enable-linger" out
 lacks managed "sudo tailscale serve" out
-has managed "direct-bind: the daemon publishes HTTPS on tailnet port 8443 itself" out
+has managed "direct-bind: the daemon publishes HTTPS on tailnet port 8444 itself" out
 no_root_ran managed
 has managed "Sign in once" out
 
@@ -319,19 +319,26 @@ has staleserve "sudo tailscale serve --https=8444 --set-path=/ off" err
 has staleserve "stale app-owned tailscale serve mapping detected" err
 [ ! -e "$T/staleserve/home/.config/systemd/user/oab-computer.service" ] || fail "staleserve: unit was written before blocking"
 if grep -qE 'systemctl --user (enable|start|restart)' "$T/staleserve/calls"; then fail "staleserve: systemctl mutated daemon before blocking"; fi
-# 2) R2-F8: with --apply-system-changes, serve off runs AFTER health check succeeds.
+# 2) #333 F1: with --apply-system-changes, serve off runs BEFORE starting the daemon (which binds :8444) and health check.
 run staleserveapply --browser none --apply-system-changes
 has staleserveapply "sudo tailscale serve --https=8444 --set-path=/ off" calls
-s_curl=$(line_of staleserveapply "curl -fsSi")
 s_off=$(line_of staleserveapply "sudo tailscale serve --https=8444 --set-path=/ off")
-[ -n "$s_curl" ] && [ -n "$s_off" ] && [ "$s_curl" -lt "$s_off" ] || fail "staleserveapply: stale serve removed before health check ($s_curl vs $s_off)"
-# 3) ER-B11-5 (R3-S1): :443->8795, :8445->8795, AllowFunnel, subpath, and unmarked foreign BIND=3000 + :443->3000 are warning-only (with & without --apply).
-export STUB_SERVE_JSON='{"AllowFunnel":{"node.example.ts.net:8444":true},"Web":{"node.example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}},"node.example.ts.net:8445":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}},"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}}}}'
+s_start=$(line_of staleserveapply "systemctl --user enable --now oab-computer.service")
+s_curl=$(line_of staleserveapply "curl -fsSi")
+[ -n "$s_off" ] && [ -n "$s_start" ] && [ "$s_off" -lt "$s_start" ] || fail "staleserveapply: stale serve not removed before daemon start ($s_off vs $s_start)"
+[ -n "$s_off" ] && [ -n "$s_curl" ] && [ "$s_off" -lt "$s_curl" ] || fail "staleserveapply: stale serve not removed before health check ($s_off vs $s_curl)"
+# 3) ER-B11-5 (R3-S1 / R2-F1): :443->8795, :8445->8795, and unmarked foreign BIND=3000 + :443->3000 are warning-only;
+#    Funnel on :8444 fails closed before unit/daemon mutation (R2-F1).
+export STUB_SERVE_JSON='{"Web":{"node.example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}},"node.example.ts.net:8445":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}}}}'
 run nonappserve --browser none
 lacks nonappserve "sudo tailscale serve" calls
 has nonappserve "leaving non-app-owned tailscale serve mapping untouched" err
 run nonappserveapply --browser none --apply-system-changes
 lacks nonappserveapply "sudo tailscale serve" calls
+export STUB_SERVE_JSON='{"AllowFunnel":{"node.example.ts.net:8444":true},"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}}}}'
+run_rc funnel8444 1 --browser none --apply-system-changes
+has funnel8444 "tailscale serve is holding :8444" err
+[ ! -e "$T/funnel8444/home/.config/systemd/user/oab-computer.service" ] || fail "funnel8444: unit written despite :8444 Funnel conflict"
 mkdir -p "$T/foreign3000/home/.config/systemd/user"
 printf '[Service]\nExecStart=/mine\nEnvironment=BIND=127.0.0.1:3000\n' >"$T/foreign3000/home/.config/systemd/user/oab-computer.service"
 export STUB_SERVE_JSON='{"Web":{"node.example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}}}}'
@@ -344,16 +351,50 @@ printf '# oab-computer-installer: marker\n[Service]\nExecStart=/mine\nEnvironmen
 export STUB_SERVE_JSON='{"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8899"}}}}}'
 run_rc markedcustom 1 --browser none
 has markedcustom "sudo tailscale serve --https=8444 --set-path=/ off" err
-# 4) R3-F4: same-port sibling handler (/grafana -> :3000) alongside app-owned (/ -> :8795) removes only `/` via `--set-path=/ off`.
+# 4) R2-F1: same-port sibling handler (/grafana -> :3000) alongside app-owned (/ -> :8795) fails closed before unit/daemon mutation.
 export STUB_SERVE_JSON='{"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"},"/grafana":{"Proxy":"http://127.0.0.1:3000"}}}}}'
-run sibling8444 --browser none --apply-system-changes
-has sibling8444 "sudo tailscale serve --https=8444 --set-path=/ off" calls
-has sibling8444 "leaving non-app-owned tailscale serve mapping untouched: Web node.example.ts.net:8444 /grafana" err
+run_rc sibling8444 1 --browser none --apply-system-changes
+has sibling8444 "tailscale serve is holding :8444" err
+[ ! -e "$T/sibling8444/home/.config/systemd/user/oab-computer.service" ] || fail "sibling8444: unit written despite :8444 sibling handler"
 # 5) ER-B11-4: --headless-seat + stale + --apply-system-changes runs set --operator and serve off exactly once.
 export STUB_SERVE_JSON='{"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}}}}'
 run headlessstale --browser none --headless-seat --apply-system-changes
 [ "$(grep -c 'sudo tailscale set --operator=' "$T/headlessstale/calls")" = 1 ] || fail "headlessstale: expected 1 set --operator call"
 [ "$(grep -c 'sudo tailscale serve --https=8444 --set-path=/ off' "$T/headlessstale/calls")" = 1 ] || fail "headlessstale: expected 1 serve off call"
+# R3-F4 (ER-B6-R3-2): raw non-HTTPS TCP :8444 and initial pure non-app-owned Web :8444 both fail closed pre-mutation.
+export STUB_SERVE_JSON='{"TCP":{"8444":{"TCPForward":"127.0.0.1:9999"}}}'
+run_rc rawtcp8444 1 --browser none --apply-system-changes
+has rawtcp8444 "tailscale serve is holding :8444" err
+[ ! -e "$T/rawtcp8444/home/.config/systemd/user/oab-computer.service" ] || fail "rawtcp8444: unit written"
+lacks rawtcp8444 "systemctl --user" calls
+lacks rawtcp8444 "sudo tailscale serve" calls
+
+export STUB_SERVE_JSON='{"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9999"}}}}}'
+run_rc purenonapp8444 1 --browser none --apply-system-changes
+has purenonapp8444 "tailscale serve is holding :8444" err
+[ ! -e "$T/purenonapp8444/home/.config/systemd/user/oab-computer.service" ] || fail "purenonapp8444: unit written"
+lacks purenonapp8444 "systemctl --user" calls
+lacks purenonapp8444 "sudo tailscale serve" calls
+
+# R3-F2 (ER-B10-R3-2): --headless-seat + foreign unit retained MCP_DIRECT_BIND_PORT=9443 + serve :9443 conflict fails pre-mutation.
+mkdir -p "$T/foreign9443/home/.config/systemd/user"
+printf '[Service]\nExecStart=/foreign\nEnvironment=MCP_DIRECT_BIND_PORT=9443\n' >"$T/foreign9443/home/.config/systemd/user/oab-computer.service"
+export STUB_SERVE_JSON='{"Web":{"node.example.ts.net:9443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}}}}'
+run_rc foreign9443 1 --browser none --headless-seat --apply-system-changes
+has foreign9443 "tailscale serve is holding :9443" err
+[ ! -e "$T/foreign9443/home/.config/systemd/user/oab-seat.service" ] || fail "foreign9443: seat unit written despite :9443 conflict"
+[ ! -e "$T/foreign9443/home/.local/oab-computer/oab-computer" ] || fail "foreign9443: binary written despite :9443 conflict"
+[ ! -e "$T/foreign9443/home/.config/systemd/user/oab-computer.service.proposed" ] || fail "foreign9443: proposed unit written despite :9443 conflict"
+
+# R3-F1 (ER-B10-R3-1): stub sudo failing serve off (exit 3) aborts before daemon enable/restart & never prints 'already removed'.
+stub sudo 'case "$*" in *serve*off*) exit 3;; esac; exit 0'
+export STUB_SERVE_JSON='{"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}}}}'
+run_rc serveofffail 1 --browser none --apply-system-changes
+has serveofffail "failed to remove stale tailscale serve :8444; aborting before starting daemon" err
+lacks serveofffail "systemctl --user enable --now oab-computer.service" calls
+lacks serveofffail "systemctl --user restart oab-computer.service" calls
+lacks serveofffail "already removed" err
+stub sudo 'exit 0'
 unset STUB_SERVE_JSON
 # 6) ER-B11-3: invalid JSON from tailscale serve status fails closed before unit/daemon.
 export STUB_SERVE_JSON='{not-json'
@@ -361,20 +402,33 @@ run_rc badservejson 1 --browser none
 has badservejson "could not verify stale serve mappings" err
 [ ! -e "$T/badservejson/home/.config/systemd/user/oab-computer.service" ] || fail "badservejson: unit written on serve status parse failure"
 unset STUB_SERVE_JSON
-# 7) ER-B11-7 (R3-S3): if serve status mutates to non-app-owned during health check, revalidation skips serve off.
+# 7) ER-B11-7 (R2-F1): if serve status mutates to non-app-owned before removal, revalidation fails closed before daemon start.
 SERVE_FIX="$T/er_b11_7_serve.json"
 printf '%s' '{"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}}}}' > "$SERVE_FIX"
 stub tailscale 'case "$1 $2" in
   "status --json") echo '"'"'{"Self":{"UserID":7,"DNSName":"node.example.ts.net."},"User":{"7":{"LoginName":"ci-user"}}}'"'"';;
   "debug prefs") echo "{\"OperatorUser\":\"${STUB_OPERATOR:-}\"}";;
-  "serve status") cat "'"$SERVE_FIX"'";;
+  "serve status") cat "'"$SERVE_FIX"'"; printf '"'"'{"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}}}}'"'"' > "'"$SERVE_FIX"'";;
   "ip -4") echo "100.64.0.1";;
 esac
 exit 0'
-stub curl 'printf '"'"'{"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}}}}'"'"' > "'"$SERVE_FIX"'"; printf "HTTP/2 200\r\nX-OAB-Computer: 1\r\n\r\nok\n"'
-run revalidate --browser none --apply-system-changes
+run_rc revalidate 1 --browser none --apply-system-changes
 lacks revalidate "sudo tailscale serve" calls
-has revalidate "is no longer app-owned; skipping serve off" err
+lacks revalidate "systemctl --user enable --now oab-computer.service" calls
+has revalidate "tailscale serve is still holding :8444" err
+# R2-F6: pre-start parse_stale_serve_json failure (invalid JSON on 2nd check) fails closed before daemon-reload/start.
+SERVE_BAD="$T/r2_f6_bad.json"
+printf '%s' '{"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}}}}' > "$SERVE_BAD"
+stub tailscale 'case "$1 $2" in
+  "status --json") echo '"'"'{"Self":{"UserID":7,"DNSName":"node.example.ts.net."},"User":{"7":{"LoginName":"ci-user"}}}'"'"';;
+  "debug prefs") echo "{\"OperatorUser\":\"${STUB_OPERATOR:-}\"}";;
+  "serve status") cat "'"$SERVE_BAD"'"; printf '"'"'{not-json'"'"' > "'"$SERVE_BAD"'";;
+  "ip -4") echo "100.64.0.1";;
+esac
+exit 0'
+run_rc revalfail 1 --browser none --apply-system-changes
+has revalfail "could not revalidate tailscale serve status before starting daemon" err
+lacks revalfail "systemctl --user enable --now oab-computer.service" calls
 stub tailscale 'case "$1 $2" in
   "status --json") echo '"'"'{"Self":{"UserID":7,"DNSName":"node.example.ts.net."},"User":{"7":{"LoginName":"ci-user"}}}'"'"';;
   "debug prefs") echo "{\"OperatorUser\":\"${STUB_OPERATOR:-}\"}";;
@@ -387,12 +441,13 @@ stub curl 'printf "HTTP/2 200\r\nX-OAB-Computer: 1\r\n\r\nok\n"'
 # Health check failure (F3 / R2-F12): exits 1 on non-200 OR 200 without X-OAB-Computer marker.
 stub curl 'exit 22'
 OAB_HEALTH_RETRIES=2 run_rc healthfail 1 --browser none
-has healthfail "NOT answering on https://node.example.ts.net:8443/healthz" err
+has healthfail "NOT answering on https://node.example.ts.net:8444/healthz" err
 stub curl 'printf "HTTP/2 200\r\n\r\nok\n"'
 OAB_HEALTH_RETRIES=2 run_rc healthnomarker 1 --browser none
-has healthnomarker "NOT answering on https://node.example.ts.net:8443/healthz" err
+has healthnomarker "NOT answering on https://node.example.ts.net:8444/healthz" err
 # R4-F2: rollback harness cases:
-# (1) marked unit + legacy binary + health failure -> restores both unit & binary byte-for-byte, daemon-reload + restart, exit 1, no serve off.
+# (1) marked unit + legacy binary + health failure -> stale :8444 serve was cleared before starting daemon,
+#     and health failure restores both unit & binary byte-for-byte, daemon-reload + restart, exit 1.
 stub curl 'exit 22'
 mkdir -p "$T/rollbackmarked/home/.config/systemd/user" "$T/rollbackmarked/home/.local/oab-computer"
 printf '# oab-computer-installer: marker\n[Service]\nExecStart=/old\nEnvironment=BIND=127.0.0.1:8795\n' >"$T/rollbackmarked/home/.config/systemd/user/oab-computer.service"
@@ -406,8 +461,11 @@ cmp -s "$T/rb_unit.orig" "$T/rollbackmarked/home/.config/systemd/user/oab-comput
 cmp -s "$T/rb_bin.orig" "$T/rollbackmarked/home/.local/oab-computer/oab-computer" || fail "rollbackmarked: binary was not restored byte-for-byte"
 has rollbackmarked "systemctl --user daemon-reload" calls
 has rollbackmarked "systemctl --user restart oab-computer.service" calls
-lacks rollbackmarked "sudo tailscale serve" calls
+has rollbackmarked "sudo tailscale serve --https=8444 --set-path=/ off" calls
 has rollbackmarked "rolled back oab-computer binary and unit" err
+has rollbackmarked "pre-start cleanup already removed tailscale serve on :8444" err
+has rollbackmarked "sudo tailscale serve --bg --https=8444 http://127.0.0.1:8795" err
+lacks rollbackmarked "legacy serve path remains active" err
 # (2) foreign unit + health failure -> .service zero mutation, binary restored, no unit rollback message.
 mkdir -p "$T/rollbackforeign/home/.local/oab-computer" "$T/rollbackforeign/home/.config/systemd/user"
 printf '#!/bin/sh\necho foreign-bin\n' >"$T/rollbackforeign/home/.local/oab-computer/oab-computer"
@@ -615,7 +673,7 @@ run ownmarked2 --browser none --headless-seat
 expect ownmarked2 oab-seat.service ci-user 8795
 mkdir -p "$(UNITD ownport)"
 printf '[Service]\nExecStart=/mine\nEnvironment=MCP_DIRECT_BIND_PORT=9443\n' >"$(UNITD ownport)/oab-computer.service"
-STUB_ACTIVE="oab-computer.service" run ownport --browser none --serve-port 8443 --apply-system-changes
+STUB_ACTIVE="oab-computer.service" run ownport --browser none --serve-port 8444 --apply-system-changes
 grep -qF "https://node.example.ts.net:9443/healthz" "$T/ownport/calls" || fail "ownport: kept unit direct port 9443 was not probed"
 
 # 10. The generated docs table lists the installer's flags, no more and no fewer.

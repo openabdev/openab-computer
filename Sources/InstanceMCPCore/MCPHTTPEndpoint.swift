@@ -308,7 +308,7 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
 
     public init(host: String, port: UInt16, endpoint: MCPHTTPEndpoint, log: @escaping @Sendable (String) -> Void,
                 allowedHosts: Set<String> = MCPRequestGuard.loopbackHosts,
-                tailnetPort: String = "8443",
+                tailnetPort: String = "8444",
                 allowLoopbackHosts: Bool = true,
                 identity: SecIdentity? = nil,
                 identify: (@Sendable (_ peerIP: String) async -> WhoIsIdentity?)? = nil,

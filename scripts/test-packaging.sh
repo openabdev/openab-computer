@@ -76,12 +76,12 @@ cmp "$APP/Contents/MacOS/oab-computer" "$INSTALLED/Contents/MacOS/oab-computer"
 grep -qx " *$TOKEN" < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -A1 -x ' *--token-file')
 grep -q -- '--allow-login' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")
 grep -q 'test@example.invalid' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")
-grep -qx ' *8443' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -A1 -x ' *--direct-bind-port')
+grep -qx ' *8444' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST" | grep -A1 -x ' *--direct-bind-port')
 if grep -qxE ' *(--port|--direct-bind)' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST"); then
   echo "packaging test: retired --port or --direct-bind flag present in plist" >&2
   exit 1
 fi
-grep -q 'https://localhost:8443/mcp' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")
+grep -q 'https://localhost:8444/mcp' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")
 grep -q 'browser=http://127.0.0.1:8794/mcp' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")
 
 # The migration is one-shot: delete the new token and the next install generates a fresh one, never the old one.
@@ -271,8 +271,8 @@ TOKEN2="$HOME2/.config/oab-computer/token"
 [ "$(wc -c <"$TOKEN2" | tr -d ' ')" = 65 ]
 grep -qE '^[0-9a-f]{64}$' "$TOKEN2"
 grep -qx " *$TOKEN2" < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -A1 -x ' *--token-file')
-grep -qx ' *8443' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -A1 -x ' *--direct-bind-port')
-grep -q 'https://fixture.tail.example:8443/mcp' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST")
+grep -qx ' *8444' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST" | grep -A1 -x ' *--direct-bind-port')
+grep -q 'https://fixture.tail.example:8444/mcp' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$AUTO_PLIST")
 if grep -q '^serve' "$TS_LOG"; then
   echo "packaging test: fresh install on macOS 15+ must not invoke tailscale serve" >&2
   exit 1
@@ -410,20 +410,122 @@ done
 
 TS_LOG_USR8444="$TMP/ts-usr-8444.log"
 HOME_USR8444="$TMP/home-usr-8444"
-USR8444_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_USR8444" SKIP_LAUNCH=1 \
+# With default DIRECT_PORT=8444, a user-managed :8444 serve mapping fails closed before launch/success (#333 F1).
+if USR8444_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_USR8444" SKIP_LAUNCH=1 \
   TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_USR8444" \
   FAKE_TS_SERVE_STATUS=$'https://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://127.0.0.1:9999' \
-  "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1 >/dev/null)
-grep -q 'WARNING: pre-existing tailscale serve :8444 mapping' <<<"$USR8444_ERR"
+  "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1); then
+  echo "packaging test: expected fail closed on user-managed :8444 conflict" >&2
+  exit 1
+fi
+grep -q 'ERROR: tailscale serve :8444 conflicts with direct-bind port 8444' <<<"$USR8444_ERR"
+if grep -q 'installed oab-computer' <<<"$USR8444_ERR"; then
+  echo "packaging test: printed installed success despite :8444 conflict" >&2
+  exit 1
+fi
 if grep -q '^serve --https=8444 off' "$TS_LOG_USR8444"; then
   echo "packaging test: user-managed :8444 serve mapping was removed" >&2
   exit 1
 fi
+[ ! -e "$HOME_USR8444/.local/oab-computer/oab-computer.app" ]
+[ ! -e "$HOME_USR8444/Library/LaunchAgents/dev.openab.computer.plist" ]
 [ ! -e "$HOME_USR8444/Library/Application Support/oab-computer/audit.jsonl" ]
-jq -e '.pending == true and (.notes | any(.id == "tailscale-serve-8444-untouched" and .severity == "warning"))' \
-  "$HOME_USR8444/Library/Application Support/oab-computer/migration-notes.json" >/dev/null
 
-# Non-app-owned or ambiguous :8444 shapes must be left untouched with a warning:
+# R3-F3: without SKIP_LAUNCH=1 and with pre-existing old app/plist, conflicting user-managed :8444
+# must exit 1 BEFORE OAB_TEST_LAUNCHCTL bootout / app replace / plist rewrite (ER-B6-R3-1 / ER-B10-R3-4).
+LCTL_LOG_USR8444="$TMP/lctl-usr-8444.log"
+FAKE_LCTL="$TMP/fake-launchctl"
+cat > "$FAKE_LCTL" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$TEST_LCTL_LOG"
+if [ "$1" = "bootout" ] && [ -n "${TEST_LCTL_STATE:-}" ]; then
+  rm -f "$TEST_LCTL_STATE"
+  exit 0
+fi
+if [ "$1" = "print" ]; then
+  if [ -n "${TEST_LCTL_STATE:-}" ] && [ -e "$TEST_LCTL_STATE" ]; then
+    exit 0
+  fi
+  exit 1
+fi
+exit 0
+SH
+chmod +x "$FAKE_LCTL"
+HOME_USR8444_LIVE="$TMP/home-usr-8444-live"
+OLD_APP_DIR="$HOME_USR8444_LIVE/.local/oab-computer/oab-computer.app/Contents/MacOS"
+OLD_PLIST="$HOME_USR8444_LIVE/Library/LaunchAgents/dev.openab.computer.plist"
+mkdir -p "$OLD_APP_DIR" "$(dirname "$OLD_PLIST")"
+printf '#!/bin/sh\necho OLD_V0151\n' > "$OLD_APP_DIR/oab-computer"
+chmod +x "$OLD_APP_DIR/oab-computer"
+printf '<plist>OLD_PLIST_V0151</plist>\n' > "$OLD_PLIST"
+cp "$OLD_APP_DIR/oab-computer" "$TMP/old_app.orig"
+cp "$OLD_PLIST" "$TMP/old_plist.orig"
+
+if USR8444_LIVE_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_USR8444_LIVE" \
+  OAB_TEST_LAUNCHCTL="$FAKE_LCTL" LEGACY_LAUNCHCTL=/usr/bin/false TEST_LCTL_LOG="$LCTL_LOG_USR8444" \
+  TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_USR8444" \
+  FAKE_TS_SERVE_STATUS=$'https://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://127.0.0.1:9999' \
+  "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1); then
+  echo "packaging test: expected non-SKIP_LAUNCH fail closed on user-managed :8444" >&2
+  exit 1
+fi
+grep -q 'ERROR: tailscale serve :8444 conflicts with direct-bind port 8444' <<<"$USR8444_LIVE_ERR"
+[ ! -e "$LCTL_LOG_USR8444" ]
+cmp -s "$TMP/old_app.orig" "$OLD_APP_DIR/oab-computer"
+cmp -s "$TMP/old_plist.orig" "$OLD_PLIST"
+
+# R3-F3 / B10-R3-4: tailscale serve status command failure must fail closed BEFORE any mutation.
+FAKE_TS_FAIL="$TMP/fake-ts-fail"
+cat > "$FAKE_TS_FAIL" <<SH
+#!/usr/bin/env bash
+if [ "\$1" = "serve" ] && [ "\$2" = "status" ]; then
+  exit 2
+fi
+exec "$FAKE_TS" "\$@"
+SH
+chmod +x "$FAKE_TS_FAIL"
+if TS_STATUS_FAIL_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_USR8444_LIVE" \
+  OAB_TEST_LAUNCHCTL="$FAKE_LCTL" LEGACY_LAUNCHCTL=/usr/bin/false TEST_LCTL_LOG="$LCTL_LOG_USR8444" \
+  TAILSCALE_CLI="$FAKE_TS_FAIL" TEST_TS_LOG="$TS_LOG_USR8444" \
+  "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1); then
+  echo "packaging test: expected fail closed when tailscale serve status fails" >&2
+  exit 1
+fi
+grep -q 'ERROR: could not check tailscale serve status' <<<"$TS_STATUS_FAIL_ERR"
+[ ! -e "$LCTL_LOG_USR8444" ]
+cmp -s "$TMP/old_app.orig" "$OLD_APP_DIR/oab-computer"
+cmp -s "$TMP/old_plist.orig" "$OLD_PLIST"
+
+# R3-F3 / B6 #4: owned :8444 removal failing late triggers rollback 1, restoring old app/plist & re-bootstrapping.
+FAKE_TS_OFF_FAIL="$TMP/fake-ts-off-fail"
+cat > "$FAKE_TS_OFF_FAIL" <<SH
+#!/usr/bin/env bash
+if [ "\$1" = "serve" ] && [ "\$2" = "status" ]; then
+  printf 'https://fixture.tail.example:8444 (tailnet only)\n|-- / proxy http://127.0.0.1:8795\n'
+  exit 0
+fi
+if [ "\$1" = "serve" ] && [ "\$2" = "--https=8444" ] && [ "\$3" = "off" ]; then
+  exit 3
+fi
+exec "$FAKE_TS" "\$@"
+SH
+chmod +x "$FAKE_TS_OFF_FAIL"
+LCTL_LOG_RB="$TMP/lctl-rb.log"
+LCTL_STATE_RB="$TMP/lctl-rb.loaded"
+: > "$LCTL_STATE_RB"
+if RB_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_USR8444_LIVE" \
+  OAB_TEST_LAUNCHCTL="$FAKE_LCTL" LEGACY_LAUNCHCTL=/usr/bin/false TEST_LCTL_LOG="$LCTL_LOG_RB" TEST_LCTL_STATE="$LCTL_STATE_RB" \
+  TAILSCALE_CLI="$FAKE_TS_OFF_FAIL" TEST_TS_LOG="$TS_LOG_USR8444" \
+  "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1); then
+  echo "packaging test: expected rollback failure when owned serve off fails" >&2
+  exit 1
+fi
+grep -q 'bootstrapping the previous agent again' <<<"$RB_ERR"
+grep -q 'bootstrap ' "$LCTL_LOG_RB"
+cmp -s "$TMP/old_app.orig" "$OLD_APP_DIR/oab-computer"
+cmp -s "$TMP/old_plist.orig" "$OLD_PLIST"
+
+# Non-app-owned or ambiguous :8444 shapes must be left untouched with a warning (when DIRECT_PORT != 8444):
 # 1) Funnel stanza, 2) subpath mount, 3) backend subpath, 4) non-`|--` handler line, 5) mixed backends.
 for case_idx in 1 2 3 4 5; do
   case "$case_idx" in
@@ -435,7 +537,7 @@ for case_idx in 1 2 3 4 5; do
   esac
   TS_LOG_CASE="$TMP/ts-8444-case-$case_idx.log"
   HOME_CASE="$TMP/home-8444-case-$case_idx"
-  CASE_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_CASE" SKIP_LAUNCH=1 \
+  CASE_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_CASE" SKIP_LAUNCH=1 DIRECT_PORT=18444 \
     TAILSCALE_CLI="$FAKE_TS" TEST_TS_LOG="$TS_LOG_CASE" \
     FAKE_TS_SERVE_STATUS="$SERVE_CASE" \
     "$ROOT/scripts/install-prebuilt.sh" "$APP" 2>&1 >/dev/null)

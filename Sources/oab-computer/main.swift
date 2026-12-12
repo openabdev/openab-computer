@@ -68,7 +68,7 @@ struct Options {
     /// Let `ui_action` set secure fields through the switchboard (refused by default).
     var switchboardAllowSecureSetValue = false
     /// Port for the tailnet direct-bind TLS listener (openabdev/openab-computer#288).
-    var directBindPort: UInt16 = 8443
+    var directBindPort: UInt16 = 8444
     /// Absolute directory for the audit file and the direct-bind directory (nil: the default paths).
     var stateDirectory: String? = nil
 }
@@ -77,13 +77,13 @@ func usage() -> Never {
     print("""
     oab-computer \(version) — MCP server exposing this Mac (exec / screenshot / ui_snapshot / ui_action / mouse / key / osascript / sys_info)
 
-    USAGE: oab-computer [--path /mcp] [--direct-bind-port 8443]
+    USAGE: oab-computer [--path /mcp] [--direct-bind-port 8444]
                         [--allow-login <email>]... (--token <str> | --token-file <path>)
                         [--quiet] [--menu-bar] [--public-url <https://…/mcp>]
            oab-computer rotate-token [--token-file <path>]
 
     With no arguments (a Finder launch): starts the menu bar app and binds only the node's
-    tailnet IPv4 address on port 8443 with TLS, with a bearer token at ~/.config/oab-computer/token
+    tailnet IPv4 address on port 8444 with TLS, with a bearer token at ~/.config/oab-computer/token
     (created on first run, or copied from the 0.11.0 token at ~/.config/oab-instance-mcp/token)
     and the Tailscale login when `tailscale status` reports one. If no tailnet address exists,
     no network listener is started until Tailscale is connected.
@@ -94,7 +94,7 @@ func usage() -> Never {
       --token-file    Read the token from a file (trailing newline stripped).
 
       --direct-bind-port <n>
-                      Port of the tailnet TLS listener (default 8443).
+                      Port of the tailnet TLS listener (default 8444).
       --upstream <name=url>  Re-serve the tools of a loopback MCP server (e.g. the Playwright MCP
                       at browser=http://127.0.0.1:8794/mcp) under this daemon, subject to the
                       connection's tool profile. Repeatable. Tools appear with the upstream's

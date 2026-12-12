@@ -4,7 +4,7 @@ import XCTest
 @testable import InstanceMCPCore
 
 /// `/mcp` and `/attach` accept the loopback names on any port (when allowed), the tailnet name bare or on the
-/// direct-bind port (8443), and refuse any request that carries Origin. D1 and D2 call the guard directly. D5
+/// direct-bind port (8444), and refuse any request that carries Origin. D1 and D2 call the guard directly. D5
 /// sends raw bytes to a real listener on a free port, and never uses the production ports.
 final class MCPRequestGuardTests: XCTestCase {
     private let tailnet: Set<String> = MCPRequestGuard.loopbackHosts.union(["host.example.ts.net"])
@@ -19,24 +19,24 @@ final class MCPRequestGuardTests: XCTestCase {
 
     // MARK: D1 Host names
 
-    func testLoopbackAnyPortAndTailnetBareOrOn8443AreAccepted() {
+    func testLoopbackAnyPortAndTailnetBareOrOn8444AreAccepted() {
         for host in ["127.0.0.1", "127.0.0.1:9001", "localhost", "LOCALHOST:9002", "localhost.",
-                     "host.example.ts.net", "HOST.example.ts.net.", "host.example.ts.net:8443",
-                     "host.example.ts.net.:8443"] {
+                     "host.example.ts.net", "HOST.example.ts.net.", "host.example.ts.net:8444",
+                     "host.example.ts.net.:8444"] {
             XCTAssertNil(MCPRequestGuard.rejection(for: request(host: host), allowedHosts: tailnet), host)
         }
     }
 
-    func testDirectBind8443AcceptsTailnetBareOr8443AndRefusesLoopbackOrOtherPorts() {
-        for host in ["host.example.ts.net", "HOST.example.ts.net.", "host.example.ts.net:8443",
-                     "host.example.ts.net.:8443"] {
+    func testDirectBind8444AcceptsTailnetBareOr8444AndRefusesLoopbackOrOtherPorts() {
+        for host in ["host.example.ts.net", "HOST.example.ts.net.", "host.example.ts.net:8444",
+                     "host.example.ts.net.:8444"] {
             XCTAssertNil(MCPRequestGuard.rejection(for: request(host: host), allowedHosts: directOnly,
-                                                   tailnetPort: "8443", allowLoopback: false), host)
+                                                   tailnetPort: "8444", allowLoopback: false), host)
         }
-        for host in ["127.0.0.1", "127.0.0.1:8443", "localhost", "localhost:8443",
-                     "host.example.ts.net:8444", "host.example.ts.net:9002", "evil.test:8443"] {
+        for host in ["127.0.0.1", "127.0.0.1:8444", "localhost", "localhost:8444",
+                     "host.example.ts.net:8443", "host.example.ts.net:9002", "evil.test:8444"] {
             let r = MCPRequestGuard.rejection(for: request(host: host), allowedHosts: directOnly,
-                                              tailnetPort: "8443", allowLoopback: false)
+                                              tailnetPort: "8444", allowLoopback: false)
             XCTAssertEqual(r?.status, 403, host)
         }
     }
@@ -96,9 +96,9 @@ final class MCPRequestGuardSocketTests: XCTestCase {
             : ["host.example.ts.net"]
         let s = seedHosts
             ? try LoopbackHTTPServer(host: "127.0.0.1", port: port, endpoint: endpoint, log: { sink.add($0) },
-                                     allowedHosts: seed, tailnetPort: "8443", allowLoopbackHosts: allowLoopback)
+                                     allowedHosts: seed, tailnetPort: "8444", allowLoopbackHosts: allowLoopback)
             : try LoopbackHTTPServer(host: "127.0.0.1", port: port, endpoint: endpoint, log: { sink.add($0) },
-                                     tailnetPort: "8443", allowLoopbackHosts: allowLoopback)
+                                     tailnetPort: "8444", allowLoopbackHosts: allowLoopback)
         if !seedHosts { s.setAllowedHosts(seed) }
         s.start()
         server = s
@@ -163,9 +163,9 @@ final class MCPRequestGuardSocketTests: XCTestCase {
         let port = try startServer()
         let loopback = await status(port: port, raw: mcpRequest(host: "127.0.0.1:\(port)"))
         XCTAssertEqual(loopback, 200)
-        let tailnet = await status(port: port, raw: mcpRequest(host: "host.example.ts.net:8443"))
+        let tailnet = await status(port: port, raw: mcpRequest(host: "host.example.ts.net:8444"))
         XCTAssertEqual(tailnet, 200)
-        let tailnetOtherPort = await status(port: port, raw: mcpRequest(host: "host.example.ts.net:8444"))
+        let tailnetOtherPort = await status(port: port, raw: mcpRequest(host: "host.example.ts.net:8443"))
         XCTAssertEqual(tailnetOtherPort, 403)
         let attacker = await status(port: port, raw: mcpRequest(host: "evil.test:\(port)"))
         XCTAssertEqual(attacker, 403)
@@ -175,15 +175,15 @@ final class MCPRequestGuardSocketTests: XCTestCase {
         XCTAssertEqual(withOrigin, 403)
     }
 
-    func testDirectBindWireRefusesLoopbackAndOriginAndServesTailnet8443() async throws {
+    func testDirectBindWireRefusesLoopbackAndOriginAndServesTailnet8444() async throws {
         let port = try startServer(seedHosts: true, allowLoopback: false)
-        let tailnet = await status(port: port, raw: mcpRequest(host: "host.example.ts.net:8443"))
+        let tailnet = await status(port: port, raw: mcpRequest(host: "host.example.ts.net:8444"))
         XCTAssertEqual(tailnet, 200)
         let bareTailnet = await status(port: port, raw: mcpRequest(host: "host.example.ts.net"))
         XCTAssertEqual(bareTailnet, 200)
         let loopback = await status(port: port, raw: mcpRequest(host: "127.0.0.1:\(port)"))
         XCTAssertEqual(loopback, 403)
-        let withOrigin = await status(port: port, raw: mcpRequest(host: "host.example.ts.net:8443", origin: "https://example.test"))
+        let withOrigin = await status(port: port, raw: mcpRequest(host: "host.example.ts.net:8444", origin: "https://example.test"))
         XCTAssertEqual(withOrigin, 403)
     }
 
@@ -202,7 +202,7 @@ final class MCPRequestGuardSocketTests: XCTestCase {
         let mgr = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate(.allowed), mint: MintCounter().mint)
         let port = try startServer(attach: mgr, seedHosts: true, allowLoopback: false)
         let body = #"{"runtime":"wss://127.0.0.1:9","session":"s1","profile":"observe","admin_credential":"fake-admin"}"#
-        let created = await status(port: port, raw: attachRequest("POST", "/attach", host: "host.example.ts.net:8443", body: body))
+        let created = await status(port: port, raw: attachRequest("POST", "/attach", host: "host.example.ts.net:8444", body: body))
         XCTAssertEqual(created, 202)
         let postHealth = await status(port: port, raw: "POST /healthz HTTP/1.1\r\nHost: evil.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         XCTAssertEqual(postHealth, 403)
