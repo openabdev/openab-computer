@@ -25,12 +25,14 @@ struct BrowserTabCoordinator: Sendable {
 
     struct DriverLease: Equatable, Sendable {
         let holderKey: String
+        let backendId: BrowserBackendID
         let acquiredAt: Date
         var lastActivity: Date
     }
 
     struct BusyInfo: Equatable, Sendable {
         let holderKey: String
+        let backendId: BrowserBackendID
         let expiresInSeconds: Int
     }
 
@@ -48,11 +50,7 @@ struct BrowserTabCoordinator: Sendable {
     private var currentGroup: String?
     private var driverLease: DriverLease?
     private var activeBackendIndex: Int?
-    private var releaseEpochByOwner: [String: UInt64] = [:]
 
-    func releaseEpoch(forOwner ownerKey: String) -> UInt64 {
-        releaseEpochByOwner[ownerKey, default: 0]
-    }
 
     let leaseTTL: TimeInterval
 
@@ -91,12 +89,12 @@ struct BrowserTabCoordinator: Sendable {
             return nil
         }
         let remaining = max(0, leaseTTL - now.timeIntervalSince(lease.lastActivity))
-        return BusyInfo(holderKey: lease.holderKey, expiresInSeconds: Int(ceil(remaining)))
+        return BusyInfo(holderKey: lease.holderKey, backendId: lease.backendId, expiresInSeconds: Int(ceil(remaining)))
     }
 
     /// Acquire or renew the global exclusive driver lease for `holderKey`.
     /// Returns `nil` if `holderKey` holds the lease, or `BusyInfo` if another caller holds it.
-    mutating func acquireOrRenewDriverLease(holderKey: String, now: Date) -> BusyInfo? {
+    mutating func acquireOrRenewDriverLease(holderKey: String, backendId: BrowserBackendID, now: Date) -> BusyInfo? {
         sweepExpired(now: now)
         if var lease = driverLease {
             if lease.holderKey == holderKey {
@@ -105,14 +103,22 @@ struct BrowserTabCoordinator: Sendable {
                 return nil
             }
             let remaining = max(0, leaseTTL - now.timeIntervalSince(lease.lastActivity))
-            return BusyInfo(holderKey: lease.holderKey, expiresInSeconds: Int(ceil(remaining)))
+            return BusyInfo(holderKey: lease.holderKey, backendId: lease.backendId, expiresInSeconds: Int(ceil(remaining)))
         }
-        driverLease = DriverLease(holderKey: holderKey, acquiredAt: now, lastActivity: now)
+        // New lease: defensively drop any residue left by a previous driver (F-A2).
+        for g in Array(groups.keys) { releaseGroup(g) }
+        currentGroup = nil
+        activeBackendIndex = nil
+        driverLease = DriverLease(holderKey: holderKey, backendId: backendId, acquiredAt: now, lastActivity: now)
         return nil
     }
 
+    #if DEBUG
+    /// Test seam: drop only the lease record, leaving groups behind (models a write-back after release).
+    mutating func dropLeaseOnlyForTesting() { driverLease = nil }
+    #endif
+
     mutating func releaseOwner(_ ownerKey: String) {
-        releaseEpochByOwner[ownerKey, default: 0] &+= 1
         if driverLease?.holderKey == ownerKey {
             releaseAllGroupsAndDriver()
         }

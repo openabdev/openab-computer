@@ -6,7 +6,61 @@ import Foundation
 public struct BrowserConnection: Sendable, Equatable {
     public var key: String
     public var override: BrowserPreference?
-    public init(key: String, override: BrowserPreference? = nil) { self.key = key; self.override = override }
+    /// Admission stamp taken by the transport (`AdmissionFence.stamp()`) at the moment the request
+    /// was admitted (HTTP: before the session lookup; attach: on frame receipt). nil ⇒ the router
+    /// stamps at `call` entry (direct callers and tests).
+    public var admission: UInt64?
+    public init(key: String, override: BrowserPreference? = nil, admission: UInt64? = nil) {
+        self.key = key; self.override = override; self.admission = admission
+    }
+}
+
+/// Fences calls admitted before their owner was released (disconnect, DELETE /mcp). A release
+/// records a monotonically increasing sequence number per owner; a call is stale when its owner
+/// was released after the call was admitted. Entries are pruned by age and capped; pruning raises
+/// a floor so that anything admitted before an evicted release is conservatively treated as stale.
+public final class AdmissionFence: @unchecked Sendable {
+    static let maxEntries = 1024
+    private let lock = NSLock()
+    private var seq: UInt64 = 0
+    private var floor: UInt64 = 0
+    private var released: [String: (seq: UInt64, at: Date)] = [:]
+
+    public init() {}
+
+    public func stamp() -> UInt64 { lock.withLock { seq } }
+
+    func release(_ key: String, at now: Date, ttl: TimeInterval, cap: Int = AdmissionFence.maxEntries) {
+        lock.withLock {
+            seq &+= 1
+            released[key] = (seq, now)
+            pruneLocked(now: now, ttl: ttl, cap: cap)
+        }
+    }
+
+    func isStale(_ key: String, stamp: UInt64) -> Bool {
+        lock.withLock {
+            if let r = released[key] { return r.seq > stamp }
+            return floor > stamp
+        }
+    }
+
+    func prune(now: Date, ttl: TimeInterval, cap: Int = AdmissionFence.maxEntries) {
+        lock.withLock { pruneLocked(now: now, ttl: ttl, cap: cap) }
+    }
+
+    var count: Int { lock.withLock { released.count } }
+
+    private func pruneLocked(now: Date, ttl: TimeInterval, cap: Int) {
+        for (k, v) in released where now.timeIntervalSince(v.at) >= ttl {
+            floor = max(floor, v.seq); released[k] = nil
+        }
+        if released.count > cap {
+            for (k, v) in released.sorted(by: { $0.value.seq < $1.value.seq }).prefix(released.count - cap) {
+                floor = max(floor, v.seq); released[k] = nil
+            }
+        }
+    }
 }
 
 /// Serves the `browser_*` tools from one active backend per connection (requirements R2).
@@ -25,6 +79,9 @@ public actor BrowserRouter {
     private var gateLocked = false
     private var gateWaiters: [CheckedContinuation<Void, Never>] = []
     private var tabCoordinator: BrowserTabCoordinator
+    public nonisolated let fence = AdmissionFence()
+    /// The call currently inside the gate (calls are serialised), used to fence write-backs.
+    private var activeCall: (key: String, stamp: UInt64)?
 
     public init(appleEvents: (any BrowserBackend)? = nil, playwright: (any BrowserBackend)? = nil,
                 store: any BrowserPreferenceStore, clock: @escaping @Sendable () -> Date = { Date() },
@@ -64,6 +121,7 @@ public actor BrowserRouter {
     public func releaseOwner(_ ownerKey: String) async {
         // Run directly on the actor without waiting on `callGate` so a hung backend call
         // never blocks disconnect/release (F1).
+        fence.release(ownerKey, at: clock(), ttl: Self.guardWindow)
         tabCoordinator.releaseOwner(ownerKey)
     }
 
@@ -101,6 +159,7 @@ public actor BrowserRouter {
 
     private func prune() {
         let now = clock()
+        fence.prune(now: now, ttl: Self.guardWindow)
         last = last.filter { now.timeIntervalSince($0.value.at) < Self.guardWindow }
         if last.count > Self.maxTracked {
             for (k, _) in last.sorted(by: { $0.value.at < $1.value.at }).prefix(last.count - Self.maxTracked) { last[k] = nil }
@@ -146,9 +205,18 @@ public actor BrowserRouter {
     }
 
     public func call(_ name: String, arguments: JSONValue, _ conn: BrowserConnection) async -> JSONValue {
-        let entryEpoch = tabCoordinator.releaseEpoch(forOwner: conn.key)
+        var conn = conn
+        let stamp = conn.admission ?? fence.stamp()
+        conn.admission = stamp
         if Task.isCancelled {
             return Self.errorResult("Request cancelled.", backend: nil)
+        }
+        if fence.isStale(conn.key, stamp: stamp) {
+            return Self.errorResult("Session disconnected.", backend: nil)
+        }
+        // Fail fast before select()/tools() RPCs, queuing on `callGate`, or mutating `last` (F-B).
+        if let busy = tabCoordinator.checkDriverBusy(holderKey: conn.key, now: clock()) {
+            return Self.busyResult(holder: busy.holderKey, expiresInSeconds: busy.expiresInSeconds, backend: busy.backendId)
         }
         let backend: any BrowserBackend
         prune()
@@ -170,7 +238,7 @@ public actor BrowserRouter {
         if Task.isCancelled {
             return Self.errorResult("Request cancelled.", backend: backend.id)
         }
-        if tabCoordinator.releaseEpoch(forOwner: conn.key) != entryEpoch {
+        if fence.isStale(conn.key, stamp: stamp) {
             return Self.errorResult("Session disconnected.", backend: backend.id)
         }
         guard served.contains(name) else {
@@ -180,31 +248,40 @@ public actor BrowserRouter {
         if let why = UpstreamTool.nullOverrideRefusal(name, arguments) {
             return Self.errorResult(why, backend: backend.id)
         }
-        // Fail fast before queuing on `callGate` or mutating `last[conn.key]`.
+        // Re-check after the awaits above: a lease may have been taken meanwhile.
         if let busy = tabCoordinator.checkDriverBusy(holderKey: conn.key, now: clock()) {
-            return Self.busyResult(holder: busy.holderKey, expiresInSeconds: busy.expiresInSeconds, backend: backend.id)
+            return Self.busyResult(holder: busy.holderKey, expiresInSeconds: busy.expiresInSeconds, backend: busy.backendId)
         }
         last[conn.key] = (backend.id, clock())
         return await withCallGate {
-            await executeLocked(name, arguments: arguments, conn: conn, backend: backend, entryEpoch: entryEpoch)
+            await executeLocked(name, arguments: arguments, conn: conn, backend: backend)
         }
+    }
+
+    /// True when the call now inside the gate was admitted before its owner was released, or was
+    /// cancelled. Checked after every backend await and before every write-back.
+    private func fenceBroken() -> Bool {
+        guard let a = activeCall else { return false }
+        return Task.isCancelled || fence.isStale(a.key, stamp: a.stamp)
+    }
+
+    private static func disconnected(_ backend: BrowserBackendID) -> JSONValue {
+        errorResult("Session disconnected.", backend: backend)
     }
 
     private func executeLocked(
         _ name: String,
         arguments: JSONValue,
         conn: BrowserConnection,
-        backend: any BrowserBackend,
-        entryEpoch: UInt64
+        backend: any BrowserBackend
     ) async -> JSONValue {
-        if Task.isCancelled {
-            return Self.errorResult("Request cancelled.", backend: backend.id)
+        activeCall = (conn.key, conn.admission ?? 0)
+        defer { activeCall = nil }
+        if fenceBroken() {
+            return Self.disconnected(backend.id)
         }
-        if tabCoordinator.releaseEpoch(forOwner: conn.key) != entryEpoch {
-            return Self.errorResult("Session disconnected.", backend: backend.id)
-        }
-        if let busy = tabCoordinator.acquireOrRenewDriverLease(holderKey: conn.key, now: clock()) {
-            return Self.busyResult(holder: busy.holderKey, expiresInSeconds: busy.expiresInSeconds, backend: backend.id)
+        if let busy = tabCoordinator.acquireOrRenewDriverLease(holderKey: conn.key, backendId: backend.id, now: clock()) {
+            return Self.busyResult(holder: busy.holderKey, expiresInSeconds: busy.expiresInSeconds, backend: busy.backendId)
         }
 
         var rawArgs = arguments.objectValue ?? [:]
@@ -264,6 +341,7 @@ public actor BrowserRouter {
                         "browser_tabs",
                         arguments: ["action": "select", "index": .number(Double(rec.index))]
                     )
+                    if fenceBroken() { return Self.disconnected(backend.id) }
                     if selRes["isError"]?.boolValue == true {
                         return Self.tag(selRes, backend: backend.id)
                     }
@@ -286,6 +364,7 @@ public actor BrowserRouter {
             }
 
             let r = try await backend.call(name, arguments: forwardedArgs)
+            if fenceBroken() { return Self.disconnected(backend.id) }
 
             if (name == "browser_navigate" || name == "browser_navigate_back"),
                r["isError"]?.boolValue != true, (actingTab != nil || tabCoordinator.hasActiveGroups) {
@@ -331,6 +410,9 @@ public actor BrowserRouter {
         arguments: JSONValue = ["action": "list"]
     ) async throws -> CheckedOutcome<(raw: JSONValue, parsed: [BrowserTabCoordinator.ParsedTab])> {
         let listRes = try await backend.call("browser_tabs", arguments: arguments)
+        if fenceBroken() {
+            return .failure(Self.disconnected(backend.id))
+        }
         if listRes["isError"]?.boolValue == true {
             return .failure(Self.tag(listRes, backend: backend.id))
         }
@@ -391,6 +473,7 @@ public actor BrowserRouter {
             }
 
             let r = try await backend.call("browser_tabs", arguments: forwardedArgs)
+            if fenceBroken() { return Self.disconnected(backend.id) }
             if r["isError"]?.boolValue == true {
                 return Self.tag(r, backend: backend.id)
             }
@@ -420,6 +503,7 @@ public actor BrowserRouter {
                 return Self.errorResult(msg, backend: backend.id)
             case .legacyNoTarget:
                 let r = try await backend.call("browser_tabs", arguments: forwardedArgs)
+                if fenceBroken() { return Self.disconnected(backend.id) }
                 if r["isError"]?.boolValue != true, let idx = indexArg {
                     tabCoordinator.recordActiveIndex(idx)
                 }
@@ -429,6 +513,7 @@ public actor BrowserRouter {
                 selectArgs["action"] = "select"
                 selectArgs["index"] = .number(Double(rec.index))
                 let r = try await backend.call("browser_tabs", arguments: .object(selectArgs))
+                if fenceBroken() { return Self.disconnected(backend.id) }
                 if r["isError"]?.boolValue != true {
                     tabCoordinator.recordActiveIndex(rec.index)
                 }
@@ -457,6 +542,7 @@ public actor BrowserRouter {
                         "browser_tabs",
                         arguments: ["action": "close", "index": .number(Double(member.index))]
                     )
+                    if fenceBroken() { return Self.disconnected(backend.id) }
                     if closeRes["isError"]?.boolValue == true {
                         return Self.tag(closeRes, backend: backend.id)
                     }
@@ -531,6 +617,7 @@ public actor BrowserRouter {
             return Self.errorResult(msg, backend: backend.id)
         case .legacyNoTarget:
             let r = try await backend.call(toolName, arguments: forwardedArgs)
+            if fenceBroken() { return Self.disconnected(backend.id) }
             if r["isError"]?.boolValue != true {
                 tabCoordinator.recordActiveIndex(nil)
                 if tabCoordinator.hasActiveGroups {
@@ -553,6 +640,7 @@ public actor BrowserRouter {
                         "browser_tabs",
                         arguments: ["action": "select", "index": .number(Double(rec.index))]
                     )
+                    if fenceBroken() { return Self.disconnected(backend.id) }
                     if selRes["isError"]?.boolValue == true {
                         return Self.tag(selRes, backend: backend.id)
                     }
@@ -560,6 +648,7 @@ public actor BrowserRouter {
                 }
                 r = try await backend.call("browser_close", arguments: forwardedArgs)
             }
+            if fenceBroken() { return Self.disconnected(backend.id) }
             if r["isError"]?.boolValue != true {
                 tabCoordinator.removeTab(rec.tabId)
             }

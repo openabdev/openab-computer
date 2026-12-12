@@ -217,6 +217,17 @@ callers written for Playwright work unchanged. Unsupported options (for example
     from non-holders do not renew it, and calls exceeding 900 s do not refresh on completion), and
     releases immediately on owner disconnect (`releaseOwner`) or idle expiry so another caller can
     take over.
+  - **Admission fencing:** the transport stamps each request with an admission sequence
+    (`AdmissionFence.stamp()`) before any await (HTTP: before the session lookup; attach: on frame
+    receipt). A release (disconnect, `DELETE /mcp`) fences every request admitted before it: such
+    a request is refused with `Session disconnected.` at call entry, before the lease is taken,
+    after every backend await, and before any write-back (`reconcile`, `claimNewTabs`,
+    `removeTab`), so it can neither re-acquire the lease nor rebuild released group state. Backend
+    side effects that already happened before the release cannot be rolled back. Release records are
+    pruned after the 30-minute guard window and capped at 1024 entries; pruning raises a floor so
+    nothing admitted before an evicted release is ever un-fenced. A caller refused with
+    `BROWSER_BUSY` triggers no backend `status()`/`tools()` RPC, and a newly granted lease clears
+    any residual groups.
   - **Logical tab groups & opener inheritance:** `browser_tabs new` accepts an optional `group`
     tag (auto-generated `grp-N` if omitted) to organize tabs. Each group tracks its own
     `currentTabId` cursor independently so one driver using multiple groups never cross-contaminates

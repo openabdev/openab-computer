@@ -653,6 +653,8 @@ public actor ReverseAttachClient {
     /// endpoint's dispatch, minus sessions and auth: the socket *is* the session,
     /// and the grant *is* the auth. No header on this socket is trusted.
     func answer(_ text: String) async -> String? {
+        // Stamp at frame receipt, before any await (admission fencing for browser calls).
+        let admission = server.browser?.fence.stamp()
         let rpc: JSONRPCRequest
         switch MCPServer.parse(Data(text.utf8)) {
         case .failure(let e):
@@ -660,7 +662,7 @@ public actor ReverseAttachClient {
         case .success(let r): rpc = r
         }
         if let refusal = refuseLongExec(rpc) { return encode(refusal) }
-        guard let response = await server.withBrowserConnection(key: "attach:\(config.session)").handle(rpc) else { return nil }
+        guard let response = await server.withBrowserConnection(key: "attach:\(config.session)", admission: admission).handle(rpc) else { return nil }
         if rpc.method == "tools/call" {
             let name = rpc.params?["name"]?.stringValue ?? "?"
             log("sandbox[\(config.session)] tools/call \(name)\(response.error != nil ? " -> rpc error" : "")")

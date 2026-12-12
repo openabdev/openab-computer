@@ -125,7 +125,9 @@ public actor MCPHTTPEndpoint {
         case .success(let r): rpc = r
         }
 
-        // Session handling.
+        // Session handling. Stamp admission BEFORE the session lookup and before any await, so a
+        // DELETE /mcp that lands afterwards fences this request (stale POST cannot re-acquire).
+        let admission = server.browser?.fence.stamp()
         let sid = req.header("mcp-session-id")
         var extraHeaders: [(String, String)] = []
         if rpc.method == "initialize" {
@@ -144,7 +146,8 @@ public actor MCPHTTPEndpoint {
 
         guard let response = await server.withBrowserConnection(
             key: sid ?? "http:\(principal)",
-            override: req.header("oab-browser-backend").flatMap { BrowserPreference(rawValue: $0) }).handle(rpc) else {
+            override: req.header("oab-browser-backend").flatMap { BrowserPreference(rawValue: $0) },
+            admission: admission).handle(rpc) else {
             return (.init(status: 202, headers: extraHeaders), "allow")   // notification
         }
         if rpc.method == "tools/call" {
