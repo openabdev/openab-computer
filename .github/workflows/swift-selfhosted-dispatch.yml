@@ -12,6 +12,7 @@ on:
 permissions:
   contents: read
   actions: write
+  statuses: write
 
 jobs:
   dispatch:
@@ -48,6 +49,11 @@ jobs:
             --ref main \
             -f pr_number="$PR_NUMBER" \
             -f head_sha="$HEAD_SHA"
+          gh api "repos/${REPO}/statuses/${HEAD_SHA}" \
+            -f state="pending" \
+            -f context="CI/Swift build & test (self-hosted)" \
+            -f description="Dispatched self-hosted Tart runner" \
+            -f target_url="${{ github.server_url }}/${REPO}/actions/workflows/swift-selfhosted.yml"
           echo "Dispatched swift-selfhosted.yml for PR #${PR_NUMBER} at ${HEAD_SHA}"
 
   dispatch-hosted:
@@ -55,14 +61,28 @@ jobs:
     if: github.event.action == 'labeled' && github.event.label.name == 'ci-hosted'
     runs-on: ubuntu-latest
     steps:
-      - name: Dispatch hosted Swift bound to head SHA
+      - name: Enforce Gate A and dispatch hosted Swift bound to head SHA
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          AUTHOR_ASSOC: ${{ github.event.pull_request.author_association }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
+          # Fail-fast pre-filter; Python gate_a_eligible / verify_hosted_pr in swift_watchdog.py is authoritative.
+          if [ "$HEAD_REPO" != "$REPO" ]; then
+            echo "::notice::Gate A refused: fork PR ($HEAD_REPO != $REPO)"
+            exit 0
+          fi
+          case "$AUTHOR_ASSOC" in
+            OWNER|MEMBER|COLLABORATOR) ;;
+            *)
+              echo "::notice::Gate A refused: author_association=$AUTHOR_ASSOC"
+              exit 0
+              ;;
+          esac
           gh workflow run swift-hosted-fallback.yml \
             --repo "$REPO" \
             --ref main \

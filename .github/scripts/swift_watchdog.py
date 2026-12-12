@@ -55,13 +55,41 @@ def verify_dispatch_pr(pr: dict[str, Any], repo: str, expected_sha: str) -> tupl
     return True, "ok"
 
 
-def extract_selfhosted_run_id(statuses: list[dict[str, Any]]) -> int | None:
-    """Return the workflow run ID from the latest self-hosted commit status target_url, if any."""
+def verify_hosted_pr(pr: dict[str, Any], repo: str, expected_sha: str) -> tuple[bool, str]:
+    """Re-verify Gate A and exact head SHA binding for hosted fallback dispatches."""
+    ok, reason = gate_a_eligible(pr, repo)
+    if not ok:
+        return False, reason
+    actual_sha = (pr.get("head") or {}).get("sha")
+    if actual_sha != expected_sha:
+        return False, f"head SHA mismatch ({actual_sha!r} != {expected_sha!r})"
+    return True, "ok"
+
+
+def extract_selfhosted_status(statuses: list[dict[str, Any]]) -> tuple[int | None, str | None]:
+    """Return (run_id, status_timestamp) for the latest self-hosted commit status, if any."""
     for st in statuses:
         if st.get("context") == SELFHOSTED_CONTEXT:
             m = _RUN_ID_RE.search(st.get("target_url") or "")
-            if m:
-                return int(m.group(1))
+            run_id = int(m.group(1)) if m else None
+            ts = st.get("updated_at") or st.get("created_at")
+            return run_id, ts
+    return None, None
+
+
+def extract_selfhosted_run_id(statuses: list[dict[str, Any]]) -> int | None:
+    """Return the workflow run ID from the latest self-hosted commit status target_url, if any."""
+    run_id, _ = extract_selfhosted_status(statuses)
+    return run_id
+
+
+def find_selfhosted_run_id(runs: list[dict[str, Any]], pr_number: int, head_sha: str) -> int | None:
+    """Fallback lookup by deterministic run-name when gate failed before writing commit status."""
+    expected_prefix = f"Swift self-hosted PR #{pr_number} ({head_sha})"
+    for run in runs:
+        title = run.get("display_title") or run.get("name") or ""
+        if title == expected_prefix and run.get("id") is not None:
+            return int(run["id"])
     return None
 
 
@@ -71,6 +99,7 @@ def needs_hosted_fallback(
     pr: dict[str, Any],
     repo: str,
     jobs: list[dict[str, Any]],
+    dispatch_ts: str | None = None,
 ) -> tuple[bool, str]:
     """Decide whether a Gate A PR's self-hosted Tart run failed or stalled (>5m queued/missing)."""
     labels = {lbl.get("name") for lbl in pr.get("labels") or []}
@@ -100,7 +129,14 @@ def needs_hosted_fallback(
             return False, f"self-hosted Tart job queued for {int(age_secs)}s (<= {QUEUE_FALLBACK_SECS}s)"
         return False, f"self-hosted Tart job status={status!r} conclusion={conclusion!r}"
 
-    ref_ts = pr.get("updated_at") or pr.get("created_at")
+    ref_ts = dispatch_ts
+    if not ref_ts:
+        for gj in gate_jobs:
+            if gj.get("created_at"):
+                ref_ts = gj["created_at"]
+                break
+    if not ref_ts:
+        ref_ts = pr.get("updated_at") or pr.get("created_at")
     if ref_ts:
         age_secs = (now - parse_iso(ref_ts)).total_seconds()
         if age_secs > QUEUE_FALLBACK_SECS:
@@ -140,9 +176,20 @@ def cmd_verify_dispatch(gh: GitHubClient, repo: str, pr_number: int, head_sha: s
     return 0
 
 
+def cmd_verify_hosted(gh: GitHubClient, repo: str, pr_number: int, head_sha: str) -> int:
+    pr = gh.request("GET", f"/repos/{repo}/pulls/{pr_number}")
+    ok, reason = verify_hosted_pr(pr, repo, head_sha)
+    if not ok:
+        print(f"::error::Hosted fallback gate refused PR #{pr_number}: {reason}", file=sys.stderr)
+        return 1
+    print(f"Hosted fallback Gate A verified for PR #{pr_number} at {head_sha}")
+    return 0
+
+
 def cmd_watch(gh: GitHubClient, repo: str) -> int:
     now = dt.datetime.now(dt.timezone.utc)
     prs = gh.request("GET", f"/repos/{repo}/pulls?state=open&per_page=30")
+    workflow_runs_cache: list[dict[str, Any]] | None = None
     for pr in prs:
         num = pr["number"]
         sha = (pr.get("head") or {}).get("sha")
@@ -151,21 +198,34 @@ def cmd_watch(gh: GitHubClient, repo: str) -> int:
         ok, _ = gate_a_eligible(pr, repo)
         if not ok:
             continue
-        statuses = gh.request("GET", f"/repos/{repo}/commits/{sha}/statuses?per_page=20")
-        run_id = extract_selfhosted_run_id(statuses if isinstance(statuses, list) else [])
-        jobs: list[dict[str, Any]] = []
-        if run_id is not None:
-            jobs = gh.request("GET", f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=50").get("jobs", [])
-        trigger, reason = needs_hosted_fallback(now=now, pr=pr, repo=repo, jobs=jobs)
-        print(f"PR #{num} ({sha[:7]}): hosted_fallback={trigger} ({reason})")
-        if trigger:
-            gh.request("POST", f"/repos/{repo}/issues/{num}/labels", {"labels": [HOSTED_LABEL]})
-            # GITHUB_TOKEN label events do not cascade to pull_request_target(labeled); dispatch directly.
-            gh.request(
-                "POST",
-                f"/repos/{repo}/actions/workflows/swift-hosted-fallback.yml/dispatches",
-                {"ref": "main", "inputs": {"pr_number": str(num), "head_sha": sha}},
-            )
+        try:
+            combined = gh.request("GET", f"/repos/{repo}/commits/{sha}/status")
+            statuses = combined.get("statuses", []) if isinstance(combined, dict) else []
+            run_id, dispatch_ts = extract_selfhosted_status(statuses if isinstance(statuses, list) else [])
+            if run_id is None:
+                if workflow_runs_cache is None:
+                    runs_resp = gh.request(
+                        "GET",
+                        f"/repos/{repo}/actions/workflows/swift-selfhosted.yml/runs?event=workflow_dispatch&per_page=20",
+                    )
+                    workflow_runs_cache = runs_resp.get("workflow_runs", []) if isinstance(runs_resp, dict) else []
+                run_id = find_selfhosted_run_id(workflow_runs_cache, num, sha)
+            jobs: list[dict[str, Any]] = []
+            if run_id is not None:
+                jobs = gh.request("GET", f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=50").get("jobs", [])
+            trigger, reason = needs_hosted_fallback(now=now, pr=pr, repo=repo, jobs=jobs, dispatch_ts=dispatch_ts)
+            print(f"PR #{num} ({sha[:7]}): hosted_fallback={trigger} ({reason})")
+            if trigger:
+                # Dispatch first so a failed dispatch never strands the PR behind a ci-hosted label.
+                gh.request(
+                    "POST",
+                    f"/repos/{repo}/actions/workflows/swift-hosted-fallback.yml/dispatches",
+                    {"ref": "main", "inputs": {"pr_number": str(num), "head_sha": sha}},
+                )
+                # GITHUB_TOKEN label events do not cascade to pull_request_target(labeled); label acts as re-entry guard.
+                gh.request("POST", f"/repos/{repo}/issues/{num}/labels", {"labels": [HOSTED_LABEL]})
+        except Exception as exc:
+            print(f"PR #{num} ({sha[:7]}): watchdog error: {exc}", file=sys.stderr)
     return 0
 
 
@@ -176,6 +236,10 @@ def main() -> int:
     p_verify.add_argument("--repo", required=True)
     p_verify.add_argument("--pr", type=int, required=True)
     p_verify.add_argument("--sha", required=True)
+    p_verify_hosted = sub.add_parser("verify-hosted")
+    p_verify_hosted.add_argument("--repo", required=True)
+    p_verify_hosted.add_argument("--pr", type=int, required=True)
+    p_verify_hosted.add_argument("--sha", required=True)
     p_watch = sub.add_parser("watch")
     p_watch.add_argument("--repo", required=True)
     args = parser.parse_args()
@@ -184,6 +248,8 @@ def main() -> int:
     gh = GitHubClient(token)
     if args.cmd == "verify-dispatch":
         return cmd_verify_dispatch(gh, args.repo, args.pr, args.sha)
+    if args.cmd == "verify-hosted":
+        return cmd_verify_hosted(gh, args.repo, args.pr, args.sha)
     return cmd_watch(gh, args.repo)
 
 
