@@ -7,7 +7,7 @@ name: Swift self-hosted dispatcher
 
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
 
 permissions:
   contents: read
@@ -18,8 +18,9 @@ jobs:
   dispatch:
     name: Gate A check & dispatch self-hosted Swift
     if: >-
-      (github.event.action != 'labeled' && !contains(github.event.pull_request.labels.*.name, 'ci-hosted'))
+      (github.event.action != 'labeled' && github.event.action != 'unlabeled' && !contains(github.event.pull_request.labels.*.name, 'ci-hosted'))
       || (github.event.action == 'labeled' && github.event.label.name == 'ci-selfhosted')
+      || (github.event.action == 'unlabeled' && github.event.label.name == 'ci-hosted' && !contains(github.event.pull_request.labels.*.name, 'ci-hosted'))
     runs-on: ubuntu-latest
     steps:
       - name: Enforce Gate A and dispatch bound to head SHA

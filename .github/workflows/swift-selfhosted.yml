@@ -51,6 +51,16 @@ jobs:
             -f context="CI/Swift build & test (self-hosted)" \
             -f description="Running on ephemeral Tart macOS runner..." \
             -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+      - name: Close pending status if gate failed or cancelled
+        if: failure() || cancelled()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "repos/${{ github.repository }}/statuses/${{ inputs.head_sha }}" \
+            -f state="failure" \
+            -f context="CI/Swift build & test (self-hosted)" \
+            -f description="Self-hosted gate refused or cancelled" \
+            -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
   swift-selfhosted:
     name: Swift build & test (Tart)

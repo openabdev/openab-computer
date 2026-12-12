@@ -15,6 +15,8 @@ from typing import Any
 ALLOWED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 HOSTED_LABEL = "ci-hosted"
 SELFHOSTED_CONTEXT = "CI/Swift build & test (self-hosted)"
+HOSTED_CONTEXT = "CI/Swift build & test (hosted fallback)"
+LEGACY_CI_CHECK_NAME = "Swift build & test"
 SELFHOSTED_TART_JOB_NAME = "Swift build & test (Tart)"
 SELFHOSTED_GATE_JOB_NAME = "Re-verify Gate A & SHA binding"
 QUEUE_FALLBACK_SECS = 5 * 60
@@ -88,9 +90,47 @@ def find_selfhosted_run_id(runs: list[dict[str, Any]], pr_number: int, head_sha:
     expected_prefix = f"Swift self-hosted PR #{pr_number} ({head_sha})"
     for run in runs:
         title = run.get("display_title") or run.get("name") or ""
-        if title == expected_prefix and run.get("id") is not None:
+        if title.startswith(expected_prefix) and run.get("id") is not None:
             return int(run["id"])
     return None
+
+
+def has_existing_fallback(
+    statuses: list[dict[str, Any]],
+    fallback_runs: list[dict[str, Any]],
+    pr_number: int,
+    head_sha: str,
+) -> bool:
+    """One-shot per head: return True if hosted fallback is active or has already reported for (pr_number, head_sha).
+
+    Once a fallback run is active or has posted any CI/Swift build & test (hosted fallback) status (including
+    failure), cmd_watch only reconciles the ci-hosted label and never re-dispatches for that head SHA.
+    Recovery paths: push a new commit (new head SHA) or remove ci-hosted to re-arm self-hosted via H5.
+    """
+    for st in statuses:
+        if st.get("context") == HOSTED_CONTEXT:
+            return True
+    expected_prefix = f"Swift hosted fallback PR #{pr_number} ({head_sha})"
+    for run in fallback_runs:
+        title = run.get("display_title") or run.get("name") or ""
+        if title.startswith(expected_prefix):
+            status = run.get("status")
+            conclusion = run.get("conclusion")
+            if status in {"queued", "in_progress", "waiting"} or conclusion == "success":
+                return True
+    return False
+
+
+def has_legacy_hosted_check(check_runs: list[dict[str, Any]]) -> bool:
+    """Return True only if pre-flip ci.yml 'Swift build & test' completed with a terminal result (success/failure)."""
+    for cr in check_runs:
+        if (
+            cr.get("name") == LEGACY_CI_CHECK_NAME
+            and cr.get("status") == "completed"
+            and cr.get("conclusion") in {"success", "failure"}
+        ):
+            return True
+    return False
 
 
 def needs_hosted_fallback(
@@ -100,6 +140,7 @@ def needs_hosted_fallback(
     repo: str,
     jobs: list[dict[str, Any]],
     dispatch_ts: str | None = None,
+    commit_ts: str | None = None,
 ) -> tuple[bool, str]:
     """Decide whether a Gate A PR's self-hosted Tart run failed or stalled (>5m queued/missing)."""
     labels = {lbl.get("name") for lbl in pr.get("labels") or []}
@@ -136,7 +177,7 @@ def needs_hosted_fallback(
                 ref_ts = gj["created_at"]
                 break
     if not ref_ts:
-        ref_ts = pr.get("updated_at") or pr.get("created_at")
+        ref_ts = commit_ts or (pr.get("head") or {}).get("committed_at") or pr.get("created_at")
     if ref_ts:
         age_secs = (now - parse_iso(ref_ts)).total_seconds()
         if age_secs > QUEUE_FALLBACK_SECS:
@@ -190,6 +231,7 @@ def cmd_watch(gh: GitHubClient, repo: str) -> int:
     now = dt.datetime.now(dt.timezone.utc)
     prs = gh.request("GET", f"/repos/{repo}/pulls?state=open&per_page=30")
     workflow_runs_cache: list[dict[str, Any]] | None = None
+    fallback_runs_cache: list[dict[str, Any]] | None = None
     for pr in prs:
         num = pr["number"]
         sha = (pr.get("head") or {}).get("sha")
@@ -201,27 +243,56 @@ def cmd_watch(gh: GitHubClient, repo: str) -> int:
         try:
             combined = gh.request("GET", f"/repos/{repo}/commits/{sha}/status")
             statuses = combined.get("statuses", []) if isinstance(combined, dict) else []
-            run_id, dispatch_ts = extract_selfhosted_status(statuses if isinstance(statuses, list) else [])
+            statuses_list = statuses if isinstance(statuses, list) else []
+            run_id, dispatch_ts = extract_selfhosted_status(statuses_list)
             if run_id is None:
                 if workflow_runs_cache is None:
                     runs_resp = gh.request(
                         "GET",
-                        f"/repos/{repo}/actions/workflows/swift-selfhosted.yml/runs?event=workflow_dispatch&per_page=20",
+                        f"/repos/{repo}/actions/workflows/swift-selfhosted.yml/runs?event=workflow_dispatch&per_page=100",
                     )
                     workflow_runs_cache = runs_resp.get("workflow_runs", []) if isinstance(runs_resp, dict) else []
                 run_id = find_selfhosted_run_id(workflow_runs_cache, num, sha)
             jobs: list[dict[str, Any]] = []
             if run_id is not None:
                 jobs = gh.request("GET", f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=50").get("jobs", [])
-            trigger, reason = needs_hosted_fallback(now=now, pr=pr, repo=repo, jobs=jobs, dispatch_ts=dispatch_ts)
+
+            commit_ts: str | None = None
+            if run_id is None and dispatch_ts is None:
+                cr_resp = gh.request("GET", f"/repos/{repo}/commits/{sha}/check-runs?per_page=50")
+                check_runs = cr_resp.get("check_runs", []) if isinstance(cr_resp, dict) else []
+                if has_legacy_hosted_check(check_runs if isinstance(check_runs, list) else []):
+                    print(f"PR #{num} ({sha[:7]}): hosted_fallback=False (legacy head covered by ci.yml)")
+                    continue
+                commit_resp = gh.request("GET", f"/repos/{repo}/commits/{sha}")
+                if isinstance(commit_resp, dict):
+                    commit_obj = commit_resp.get("commit") or {}
+                    commit_ts = (
+                        (commit_obj.get("committer") or {}).get("date")
+                        or (commit_obj.get("author") or {}).get("date")
+                    )
+
+            trigger, reason = needs_hosted_fallback(
+                now=now, pr=pr, repo=repo, jobs=jobs, dispatch_ts=dispatch_ts, commit_ts=commit_ts
+            )
             print(f"PR #{num} ({sha[:7]}): hosted_fallback={trigger} ({reason})")
             if trigger:
-                # Dispatch first so a failed dispatch never strands the PR behind a ci-hosted label.
-                gh.request(
-                    "POST",
-                    f"/repos/{repo}/actions/workflows/swift-hosted-fallback.yml/dispatches",
-                    {"ref": "main", "inputs": {"pr_number": str(num), "head_sha": sha}},
-                )
+                if fallback_runs_cache is None:
+                    fb_resp = gh.request(
+                        "GET",
+                        f"/repos/{repo}/actions/workflows/swift-hosted-fallback.yml/runs?event=workflow_dispatch&per_page=100",
+                    )
+                    fallback_runs_cache = fb_resp.get("workflow_runs", []) if isinstance(fb_resp, dict) else []
+                already_dispatched = has_existing_fallback(statuses_list, fallback_runs_cache, num, sha)
+                if not already_dispatched:
+                    # Dispatch first so a failed dispatch never strands the PR behind a ci-hosted label.
+                    gh.request(
+                        "POST",
+                        f"/repos/{repo}/actions/workflows/swift-hosted-fallback.yml/dispatches",
+                        {"ref": "main", "inputs": {"pr_number": str(num), "head_sha": sha}},
+                    )
+                else:
+                    print(f"PR #{num} ({sha[:7]}): fallback already active/present; reconciling ci-hosted label only")
                 # GITHUB_TOKEN label events do not cascade to pull_request_target(labeled); label acts as re-entry guard.
                 gh.request("POST", f"/repos/{repo}/issues/{num}/labels", {"labels": [HOSTED_LABEL]})
         except Exception as exc:
