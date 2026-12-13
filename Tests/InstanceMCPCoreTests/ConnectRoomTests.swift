@@ -429,23 +429,36 @@ final class ConnectRoomTests: XCTestCase {
         XCTAssertEqual(boundary.from?.count, 32)
         XCTAssertEqual(boundary.from?.first, maxLen)
 
-        // Empty array normalizes to nil (unfiltered).
+        // Empty array normalizes to nil (unfiltered) and omits `?from=`.
         let emptyStatus = try await m.connect(session: "s-empty", room: "room-a", kind: "kiro", from: [])
         XCTAssertNil(emptyStatus.from)
+        let kiroEmptyCfg = try XCTUnwrap(read(env, ".kiro/settings/mcp.json"))
+        XCTAssertTrue(kiroEmptyCfg.contains("https://sb.example.ts.net/mcp"))
+        XCTAssertFalse(kiroEmptyCfg.contains("?from="))
 
-        // F1 & F2: trimming + deduplication preserving order; MCP URL has no `?from=`; verify does not pass `from`.
+        // Trimming + deduplication preserving order; MCP URL carries `?from=...`; verify still does not pass `from`.
         let agyStatus = try await m.connect(session: "s-agy", room: "room-a", kind: "agy", from: [" alice ", "bob", "alice"])
         XCTAssertEqual(agyStatus.from, ["alice", "bob"])
         XCTAssertNil(sb.lastRoomFetchArguments()?["from"], "verify probe must not pass `from`")
         let agyCfg = try XCTUnwrap(read(env, ".gemini/config/mcp_config.json"))
-        XCTAssertTrue(agyCfg.contains("https://sb.example.ts.net/mcp"))
-        XCTAssertFalse(agyCfg.contains("?from="))
+        XCTAssertTrue(agyCfg.contains("https://sb.example.ts.net/mcp?from=alice,bob"))
 
         let kiroStatus = try await m.connect(session: "s-kiro", room: "room-b", kind: "kiro", from: ["carol"])
         XCTAssertEqual(kiroStatus.from, ["carol"])
         let kiroCfg = try XCTUnwrap(read(env, ".kiro/settings/mcp.json"))
-        XCTAssertTrue(kiroCfg.contains("https://sb.example.ts.net/mcp"))
-        XCTAssertFalse(kiroCfg.contains("?from="))
+        XCTAssertTrue(kiroCfg.contains("https://sb.example.ts.net/mcp?from=carol"))
+
+        // URL encoding and existing query preservation in `ConnectRoomManager.mcpURL(base:from:)`.
+        let baseNoQuery = URL(string: "https://sb.example.ts.net/mcp")!
+        XCTAssertEqual(ConnectRoomManager.mcpURL(base: baseNoQuery, from: nil).absoluteString,
+                       "https://sb.example.ts.net/mcp")
+        XCTAssertEqual(ConnectRoomManager.mcpURL(base: baseNoQuery, from: []).absoluteString,
+                       "https://sb.example.ts.net/mcp")
+        XCTAssertEqual(ConnectRoomManager.mcpURL(base: baseNoQuery, from: ["alice 1", "bob&co"]).absoluteString,
+                       "https://sb.example.ts.net/mcp?from=alice%201,bob%26co")
+        let baseWithQuery = URL(string: "https://sb.example.ts.net/mcp?x=1")!
+        XCTAssertEqual(ConnectRoomManager.mcpURL(base: baseWithQuery, from: ["alice", "bob"]).absoluteString,
+                       "https://sb.example.ts.net/mcp?x=1&from=alice,bob")
     }
 
     func testRouteFromAllowlistSwitchAndBacklogPreservation() async throws {
@@ -482,7 +495,7 @@ final class ConnectRoomTests: XCTestCase {
         let opencodeUnfiltered = try XCTUnwrap(read(env, ".config/opencode/opencode.json"))
         XCTAssertFalse(opencodeUnfiltered.contains("?from="))
 
-        // 2. Allowlisted connect on same session/room/kind: updates persisted status/state without writing `?from=`.
+        // 2. Allowlisted connect on same session/room/kind: updates persisted status/state and writes `?from=alice,bob`.
         let filtered = await ep.handle(req("POST", "/connect-room",
                                            body: ["session": "s1", "room": "room-a", "kind": "opencode",
                                                   "from": ["alice", "bob"]]),
@@ -491,8 +504,7 @@ final class ConnectRoomTests: XCTestCase {
         XCTAssertEqual(json(filtered)["from"], .array([.string("alice"), .string("bob")]))
         XCTAssertNil(sb.lastRoomFetchArguments()?["from"])
         let opencodeFiltered = try XCTUnwrap(read(env, ".config/opencode/opencode.json"))
-        XCTAssertTrue(opencodeFiltered.contains("https://sb.example.ts.net/mcp"))
-        XCTAssertFalse(opencodeFiltered.contains("?from="))
+        XCTAssertTrue(opencodeFiltered.contains("https://sb.example.ts.net/mcp?from=alice,bob"))
 
         // GET /connect-room reports `from`.
         let list = await ep.handle(req("GET", "/connect-room"), remoteIsLoopback: true)
@@ -508,12 +520,15 @@ final class ConnectRoomTests: XCTestCase {
         XCTAssertEqual(same.status, 200)
         XCTAssertEqual(sb.calls.count, callsBeforeIdempotent)
 
-        // Switching back to unfiltered (`from: []`) clears `from`.
+        // Switching back to unfiltered (`from: []`) clears `from` and restores unfiltered MCP URL.
         let cleared = await ep.handle(req("POST", "/connect-room",
                                           body: ["session": "s1", "room": "room-a", "kind": "opencode", "from": []]),
                                       remoteIsLoopback: true)
         XCTAssertEqual(cleared.status, 200)
         XCTAssertNil(json(cleared)["from"])
+        let opencodeCleared = try XCTUnwrap(read(env, ".config/opencode/opencode.json"))
+        XCTAssertTrue(opencodeCleared.contains("https://sb.example.ts.net/mcp"))
+        XCTAssertFalse(opencodeCleared.contains("?from="))
 
         // 3. B10 backlog spec: fresh client, 5 messages from non-allowlisted senders, connect with `from: ["alice"]`.
         // Connect succeeds even when filtered result is empty, and verify consumes at most 1 message.

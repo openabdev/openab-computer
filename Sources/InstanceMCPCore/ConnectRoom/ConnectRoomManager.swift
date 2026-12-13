@@ -148,6 +148,19 @@ public actor ConnectRoomManager {
         return out.isEmpty ? nil : out
     }
 
+    /// Appends `from=<comma-separated>` to the switchboard MCP URL when a non-empty allowlist is configured.
+    /// Preserves any existing query items and leaves the URL unchanged when `from` is nil or empty.
+    static func mcpURL(base: URL, from: [String]?) -> URL {
+        guard let from, !from.isEmpty,
+              var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
+            return base
+        }
+        var items = components.queryItems ?? []
+        items.append(URLQueryItem(name: "from", value: from.joined(separator: ",")))
+        components.queryItems = items
+        return components.url ?? base
+    }
+
     public func connect(session: String, room: String, kind rawKind: String,
                         from rawFrom: [String]? = nil) async throws -> ConnectRoomStatus {
         guard Self.validSession(session) else {
@@ -179,15 +192,16 @@ public actor ConnectRoomManager {
         do { token = try ConnectRoomConfig.readToken(atPath: client.tokenFile) } catch {
             throw ConnectRoomError.tokenFile("\(error)")
         }
-        // 3. Agent MCP entry.
+        // 3. Agent MCP entry (with `?from=...` default when configured, per openab-sb#59).
         let entry = "oab-room-\(room)"
-        let mcpURL = config.switchboardURL.appendingPathComponent("mcp")
-        do { try writer.install(entryName: entry, url: mcpURL, token: token) } catch {
+        let baseMCPURL = config.switchboardURL.appendingPathComponent("mcp")
+        let installedMCPURL = Self.mcpURL(base: baseMCPURL, from: from)
+        do { try writer.install(entryName: entry, url: installedMCPURL, token: token) } catch {
             try? writer.remove(entryName: entry)
             throw ConnectRoomError.agentConfig("\(error)")
         }
-        // 4. Verification from this host with the new credential; roll back on failure.
-        do { try await verify(room: room, token: token, mcpURL: mcpURL) } catch {
+        // 4. Verification from this host with the new credential (unfiltered probe); roll back on failure.
+        do { try await verify(room: room, token: token, mcpURL: baseMCPURL) } catch {
             do { try writer.remove(entryName: entry) } catch {
                 log("connect-room: rollback of \(writer.path.lastPathComponent) failed for session \(session)")
             }

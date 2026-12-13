@@ -20,7 +20,7 @@ Errors are `{"error": "...", "code": "..."}`: `BAD_REQUEST` and `UNSUPPORTED_KIN
 
 1. **Egress check.** `GET <switchboard>/healthz` from this host. If it fails the request fails with `EGRESS_UNREACHABLE`; nothing is written and no other route is tried.
 2. **Credential.** The pre-provisioned client for the room, from `connect-room.json`. The token file must be a regular file with no group or world permission bits.
-3. **Agent MCP entry.** One entry named `oab-room-<room>` is written to the agent's own MCP configuration (table below) pointing at `<switchboard>/mcp`. The optional `from` allowlist is persisted in `connect-room-state.json` and exposed via `GET /connect-room` (it is not written into the MCP URL until `openab-sb` defines a `/mcp?from=` query-default contract).
+3. **Agent MCP entry.** One entry named `oab-room-<room>` is written to the agent's own MCP configuration (table below) pointing at `<switchboard>/mcp` (or `<switchboard>/mcp?from=<allowlist>` when `from` is non-empty, matching `openab-sb#59` where `/mcp?from=` sets the default sender allowlist for `room_fetch` and `room_poll`). The normalized `from` allowlist is also persisted in `connect-room-state.json` and exposed via `GET /connect-room`.
 4. **Verification.** From the daemon, with the session client's token: `initialize`, then an unfiltered `room_fetch` with `limit: 1` (reachability and membership probe only, so verification does not scan past filtered-out backlog). If it fails, the entry is removed again and the request fails. Nothing is left behind.
 
 `verified: true` means the credential and the room are reachable from this host. It does not mean the agent has loaded the tools. Note that `room_fetch` moves that client's own read cursor by up to one message.
