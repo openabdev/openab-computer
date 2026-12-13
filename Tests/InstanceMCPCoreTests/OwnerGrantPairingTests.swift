@@ -222,12 +222,132 @@ final class OwnerGrantPairingTests: XCTestCase {
         let matchResp = await endpoint.handle(try makeAttachRequest(session: "b5-agy"),
                                               remoteIsLoopback: false, direct: true, peerNode: "b5-agy")
         XCTAssertEqual(matchResp.status, 202)
-        if let id = (try? JSONSerialization.jsonObject(with: matchResp.body) as? [String: Any])?["id"] as? String {
-            await mgr.revoke(id)
-        }
+        let matchJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: matchResp.body) as? [String: Any])
+        let id = try XCTUnwrap(matchJSON["id"] as? String)
+        XCTAssertEqual(matchJSON["profile"] as? String, "owner")
+        XCTAssertEqual(matchJSON["session"] as? String, "b5-agy")
+        let stored = await mgr.get(id)
+        XCTAssertNotNil(stored)
+        await mgr.revoke(id)
 
         let replayResp = await endpoint.handle(try makeAttachRequest(session: "b5-agy"),
                                                remoteIsLoopback: false, direct: true, peerNode: "b5-agy")
         XCTAssertEqual(replayResp.status, 403)
+    }
+
+    func testConcurrentRedemptionOfSamePairingCodeIsRejected() async throws {
+        let verifierGate = VerifierGate()
+        let gate = FakeOwnerGate(.allowed)
+        let mgr = AttachManager(server: testServer(), ownerGate: gate,
+                                tailnetHostVerifier: { host in await verifierGate.verify(host) })
+        let pairing = try await mgr.createOwnerPairingCode(ttl: 3600)
+        let req = AttachManager.Request(runtime: "wss://sb.example.ts.net/tools/attach",
+                                        session: "b5-agy", profile: .owner, ttl: 3600,
+                                        secret: "sec-1", adminCredential: nil)
+
+        let firstTask = Task {
+            try await mgr.redeemOwnerPairingCode(pairing.code, request: req, principal: "tailnet-node:peer-1")
+        }
+        await verifierGate.waitUntilStarted()
+
+        do {
+            _ = try await mgr.redeemOwnerPairingCode(pairing.code, request: req, principal: "tailnet-node:peer-2")
+            XCTFail("expected concurrent redemption refusal")
+        } catch let f as AttachManager.Failure {
+            XCTAssertEqual(f, .pairingCodeInvalid)
+        }
+
+        await verifierGate.release(returning: true)
+        let grant = try await firstTask.value
+        XCTAssertEqual(grant.profile, .owner)
+        XCTAssertEqual(grant.session, "b5-agy")
+        let stored = await mgr.get(grant.id)
+        XCTAssertNotNil(stored)
+        await mgr.revoke(grant.id)
+
+        do {
+            _ = try await mgr.redeemOwnerPairingCode(pairing.code, request: req, principal: "tailnet-node:peer-1")
+            XCTFail("expected replay refusal after grant creation")
+        } catch let f as AttachManager.Failure {
+            XCTAssertEqual(f, .pairingCodeInvalid)
+        }
+    }
+
+    func testAsyncAdmitFailureClearsInFlightPairingCodeAndAllowsRetry() async throws {
+        let verifier = ToggleVerifier(allow: false)
+        let gate = FakeOwnerGate(.allowed)
+        let mgr = AttachManager(server: testServer(), ownerGate: gate,
+                                tailnetHostVerifier: { host in await verifier.verify(host) })
+        let pairing = try await mgr.createOwnerPairingCode(ttl: 3600)
+        let req = AttachManager.Request(runtime: "wss://sb.example.ts.net/tools/attach",
+                                        session: "b5-agy", profile: .owner, ttl: 3600,
+                                        secret: "sec-1", adminCredential: nil)
+
+        do {
+            _ = try await mgr.redeemOwnerPairingCode(pairing.code, request: req, principal: "tailnet-node:peer-1")
+            XCTFail("expected unverified tailnet host refusal")
+        } catch let f as AttachManager.Failure {
+            XCTAssertEqual(f, .badRequest(OwnerRuntimePolicy.refusalMessage))
+        }
+
+        await verifier.setAllow(true)
+        let grant = try await mgr.redeemOwnerPairingCode(pairing.code, request: req, principal: "tailnet-node:peer-1")
+        XCTAssertEqual(grant.profile, .owner)
+        XCTAssertEqual(grant.session, "b5-agy")
+        let stored = await mgr.get(grant.id)
+        XCTAssertNotNil(stored)
+        await mgr.revoke(grant.id)
+    }
+}
+
+private actor VerifierGate {
+    private var startedContinuation: CheckedContinuation<Void, Never>?
+    private var hasStarted = false
+    private var releaseContinuation: CheckedContinuation<Bool, Never>?
+    private var pendingResult: Bool?
+
+    func verify(_ host: String) async -> Bool {
+        hasStarted = true
+        startedContinuation?.resume()
+        startedContinuation = nil
+        if let result = pendingResult {
+            pendingResult = nil
+            return result
+        }
+        return await withCheckedContinuation { cont in
+            releaseContinuation = cont
+        }
+    }
+
+    func waitUntilStarted() async {
+        if hasStarted { return }
+        await withCheckedContinuation { cont in
+            startedContinuation = cont
+        }
+    }
+
+    func release(returning result: Bool) {
+        if let cont = releaseContinuation {
+            releaseContinuation = nil
+            cont.resume(returning: result)
+        } else {
+            pendingResult = result
+        }
+    }
+}
+
+private actor ToggleVerifier {
+    private var allow: Bool
+
+    init(allow: Bool) {
+        self.allow = allow
+    }
+
+    func setAllow(_ allow: Bool) {
+        self.allow = allow
+    }
+
+    func verify(_ host: String) -> Bool {
+        allow
     }
 }

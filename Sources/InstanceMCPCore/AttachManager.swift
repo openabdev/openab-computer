@@ -341,6 +341,7 @@ public actor AttachManager {
     }
 
     /// Redeems a one-time pairing code over a verified direct tailnet `/attach` request (#332).
+    /// `sessionHint` is a correctness and anti-misdelivery check, not an authentication secret.
     /// Pre-grant validation failures (such as session hint mismatch, invalid runtime/TTL, or
     /// failed mint) do not consume the code; it is only removed once the grant is created (#364).
     /// Concurrent redemptions of the same code are serialized via `inFlightPairingCodes` so a
