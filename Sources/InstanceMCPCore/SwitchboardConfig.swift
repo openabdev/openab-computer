@@ -1,5 +1,7 @@
 import Foundation
 import CryptoKit
+import Security
+import LocalAuthentication
 #if canImport(Darwin)
 import Darwin
 #endif
@@ -112,6 +114,130 @@ public struct SwitchboardStartup: Equatable, Sendable {
     }
 }
 
+/// Storage for the 256-bit HMAC key that seals `switchboard.menu-digest`.
+public protocol MenuSealKeyStore: Sendable {
+    /// Returns the 256-bit HMAC key if present and readable, or `nil` when missing,
+    /// unreadable (e.g. Keychain ACL denied), or malformed. Never prompts for UI.
+    func readKey() -> Data?
+
+    /// Returns the existing 256-bit HMAC key if readable, or creates, persists, and
+    /// returns a fresh 256-bit key. Throws `SwitchboardConfigStore.Failure` if the
+    /// key cannot be persisted.
+    func getOrCreateKey() throws -> Data
+}
+
+/// macOS Keychain-backed `MenuSealKeyStore`.
+///
+/// Stores a 256-bit random HMAC key as a `kSecClassGenericPassword` item under
+/// service `"dev.openab.computer.switchboard-seal"`, account `"menu-seal-v1"`,
+/// `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`. macOS Keychain binds the
+/// item's ACL to the creating binary's code-signing identity (`dev.openab.computer` /
+/// `TeamIdentifier=6LPQNY95AQ` for signed builds), so other local processes cannot
+/// silently read the key. Reads pass a non-interactive `LAContext` so an ACL-denied
+/// or locked-keychain read fails immediately rather than blocking on a modal prompt.
+public struct KeychainMenuSealKeyStore: MenuSealKeyStore {
+    public static let service = "dev.openab.computer.switchboard-seal"
+    public static let account = "menu-seal-v1"
+    public static let keyByteCount = 32
+
+    public init() {}
+
+    private func baseQuery() -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.service,
+            kSecAttrAccount as String: Self.account,
+        ]
+    }
+
+    private func nonInteractiveContext() -> LAContext {
+        let ctx = LAContext()
+        ctx.interactionNotAllowed = true
+        return ctx
+    }
+
+    public func readKey() -> Data? {
+        var q = baseQuery()
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        q[kSecUseAuthenticationContext as String] = nonInteractiveContext()
+        var out: CFTypeRef?
+        let status = SecItemCopyMatching(q as CFDictionary, &out)
+        guard status == errSecSuccess,
+              let data = out as? Data,
+              data.count == Self.keyByteCount else {
+            return nil
+        }
+        return data
+    }
+
+    public func getOrCreateKey() throws -> Data {
+        if let existing = readKey() {
+            return existing
+        }
+        let fresh = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        // Remove any stale, corrupt, or differently-signed item before adding.
+        SecItemDelete(baseQuery() as CFDictionary)
+        var add = baseQuery()
+        add[kSecValueData as String] = fresh
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        add[kSecAttrLabel as String] = "oab-computer switchboard menu seal key"
+        add[kSecUseAuthenticationContext as String] = nonInteractiveContext()
+        let addStatus = SecItemAdd(add as CFDictionary, nil)
+        if addStatus == errSecSuccess {
+            return fresh
+        }
+        if addStatus == errSecDuplicateItem {
+            var updateQuery = baseQuery()
+            updateQuery[kSecUseAuthenticationContext as String] = nonInteractiveContext()
+            let updateStatus = SecItemUpdate(updateQuery as CFDictionary,
+                                             [kSecValueData as String: fresh] as CFDictionary)
+            if updateStatus == errSecSuccess {
+                return fresh
+            }
+            throw SwitchboardConfigStore.Failure.sealKeyUnavailable(
+                "Keychain update failed (OSStatus \(updateStatus))")
+        }
+        throw SwitchboardConfigStore.Failure.sealKeyUnavailable(
+            "Keychain add failed (OSStatus \(addStatus))")
+    }
+}
+
+/// In-memory `MenuSealKeyStore` for deterministic unit tests without touching the macOS Keychain.
+public final class InMemoryMenuSealKeyStore: MenuSealKeyStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var key: Data?
+    public var failRead: Bool
+    public var failWrite: Bool
+
+    public init(key: Data? = nil, failRead: Bool = false, failWrite: Bool = false) {
+        self.key = key
+        self.failRead = failRead
+        self.failWrite = failWrite
+    }
+
+    public func readKey() -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !failRead, let key, key.count == KeychainMenuSealKeyStore.keyByteCount else { return nil }
+        return key
+    }
+
+    public func getOrCreateKey() throws -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        if !failRead, let key, key.count == KeychainMenuSealKeyStore.keyByteCount {
+            return key
+        }
+        if failWrite {
+            throw SwitchboardConfigStore.Failure.sealKeyUnavailable("simulated key store write failure")
+        }
+        let fresh = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        self.key = fresh
+        return fresh
+    }
+}
+
 /// The one reader and writer of the switchboard files that
 /// `scripts/install-prebuilt.sh` also reads: `switchboard.url`, `switchboard.secret`
 /// and `switchboard.profile`. `switchboard.secure-set-value` belongs to the installer
@@ -142,6 +268,7 @@ public struct SwitchboardConfigStore: Sendable {
         case ownerNeedsConfirmation
         case forgetNeedsConfirmation
         case notManaged
+        case sealKeyUnavailable(String)
         case io(String)
 
         public var description: String {
@@ -151,6 +278,7 @@ public struct SwitchboardConfigStore: Sendable {
             case .ownerNeedsConfirmation: return "owner is shell-equivalent; confirm it before saving"
             case .forgetNeedsConfirmation: return "forgetting the switchboard needs confirmation"
             case .notManaged: return "this process dials from its launch flags; the saved switchboard files are not used here"
+            case .sealKeyUnavailable(let s): return "could not access the switchboard menu seal key in Keychain: \(s)"
             case .io(let s): return "could not write the switchboard files: \(s)"
             }
         }
@@ -162,18 +290,23 @@ public struct SwitchboardConfigStore: Sendable {
     }
 
     public let directory: URL
+    public let keyStore: any MenuSealKeyStore
 
-    public init(directory: URL = SwitchboardConfigStore.defaultDirectory) {
+    public init(directory: URL = SwitchboardConfigStore.defaultDirectory,
+                keyStore: any MenuSealKeyStore = KeychainMenuSealKeyStore()) {
         self.directory = directory
+        self.keyStore = keyStore
     }
 
     public var urlFile: URL { directory.appendingPathComponent("switchboard.url") }
     public var secretFile: URL { directory.appendingPathComponent("switchboard.secret") }
     public var profileFile: URL { directory.appendingPathComponent("switchboard.profile") }
-    /// Written by `save` after the three files, holding a digest of the URL and profile. `inspect`
-    /// trusts the URL and profile only while the digest still matches, so a hand edit to either
-    /// is ignored until the menu bar saves again. The secret is left out on purpose: rotating it
-    /// by hand is documented and must not drop the saved config. The installer never reads it.
+    /// Written by `save` after the three files, holding a keyed `hmac-sha256-v1:<hex>` seal of
+    /// the URL and profile. `inspect` trusts the URL and profile only while the seal key is
+    /// readable and the seal verifies, so a hand edit, a forged unkeyed digest, or a missing/
+    /// ACL-denied key is treated as unsealed until the menu bar saves again. The secret is left
+    /// out on purpose: rotating it by hand is documented and must not drop the saved config.
+    /// The installer never reads it.
     public var markerFile: URL { directory.appendingPathComponent("switchboard.menu-digest") }
 
     /// The URL and profile as the files now read, kept for comparison with the launch flags.
@@ -204,11 +337,13 @@ public struct SwitchboardConfigStore: Sendable {
         // No marker: the files were written by hand or by the installer, not saved by the menu. They
         // are not trusted here, and the launch flags carry the installer's values, so nothing is reported.
         guard let marker = firstLine(markerFile) else { return .absent }
-        // The digest is checked before the URL is parsed or the secret read, so a malformed hand edit
-        // is reported as unsealed rather than silently ignored.
+        // The seal is checked before the URL is parsed or the secret read, so a malformed hand edit,
+        // a legacy unkeyed digest, or an unavailable seal key is reported as unsealed rather than
+        // silently ignored or downgraded.
         let urlText = firstLine(urlFile)
         let profileText = firstLine(profileFile)
-        guard marker == Self.digest(url: urlText ?? "", profile: profileText ?? "") else {
+        guard let key = keyStore.readKey(),
+              Self.verifySeal(marker, url: urlText ?? "", profile: profileText ?? "", key: key) else {
             return .unsealed(Unsealed(url: urlText, profile: profileText))
         }
         guard let text = urlText, let url = try? Switchboard.validate(text),
@@ -246,6 +381,7 @@ public struct SwitchboardConfigStore: Sendable {
             throw Failure.secretRequired
         }
 
+        let key = try keyStore.getOrCreateKey()
         do {
             try ensureDirectory()
             // The secret goes first and the URL last, so a URL file exists only once
@@ -253,7 +389,7 @@ public struct SwitchboardConfigStore: Sendable {
             try writeSecure(secret, to: secretFile)
             try writeSecure(edit.profile.rawValue, to: profileFile)
             try writeSecure(urlText, to: urlFile)
-            try writeMarker()
+            try writeMarker(key: key)
         } catch let f as Failure {
             throw f
         } catch {
@@ -276,14 +412,45 @@ public struct SwitchboardConfigStore: Sendable {
     /// Record that the three files were written by `save`, so `load` trusts them. Internal:
     /// tests use it to seal files they wrote by hand.
     func writeMarker() throws {
-        let url = firstLine(urlFile) ?? ""
-        let profile = firstLine(profileFile) ?? ""
-        try writeSecure(Self.digest(url: url, profile: profile), to: markerFile)
+        try writeMarker(key: try keyStore.getOrCreateKey())
     }
 
-    static func digest(url: String, profile: String) -> String {
+    private func writeMarker(key: Data) throws {
+        let url = firstLine(urlFile) ?? ""
+        let profile = firstLine(profileFile) ?? ""
+        try writeSecure(Self.seal(url: url, profile: profile, key: key), to: markerFile)
+    }
+
+    static let sealPrefix = "hmac-sha256-v1:"
+
+    static func seal(url: String, profile: String, key: Data) -> String {
         let input = "url=\(url)\nprofile=\(profile)\n"
-        return SHA256.hash(data: Data(input.utf8)).map { String(format: "%02x", $0) }.joined()
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(input.utf8), using: SymmetricKey(data: key))
+        let hex = mac.map { String(format: "%02x", $0) }.joined()
+        return sealPrefix + hex
+    }
+
+    static func verifySeal(_ marker: String, url: String, profile: String, key: Data) -> Bool {
+        guard marker.hasPrefix(sealPrefix) else { return false }
+        let hex = marker.dropFirst(sealPrefix.count)
+        guard hex.count == 64, let tag = decodeHex(hex) else { return false }
+        let input = "url=\(url)\nprofile=\(profile)\n"
+        return HMAC<SHA256>.isValidAuthenticationCode(tag, authenticating: Data(input.utf8),
+                                                      using: SymmetricKey(data: key))
+    }
+
+    private static func decodeHex(_ hex: Substring) -> Data? {
+        guard hex.count % 2 == 0 else { return nil }
+        var out = Data()
+        out.reserveCapacity(hex.count / 2)
+        var i = hex.startIndex
+        while i < hex.endIndex {
+            let next = hex.index(i, offsetBy: 2)
+            guard let byte = UInt8(hex[i..<next], radix: 16) else { return nil }
+            out.append(byte)
+            i = next
+        }
+        return out
     }
 
     // MARK: helpers

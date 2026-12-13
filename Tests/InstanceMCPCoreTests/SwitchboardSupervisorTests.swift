@@ -79,11 +79,13 @@ final class LogSink: @unchecked Sendable {
 final class SwitchboardSupervisorTests: XCTestCase {
     private var dir: URL!
     private var fakes: FakeFactory!
+    private var keyStore: InMemoryMenuSealKeyStore!
 
     override func setUp() {
         super.setUp()
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("sbsup-\(UUID().uuidString)")
         fakes = FakeFactory()
+        keyStore = InMemoryMenuSealKeyStore()
     }
 
     override func tearDown() {
@@ -91,7 +93,7 @@ final class SwitchboardSupervisorTests: XCTestCase {
         super.tearDown()
     }
 
-    private var store: SwitchboardConfigStore { SwitchboardConfigStore(directory: dir) }
+    private var store: SwitchboardConfigStore { SwitchboardConfigStore(directory: dir, keyStore: keyStore) }
     private let goodURL = "wss://switchboard.example.test/vm/attach"
 
     private func supervisor() -> SwitchboardSupervisor {
