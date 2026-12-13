@@ -25,7 +25,7 @@ final class OwnerPairingCodeMaskTests: XCTestCase {
         XCTAssertEqual(alert.buttons.map(\.title), ["Copy Code", "Done"])
     }
 
-    func testCopyPairingCodeCopiesFullSecretWhileDisplayStaysMasked() throws {
+    func testCopyPairingCodeCopiesFullSecretWhileDisplayStaysMasked() {
         let secretCode = "oabp_fedcba9876543210fedcba9876543210"
         let pairing = AttachManager.PairingCode(
             code: secretCode,
@@ -40,18 +40,5 @@ final class OwnerPairingCodeMaskTests: XCTestCase {
         StatusItemController.copyPairingCode(pairing.code, to: pb)
         XCTAssertEqual(pb.string(forType: .string), secretCode)
         XCTAssertEqual(codeField.stringValue, "••••••••••••••••")
-
-        if let outDir = ProcessInfo.processInfo.environment["OAB_PAIRING_SCREENSHOT_DIR"] {
-            _ = NSApplication.shared
-            let (alert, _) = StatusItemController.makePairingCodeAlert(pairing)
-            alert.layout()
-            let view = try XCTUnwrap(alert.window.contentView)
-            view.layoutSubtreeIfNeeded()
-            let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-            view.cacheDisplay(in: view.bounds, to: rep)
-            let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
-            try FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
-            try png.write(to: URL(fileURLWithPath: "\(outDir)/pairing-code-masked.png"))
-        }
     }
 }
