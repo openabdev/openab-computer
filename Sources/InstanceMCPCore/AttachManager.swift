@@ -193,6 +193,8 @@ public actor AttachManager {
     private let clock: @Sendable () -> Date
     /// Memory-only one-time pairing codes for standalone owner-grant creation (#332).
     private var pairingCodes: [String: PairingCode] = [:]
+    /// Pairing codes currently mid-redemption, preventing concurrent actor reentrancy from redeeming a single-use code twice (#364).
+    private var inFlightPairingCodes: Set<String> = []
     /// Owner rows, memory only. A row is inserted pending before the mint, bound at commit,
     /// and removed first by `revoke`.
     nonisolated let ownerTable = OwnerTable()
@@ -339,13 +341,18 @@ public actor AttachManager {
     }
 
     /// Redeems a one-time pairing code over a verified direct tailnet `/attach` request (#332).
-    /// Consumes the code atomically so it cannot be replayed, clamps TTL to the code's ceiling,
-    /// and validates the runtime with `OwnerRuntimePolicy` + tailnet host verification.
+    /// Pre-grant validation failures (such as session hint mismatch, invalid runtime/TTL, or
+    /// failed mint) do not consume the code; it is only removed once the grant is created (#364).
+    /// Concurrent redemptions of the same code are serialized via `inFlightPairingCodes` so a
+    /// single-use code cannot be redeemed twice across actor suspension points.
     @discardableResult
     public func redeemOwnerPairingCode(_ code: String, request req: Request, principal: String) async throws -> Grant {
         let now = clock()
         sweepExpiredPairingCodes(now: now)
-        guard !code.isEmpty, let entry = pairingCodes.removeValue(forKey: code), entry.expiresAt > now else {
+        guard !code.isEmpty,
+              !inFlightPairingCodes.contains(code),
+              let entry = pairingCodes[code],
+              entry.expiresAt > now else {
             throw Failure.pairingCodeInvalid
         }
         if let hint = entry.sessionHint, req.session != hint {
@@ -355,7 +362,11 @@ public actor AttachManager {
         let ownerReq = Request(runtime: req.runtime, session: req.session, profile: .owner,
                                ttl: effectiveTTL, secret: req.secret, adminCredential: req.adminCredential,
                                requestedProfile: ToolProfile.owner.rawValue)
-        return try await admit(ownerReq, principal: principal, local: true, presenceAlreadyVerified: true)
+        inFlightPairingCodes.insert(code)
+        defer { inFlightPairingCodes.remove(code) }
+        let grant = try await admit(ownerReq, principal: principal, local: true, presenceAlreadyVerified: true)
+        pairingCodes.removeValue(forKey: code)
+        return grant
     }
 
     private func sweepExpiredPairingCodes(now: Date) {

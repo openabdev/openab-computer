@@ -117,4 +117,117 @@ final class OwnerGrantPairingTests: XCTestCase {
             await mgr.revoke(id)
         }
     }
+
+    func testSessionHintMismatchDoesNotConsumePairingCode() async throws {
+        let gate = FakeOwnerGate(.allowed)
+        let mgr = AttachManager(server: testServer(), ownerGate: gate,
+                                tailnetHostVerifier: { host in host == "sb.example.ts.net" })
+        let pairing = try await mgr.createOwnerPairingCode(ttl: 3600, sessionHint: "b5-agy")
+
+        let mismatched = AttachManager.Request(runtime: "wss://sb.example.ts.net/tools/attach",
+                                               session: "e2e-338", profile: .owner, ttl: 3600,
+                                               secret: "sec-1", adminCredential: nil)
+        do {
+            _ = try await mgr.redeemOwnerPairingCode(pairing.code, request: mismatched, principal: "tailnet-node:peer-1")
+            XCTFail("expected session mismatch refusal")
+        } catch let f as AttachManager.Failure {
+            XCTAssertEqual(f, .badRequest("session does not match pairing code"))
+        }
+
+        // Retrying the same pairing code with the matching session must succeed.
+        let matched = AttachManager.Request(runtime: "wss://sb.example.ts.net/tools/attach",
+                                            session: "b5-agy", profile: .owner, ttl: 3600,
+                                            secret: "sec-1", adminCredential: nil)
+        let grant = try await mgr.redeemOwnerPairingCode(pairing.code, request: matched, principal: "tailnet-node:peer-1")
+        XCTAssertEqual(grant.profile, .owner)
+        XCTAssertEqual(grant.session, "b5-agy")
+        await mgr.revoke(grant.id)
+
+        // Single-use semantics remain intact once the grant has been created.
+        do {
+            _ = try await mgr.redeemOwnerPairingCode(pairing.code, request: matched, principal: "tailnet-node:peer-1")
+            XCTFail("expected replay refusal after grant creation")
+        } catch let f as AttachManager.Failure {
+            XCTAssertEqual(f, .pairingCodeInvalid)
+        }
+    }
+
+    func testPreGrantValidationFailureDoesNotConsumePairingCode() async throws {
+        let gate = FakeOwnerGate(.allowed)
+        let mgr = AttachManager(server: testServer(), ownerGate: gate,
+                                tailnetHostVerifier: { host in host == "sb.example.ts.net" })
+        let pairing = try await mgr.createOwnerPairingCode(ttl: 3600)
+
+        let badRuntime = AttachManager.Request(runtime: "http://sb.example.ts.net/tools/attach",
+                                               session: "b5-agy", profile: .owner, ttl: 3600,
+                                               secret: "sec-1", adminCredential: nil)
+        do {
+            _ = try await mgr.redeemOwnerPairingCode(pairing.code, request: badRuntime, principal: "tailnet-node:peer-1")
+            XCTFail("expected invalid runtime refusal")
+        } catch let f as AttachManager.Failure {
+            XCTAssertEqual(f, .badRequest("runtime must be a ws:// or wss:// URL"))
+        }
+
+        let missingAuth = AttachManager.Request(runtime: "wss://sb.example.ts.net/tools/attach",
+                                                session: "b5-agy", profile: .owner, ttl: 3600,
+                                                secret: nil, adminCredential: nil)
+        do {
+            _ = try await mgr.redeemOwnerPairingCode(pairing.code, request: missingAuth, principal: "tailnet-node:peer-1")
+            XCTFail("expected missing secret/credential refusal")
+        } catch let f as AttachManager.Failure {
+            XCTAssertEqual(f, .badRequest("provide exactly one of secret or admin_credential"))
+        }
+
+        let valid = AttachManager.Request(runtime: "wss://sb.example.ts.net/tools/attach",
+                                          session: "b5-agy", profile: .owner, ttl: 3600,
+                                          secret: "sec-1", adminCredential: nil)
+        let grant = try await mgr.redeemOwnerPairingCode(pairing.code, request: valid, principal: "tailnet-node:peer-1")
+        XCTAssertEqual(grant.profile, .owner)
+        await mgr.revoke(grant.id)
+
+        do {
+            _ = try await mgr.redeemOwnerPairingCode(pairing.code, request: valid, principal: "tailnet-node:peer-1")
+            XCTFail("expected replay refusal after grant creation")
+        } catch let f as AttachManager.Failure {
+            XCTAssertEqual(f, .pairingCodeInvalid)
+        }
+    }
+
+    func testEndpointSessionMismatchAllowsRetryWithMatchingSession() async throws {
+        let gate = FakeOwnerGate(.allowed)
+        let mgr = AttachManager(server: testServer(), ownerGate: gate,
+                                tailnetHostVerifier: { host in host == "sb.example.ts.net" })
+        let pairing = try await mgr.createOwnerPairingCode(ttl: 3600, sessionHint: "b5-agy")
+        let endpoint = MCPHTTPEndpoint(path: "/mcp", server: testServer(),
+                                       auth: AuthPolicy(bearerToken: "secret-token"),
+                                       attach: mgr)
+
+        func makeAttachRequest(session: String) throws -> HTTPRequest {
+            let payload: [String: Any] = [
+                "pairing_code": pairing.code,
+                "runtime": "wss://sb.example.ts.net/tools/attach",
+                "session": session,
+                "ttl_secs": 3600,
+                "secret": "sec-2"
+            ]
+            let body = try JSONSerialization.data(withJSONObject: payload)
+            return HTTPRequest(method: "POST", path: "/attach",
+                               headers: ["content-type": "application/json"], body: body)
+        }
+
+        let mismatchResp = await endpoint.handle(try makeAttachRequest(session: "e2e-338"),
+                                                 remoteIsLoopback: false, direct: true, peerNode: "b5-agy")
+        XCTAssertEqual(mismatchResp.status, 400)
+
+        let matchResp = await endpoint.handle(try makeAttachRequest(session: "b5-agy"),
+                                              remoteIsLoopback: false, direct: true, peerNode: "b5-agy")
+        XCTAssertEqual(matchResp.status, 202)
+        if let id = (try? JSONSerialization.jsonObject(with: matchResp.body) as? [String: Any])?["id"] as? String {
+            await mgr.revoke(id)
+        }
+
+        let replayResp = await endpoint.handle(try makeAttachRequest(session: "b5-agy"),
+                                               remoteIsLoopback: false, direct: true, peerNode: "b5-agy")
+        XCTAssertEqual(replayResp.status, 403)
+    }
 }
