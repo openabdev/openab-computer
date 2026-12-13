@@ -23,15 +23,37 @@ enum ToolListPagination {
     /// `fetch(params, timeout)` performs one `tools/list` request and returns its `result`.
     static func collect(deadline overall: TimeInterval,
                         fetch: (_ params: JSONValue, _ timeout: TimeInterval) async throws -> JSONValue) async throws -> [JSONValue] {
-        let start = Date()
+        let end = ContinuousClock.now.advanced(by: .seconds(overall))
+        return try await collect(
+            nextTimeout: {
+                let d = ContinuousClock.now.duration(to: end).components
+                let left = TimeInterval(d.seconds) + TimeInterval(d.attoseconds) / 1e18
+                guard left > 0 else { throw PlaywrightTransportError(errorClass: "playwright_timeout") }
+                return left
+            },
+            fetch: { params, left in
+                try await fetch(params, left!)
+            }
+        )
+    }
+
+    /// Collects all `tools/list` pages when the caller owns the overall deadline.
+    static func collect(fetch: (_ params: JSONValue) async throws -> JSONValue) async throws -> [JSONValue] {
+        try await collect(
+            nextTimeout: { nil },
+            fetch: { params, _ in try await fetch(params) }
+        )
+    }
+
+    private static func collect(nextTimeout: () throws -> TimeInterval?,
+                                fetch: (_ params: JSONValue, _ timeout: TimeInterval?) async throws -> JSONValue) async throws -> [JSONValue] {
         var tools: [JSONValue] = []
         var seenNames = Set<String>()
         var seenCursors = Set<String>()
         var raw = 0
         var params: JSONValue = [:]
         for _ in 0..<maxPages {
-            let left = overall - Date().timeIntervalSince(start)
-            guard left > 0 else { throw PlaywrightTransportError(errorClass: "playwright_timeout") }
+            let left = try nextTimeout()
             let result = try await fetch(params, left)
             let page = result["tools"]?.arrayValue ?? []
             raw += page.count

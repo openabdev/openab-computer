@@ -14,7 +14,7 @@ use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -686,10 +686,71 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
-/// Bounded lookup cache for positive and failed WhoIs lookups, with an in-flight concurrency cap.
+struct InflightEntry {
+    state: Mutex<Option<Option<Identity>>>,
+    cv: Condvar,
+}
+
+impl InflightEntry {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(None),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) -> Option<Identity> {
+        let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        while g.is_none() {
+            g = self.cv.wait(g).unwrap_or_else(|p| p.into_inner());
+        }
+        g.as_ref().and_then(|res| res.clone())
+    }
+
+    fn finish(&self, result: Option<Identity>) {
+        let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        *g = Some(result);
+        self.cv.notify_all();
+    }
+}
+
+/// Ensures an in-flight leader entry is always removed and waiters notified even on early return or panic.
+struct LeaderGuard<'a> {
+    inflight_ips: &'a Mutex<HashMap<IpAddr, Arc<InflightEntry>>>,
+    ip: IpAddr,
+    entry: Arc<InflightEntry>,
+    completed: bool,
+}
+
+impl LeaderGuard<'_> {
+    fn complete(mut self, result: Option<Identity>) {
+        self.completed = true;
+        {
+            let mut map = self.inflight_ips.lock().unwrap_or_else(|p| p.into_inner());
+            map.remove(&self.ip);
+        }
+        self.entry.finish(result);
+    }
+}
+
+impl Drop for LeaderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            {
+                let mut map = self.inflight_ips.lock().unwrap_or_else(|p| p.into_inner());
+                map.remove(&self.ip);
+            }
+            self.entry.finish(None);
+        }
+    }
+}
+
+/// Bounded lookup cache for positive and failed WhoIs lookups, with per-IP in-flight coalescing
+/// and an overall in-flight concurrency cap.
 pub(crate) struct WhoIs {
     cli: Arc<CliFn>,
     cache: Mutex<HashMap<IpAddr, (Instant, Option<Identity>)>>,
+    inflight_ips: Mutex<HashMap<IpAddr, Arc<InflightEntry>>>,
     positive_ttl: Duration,
     negative_ttl: Duration,
     inflight: AtomicUsize,
@@ -701,6 +762,7 @@ impl WhoIs {
         WhoIs {
             cli,
             cache: Mutex::new(HashMap::new()),
+            inflight_ips: Mutex::new(HashMap::new()),
             positive_ttl: WHOIS_TTL,
             negative_ttl: WHOIS_NEGATIVE_TTL,
             inflight: AtomicUsize::new(0),
@@ -718,6 +780,7 @@ impl WhoIs {
         WhoIs {
             cli,
             cache: Mutex::new(HashMap::new()),
+            inflight_ips: Mutex::new(HashMap::new()),
             positive_ttl,
             negative_ttl,
             inflight: AtomicUsize::new(0),
@@ -733,20 +796,45 @@ impl WhoIs {
         (at.elapsed() < self.positive_ttl).then(|| id.clone())
     }
 
-    pub(crate) fn lookup(&self, ip: IpAddr) -> Option<Identity> {
-        {
-            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some((at, entry)) = cache.get(&ip) {
-                match entry {
-                    Some(id) if at.elapsed() < self.positive_ttl => return Some(id.clone()),
-                    None if at.elapsed() < self.negative_ttl => return None,
-                    _ => {}
-                }
-            }
+    fn cached_entry(&self, ip: IpAddr) -> Option<Option<Identity>> {
+        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let (at, entry) = cache.get(&ip)?;
+        match entry {
+            Some(id) if at.elapsed() < self.positive_ttl => Some(Some(id.clone())),
+            None if at.elapsed() < self.negative_ttl => Some(None),
+            _ => None,
         }
+    }
+
+    pub(crate) fn lookup(&self, ip: IpAddr) -> Option<Identity> {
+        if let Some(hit) = self.cached_entry(ip) {
+            return hit;
+        }
+        let entry = {
+            let mut inflight_ips = self.inflight_ips.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = inflight_ips.get(&ip).cloned() {
+                drop(inflight_ips);
+                return existing.wait();
+            }
+            // Re-check the cache under `inflight_ips` so a miss just populated by a finishing
+            // leader is served from cache instead of starting a redundant lookup.
+            if let Some(hit) = self.cached_entry(ip) {
+                return hit;
+            }
+            let entry = Arc::new(InflightEntry::new());
+            inflight_ips.insert(ip, Arc::clone(&entry));
+            entry
+        };
+        let leader = LeaderGuard {
+            inflight_ips: &self.inflight_ips,
+            ip,
+            entry,
+            completed: false,
+        };
         let mut cur = self.inflight.load(Ordering::Acquire);
         loop {
             if cur >= self.max_inflight {
+                leader.complete(None);
                 return None;
             }
             match self.inflight.compare_exchange_weak(
@@ -764,11 +852,14 @@ impl WhoIs {
         let id = (*self.cli)(&["whois", "--json", ip_text.as_str()], WHOIS_TIMEOUT)
             .ok()
             .and_then(|out| parse_whois(&out));
-        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        if cache.len() >= WHOIS_CACHE_CAP {
-            cache.clear();
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            if cache.len() >= WHOIS_CACHE_CAP {
+                cache.clear();
+            }
+            cache.insert(ip, (Instant::now(), id.clone()));
         }
-        cache.insert(ip, (Instant::now(), id.clone()));
+        leader.complete(id.clone());
         id
     }
 }
@@ -1047,7 +1138,7 @@ mod tests {
         move |args: &[&str], _: Duration| -> Result<String, String> {
             let crt = args[args.iter().position(|a| *a == "--cert-file").unwrap() + 1];
             let key = args[args.iter().position(|a| *a == "--key-file").unwrap() + 1];
-            assert!(args.iter().any(|a| *a == "--min-validity=720h"));
+            assert!(args.contains(&"--min-validity=720h"));
             fs::write(crt, &pem.0).unwrap();
             fs::write(key, &pem.1).unwrap();
             Ok(String::new())
@@ -1484,6 +1575,45 @@ mod tests {
         for h in blocked {
             assert!(h.join().unwrap().is_some());
         }
+    }
+
+    #[test]
+    fn whois_coalesces_concurrent_misses_for_same_ip() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+        let unblock_rx = Arc::new(Mutex::new(unblock_rx));
+        let cli: Arc<CliFn> = {
+            let calls = Arc::clone(&calls);
+            let unblock_rx = Arc::clone(&unblock_rx);
+            Arc::new(move |_: &[&str], _: Duration| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let _ = started_tx.send(());
+                let _ = unblock_rx.lock().unwrap().recv();
+                Ok(WHOIS_USER.to_string())
+            })
+        };
+        let whois = Arc::new(WhoIs::with_limits(
+            cli,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            4,
+        ));
+        let ip = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 42));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let w = Arc::clone(&whois);
+            handles.push(thread::spawn(move || w.lookup(ip)));
+        }
+        started_rx.recv().unwrap();
+        // Give the remaining threads a moment to enter lookup and wait on the leader.
+        thread::sleep(Duration::from_millis(50));
+        unblock_tx.send(()).unwrap();
+        for h in handles {
+            let id = h.join().unwrap().expect("expected coalesced identity");
+            assert_eq!(id.user.as_deref(), Some("user@example.com"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -284,13 +284,17 @@ impl External {
         if let Ok(mut g) = self.session_id.lock() {
             *g = None;
         }
+        // Reserve a small budget for notifications/initialized when sharing a walk deadline so
+        // initialize cannot consume the entire budget and starve the follow-up notification.
+        const NOTIFY_BUDGET: Duration = Duration::from_millis(200);
+        let init_limit = limit.map(|l| l.saturating_sub(NOTIFY_BUDGET.min(l / 4)));
         let r = self.post(
             &json!({
                 "jsonrpc": "2.0", "id": 0, "method": "initialize",
                 "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                            "clientInfo": {"name": "oab-computer-rpi", "version": AGENT_VERSION}}
             }),
-            limit,
+            init_limit,
         )?;
         let limit = limit.map(|l| l.saturating_sub(start.elapsed()));
         if !(200..300).contains(&r.status) {
@@ -299,10 +303,24 @@ impl External {
         if let Ok(mut g) = self.session_id.lock() {
             *g = r.session.filter(|s| header_value_ok(s));
         }
-        let _ = self.post(
+        let nr = match self.post(
             &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
             limit,
-        );
+        ) {
+            Ok(nr) => nr,
+            Err(e) => {
+                if let Ok(mut g) = self.session_id.lock() {
+                    *g = None;
+                }
+                return Err(e);
+            }
+        };
+        if !(200..300).contains(&nr.status) {
+            if let Ok(mut g) = self.session_id.lock() {
+                *g = None;
+            }
+            return Err(status_class(nr.status));
+        }
         if let Ok(mut c) = self.cache.lock() {
             *c = None;
         }

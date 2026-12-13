@@ -14,7 +14,7 @@ public final class BrowserToolsController {
     public private(set) var lastFailed = false
     private var observers: [() -> Void] = []
 
-    public init(installer: PlaywrightInstaller, store: BrowserToolsStore,
+    init(installer: PlaywrightInstaller, store: BrowserToolsStore,
          signIn: @escaping @Sendable (String, JSONValue) async throws -> JSONValue,
          externalProvider: Bool = false,
          log: @escaping @Sendable (String) -> Void) {
@@ -62,11 +62,15 @@ public final class BrowserToolsController {
         return true
     }
 
+    public func runInstall(finished: @escaping (Result<PlaywrightInstallState, PlaywrightInstallFailure>, BrowserPageStep) -> Void) {
+        runInstall(engine: nil, finished: finished)
+    }
+
     /// The model is already in `.installing` (the page's Continue or Retry did it). `engine` is nil for an install
     /// or an update that keeps the browser already chosen: the installed Chrome stays the installed Chrome (and is
     /// checked again), anything else is the downloaded Chromium. The installed Chrome is never chosen here by default.
-    public func runInstall(engine: BrowserEngine? = nil,
-                           finished: @escaping (Result<PlaywrightInstallState, PlaywrightInstallFailure>, BrowserPageStep) -> Void) {
+    private func runInstall(engine: BrowserEngine? = nil,
+                            finished: @escaping (Result<PlaywrightInstallState, PlaywrightInstallFailure>, BrowserPageStep) -> Void) {
         let chosen = engine ?? installer.selectedEngine() ?? .downloadedChromium
         notify()
         let report: @Sendable (PlaywrightInstallProgress) -> Void = { [weak self] p in
@@ -161,7 +165,7 @@ public final class BrowserToolsController {
     // MARK: page completion
 
     /// The page has been completed once (install, decline or continue without).
-    public var pageIsCompleted: Bool { store.pageCompleted }
+    var pageIsCompleted: Bool { store.pageCompleted }
 
     /// Records how the Browser tools page ended.
     public func pageCompleted(_ completion: BrowserPageCompletion) {

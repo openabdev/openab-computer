@@ -62,11 +62,10 @@ public actor ExternalPlaywrightClient: PlaywrightTransport {
 
     public func listTools() async throws -> [JSONValue] {
         // The client timeout is the overall budget: one monotonic deadline covers initialize, a
-        // session reset, the retry and every page. `collect` is given no budget of its own (its
-        // wall-clock check never fires), so the monotonic deadline here is the only one; see
-        // ToolListPagination for the paging rules.
+        // session reset, the retry and every page. The caller owns the deadline, so `collect`
+        // runs without a per-walk clock of its own; see ToolListPagination for the paging rules.
         let deadline = ContinuousClock.now.advanced(by: .seconds(timeout))
-        let tools = try await ToolListPagination.collect(deadline: .infinity) { params, _ in
+        let tools = try await ToolListPagination.collect { params in
             try await self.rpc("tools/list", params: params, deadline: deadline)
         }
         try Self.checkBudget(deadline)

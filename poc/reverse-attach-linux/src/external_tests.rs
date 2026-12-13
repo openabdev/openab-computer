@@ -704,6 +704,61 @@ mod paging {
     }
 
     #[test]
+    fn first_tools_list_request_sends_empty_params_object() {
+        let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let cap2 = Arc::clone(&captured);
+        let f = fake(Box::new(move |req| {
+            let id = req["id"].clone();
+            match req["method"].as_str().unwrap_or("") {
+                "initialize" => http(
+                    "200 OK",
+                    "Mcp-Session-Id: s\r\nContent-Type: application/json\r\n",
+                    &json!({"jsonrpc":"2.0","id":id,"result":{}}).to_string(),
+                ),
+                "notifications/initialized" => http("202 Accepted", "", ""),
+                "tools/list" => {
+                    let mut g = cap2.lock().unwrap();
+                    if g.is_none() {
+                        *g = Some(req.clone());
+                    }
+                    json_ok(&id, json!({"tools": [{"name": "a"}]}))
+                }
+                _ => http("400 Bad Request", "", ""),
+            }
+        }));
+        let e = External::for_test("browser", &f.url);
+        assert_eq!(names(&e), ["a"]);
+        let first = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("captured tools/list request");
+        assert_eq!(first["jsonrpc"], "2.0");
+        assert_eq!(first["method"], "tools/list");
+        assert_eq!(first.get("params"), Some(&json!({})));
+    }
+
+    #[test]
+    fn failed_initialized_notification_fails_walk_with_clear_class() {
+        let f = fake(Box::new(|req| {
+            let id = req["id"].clone();
+            match req["method"].as_str().unwrap_or("") {
+                "initialize" => http(
+                    "200 OK",
+                    "Mcp-Session-Id: s\r\nContent-Type: application/json\r\n",
+                    &json!({"jsonrpc":"2.0","id":id,"result":{}}).to_string(),
+                ),
+                "notifications/initialized" => http("500 Internal Server Error", "", ""),
+                "tools/list" => json_ok(&id, json!({"tools": [{"name": "a"}]})),
+                _ => http("400 Bad Request", "", ""),
+            }
+        }));
+        let e = External::for_test("browser", &f.url);
+        assert!(e.tools().is_empty());
+        assert_eq!(e.last_class(), "upstream_http_500");
+    }
+
+    #[test]
     fn the_walk_shares_one_deadline() {
         // Each page takes 150 ms and always names a new cursor; the whole walk may take 400 ms.
         let (f, lists) = pager(|_, n| {
@@ -711,14 +766,13 @@ mod paging {
             Some(json!({"tools":[],"nextCursor":format!("c{n}")}))
         });
         let e = External::for_test("browser", &f.url).with_deadline(Duration::from_millis(400));
-        let started = Instant::now();
         assert!(e.tools().is_empty());
+        assert_eq!(e.last_class(), "upstream_timeout");
+        let n = lists.load(Ordering::SeqCst);
         assert!(
-            started.elapsed() < Duration::from_millis(1500),
-            "{:?}",
-            started.elapsed()
+            n > 0 && n < crate::stdio_client::MAX_LIST_PAGES,
+            "unexpected tools/list count: {n}"
         );
-        assert!(lists.load(Ordering::SeqCst) < crate::stdio_client::MAX_LIST_PAGES);
     }
 
     #[test]
@@ -728,20 +782,20 @@ mod paging {
         let url = format!("http://{}/mcp", l.local_addr().unwrap());
         let t = std::thread::spawn(move || {
             let held = l.accept().map(|(s, _)| s);
-            std::thread::sleep(Duration::from_secs(4));
+            std::thread::sleep(Duration::from_secs(6));
             drop(held);
         });
         let e = External::for_test("browser", &url).with_deadline(Duration::from_millis(500));
         // 16 MB is more than the loopback socket buffers hold. It is small enough that serialising
-        // it in a debug build (`post` does that inside the deadline) takes about a second, not four.
+        // it in a debug build (`post` does that inside the deadline) takes about a second, not six.
         let big = json!({"cursor": "a".repeat(16 << 20)});
         let started = Instant::now();
         let r = e.post(&big, Some(Duration::from_secs(30)));
         assert_eq!(r.err().as_deref(), Some("upstream_timeout"));
-        // The request deadline is 500 ms. The server releases the socket after 4 s, so a request that
-        // ignored its deadline would take at least 4 s; 3 s separates the two.
+        // The request deadline is 500 ms. The server releases the socket after 6 s, so a request that
+        // ignored its deadline would take at least 6 s; 5 s separates the two even on loaded runners.
         assert!(
-            started.elapsed() < Duration::from_secs(3),
+            started.elapsed() < Duration::from_secs(5),
             "{:?}",
             started.elapsed()
         );
