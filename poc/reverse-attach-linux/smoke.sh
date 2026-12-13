@@ -100,8 +100,9 @@ r=$(c -o /dev/null -w '%{http_code}' -X POST https://100.64.0.1:18443/attach -H 
 check "oversized Content-Length refused before auth" "[[ '$r' == 000 || '$r' == 4* ]]"
 r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"a","secret":"s","ttl_secs":0}')
 check "reject ttl 0" "[[ '$r' == *'ttl_secs'* ]]"
-r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"a","admin_credential":"WRONG"}')
-check "mint with wrong admin → 400 mint failed 401" "[[ '$r' == *'mint failed: mint HTTP 401'* ]]"
+raw=$(c -w '\n%{http_code}' -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"a","admin_credential":"WRONG"}')
+code=$(echo "$raw" | tail -1); r=$(echo "$raw" | sed '$d')
+check "mint with wrong admin → 502 mint failed 401" "[[ '$code' == 502 && '$r' == *'mint failed: mint HTTP 401'* ]]"
 r=$(c -o /dev/null -w '%{http_code}' https://100.64.0.1:18443/nope)
 check "404 on unknown route" "[[ '$r' == 404 ]]"
 
@@ -115,7 +116,7 @@ check "Connect grant shape" "echo '$r' | python3 -c 'import sys,json; g=json.loa
 check "grant returned" "[[ -n '$GID' ]]"
 check "admin_credential grant is observe" "[[ '$r' == *'\"profile\":\"observe\"'* ]]"
 check "expires_in_secs≈60 forwarded" "echo '$r' | python3 -c 'import sys,json; assert 58 <= json.load(sys.stdin)[\"expires_in_secs\"] <= 60'"
-check "mint saw ttl_secs=60" "grep -q '\"ev\": \"mint\", \"session\": \"laptop\", \"status\": 200, \"ttl_secs\": 60' $LOG"
+check "mint saw ttl_secs=60" "grep -q '\"ev\": \"mint\", \"session\": \"laptop\", \"status\": 201, \"ttl_secs\": 60' $LOG"
 
 # wait: attach#1 → MCP script → close 1000 → redial after 1s → attach#2 → close 4010 → stop
 for i in $(seq 1 30); do grep -q '"code": 4010, "nth": 2' $LOG 2>/dev/null && break; sleep 0.5; done

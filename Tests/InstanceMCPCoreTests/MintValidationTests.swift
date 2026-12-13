@@ -298,6 +298,30 @@ final class MintValidationTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: store(secrets).url.path))
     }
 
+    func testOversized400MintReplyPreservesStatusHint() async throws {
+        let prefix = #"{"max_ttl_secs":30,"pad":""#
+        let padCount = AttachManager.mintMaxBody + 1 - prefix.utf8.count
+        let oversized400 = Data((prefix + String(repeating: "x", count: padCount) + #""}"#).utf8)
+        let stub = try StubHTTPServer { _ in HTTPResponse(status: 400, body: oversized400) }
+        defer { stub.stop() }
+        let secrets = InMemorySecretStore()
+        let manager = AttachManager(server: fullServer(), store: store(secrets))
+        let response = try await postAttach(
+            endpoint(manager: manager),
+            runtime: "ws://127.0.0.1:\(stub.port)",
+            credential: credential)
+        XCTAssertEqual(response.status, 502)
+        let message = decodeJSON(response.body)["error"]?.stringValue ?? ""
+        XCTAssertEqual(
+            message,
+            "runtime refused to mint (HTTP 400): \(AttachManager.mintHint(400))")
+        XCTAssertNil(decodeJSON(response.body)["max_ttl_secs"])
+        XCTAssertFalse(message.contains(credential))
+        let grants = await manager.list()
+        XCTAssertTrue(grants.isEmpty)
+        XCTAssertTrue(secrets.accounts.isEmpty)
+    }
+
     func testEmptyMintedSecretIsRefusedWithoutPersistingAGrantOrSecret() async throws {
         let stub = try StubHTTPServer { _ in
             HTTPResponse(status: 201, body: Data(#"{"secret":"","expires_in_secs":60}"#.utf8))

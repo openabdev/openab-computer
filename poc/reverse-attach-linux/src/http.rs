@@ -1255,6 +1255,12 @@ fn bad_request(stream: &mut impl Write, message: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn bad_gateway(stream: &mut impl Write, message: &str) -> Result<(), String> {
+    let body = json!({ "error": message }).to_string();
+    write_response(stream, 502, "Bad Gateway", &body);
+    Ok(())
+}
+
 /// A lease rejection: the message, `max_ttl_secs` and `max_ttl_profile`. The limit names the profile
 /// whose ceiling it is, or `runtime` for the runtime's own cap, so a client can show it correctly.
 fn bad_request_with(
@@ -1376,7 +1382,7 @@ fn handle_attach(
                         "runtime",
                     )
                 }
-                None => return bad_request(stream, &format!("mint failed: {}", f.message)),
+                None => return bad_gateway(stream, &format!("mint failed: {}", f.message)),
             },
         }
     } else {
@@ -2705,11 +2711,11 @@ mod lease_cap_handler_tests {
     }
 
     #[test]
-    fn an_old_runtime_400_without_the_field_still_says_mint_failed() {
+    fn an_old_runtime_400_without_the_field_returns_502_mint_failed() {
         let addr = daemon(604_800);
         let port = runtime("400 Bad Request", r#"{"error":"nope"}"#.to_string());
         let (status, v) = call(addr, "POST", &admin_body(port, 604_800));
-        assert_eq!(status, 400);
+        assert_eq!(status, 502);
         assert!(
             v["error"]
                 .as_str()
@@ -2767,6 +2773,49 @@ mod lease_cap_handler_tests {
         let (status, v) = call(addr, "POST", &admin_body(port, 86_400));
         assert_eq!(status, 202, "{v}");
         assert!(v["expires_in_secs"].as_u64().unwrap() <= 3599);
+    }
+
+    #[test]
+    fn upstream_mint_failures_return_502_across_statuses_and_malformed_201() {
+        let addr = daemon(604_800);
+        for (rt_status, rt_body, expected_substr) in [
+            ("401 Unauthorized", r#"{"error":"bad"}"#, "mint HTTP 401:"),
+            (
+                "429 Too Many Requests",
+                r#"{"error":"slow"}"#,
+                "mint HTTP 429:",
+            ),
+            ("201 Created", "{}", "mint failed:"),
+            ("201 Created", "not-json", "mint failed:"),
+            (
+                "200 OK",
+                r#"{"secret":"s1","expires_in_secs":60}"#,
+                "expected 201",
+            ),
+        ] {
+            let port = runtime(rt_status, rt_body.to_string());
+            let (status, v) = call(addr, "POST", &admin_body(port, 60));
+            assert_eq!(status, 502, "{rt_status} {rt_body}: {v}");
+            let err = v["error"].as_str().unwrap_or("");
+            assert!(
+                err.starts_with("mint failed:") && err.contains(expected_substr),
+                "{rt_status} {rt_body}: {v}"
+            );
+        }
+
+        // Unreachable runtime (transport failure) also returns 502.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let (status, v) = call(addr, "POST", &admin_body(closed_port, 60));
+        assert_eq!(status, 502, "unreachable: {v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("mint failed:"),
+            "unreachable: {v}"
+        );
     }
 }
 

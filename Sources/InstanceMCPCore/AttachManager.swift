@@ -924,6 +924,27 @@ public actor AttachManager {
         guard status == 201 || status == 400 else {
             throw Failure.mintFailed(status: status)
         }
+        if status == 400 {
+            // Best-effort read for `max_ttl_secs`; an oversized or unreadable 400 body still
+            // throws `.mintFailed(status: 400)` so the status hint survives.
+            var data = Data()
+            var exceeded = false
+            do {
+                for try await byte in bytes {
+                    data.append(byte)
+                    if data.count > AttachManager.mintMaxBody {
+                        exceeded = true
+                        break
+                    }
+                }
+            } catch {
+                exceeded = true
+            }
+            if !exceeded, let cap = runtimeCap(from: data), TimeInterval(cap) < ttl {
+                throw Failure.runtimeTTLCap(max: cap)
+            }
+            throw Failure.mintFailed(status: status)
+        }
         var data = Data()
         for try await byte in bytes {
             data.append(byte)
@@ -931,12 +952,6 @@ public actor AttachManager {
                 throw Failure.mintResponseInvalid(
                     "mint response exceeds \(AttachManager.mintMaxBody) bytes; refused")
             }
-        }
-        if status == 400 {
-            if let cap = runtimeCap(from: data), TimeInterval(cap) < ttl {
-                throw Failure.runtimeTTLCap(max: cap)
-            }
-            throw Failure.mintFailed(status: status)
         }
         completed = true
         return try parseMintResponse(status: status, data: data, credential: credential, requestedTTL: ttl)

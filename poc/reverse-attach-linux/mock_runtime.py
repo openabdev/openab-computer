@@ -3,7 +3,7 @@
 
 Endpoints (per openab-pty CLIENT-CONTRACT §9, as replicated by the Swift client):
   POST /admin/sessions/<session>/tools-attach   Authorization: Bearer <ADMIN>
-       body {"ttl_secs": N}  -> 200 {"secret": ..., "expires_in": N}
+       body {"ttl_secs": N}  -> 201 {"secret": ..., "expires_in_secs": N}
   GET  /tools/attach/<session>  (WebSocket)     Authorization: Bearer <secret>
        -> 101, then the runtime (this side) speaks MCP JSON-RPC to the hands
           node, logs every reply, and closes with a scripted close code.
@@ -203,8 +203,8 @@ def handle(conn, addr):
             secret = "minted-" + base64.urlsafe_b64encode(os.urandom(9)).decode()
             with lock:
                 secrets[session] = secret
-            log({"ev": "mint", "session": session, "status": 200, "ttl_secs": ttl})
-            return respond(conn, 200, "OK", {"secret": secret, "expires_in": ttl})
+            log({"ev": "mint", "session": session, "status": 201, "ttl_secs": ttl})
+            return respond(conn, 201, "Created", {"secret": secret, "expires_in_secs": ttl})
 
         if method == "GET" and p[:2] == ["tools", "attach"] and len(p) == 3:
             session = p[2]
