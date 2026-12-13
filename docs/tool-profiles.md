@@ -130,6 +130,11 @@ has the same exposure there, as it did before.
 Through `--switchboard` this daemon also refuses `set_value` on secure fields, doing nothing,
 unless the operator passes `--switchboard-allow-secure-set-value`. That stops the secret from
 being typed into the app, but the switchboard has already logged the call when it arrives.
+In `scripts/install-prebuilt.sh`, `~/.config/oab-computer/switchboard.secure-set-value` (`allow`)
+-> `--switchboard-allow-secure-set-value` is the sole, closed installer file-derived exception
+(accepted residual risk under the same-user threat model, not a trusted file; see
+[SECURITY.md](../SECURITY.md#switchboard-configuration-boundary-368-375)). Settings affecting dial
+target, credential, or permission profile are permanently forbidden from installer file derivation.
 
 In `observe`, a screenshot still discloses whatever is on screen, but the agent cannot change
 anything.

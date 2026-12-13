@@ -33,3 +33,39 @@ anonymous.
 
 This policy covers the openab-computer daemon, its installers, and the
 release tooling in this repository.
+
+## Switchboard Configuration Boundary (#368, #375)
+
+Under the macOS same-user threat model, `oab-computer --menu-bar` loads
+`switchboard.url`, `switchboard.secret`, and `switchboard.profile` at runtime
+only after verifying `switchboard.menu-digest` against the Keychain-backed
+HMAC-SHA256 key (#368, #369). Because `scripts/install-prebuilt.sh` cannot read
+that Keychain item, a forged or unsealed config file cannot be laundered into
+trusted dial-target, credential, or permission-profile flags in the LaunchAgent
+plist.
+
+### Closed exception: `switchboard.secure-set-value`
+
+`~/.config/oab-computer/switchboard.secure-set-value` (exact contents `allow`)
+-> `--switchboard-allow-secure-set-value` is a **named, closed**
+operator-controlled exception outside the Keychain seal:
+
+- **Rationale:** Under the declared same-user threat model, sealing this boolean
+  adds no real guarantee: any same-user process that can write
+  `switchboard.secure-set-value` can already edit the LaunchAgent plist
+  directly.
+- **Accepted residual risk:** This exception is an **accepted residual risk**
+  (silent carry-over on installer re-run or upgrade), **not** a declaration that
+  the file is trusted. To prevent silent carry-over, `scripts/install-prebuilt.sh`
+  prints a prominent warning to `stderr` whenever it enables
+  `--switchboard-allow-secure-set-value` from this file.
+
+### Negative rule (closed allowlist)
+
+- Any setting affecting the switchboard **dial target** (`--switchboard`),
+  **credential** (`--switchboard-secret-file`), or **permission profile**
+  (`--switchboard-profile`) is **permanently forbidden** from being derived by
+  the installer from user-writable files.
+- The closed list of installer file-derived switchboard flags contains **only**
+  `switchboard.secure-set-value` -> `--switchboard-allow-secure-set-value`.
+- New flags default to **forbidden**.

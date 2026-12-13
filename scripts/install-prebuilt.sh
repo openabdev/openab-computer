@@ -779,7 +779,10 @@ fi
 # verifying `switchboard.menu-digest` against the Keychain-backed HMAC key.
 # The shell installer cannot read that Keychain item, so it must NOT copy
 # `switchboard.url`, `switchboard.secret`, or `switchboard.profile` into
-# LaunchAgent flags (which would launder unsealed files into trusted flags).
+# LaunchAgent flags (a forged config file cannot be laundered into trusted
+# dial-target, credential, or profile flags).
+# Closed exception (#375, SECURITY.md): `switchboard.secure-set-value` ->
+# `--switchboard-allow-secure-set-value` is the sole file-derived switchboard flag.
 SB_DIR="$HOME_DIR/.config/oab-computer"
 # ui_action set_value on secure fields is refused through the switchboard unless
 # switchboard.secure-set-value says `allow`: openab-sb audits call arguments
@@ -789,6 +792,7 @@ if [ -s "$SB_DIR/switchboard.secure-set-value" ]; then
   SB_SECURE=$(/usr/bin/head -n 1 "$SB_DIR/switchboard.secure-set-value" | /usr/bin/tr -d '[:space:]')
   if [ "$SB_SECURE" = "allow" ]; then
     ARGS+=(--switchboard-allow-secure-set-value)
+    echo "installer: WARNING: $SB_DIR/switchboard.secure-set-value says 'allow'; enabling --switchboard-allow-secure-set-value in the LaunchAgent plist (remove that file and re-run the installer to revoke)." >&2
   else
     echo "installer: warning: $SB_DIR/switchboard.secure-set-value says '$SB_SECURE', not 'allow'; secure set_value stays refused through the switchboard." >&2
     add_migration_note \

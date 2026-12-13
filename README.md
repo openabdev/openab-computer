@@ -631,11 +631,13 @@ oab-computer --token-file ~/.config/oab-computer/token \
   minutes on `401`/`403` instead of stopping. The contract is openab-sb `SOUTHBOUND-CONTRACT.md`.
 - **Rotation:** the secret file is re-read on every dial. Update the file, and the next retry
   picks it up.
-- **Installed with the package:** put the URL in `~/.config/oab-computer/switchboard.url`, the
-  secret in `switchboard.secret` (mode 600) and, optionally, the profile in `switchboard.profile`
-  and `allow` in `switchboard.secure-set-value`.
-  Then re-run the installer: it writes the flags into the LaunchAgent plist whenever both files
-  exist, so upgrades keep them.
+- **Installed with the package:** `scripts/install-prebuilt.sh` does **not** derive
+  `--switchboard`, `--switchboard-secret-file`, or `--switchboard-profile` from files in
+  `~/.config/oab-computer/` (configure those from the menu bar, which seals `switchboard.url` and
+  `switchboard.profile` with the Keychain-backed `switchboard.menu-digest`). The only switchboard
+  flag the installer derives from `~/.config/oab-computer/` is `--switchboard-allow-secure-set-value`
+  when `switchboard.secure-set-value` says `allow` (a named, closed exception; the installer prints a
+  prominent `stderr` warning whenever it enables it — see `SECURITY.md`).
 - **Saved files (menu bar):** Configure writes `switchboard.url`, `switchboard.secret` and
   `switchboard.profile` together with a digest marker over the URL and profile. The daemon dials the
   saved files only when the marker matches, so a URL or profile edited by hand is ignored until the
@@ -939,9 +941,11 @@ and the profiles in [docs/tool-profiles.md](docs/tool-profiles.md). The menu off
   at once.
 - **Reconnect:** drops the current attach and dials again. After a `4002` it asks first, since
   another daemon with the same secret would be displaced again.
-- **Disconnect & forget…:** after confirmation, deletes `switchboard.url`, `switchboard.secret`
-  and `switchboard.profile` and stops dialling. The LaunchAgent plist keeps its flags until the
-  installer is re-run, so until then the daemon starts with the switchboard off.
+- **Disconnect & forget…:** after confirmation, deletes `switchboard.url`, `switchboard.secret`,
+  `switchboard.profile`, and `switchboard.menu-digest` and stops dialling, so on restart the
+  `--menu-bar` daemon starts with the switchboard off (if `--switchboard-allow-secure-set-value` is
+  set in the LaunchAgent plist, remove `switchboard.secure-set-value` and re-run the installer to
+  clear it).
 - **Reverse-attach grants:** each live grant, with its session, profile, state and expiry. `owner`
   grants are marked shell-equivalent. A grant whose request named a retired profile shows that name
   and the warning. **Revoke** asks for confirmation, then ends the grant on this Mac. An owner grant is

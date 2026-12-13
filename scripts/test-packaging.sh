@@ -152,9 +152,10 @@ if grep -q -- '--switchboard-allow-secure-set-value' <<<"$SB_ARGS"; then
   echo "secure set_value allowed without opt-in" >&2; exit 1
 fi
 echo 'allow' >"$SBC/switchboard.secure-set-value"
-ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME1" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
-  "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid >/dev/null
+SB_ALLOW_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME1" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
+  "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid 2>&1 >/dev/null)
 grep -qx ' *--switchboard-allow-secure-set-value' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")
+grep -q -- '--switchboard-allow-secure-set-value' <<<"$SB_ALLOW_ERR"
 echo 'yes' >"$SBC/switchboard.secure-set-value"
 SB_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME1" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid 2>&1 >/dev/null)
