@@ -310,8 +310,8 @@ if let raw = opts.switchboard {
     }
 } else if opts.switchboardSecretFile != nil {
     fputs("--switchboard-secret-file needs --switchboard\n", stderr); exit(64)
-} else if opts.switchboardAllowSecureSetValue {
-    fputs("--switchboard-allow-secure-set-value needs --switchboard\n", stderr); exit(64)
+} else if opts.switchboardAllowSecureSetValue && !opts.menuBar {
+    fputs("--switchboard-allow-secure-set-value needs --switchboard or --menu-bar\n", stderr); exit(64)
 }
 
 let auth = AuthPolicy(allowedLogins: opts.allowLogins, bearerToken: opts.token, allowLocalUnauthenticated: false)

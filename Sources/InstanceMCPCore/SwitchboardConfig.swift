@@ -76,14 +76,19 @@ public struct SwitchboardStartup: Equatable, Sendable {
     }
 
     /// The config a process dials with, and why. `flagsGiven` says whether any switchboard flag was passed.
-    /// `unsealed` is set when the saved files carry a digest marker that does not match, so they were
-    /// changed outside the menu bar and are not dialled. The warning is given only when those values
-    /// differ from the launch flags, so an installer that wrote the same values is not reported.
+    /// `unsealed` is set when the saved files carry a digest marker that cannot be verified (either the
+    /// seal does not match or the Keychain seal key is unavailable), so they are not dialled. Always
+    /// surfaces a recognizable re-save prompt regardless of whether the unsealed values match `flags`.
     public static func resolve(saved: SwitchboardConfig?, flags: SwitchboardConfig?,
                                flagsGiven: Bool, unsealed: SwitchboardConfigStore.Unsealed? = nil) -> SwitchboardStartup {
-        let unsealedWarning = unsealed.flatMap { differs($0, from: flags)
-            ? "switchboard: saved switchboard files were changed outside the menu bar and are ignored; Configure… in the menu bar saves them again"
-            : nil }
+        let unsealedWarning = unsealed.map { u in
+            switch u.reason {
+            case .sealMismatch:
+                return "switchboard: saved switchboard files were changed outside the menu bar and are ignored; Configure… in the menu bar saves them again"
+            case .keyUnavailable:
+                return "switchboard: could not read the Keychain seal key for saved switchboard files, so they are ignored; Configure… in the menu bar saves them again"
+            }
+        }
         if let saved {
             // Warn only when the saved URL or profile differs from the flags. An installer re-run that
             // writes the same values, or a flagged secret file that is unreadable, is reported as before.
@@ -102,15 +107,6 @@ public struct SwitchboardStartup: Equatable, Sendable {
                                       warning: [unsealedWarning, disabled].compactMap { $0 }.joined(separator: " "))
         }
         return SwitchboardStartup(mode: .none, config: nil, warning: unsealedWarning)
-    }
-
-    /// Whether hand-changed files name a URL or profile other than the launch flags. Equal values
-    /// mean the flags already dial the same settings. A malformed URL or unknown profile always differs.
-    static func differs(_ u: SwitchboardConfigStore.Unsealed, from flags: SwitchboardConfig?) -> Bool {
-        guard let flags else { return true }
-        let url = u.url.flatMap { try? Switchboard.validate($0) }
-        let profile = u.profile.flatMap { ToolProfile.resolve(requested: $0)?.profile }
-        return url != flags.url || profile != flags.profile
     }
 }
 
@@ -309,10 +305,24 @@ public struct SwitchboardConfigStore: Sendable {
     /// The installer never reads it.
     public var markerFile: URL { directory.appendingPathComponent("switchboard.menu-digest") }
 
-    /// The URL and profile as the files now read, kept for comparison with the launch flags.
+    /// The unsealed URL and profile as the files now read, plus why the seal did not verify.
     public struct Unsealed: Equatable, Sendable {
+        public enum Reason: Equatable, Sendable {
+            /// `switchboard.menu-digest` does not match the saved files (edited externally, forged, or legacy unkeyed).
+            case sealMismatch
+            /// The Keychain seal key is missing, unreadable (e.g. ACL denied), or malformed.
+            case keyUnavailable
+        }
+
         public let url: String?
         public let profile: String?
+        public let reason: Reason
+
+        public init(url: String?, profile: String?, reason: Reason = .sealMismatch) {
+            self.url = url
+            self.profile = profile
+            self.reason = reason
+        }
     }
 
     /// What the saved files hold. `unsealed` means a digest marker exists and does not match the
@@ -342,9 +352,11 @@ public struct SwitchboardConfigStore: Sendable {
         // silently ignored or downgraded.
         let urlText = firstLine(urlFile)
         let profileText = firstLine(profileFile)
-        guard let key = keyStore.readKey(),
-              Self.verifySeal(marker, url: urlText ?? "", profile: profileText ?? "", key: key) else {
-            return .unsealed(Unsealed(url: urlText, profile: profileText))
+        guard let key = keyStore.readKey() else {
+            return .unsealed(Unsealed(url: urlText, profile: profileText, reason: .keyUnavailable))
+        }
+        guard Self.verifySeal(marker, url: urlText ?? "", profile: profileText ?? "", key: key) else {
+            return .unsealed(Unsealed(url: urlText, profile: profileText, reason: .sealMismatch))
         }
         guard let text = urlText, let url = try? Switchboard.validate(text),
               let secret = readSecret() else { return .absent }

@@ -120,7 +120,7 @@ AFTER=$(sudo -n /usr/bin/stat -f '%u %Lp %i' "$ASIDE/token" "$ASIDE/switchboard.
 # the directory inode differs only in %i of the path name, which does not change on rename
 [ "$BEFORE" = "$AFTER" ] && ok "readable: root-owned original untouched (owner, mode, inode)" || fail "readable: original changed"
 [ "$(sudo -n /bin/cat "$ASIDE/switchboard.secret")" = "secret-value-readable" ] && ok "readable: original content untouched" || fail "readable: original content changed"
-grep -q -- '--switchboard' "$H/Library/LaunchAgents/dev.openab.computer.plist" && ok "readable: plist keeps --switchboard" || fail "readable: plist lost --switchboard"
+! grep -q -- '--switchboard' "$H/Library/LaunchAgents/dev.openab.computer.plist" && ok "readable: plist does not launder unsealed --switchboard" || fail "readable: plist laundered --switchboard"
 ! grep -q 'NOT carried over' "$T/readable.log" && ok "readable: no loss warning" || fail "readable: unexpected loss warning"
 grep -qF "$ASIDE" < <(grep -F WARNING "$T/readable.log") && grep -q 'sudo rm -rf' < <(grep -F WARNING "$T/readable.log") && ok "readable: warning names the old path and says to delete it with sudo" || fail "readable: leftover warning missing or lacks path/sudo"
 [ -d "$ASIDE" ] && ok "readable: old directory not deleted by the installer" || fail "readable: old directory was deleted"
@@ -171,10 +171,9 @@ sudo -n /usr/bin/install -o root -g wheel -m 644 "$T/p.secure" "$CFG/switchboard
 runit privflags
 [ "$RC" = 0 ] && ok "privflags: installer exit 0" || fail "privflags: installer exit $RC"
 PL="$H/Library/LaunchAgents/dev.openab.computer.plist"
-grep -q -- '--switchboard' "$PL" && ok "privflags: plist keeps --switchboard" || fail "privflags: plist lost --switchboard"
+! grep -q -- '--switchboard' "$PL" && ok "privflags: plist does not launder unsealed --switchboard" || fail "privflags: plist laundered --switchboard"
 ! grep -q -- 'owner' "$PL" && ok "privflags: no owner profile in the plist" || fail "privflags: owner profile in the plist"
 ! grep -q -- 'allow-secure-set-value' "$PL" && ok "privflags: no secure set_value flag in the plist" || fail "privflags: secure flag in the plist"
-grep -q observe < <(grep -A1 -- '--switchboard-profile' "$PL") && ok "privflags: profile is observe" || fail "privflags: profile is not observe"
 [ ! -e "$H/.config/oab-computer/switchboard.secure-set-value" ] && ok "privflags: secure-set-value not copied" || fail "privflags: secure-set-value copied"
 [ "$(cat "$H/.config/oab-computer/switchboard.profile")" = observe ] && ok "privflags: carried profile file says observe" || fail "privflags: profile file wrong"
 [ -n "$ASIDE" ] && grep -qF "$ASIDE" < <(grep -F WARNING "$T/privflags.log") && ok "privflags: warning names the old path" || fail "privflags: warning lacks the old path"

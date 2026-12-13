@@ -226,7 +226,7 @@ final class SwitchboardFilesTests: XCTestCase {
         XCTAssertNil(s.warning, "no marker means no false 'changed outside the menu bar' warning")
     }
 
-    func testMismatchedMarkerWhoseValuesMatchTheFlagsIsSilent() throws {
+    func testMismatchedMarkerWhoseValuesMatchTheFlagsStillWarnsToResave() throws {
         // A hand edit that names the flagged settings again: `desktop` maps to observe, the same as the flag.
         try store.save(edit(profile: .observe))
         try "desktop\n".write(to: store.profileFile, atomically: true, encoding: .utf8)
@@ -237,7 +237,8 @@ final class SwitchboardFilesTests: XCTestCase {
                                         requestedProfile: "desktop", profileWarning: ToolProfile.retiredWarning)
         let s = SwitchboardStartup.resolve(saved: nil, flags: flagged, flagsGiven: true, unsealed: inspected.unsealed)
         XCTAssertEqual(s.mode, .flags)
-        XCTAssertNil(s.warning, "equal values are not reported; the profile warning stays on the flagged config")
+        XCTAssertTrue(s.warning?.contains("Configure… in the menu bar saves them again") == true,
+                      "unsealed state must always surface a re-save prompt even when values match launch flags")
         XCTAssertEqual(s.config?.profileWarning, ToolProfile.retiredWarning)
     }
 
@@ -403,15 +404,30 @@ final class SwitchboardFilesTests: XCTestCase {
         try store.save(edit(profile: .observe))
         XCTAssertNotNil(store.load())
 
-        // Simulate Keychain ACL denial / unreadable key: inspect() returns .unsealed without crashing.
+        // Simulate Keychain ACL denial / unreadable key: inspect() returns .unsealed(.keyUnavailable) without crashing.
         keyStore.failRead = true
-        XCTAssertEqual(store.inspect(), .unsealed(.init(url: goodURL, profile: "observe")))
+        let aclDenied = store.inspect()
+        XCTAssertEqual(aclDenied, .unsealed(.init(url: goodURL, profile: "observe", reason: .keyUnavailable)))
         XCTAssertNil(store.load())
 
-        // Missing key also returns .unsealed without crashing.
+        // Key-unavailable warning distinguishes Keychain seal-key issues from external file tampering,
+        // and surfaces even when values match launch flags.
+        let flagged = SwitchboardConfig(url: URL(string: goodURL)!, secret: "b", profile: .observe)
+        let startup = SwitchboardStartup.resolve(saved: nil, flags: flagged, flagsGiven: true, unsealed: aclDenied.unsealed)
+        XCTAssertTrue(startup.warning?.contains("Keychain seal key") == true)
+        XCTAssertTrue(startup.warning?.contains("Configure… in the menu bar saves them again") == true)
+        XCTAssertFalse(startup.warning?.contains("changed outside the menu bar") == true)
+
+        // Missing key also returns .unsealed(.keyUnavailable) without crashing.
         let emptyKeyStore = InMemoryMenuSealKeyStore()
         let storeWithoutKey = SwitchboardConfigStore(directory: dir, keyStore: emptyKeyStore)
-        XCTAssertEqual(storeWithoutKey.inspect(), .unsealed(.init(url: goodURL, profile: "observe")))
+        XCTAssertEqual(storeWithoutKey.inspect(), .unsealed(.init(url: goodURL, profile: "observe", reason: .keyUnavailable)))
+
+        // Unknown seal version prefix (e.g. v2) is also rejected as .sealMismatch.
+        keyStore.failRead = false
+        try "hmac-sha256-v2:0000000000000000000000000000000000000000000000000000000000000000\n"
+            .write(to: store.markerFile, atomically: true, encoding: .utf8)
+        XCTAssertEqual(store.inspect(), .unsealed(.init(url: goodURL, profile: "observe", reason: .sealMismatch)))
 
         // Re-saving when ACL allows writing creates a fresh key and transitions to .saved.
         try storeWithoutKey.save(edit(profile: .observe))

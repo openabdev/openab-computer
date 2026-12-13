@@ -775,44 +775,27 @@ if [ "${SKIP_LAUNCH:-0}" != "1" ] && "$LCTL" print "gui/$UID_/dev.openab.compute
 elif [ "${TEST_WITH_UPSTREAM:-0}" = "1" ]; then
   ARGS+=(--upstream browser=http://127.0.0.1:8794/mcp)
 fi
-# Switchboard mode is configured by files, so an update keeps it: the URL in
-# switchboard.url plus the secret in switchboard.secret turn it on, and
-# switchboard.profile (observe|owner) optionally picks the profile. The retired
-# `desktop` (#59) is written as `observe`, never `owner`, with a warning; the
-# file itself is left as it is.
+# Switchboard mode is loaded by `oab-computer --menu-bar` at runtime only after
+# verifying `switchboard.menu-digest` against the Keychain-backed HMAC key.
+# The shell installer cannot read that Keychain item, so it must NOT copy
+# `switchboard.url`, `switchboard.secret`, or `switchboard.profile` into
+# LaunchAgent flags (which would launder unsealed files into trusted flags).
 SB_DIR="$HOME_DIR/.config/oab-computer"
-if [ -s "$SB_DIR/switchboard.url" ] && [ -s "$SB_DIR/switchboard.secret" ]; then
-  SB_URL=$(/usr/bin/head -n 1 "$SB_DIR/switchboard.url" | /usr/bin/tr -d '[:space:]')
-  ARGS+=(--switchboard "$SB_URL" --switchboard-secret-file "$SB_DIR/switchboard.secret")
-  if [ -s "$SB_DIR/switchboard.profile" ]; then
-    SB_PROFILE=$(/usr/bin/head -n 1 "$SB_DIR/switchboard.profile" | /usr/bin/tr -d '[:space:]')
-    if [ "$SB_PROFILE" = "desktop" ]; then
-      echo "installer: warning: $SB_DIR/switchboard.profile says 'desktop', which was removed (openab-computer#59); serving 'observe' (sys_info and screenshot only). Write 'observe' or 'owner' to that file and re-run the installer." >&2
-      add_migration_note \
-        "switchboard-profile-desktop" \
-        "warning" \
-        "Retired switchboard profile 'desktop' mapped to 'observe'" \
-        "$SB_DIR/switchboard.profile says 'desktop', which was removed (openab-computer#59). Serving 'observe' (sys_info and screenshot only). Write 'observe' or 'owner' to that file and re-run the installer."
-      SB_PROFILE=observe
-    fi
-    ARGS+=(--switchboard-profile "$SB_PROFILE")
-  fi
-  # ui_action set_value on secure fields is refused through the switchboard unless
-  # switchboard.secure-set-value says `allow`: openab-sb audits call arguments
-  # (redaction pending in openab-sb#16). Write `allow` only for a switchboard with
-  # audit_args = false.
-  if [ -s "$SB_DIR/switchboard.secure-set-value" ]; then
-    SB_SECURE=$(/usr/bin/head -n 1 "$SB_DIR/switchboard.secure-set-value" | /usr/bin/tr -d '[:space:]')
-    if [ "$SB_SECURE" = "allow" ]; then
-      ARGS+=(--switchboard-allow-secure-set-value)
-    else
-      echo "installer: warning: $SB_DIR/switchboard.secure-set-value says '$SB_SECURE', not 'allow'; secure set_value stays refused through the switchboard." >&2
-      add_migration_note \
-        "switchboard-secure-set-value" \
-        "warning" \
-        "Switchboard secure set_value stays refused" \
-        "$SB_DIR/switchboard.secure-set-value says '$SB_SECURE', not 'allow'; secure set_value stays refused through the switchboard."
-    fi
+# ui_action set_value on secure fields is refused through the switchboard unless
+# switchboard.secure-set-value says `allow`: openab-sb audits call arguments
+# (redaction pending in openab-sb#16). Write `allow` only for a switchboard with
+# audit_args = false.
+if [ -s "$SB_DIR/switchboard.secure-set-value" ]; then
+  SB_SECURE=$(/usr/bin/head -n 1 "$SB_DIR/switchboard.secure-set-value" | /usr/bin/tr -d '[:space:]')
+  if [ "$SB_SECURE" = "allow" ]; then
+    ARGS+=(--switchboard-allow-secure-set-value)
+  else
+    echo "installer: warning: $SB_DIR/switchboard.secure-set-value says '$SB_SECURE', not 'allow'; secure set_value stays refused through the switchboard." >&2
+    add_migration_note \
+      "switchboard-secure-set-value" \
+      "warning" \
+      "Switchboard secure set_value stays refused" \
+      "$SB_DIR/switchboard.secure-set-value says '$SB_SECURE', not 'allow'; secure set_value stays refused through the switchboard."
   fi
 fi
 if [ -n "$MAX_LEASE" ]; then ARGS+=(--max-lease "$MAX_LEASE"); fi

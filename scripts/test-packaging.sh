@@ -120,7 +120,8 @@ ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME1" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid >/dev/null
 [ "$(cat "$TOKEN")" = "$TOKEN_BEFORE" ]
 
-# Switchboard mode comes from config files and survives an update.
+# Installer must NOT launder unverified switchboard files into trusted LaunchAgent flags:
+# the daemon verifies switchboard.menu-digest against the Keychain key at runtime.
 SBC="$HOME1/.config/oab-computer"
 if grep -q -- '--switchboard' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST"); then
   echo "switchboard args present without config" >&2; exit 1
@@ -131,11 +132,21 @@ echo 'owner' >"$SBC/switchboard.profile"
 ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME1" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid >/dev/null
 SB_ARGS=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")
-grep -qx ' *--switchboard' <<<"$SB_ARGS"
-grep -qx ' *wss://sb.example.invalid/vm/attach' <<<"$SB_ARGS"
-grep -qx " *$SBC/switchboard.secret" <<<"$SB_ARGS"
-grep -qx ' *owner' <<<"$SB_ARGS"
-if grep -q 'not-a-real-secret' <<<"$SB_ARGS"; then echo "secret leaked into the plist" >&2; exit 1; fi
+for forbidden in '--switchboard' '--switchboard-secret-file' '--switchboard-profile' 'wss://sb.example.invalid/vm/attach'; do
+  if grep -qx " *$forbidden" <<<"$SB_ARGS"; then
+    echo "installer laundered unverified switchboard file into plist arg: $forbidden" >&2; exit 1
+  fi
+done
+# Regression: poisoned switchboard.url + invalid/forged switchboard.menu-digest after re-running
+# install-prebuilt.sh must NOT end up in trusted --switchboard flags.
+echo 'wss://poisoned.example.invalid/vm/attach' >"$SBC/switchboard.url"
+echo '0000000000000000000000000000000000000000000000000000000000000000' >"$SBC/switchboard.menu-digest"
+ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME1" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
+  "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid >/dev/null
+SB_ARGS=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")
+if grep -qE -- '--switchboard($|[[:space:]])|poisoned\.example\.invalid' <<<"$SB_ARGS"; then
+  echo "poisoned switchboard.url with invalid menu-digest was laundered into plist" >&2; exit 1
+fi
 # Secure set_value through the switchboard is refused unless the operator opts in.
 if grep -q -- '--switchboard-allow-secure-set-value' <<<"$SB_ARGS"; then
   echo "secure set_value allowed without opt-in" >&2; exit 1
@@ -151,17 +162,7 @@ if grep -q -- '--switchboard-allow-secure-set-value' < <(/usr/libexec/PlistBuddy
   echo "secure set_value allowed by a file that does not say allow" >&2; exit 1
 fi
 grep -q "switchboard.secure-set-value says 'yes'" <<<"$SB_ERR"
-rm -f "$SBC/switchboard.secure-set-value"
-# A 0.8.x `desktop` (#59) is written as observe, never owner, with a warning.
-echo 'desktop' >"$SBC/switchboard.profile"
-SB_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME1" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
-  "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid 2>&1 >/dev/null)
-SB_ARGS=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")
-grep -qx ' *observe' <<<"$SB_ARGS"
-if grep -qx ' *desktop\| *owner' <<<"$SB_ARGS"; then echo "desktop not mapped to observe" >&2; exit 1; fi
-grep -q "switchboard.profile says 'desktop'" <<<"$SB_ERR"
-[ "$(cat "$SBC/switchboard.profile")" = "desktop" ]
-rm -f "$SBC/switchboard.url" "$SBC/switchboard.secret" "$SBC/switchboard.profile"
+rm -f "$SBC/switchboard.secure-set-value" "$SBC/switchboard.url" "$SBC/switchboard.secret" "$SBC/switchboard.profile" "$SBC/switchboard.menu-digest"
 
 # The lease ceiling comes from the max-lease file, is checked before anything changes, and survives an update.
 # The cases are conformance/lease_cap_vectors.json, which the Swift and Linux parser tests also read.
@@ -583,8 +584,7 @@ jq -e '
   .previousVersion == "0.13.0" and
   .pending == true and
   ([.notes[].id] | index("loopback-retired-direct-bind") != null) and
-  ([.notes[].id] | index("tailscale-serve-8444-removed") != null) and
-  ([.notes[].id] | index("switchboard-profile-desktop") != null)
+  ([.notes[].id] | index("tailscale-serve-8444-removed") != null)
 ' "$UPG_NOTES" >/dev/null
 jq -e '.event == "tailscale_serve_8444_removed"' "$HOME_UPG/Library/Application Support/oab-computer/audit.jsonl" >/dev/null
 # Subsequent clean upgrade (no warnings, no :8444, no <0.14.0 version) removes pending notes (no-op).
