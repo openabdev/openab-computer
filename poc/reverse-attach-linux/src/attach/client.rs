@@ -72,16 +72,15 @@ fn redact(text: &str, credential: &str) -> String {
 /// Fixed hint for a non-2xx mint status. Runtime bytes are never copied into the error: a
 /// runtime can echo the credential in an encoded form (base64, entities, escapes, a partial
 /// echo) that no redaction list can cover.
-fn mint_error_hint(status: u16) -> &'static str {
+pub(crate) fn mint_error_hint(status: u16) -> &'static str {
     match status {
         401 | 403 => "the runtime refused the admin credential",
         404 => "the runtime has no such session or endpoint; check the runtime address and session",
         400 => "the runtime rejected the request; check the session id and the requested lifetime",
-        429 => "the runtime is rate-limiting admin requests; wait and try again",
-        413 => {
-            "the admin credential is longer than the runtime accepts (1024 bytes); check the configured credential"
+        429 => {
+            "the runtime is rate-limiting failed admin credential attempts; check the credential, wait, and try again"
         }
-        503 => "the runtime is busy verifying other admin requests; try again",
+        503 => "the runtime or proxy is temporarily unavailable or busy; try again",
         501 => {
             "the runtime's tools-attach plane is disabled; set [pty].tools_listen or PTY_TOOLS_LISTEN on the runtime"
         }
@@ -327,6 +326,38 @@ fn mint_inner(
         })?;
 
     let status = response.status().as_u16();
+    if (300..=399).contains(&status) {
+        return Err(format!(
+            "mint HTTP {status}: the runtime redirected the request; redirects are never \
+             followed, so use the runtime's final address"
+        ));
+    }
+    if !(200..=299).contains(&status) {
+        if status == 400 {
+            // Best-effort read for `max_ttl_secs`; an oversized or unreadable 400 body still
+            // reports `mint HTTP 400: ...` instead of hiding the status behind a body error.
+            let mut raw = Vec::new();
+            if response
+                .body_mut()
+                .as_reader()
+                .take(MINT_MAX_BODY + 1)
+                .read_to_end(&mut raw)
+                .is_ok()
+                && raw.len() as u64 <= MINT_MAX_BODY
+            {
+                let resp_body = String::from_utf8_lossy(&raw);
+                // Only a cap below the lease asked for is a cap the caller can act on.
+                *cap_out = runtime_cap(&resp_body).filter(|n| *n < ttl_secs);
+            }
+        }
+        return Err(format!("mint HTTP {status}: {}", mint_error_hint(status)));
+    }
+    if status != 201 {
+        return Err(format!(
+            "mint response unexpected HTTP {status}; expected 201"
+        ));
+    }
+
     let mut raw = Vec::new();
     response
         .body_mut()
@@ -344,22 +375,23 @@ fn mint_inner(
             "mint response from {authority} exceeds {MINT_MAX_BODY} bytes; refused"
         ));
     }
-    let resp_body = String::from_utf8_lossy(&raw);
 
-    if (300..=399).contains(&status) {
+    parse_mint_response(status, &raw, admin_credential, ttl_secs)
+}
+
+/// Pure parser for a 2xx mint response, shared with the conformance vectors.
+pub(crate) fn parse_mint_response(
+    status: u16,
+    raw: &[u8],
+    admin_credential: &str,
+    ttl_secs: u64,
+) -> Result<(String, u64), String> {
+    if status != 201 {
         return Err(format!(
-            "mint HTTP {status}: the runtime redirected the request; redirects are never \
-             followed, so use the runtime's final address"
+            "mint response unexpected HTTP {status}; expected 201"
         ));
     }
-    if !(200..=299).contains(&status) {
-        if status == 400 {
-            // Only a cap below the lease asked for is a cap the caller can act on.
-            *cap_out = runtime_cap(&resp_body).filter(|n| *n < ttl_secs);
-        }
-        return Err(format!("mint HTTP {status}: {}", mint_error_hint(status)));
-    }
-
+    let resp_body = String::from_utf8_lossy(raw);
     let v: Value = serde_json::from_str(resp_body.trim())
         .map_err(|e| format!("mint response parse error: {e}"))?;
 

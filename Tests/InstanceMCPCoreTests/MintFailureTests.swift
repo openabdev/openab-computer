@@ -30,12 +30,22 @@ final class MintFailureTests: XCTestCase {
         return Data(text.utf8)
     }
 
-    private func lend(status: Int, body: Data, lines: Lines) async throws -> (HTTPResponse, String) {
-        let stub = try StubHTTPServer { _ in HTTPResponse(status: status, body: body) }
-        defer { stub.stop() }
+    private final class MutableReply: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _status: Int = 500
+        private var _body: Data = Data()
+        func set(status: Int, body: Data) {
+            lock.withLock { _status = status; _body = body }
+        }
+        func current() -> HTTPResponse {
+            lock.withLock { HTTPResponse(status: _status, body: _body) }
+        }
+    }
+
+    private func postAttach(port: UInt16, lines: Lines = Lines()) async throws -> (HTTPResponse, String) {
         let mgr = AttachManager(server: fullServer(), log: { lines.add($0) })
         let ep = MCPHTTPEndpoint(server: fullServer(), auth: AuthPolicy(allowedLogins: ["a@example.com"]), attach: mgr)
-        let payload: JSONValue = ["runtime": .string("ws://127.0.0.1:\(stub.port)"), "session": "s",
+        let payload: JSONValue = ["runtime": .string("ws://127.0.0.1:\(port)"), "session": "s",
                                   "admin_credential": .string(credential)]
         let r = await ep.handle(
             HTTPRequest(method: "POST", path: "/attach", query: nil,
@@ -48,9 +58,14 @@ final class MintFailureTests: XCTestCase {
     }
 
     func testNon2xxBodyNeverReachesErrorOrLogs() async throws {
+        let reply = MutableReply()
+        let stub = try StubHTTPServer { _ in reply.current() }
+        defer { stub.stop() }
+        let hostile = hostileBody()
         for status in [400, 401, 403, 404, 413, 429, 500, 501, 503] {
             let lines = Lines()
-            let (r, error) = try await lend(status: status, body: hostileBody(), lines: lines)
+            reply.set(status: status, body: hostile)
+            let (r, error) = try await postAttach(port: stub.port, lines: lines)
             XCTAssertEqual(r.status, 502, "status \(status)")
             let raw = String(decoding: r.body, as: UTF8.self)
             for form in leakForms() {
@@ -78,44 +93,70 @@ final class MintFailureTests: XCTestCase {
         }
     }
 
-    private let table: [(Int, String)] = [
-        (401, "runtime refused to mint (HTTP 401): the runtime refused the admin credential"),
-        (403, "runtime refused to mint (HTTP 403): the runtime refused the admin credential"),
-        (404, "runtime refused to mint (HTTP 404): the runtime has no such session or endpoint; check the runtime address and session"),
-        (400, "runtime refused to mint (HTTP 400): the runtime rejected the request; check the session id and the requested lifetime"),
-        (429, "runtime refused to mint (HTTP 429): the runtime is rate-limiting admin requests; wait and try again"),
-        (413, "runtime refused to mint (HTTP 413): the admin credential is longer than the runtime accepts (1024 bytes); check the configured credential"),
-        (503, "runtime refused to mint (HTTP 503): the runtime is busy verifying other admin requests; try again"),
-        (501, "runtime refused to mint (HTTP 501): the runtime's tools-attach plane is disabled; set [pty].tools_listen or PTY_TOOLS_LISTEN on the runtime"),
-        (500, "runtime refused to mint (HTTP 500): the runtime refused the request"),
-        (418, "runtime refused to mint (HTTP 418): the runtime refused the request"),
-    ]
-
-    func testEveryHintArmIsExact() async throws {
-        for (status, expected) in table {
-            let (r, error) = try await lend(status: status, body: Data("anything".utf8), lines: Lines())
+    func testRepresentativeHintArmsOverHTTP() async throws {
+        // Full status-to-hint table is checked against conformance/reverse_attach_vectors.json in
+        // ConformanceVectorTests; drive representative statuses through the stub server here.
+        let reply = MutableReply()
+        let stub = try StubHTTPServer { _ in reply.current() }
+        defer { stub.stop() }
+        for status in [401, 429, 501, 503] {
+            reply.set(status: status, body: Data("anything".utf8))
+            let (r, error) = try await postAttach(port: stub.port)
             XCTAssertEqual(r.status, 502)
-            XCTAssertEqual(error, expected, "status \(status)")
+            XCTAssertEqual(error, "runtime refused to mint (HTTP \(status)): \(AttachManager.mintHint(status))",
+                           "status \(status)")
         }
+    }
+
+    func testMalformed2xxResponsesHaveDedicatedMessage() async throws {
+        let reply = MutableReply()
+        let stub = try StubHTTPServer { _ in reply.current() }
+        defer { stub.stop() }
+
+        reply.set(status: 200, body: Data(#"{"secret":"s1","expires_in_secs":60}"#.utf8))
+        let (r200, e200) = try await postAttach(port: stub.port)
+        XCTAssertEqual(r200.status, 502)
+        XCTAssertEqual(e200, "mint response unexpected HTTP 200; expected 201")
+        XCTAssertFalse(e200.contains("runtime refused to mint"))
+
+        for badBody in ["{}", "not-json"] {
+            reply.set(status: 201, body: Data(badBody.utf8))
+            let (r201, e201) = try await postAttach(port: stub.port)
+            XCTAssertEqual(r201.status, 502)
+            XCTAssertEqual(e201, "mint response was not a valid JSON object with a secret")
+            XCTAssertFalse(e201.contains("runtime refused to mint"))
+        }
+    }
+
+    func testTransportFailureCategoriesHaveFixedMessages() {
+        let cases: [(URLError.Code, AttachManager.TransportFailureKind)] = [
+            (.timedOut, .timedOut),
+            (.cannotFindHost, .dns),
+            (.dnsLookupFailed, .dns),
+            (.cannotConnectToHost, .unreachable),
+            (.appTransportSecurityRequiresSecureConnection, .ats),
+            (.serverCertificateUntrusted, .tls),
+            (.badURL, .other),
+        ]
+        var messages: [AttachManager.TransportFailureKind: String] = [:]
+        for (code, expected) in cases {
+            let kind = AttachManager.TransportFailureKind.classify(URLError(code))
+            XCTAssertEqual(kind, expected, "code \(code.rawValue)")
+            messages[kind] = kind.message
+            XCTAssertFalse(kind.message.isEmpty)
+        }
+        XCTAssertEqual(messages.count, 6)
+        XCTAssertEqual(AttachManager.Failure.mintTransportFailed(.timedOut).description,
+                       AttachManager.TransportFailureKind.timedOut.message)
     }
 
     func testUnreachableRuntimeHasFixedText() async throws {
         let stub = try StubHTTPServer { _ in HTTPResponse(status: 200) }
         let port = stub.port
         stub.stop()
-        try await Task.sleep(nanoseconds: 200_000_000)
-        let mgr = AttachManager(server: fullServer())
-        let ep = MCPHTTPEndpoint(server: fullServer(), auth: AuthPolicy(allowedLogins: ["a@example.com"]), attach: mgr)
-        let payload: JSONValue = ["runtime": .string("ws://127.0.0.1:\(port)"), "session": "s",
-                                  "admin_credential": .string(credential)]
-        let r = await ep.handle(
-            HTTPRequest(method: "POST", path: "/attach", query: nil,
-                        headers: ["content-type": "application/json", "tailscale-user-login": "a@example.com",
-                                  "x-forwarded-for": "100.1.1.1"],
-                        body: try JSONCoding.encoder.encode(payload)),
-            remoteIsLoopback: true)
+        let (r, error) = try await postAttach(port: port)
         XCTAssertEqual(r.status, 502)
-        XCTAssertEqual(decodeJSON(r.body)["error"]?.stringValue,
+        XCTAssertEqual(error,
                        "could not reach the runtime to mint; check the runtime address and that it is reachable")
     }
 }

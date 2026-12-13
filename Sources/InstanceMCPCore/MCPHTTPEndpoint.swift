@@ -270,7 +270,7 @@ extension MCPHTTPEndpoint {
                                                 "max_ttl_profile": .string("runtime")]))
         case .notAuthorized, .ownerLocalOnly, .pairingCodeInvalid:
             return .json(403, JSONValue.object(["error": .string(f.description)]))
-        case .mintFailed, .mintResponseInvalid:
+        case .mintFailed, .mintTransportFailed, .mintResponseInvalid:
             return .json(502, JSONValue.object(["error": .string(f.description)]))
         case .notFound:
             return .json(404, JSONValue.object(["error": .string(f.description)]))

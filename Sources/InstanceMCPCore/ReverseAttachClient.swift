@@ -161,10 +161,13 @@ public actor ReverseAttachClient {
 
         public var attachURL: URL {
             if kind == .switchboard { return runtime }
-            var c = URLComponents(url: runtime, resolvingAgainstBaseURL: false)!
-            let base = c.path.hasSuffix("/") ? String(c.path.dropLast()) : c.path
-            c.path = base + "/tools/attach/" + session
-            return c.url!
+            guard var c = URLComponents(url: runtime, resolvingAgainstBaseURL: false) else {
+                return runtime
+            }
+            var base = c.percentEncodedPath
+            while base.unicodeScalars.last == "/" { base.unicodeScalars.removeLast() }
+            c.percentEncodedPath = base + "/tools/attach/" + session
+            return c.url ?? runtime
         }
     }
 

@@ -155,7 +155,9 @@ final class MintValidationTests: XCTestCase {
         XCTAssertEqual(AttachManager.mintTotalTimeout, 30)
         let cases = [
             ("wss://runtime.example/base/", "https://runtime.example/base/admin/sessions/mac/tools-attach"),
+            ("wss://runtime.example/base///", "https://runtime.example/base/admin/sessions/mac/tools-attach"),
             ("wss://runtime.example/pod%20a", "https://runtime.example/pod%20a/admin/sessions/mac/tools-attach"),
+            ("wss://runtime.example/pod%2Fblue", "https://runtime.example/pod%2Fblue/admin/sessions/mac/tools-attach"),
         ]
         for (runtime, expected) in cases {
             XCTAssertNoThrow(
@@ -177,33 +179,51 @@ final class MintValidationTests: XCTestCase {
             counter.increment()
             return ("fake-attach-secret", 60)
         }
+        let ep = endpoint(manager: manager)
         // Input decisions live in conformance/reverse_attach_vectors.json; keep
-        // representative raw shapes here to prove `create` rejects them before minting.
+        // representative raw shapes here to prove `POST /attach` rejects them before minting.
         let badRuntimes = [
             "ws://user@127.0.0.1:9/base",
             "ws://127.0.0.1:9/pod%40evil",
             "ws://127.0.0.1:9/po d",
+            "ws://127.0.0.1%3A8090/x",
         ]
         for raw in badRuntimes {
-            let req = AttachManager.Request(
-                runtime: raw,
-                session: "s",
-                profile: .observe,
-                ttl: 60,
-                secret: nil,
-                adminCredential: credential)
-            do {
-                _ = try await manager.create(req, principal: "a@example.com")
-                XCTFail("accepted raw runtime \(raw)")
-            } catch let f as AttachManager.Failure {
-                guard case .badRequest = f else {
-                    XCTFail("wrong failure for \(raw): \(f)")
-                    continue
-                }
-                XCTAssertFalse(f.description.contains(credential))
-            }
+            let response = try await postAttach(ep, runtime: raw, credential: credential)
+            XCTAssertEqual(response.status, 400, "accepted raw runtime \(raw)")
+            let text = String(decoding: response.body, as: UTF8.self)
+            XCTAssertFalse(text.contains(credential))
         }
         XCTAssertEqual(counter.value, 0, "validation must happen before the mint request")
+    }
+
+    func testPreMintedSecretRejectsPercentEncodedAuthorityWithoutTrapping() async throws {
+        let manager = AttachManager(server: fullServer())
+        let ep = endpoint(manager: manager)
+        let payload: JSONValue = [
+            "runtime": "ws://127.0.0.1%3A8090/x",
+            "session": "s",
+            "secret": "pre-minted-secret",
+        ]
+        let response = await ep.handle(
+            HTTPRequest(
+                method: "POST",
+                path: "/attach",
+                query: nil,
+                headers: [
+                    "content-type": "application/json",
+                    "tailscale-user-login": "a@example.com",
+                    "x-forwarded-for": "100.1.1.1",
+                ],
+                body: try JSONCoding.encoder.encode(payload)),
+            remoteIsLoopback: true)
+        XCTAssertEqual(response.status, 400)
+        // Also verify ReverseAttachClient.Config.attachURL never traps even if constructed directly.
+        let badURL = try XCTUnwrap(URL(string: "ws://127.0.0.1%3A8090/x"))
+        let cfg = ReverseAttachClient.Config(
+            runtime: badURL, session: "s", secret: "pre-minted-secret",
+            profile: .observe, deadline: Date().addingTimeInterval(60))
+        _ = cfg.attachURL
     }
 
     func testCredentialInRawOrDecodedRuntimeOrSessionIsRejectedBeforeAnyRequest() async throws {
@@ -264,24 +284,14 @@ final class MintValidationTests: XCTestCase {
         defer { stub.stop() }
         let secrets = InMemorySecretStore()
         let manager = AttachManager(server: fullServer(), store: store(secrets))
-        do {
-            _ = try await manager.create(
-                .init(
-                    runtime: "ws://127.0.0.1:\(stub.port)",
-                    session: "s",
-                    profile: .observe,
-                    ttl: 60,
-                    secret: nil,
-                    adminCredential: credential),
-                principal: "a@example.com")
-            XCTFail("expected oversized mint reply to be refused")
-        } catch let f as AttachManager.Failure {
-            guard case .mintResponseInvalid(let message) = f else {
-                return XCTFail("wrong failure: \(f)")
-            }
-            XCTAssertTrue(message.contains("exceeds"), message)
-            XCTAssertFalse(message.contains(credential))
-        }
+        let response = try await postAttach(
+            endpoint(manager: manager),
+            runtime: "ws://127.0.0.1:\(stub.port)",
+            credential: credential)
+        XCTAssertEqual(response.status, 502)
+        let message = decodeJSON(response.body)["error"]?.stringValue ?? ""
+        XCTAssertTrue(message.contains("exceeds"), message)
+        XCTAssertFalse(message.contains(credential))
         let grants = await manager.list()
         XCTAssertTrue(grants.isEmpty)
         XCTAssertTrue(secrets.accounts.isEmpty)
@@ -329,25 +339,14 @@ final class MintValidationTests: XCTestCase {
             defer { stub.stop() }
             let secrets = InMemorySecretStore()
             let manager = AttachManager(server: fullServer(), store: store(secrets))
-            do {
-                _ = try await manager.create(
-                    .init(
-                        runtime: "ws://127.0.0.1:\(stub.port)",
-                        session: "s",
-                        profile: .observe,
-                        ttl: 60,
-                        secret: nil,
-                        adminCredential: credential),
-                    principal: "a@example.com")
-                XCTFail("expected credential echo to be refused")
-            } catch let f as AttachManager.Failure {
-                guard case .mintResponseInvalid(let message) = f else {
-                    XCTFail("wrong failure: \(f)")
-                    continue
-                }
-                XCTAssertTrue(message.contains("refused"), message)
-                XCTAssertFalse(message.contains(credential))
-            }
+            let response = try await postAttach(
+                endpoint(manager: manager),
+                runtime: "ws://127.0.0.1:\(stub.port)",
+                credential: credential)
+            XCTAssertEqual(response.status, 502)
+            let message = decodeJSON(response.body)["error"]?.stringValue ?? ""
+            XCTAssertTrue(message.contains("refused"), message)
+            XCTAssertFalse(message.contains(credential))
             let grants = await manager.list()
             XCTAssertTrue(grants.isEmpty)
             XCTAssertTrue(secrets.accounts.isEmpty)
@@ -427,7 +426,7 @@ final class MintValidationTests: XCTestCase {
                 principal: "a@example.com")
             XCTFail("expected the slow drip to hit the total timeout")
         } catch let f as AttachManager.Failure {
-            guard case .mintFailed(let status) = f, status == 0 else {
+            guard case .mintTransportFailed(.timedOut) = f else {
                 return XCTFail("wrong failure: \(f)")
             }
         }

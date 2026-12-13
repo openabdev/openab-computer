@@ -203,7 +203,7 @@ fn http(status: &str, extra: &str, body: &[u8]) -> Vec<u8> {
 const OK_BODY: &[u8] = br#"{"secret":"attach-secret-1","expires_in_secs":600}"#;
 
 fn ok_reply(_: &str) -> Vec<u8> {
-    http("200 OK", "Content-Type: application/json\r\n", OK_BODY)
+    http("201 Created", "Content-Type: application/json\r\n", OK_BODY)
 }
 
 fn trust_for(p: &Pki) -> MintTrust {
@@ -330,7 +330,7 @@ fn a_redirect_from_a_plain_http_runtime_is_refused_too() {
 fn an_oversized_response_is_refused() {
     let p = pki();
     let big = vec![b'x'; 1024 * 1024];
-    let server = fake(Some(&p), move |_| http("200 OK", "", &big));
+    let server = fake(Some(&p), move |_| http("201 Created", "", &big));
     let runtime = format!("wss://127.0.0.1:{}", server.port);
     let err = mint_with(&trust_for(&p), &runtime, "s", CRED, 60).unwrap_err();
     assert!(err.contains("exceeds"), "{err}");
@@ -341,7 +341,7 @@ fn an_oversized_response_is_refused() {
 fn an_oversized_plain_http_response_is_refused() {
     let p = pki();
     let big = vec![b'x'; 1024 * 1024];
-    let server = fake(None, move |_| http("200 OK", "", &big));
+    let server = fake(None, move |_| http("201 Created", "", &big));
     let runtime = format!("ws://127.0.0.1:{}", server.port);
     let err = mint_with(&trust_for(&p), &runtime, "s", CRED, 60).unwrap_err();
     assert!(err.contains("exceeds"), "{err}");
@@ -383,7 +383,11 @@ fn the_credential_never_appears_in_an_error_even_when_the_runtime_echoes_it() {
 
     // Echoed in a 2xx body that then fails to parse.
     let junk = fake(Some(&p), |req: &str| {
-        http("200 OK", "", format!("{{\"secret\": {req:?} ").as_bytes())
+        http(
+            "201 Created",
+            "",
+            format!("{{\"secret\": {req:?} ").as_bytes(),
+        )
     });
     let err = mint_with(
         &trust_for(&p),
@@ -421,7 +425,7 @@ fn a_json_escaped_credential_is_refused_as_secret_and_not_echoed_in_errors() {
     let p = pki();
     let esc = json_escape_all(CRED);
     let body = format!("{{\"secret\":\"{esc}\"}}");
-    let ok = fake(Some(&p), move |_| http("200 OK", "", body.as_bytes()));
+    let ok = fake(Some(&p), move |_| http("201 Created", "", body.as_bytes()));
     let err = mint_with(
         &trust_for(&p),
         &format!("wss://127.0.0.1:{}", ok.port),
@@ -434,7 +438,7 @@ fn a_json_escaped_credential_is_refused_as_secret_and_not_echoed_in_errors() {
     assert_no_credential(&err);
 
     let body = format!("{{\"secret\":\"pre-{esc}\"}}");
-    let sub = fake(None, move |_| http("200 OK", "", body.as_bytes()));
+    let sub = fake(None, move |_| http("201 Created", "", body.as_bytes()));
     let err = mint_with(
         &trust_for(&p),
         &format!("ws://127.0.0.1:{}", sub.port),
@@ -488,7 +492,7 @@ fn a_credential_inside_the_runtime_or_session_is_refused_before_any_request() {
     // A credential that is not part of the connected address still mints and is redacted
     // from an oversized-response error.
     let big = vec![b'x'; 1024 * 1024];
-    let big_server = fake(Some(&p), move |_| http("200 OK", "", &big));
+    let big_server = fake(Some(&p), move |_| http("201 Created", "", &big));
     let err = mint_with(
         &trust_for(&p),
         &format!("wss://127.0.0.1:{}", big_server.port),
@@ -536,7 +540,7 @@ fn plain_http_behaviour_is_unchanged() {
         "mint HTTP 403: the runtime refused the admin credential"
     );
 
-    let no_secret = fake(None, |_| http("200 OK", "", b"{}"));
+    let no_secret = fake(None, |_| http("201 Created", "", b"{}"));
     let err = mint_with(
         &trust_for(&p),
         &format!("ws://127.0.0.1:{}", no_secret.port),
@@ -548,7 +552,7 @@ fn plain_http_behaviour_is_unchanged() {
     assert_eq!(err, "mint response missing secret");
 
     // expires_in_secs defaults to the requested ttl, at most 24h.
-    let bare = fake(None, |_| http("200 OK", "", br#"{"secret":"z"}"#));
+    let bare = fake(None, |_| http("201 Created", "", br#"{"secret":"z"}"#));
     let got = mint_with(
         &trust_for(&p),
         &format!("ws://127.0.0.1:{}", bare.port),
@@ -573,7 +577,7 @@ fn plain_http_behaviour_is_unchanged() {
         br#"{"secret":"z","expires_in":3600}"#.as_slice(),
         br#"{"secret":"z","expiresIn":3600}"#.as_slice(),
     ] {
-        let alias = fake(None, move |_| http("200 OK", "", body));
+        let alias = fake(None, move |_| http("201 Created", "", body));
         let got = mint_with(
             &trust_for(&p),
             &format!("ws://127.0.0.1:{}", alias.port),
@@ -658,55 +662,51 @@ fn non_2xx_error(status: &str, body: Vec<u8>) -> String {
 
 #[test]
 fn hints_are_fixed_per_status() {
+    // Full status-to-hint table is checked against conformance/reverse_attach_vectors.json in
+    // attach::conformance. Keep one full-string assertion and drive `mint_with` through the
+    // fake runtime for representative statuses.
     assert_eq!(
         mint_error_hint(401),
         "the runtime refused the admin credential"
     );
-    assert_eq!(mint_error_hint(403), mint_error_hint(401));
-    assert_eq!(
-        mint_error_hint(404),
-        "the runtime has no such session or endpoint; check the runtime address and session"
-    );
-    assert_eq!(
-        mint_error_hint(400),
-        "the runtime rejected the request; check the session id and the requested lifetime"
-    );
-    assert_eq!(
-        mint_error_hint(413),
-        "the admin credential is longer than the runtime accepts (1024 bytes); check the configured credential"
-    );
-    assert_eq!(
-        mint_error_hint(429),
-        "the runtime is rate-limiting admin requests; wait and try again"
-    );
-    assert_eq!(
-        mint_error_hint(503),
-        "the runtime is busy verifying other admin requests; try again"
-    );
-    assert_eq!(
-        mint_error_hint(501),
-        "the runtime's tools-attach plane is disabled; set [pty].tools_listen or PTY_TOOLS_LISTEN on the runtime"
-    );
-    assert_eq!(mint_error_hint(500), "the runtime refused the request");
-    assert_eq!(mint_error_hint(418), mint_error_hint(500));
+    let mut seen = std::collections::HashSet::new();
+    for (status, prefix) in [
+        ("400 Bad Request", "mint HTTP 400: "),
+        ("429 Too Many Requests", "mint HTTP 429: "),
+        ("501 Not Implemented", "mint HTTP 501: "),
+        ("503 Service Unavailable", "mint HTTP 503: "),
+    ] {
+        let err = non_2xx_error(status, b"ignored".to_vec());
+        assert!(err.starts_with(prefix), "{err}");
+        let hint = err.strip_prefix(prefix).unwrap().to_string();
+        assert!(seen.insert(hint), "duplicate hint for {status}: {err}");
+    }
+}
+
+#[test]
+fn oversized_non_2xx_body_still_reports_status_hint() {
+    let big = vec![b'x'; 1024 * 1024];
+    for (status, prefix) in [
+        ("401 Unauthorized", "mint HTTP 401: "),
+        ("400 Bad Request", "mint HTTP 400: "),
+        ("502 Bad Gateway", "mint HTTP 502: "),
+    ] {
+        let err = non_2xx_error(status, big.clone());
+        assert!(err.starts_with(prefix), "{status}: {err}");
+        assert!(!err.contains("exceeds"), "{status}: {err}");
+    }
+}
+
+#[test]
+fn non_201_2xx_is_refused() {
+    let err = non_2xx_error("200 OK", OK_BODY.to_vec());
+    assert!(err.contains("unexpected HTTP 200; expected 201"), "{err}");
 }
 
 #[test]
 fn a_non_2xx_body_never_reaches_the_error() {
-    // Unpadded base64 of the credential, written out by hand.
-    let b64: String = {
-        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        for ch in CRED.as_bytes().chunks(3) {
-            let n = (ch[0] as u32) << 16
-                | (*ch.get(1).unwrap_or(&0) as u32) << 8
-                | *ch.get(2).unwrap_or(&0) as u32;
-            for i in 0..=ch.len() {
-                out.push(A[((n >> (18 - 6 * i)) & 63) as usize] as char);
-            }
-        }
-        out
-    };
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD_NO_PAD.encode(CRED);
     let entities: String = CRED.bytes().map(|b| format!("&#{b};")).collect();
     // One body carrying the credential in plain, base64 and HTML-entity form, one TLS server.
     let body = format!("plain {CRED} base64 {b64} entities {entities}");

@@ -124,7 +124,41 @@ final class ConformanceVectorTests: XCTestCase {
                 profile: .observe, deadline: Date())
             XCTAssertEqual(config.attachURL.absoluteString, c["expect"])
         }
-        XCTAssertGreaterThanOrEqual(n, 23)
+        for c in try XCTUnwrap(doc["mint_error_hints"] as? [[String: Any]]) {
+            n += 1
+            let status = try XCTUnwrap(c["status"] as? Int)
+            let want = try XCTUnwrap(c["hint"] as? String)
+            XCTAssertEqual(AttachManager.mintHint(status), want, "mint_error_hints \(status)")
+        }
+        for c in try XCTUnwrap(doc["mint_response"] as? [[String: Any]]) {
+            n += 1
+            let name = c["name"] as? String ?? "?"
+            let status = try XCTUnwrap(c["status"] as? Int, name)
+            let body = try XCTUnwrap(c["body"] as? String, name)
+            let credential = try XCTUnwrap(c["credential"] as? String, name)
+            let requestedTTL = try XCTUnwrap(c["requested_ttl"] as? Int, name)
+            let expect = try XCTUnwrap(c["expect"] as? [String: Any], name)
+            if expect["reject"] as? Bool == true {
+                XCTAssertThrowsError(
+                    try AttachManager.parseMintResponse(
+                        status: status,
+                        data: Data(body.utf8),
+                        credential: credential,
+                        requestedTTL: TimeInterval(requestedTTL)),
+                    name)
+            } else {
+                let wantSecret = try XCTUnwrap(expect["secret"] as? String, name)
+                let wantTTL = try XCTUnwrap(expect["expires_in_secs"] as? Int, name)
+                let got = try AttachManager.parseMintResponse(
+                    status: status,
+                    data: Data(body.utf8),
+                    credential: credential,
+                    requestedTTL: TimeInterval(requestedTTL))
+                XCTAssertEqual(got.secret, wantSecret, name)
+                XCTAssertEqual(Int(got.expiresIn), wantTTL, name)
+            }
+        }
+        XCTAssertGreaterThanOrEqual(n, 40)
     }
 
     func testMintValidationVectors() throws {

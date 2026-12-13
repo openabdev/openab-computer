@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Conformance vectors for ReverseAttachClient.disposition() + attachURL. Oracle: Swift ReverseAttachClient.swift. openab-pty CLIENT-CONTRACT §9.2: stop on 4001/4002/4004/4010; redial on any other close code, including unlisted ones (4003 is a /pty code, §5; 4999 is unassigned). Handshake: redial on 101/2xx/429/5xx, stop on anything else.",
+  "description": "Shared conformance vectors for reverse-attach (close_code, handshake_status, attach_url, mint_validation, mint_response, mint_error_hints, grant_status_timestamps). Oracle: Swift ReverseAttachClient.swift and AttachManager.swift; checked by both Swift (ConformanceVectorTests) and Rust (poc/reverse-attach-linux).",
   "close_code": [
     {"code": 4001, "expect": {"stop": "grantExpired"}},
     {"code": 4002, "expect": {"stop": "replaced"}},
@@ -29,10 +29,19 @@
   "attach_url": [
     {"runtime": "ws://100.64.0.2:8090", "session": "abc", "expect": "ws://100.64.0.2:8090/tools/attach/abc"},
     {"runtime": "wss://pod.tail.ts.net", "session": "s1", "expect": "wss://pod.tail.ts.net/tools/attach/s1"},
-    {"runtime": "ws://host:9/base/", "session": "x", "expect": "ws://host:9/base/tools/attach/x"}
+    {"runtime": "ws://host:9/base/", "session": "x", "expect": "ws://host:9/base/tools/attach/x"},
+    {"runtime": "ws://host:9/base///", "session": "x", "expect": "ws://host:9/base/tools/attach/x"},
+    {"runtime": "wss://runtime.example/pod%2Fblue", "session": "mac", "expect": "wss://runtime.example/pod%2Fblue/tools/attach/mac"}
   ],
   "mint_validation": [
     {"name": "trailing slash", "runtime": "wss://runtime.example/base/", "session": "mac", "credential": "fake-admin-secret", "expect": "accept"},
+    {"name": "repeated trailing slashes", "runtime": "wss://runtime.example/base///", "session": "mac", "credential": "fake-admin-secret", "expect": "accept"},
+    {"name": "percent-encoded slash in path prefix", "runtime": "wss://runtime.example/pod%2Fblue", "session": "mac", "credential": "fake-admin-secret", "expect": "accept"},
+    {"name": "combining mark after scheme separator", "runtime": "ws://\u0301runtime.example/base", "session": "mac", "credential": "fake-admin-secret", "expect": "accept"},
+    {"name": "combining mark after host path separator", "runtime": "wss://runtime.example/\u0301pod%20a", "session": "mac", "credential": "fake-admin-secret", "expect": "accept"},
+    {"name": "combining mark before trailing slash", "runtime": "wss://runtime.example/base/\u0301/", "session": "mac", "credential": "fake-admin-secret", "expect": "accept"},
+    {"name": "delete Cc control in runtime", "runtime": "wss://runtime.example/pod\u007f", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
+    {"name": "format Cf scalar in runtime", "runtime": "wss://runtime.example/pod\u200b", "session": "mac", "credential": "fake-admin-secret", "expect": "accept"},
     {"name": "percent-encoded path prefix", "runtime": "wss://runtime.example:8443/pod%20a", "session": "s1", "credential": "fake-admin-secret", "expect": "accept"},
     {"name": "userinfo", "runtime": "wss://fake-user:@runtime.example/base", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
     {"name": "query", "runtime": "wss://runtime.example/base?token=x", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
@@ -65,6 +74,30 @@
     {"name": "unsupported scheme", "runtime": "https://runtime.example/base", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
     {"name": "empty authority", "runtime": "ws://", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"},
     {"name": "leading slash after authority", "runtime": "ws:///path", "session": "mac", "credential": "fake-admin-secret", "expect": "reject"}
+  ],
+  "mint_error_hints": [
+    {"status": 400, "hint": "the runtime rejected the request; check the session id and the requested lifetime"},
+    {"status": 401, "hint": "the runtime refused the admin credential"},
+    {"status": 403, "hint": "the runtime refused the admin credential"},
+    {"status": 404, "hint": "the runtime has no such session or endpoint; check the runtime address and session"},
+    {"status": 413, "hint": "the runtime refused the request"},
+    {"status": 418, "hint": "the runtime refused the request"},
+    {"status": 429, "hint": "the runtime is rate-limiting failed admin credential attempts; check the credential, wait, and try again"},
+    {"status": 500, "hint": "the runtime refused the request"},
+    {"status": 501, "hint": "the runtime's tools-attach plane is disabled; set [pty].tools_listen or PTY_TOOLS_LISTEN on the runtime"},
+    {"status": 503, "hint": "the runtime or proxy is temporarily unavailable or busy; try again"}
+  ],
+  "mint_response": [
+    {"name": "201 with expires_in_secs", "status": 201, "body": "{\"secret\":\"s1\",\"expires_in_secs\":120}", "credential": "fake-admin-secret", "requested_ttl": 3600, "expect": {"secret": "s1", "expires_in_secs": 120}},
+    {"name": "201 without expires_in_secs uses requested", "status": 201, "body": "{\"secret\":\"s1\"}", "credential": "fake-admin-secret", "requested_ttl": 3600, "expect": {"secret": "s1", "expires_in_secs": 3600}},
+    {"name": "201 without expires_in_secs caps at 24h", "status": 201, "body": "{\"secret\":\"s1\"}", "credential": "fake-admin-secret", "requested_ttl": 259200, "expect": {"secret": "s1", "expires_in_secs": 86400}},
+    {"name": "201 with zero expires_in_secs falls back", "status": 201, "body": "{\"secret\":\"s1\",\"expires_in_secs\":0}", "credential": "fake-admin-secret", "requested_ttl": 600, "expect": {"secret": "s1", "expires_in_secs": 600}},
+    {"name": "201 ignores legacy expires_in key", "status": 201, "body": "{\"secret\":\"s1\",\"expires_in\":120}", "credential": "fake-admin-secret", "requested_ttl": 600, "expect": {"secret": "s1", "expires_in_secs": 600}},
+    {"name": "200 is rejected", "status": 200, "body": "{\"secret\":\"s1\",\"expires_in_secs\":120}", "credential": "fake-admin-secret", "requested_ttl": 3600, "expect": {"reject": true}},
+    {"name": "201 missing secret is rejected", "status": 201, "body": "{}", "credential": "fake-admin-secret", "requested_ttl": 3600, "expect": {"reject": true}},
+    {"name": "201 empty secret is rejected", "status": 201, "body": "{\"secret\":\"\"}", "credential": "fake-admin-secret", "requested_ttl": 3600, "expect": {"reject": true}},
+    {"name": "201 echoed credential is rejected", "status": 201, "body": "{\"secret\":\"fake-admin-secret\"}", "credential": "fake-admin-secret", "requested_ttl": 3600, "expect": {"reject": true}},
+    {"name": "201 invalid json is rejected", "status": 201, "body": "not-json", "credential": "fake-admin-secret", "requested_ttl": 3600, "expect": {"reject": true}}
   ],
   "grant_status_timestamps": [
     {"epoch_secs": 0, "iso8601": "1970-01-01T00:00:00Z"},

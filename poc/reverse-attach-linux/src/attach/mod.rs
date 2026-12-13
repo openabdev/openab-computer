@@ -354,7 +354,45 @@ mod conformance {
                 failures.push(format!("grant_status_timestamps {epoch}: bad metrics {v}"));
             }
         }
-        assert!(n >= 45, "vector file shrank: {n}");
+        for c in doc["mint_error_hints"].as_array().unwrap() {
+            n += 1;
+            let status = c["status"].as_u64().unwrap() as u16;
+            let want = c["hint"].as_str().unwrap();
+            let got = super::client::mint_error_hint(status);
+            if got != want {
+                failures.push(format!(
+                    "mint_error_hints {status}: got {got:?}, want {want:?}"
+                ));
+            }
+        }
+        for c in doc["mint_response"].as_array().unwrap() {
+            n += 1;
+            let name = c["name"].as_str().unwrap_or("?");
+            let status = c["status"].as_u64().unwrap() as u16;
+            let body = c["body"].as_str().unwrap().as_bytes();
+            let credential = c["credential"].as_str().unwrap();
+            let requested_ttl = c["requested_ttl"].as_u64().unwrap();
+            let expect = &c["expect"];
+            let got = super::client::parse_mint_response(status, body, credential, requested_ttl);
+            if expect["reject"].as_bool() == Some(true) {
+                if let Ok((s, ttl)) = got {
+                    failures.push(format!(
+                        "mint_response {name}: expected reject, got ({s:?}, {ttl})"
+                    ));
+                }
+            } else {
+                let want_secret = expect["secret"].as_str().unwrap();
+                let want_ttl = expect["expires_in_secs"].as_u64().unwrap();
+                match got {
+                    Ok((s, ttl)) if s == want_secret && ttl == want_ttl => {}
+                    Ok((s, ttl)) => failures.push(format!(
+                        "mint_response {name}: got ({s:?}, {ttl}), want ({want_secret:?}, {want_ttl})"
+                    )),
+                    Err(e) => failures.push(format!("mint_response {name}: unexpected err {e}")),
+                }
+            }
+        }
+        assert!(n >= 65, "vector file shrank: {n}");
         assert!(
             failures.is_empty(),
             "drift from Swift oracle:\n{}",

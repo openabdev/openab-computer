@@ -64,10 +64,59 @@ public actor AttachManager {
         }
     }
 
+    public enum TransportFailureKind: String, Equatable, Sendable {
+        case timedOut
+        case dns
+        case unreachable
+        case tls
+        case ats
+        case other
+
+        public static func classify(_ error: Error) -> TransportFailureKind {
+            guard let urlError = error as? URLError else { return .other }
+            switch urlError.code {
+            case .timedOut:
+                return .timedOut
+            case .cannotFindHost, .dnsLookupFailed:
+                return .dns
+            case .cannotConnectToHost, .networkConnectionLost, .notConnectedToInternet:
+                return .unreachable
+            case .appTransportSecurityRequiresSecureConnection:
+                return .ats
+            case .secureConnectionFailed, .serverCertificateHasBadDate,
+                 .serverCertificateUntrusted, .serverCertificateHasUnknownRoot,
+                 .serverCertificateNotYetValid, .clientCertificateRejected,
+                 .clientCertificateRequired:
+                return .tls
+            default:
+                return .other
+            }
+        }
+
+        public var message: String {
+            switch self {
+            case .timedOut:
+                return "mint to the runtime timed out; check that the runtime is reachable"
+            case .dns:
+                return "could not resolve the runtime host; check the runtime address"
+            case .unreachable:
+                return "could not reach the runtime to mint; check the runtime address and that it is reachable"
+            case .tls:
+                return "TLS handshake with the runtime failed; check that the runtime's certificate is valid and trusted"
+            case .ats:
+                return "macOS App Transport Security blocked the mint request; use wss://"
+            case .other:
+                return "could not reach the runtime to mint; check the runtime address and that it is reachable"
+            }
+        }
+    }
+
     public enum Failure: Error, Equatable, CustomStringConvertible {
         case badRequest(String)
-        /// Status 0 means the runtime could not be reached. Never carries runtime bytes.
+        /// Non-2xx HTTP status from the runtime. Never carries runtime bytes.
         case mintFailed(status: Int)
+        /// Transport failure toward the runtime (timeout, DNS, TLS, ATS, unreachable). Never carries runtime/URL bytes.
+        case mintTransportFailed(TransportFailureKind)
         /// The runtime answered the mint request with a reply this Mac refuses to
         /// use (for example, one that would retain the admin credential).
         case mintResponseInvalid(String)
@@ -104,9 +153,11 @@ public actor AttachManager {
                 }
             case .mintFailed(let status):
                 if status == 0 {
-                    return "could not reach the runtime to mint; check the runtime address and that it is reachable"
+                    return TransportFailureKind.other.message
                 }
                 return "runtime refused to mint (HTTP \(status)): \(AttachManager.mintHint(status))"
+            case .mintTransportFailed(let kind):
+                return kind.message
             case .mintResponseInvalid(let s): return s
             case .notFound: return "no such grant"
             }
@@ -122,9 +173,8 @@ public actor AttachManager {
         case 401, 403: return "the runtime refused the admin credential"
         case 404: return "the runtime has no such session or endpoint; check the runtime address and session"
         case 400: return "the runtime rejected the request; check the session id and the requested lifetime"
-        case 429: return "the runtime is rate-limiting admin requests; wait and try again"
-        case 413: return "the admin credential is longer than the runtime accepts (1024 bytes); check the configured credential"
-        case 503: return "the runtime is busy verifying other admin requests; try again"
+        case 429: return "the runtime is rate-limiting failed admin credential attempts; check the credential, wait, and try again"
+        case 503: return "the runtime or proxy is temporarily unavailable or busy; try again"
         case 501: return "the runtime's tools-attach plane is disabled; set [pty].tools_listen or PTY_TOOLS_LISTEN on the runtime"
         default: return "the runtime refused the request"
         }
@@ -404,6 +454,7 @@ public actor AttachManager {
         do {
             switch (req.secret, req.adminCredential) {
             case (let s?, nil) where !s.isEmpty:
+                try Self.validateRuntimeShape(req.runtime)
                 try await requireOwnerAuthorization(req, runtimeURL: runtimeURL, profile: profile,
                                                     presenceAlreadyVerified: presenceAlreadyVerified)
                 reserveOwnerRow(id, profile: profile, session: req.session, expiresAt: expiresAt)
@@ -427,7 +478,7 @@ public actor AttachManager {
                 } catch {
                     // Transport failure toward the runtime (unreachable, ATS, TLS…) is the
                     // runtime's side of the fence as far as the caller is concerned: 502.
-                    throw Failure.mintFailed(status: 0)
+                    throw Failure.mintTransportFailed(TransportFailureKind.classify(error))
                 }
                 secret = minted.secret
                 // The runtime's TTL wins; ours is a request, theirs is the grant.
@@ -675,35 +726,33 @@ public actor AttachManager {
         "is stored and listed"
     static let mintMaxBody = 64 * 1024
 
-    /// The admin-credential path's local validation, mirroring Linux `mint_inner`.
-    /// It runs before any request or persistence, because the runtime and session
-    /// are stored and shown by the grant list. The raw runtime string is required:
-    /// `URL` normalizes escapes and can move authority text into userinfo.
-    static func validateMintInputs(runtime: String, session: String, credential: String) throws {
-        let schemeLength: Int
-        if runtime.hasPrefix("wss://") {
-            schemeLength = "wss://".count
-        } else if runtime.hasPrefix("ws://") {
-            schemeLength = "ws://".count
+    /// Validate the raw runtime string shape for every grant (both pre-minted secret
+    /// and admin-credential paths) so malformed authorities never reach `attachURL`.
+    @discardableResult
+    static func validateRuntimeShape(_ runtime: String) throws -> String? {
+        let schemeBytes: Int
+        if runtime.utf8.starts(with: "wss://".utf8) {
+            schemeBytes = 6
+        } else if runtime.utf8.starts(with: "ws://".utf8) {
+            schemeBytes = 5
         } else {
             throw Failure.badRequest("unsupported runtime scheme for mint: use ws:// or wss://")
         }
-        var rest = String(runtime.dropFirst(schemeLength))
-        while rest.hasSuffix("/") { rest.removeLast() }
+        var rest = String(decoding: runtime.utf8.dropFirst(schemeBytes), as: UTF8.self)
+        while rest.unicodeScalars.last == "/" { rest.unicodeScalars.removeLast() }
 
         let hasBadChar = { (s: String) in
             s.unicodeScalars.contains { scalar in
                 scalar.properties.isWhitespace
-                    || CharacterSet.controlCharacters.contains(scalar)
+                    || scalar.properties.generalCategory == .control
                     || Self.isMintForbidden(scalar)
             }
         }
-        let hostPart = rest.split(separator: "/", omittingEmptySubsequences: false)
-            .first.map(String.init) ?? ""
+        let hostPart = String(rest.unicodeScalars.prefix(while: { $0 != "/" }))
         let decoded = percentDecode(rest)
         let decodedIsBad = decoded.map { d in
             d.unicodeScalars.contains { scalar in
-                CharacterSet.controlCharacters.contains(scalar)
+                scalar.properties.generalCategory == .control
                     || Self.isMintForbidden(scalar)
             }
         } ?? true
@@ -714,7 +763,16 @@ public actor AttachManager {
               !decodedIsBad else {
             throw Failure.badRequest(mintRuntimeRule)
         }
-        guard !credential.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+        return decoded
+    }
+
+    /// The admin-credential path's local validation, mirroring Linux `mint_inner`.
+    /// It runs before any request or persistence, because the runtime and session
+    /// are stored and shown by the grant list. The raw runtime string is required:
+    /// `URL` normalizes escapes and can move authority text into userinfo.
+    static func validateMintInputs(runtime: String, session: String, credential: String) throws {
+        let decoded = try validateRuntimeShape(runtime)
+        guard !credential.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else {
             throw Failure.badRequest("admin credential contains a control character")
         }
         if !credential.isEmpty,
@@ -788,8 +846,9 @@ public actor AttachManager {
             return nil
         }
         c.scheme = (c.scheme?.lowercased() == "wss") ? "https" : "http"
-        let base = c.path.hasSuffix("/") ? String(c.path.dropLast()) : c.path
-        c.path = base + "/admin/sessions/\(session)/tools-attach"
+        var base = c.percentEncodedPath
+        while base.unicodeScalars.last == "/" { base.unicodeScalars.removeLast() }
+        c.percentEncodedPath = base + "/admin/sessions/\(session)/tools-attach"
         guard let url = c.url,
               let body = try? JSONCoding.encoder.encode(JSONValue.object([
                   "ttl_secs": .number(ttl.rounded(.down)),
@@ -859,6 +918,9 @@ public actor AttachManager {
         if (300...399).contains(status) {
             throw Failure.mintResponseInvalid("runtime redirected the mint request; refused")
         }
+        if (200...299).contains(status) && status != 201 {
+            throw Failure.mintResponseInvalid("mint response unexpected HTTP \(status); expected 201")
+        }
         guard status == 201 || status == 400 else {
             throw Failure.mintFailed(status: status)
         }
@@ -876,9 +938,23 @@ public actor AttachManager {
             }
             throw Failure.mintFailed(status: status)
         }
+        completed = true
+        return try parseMintResponse(status: status, data: data, credential: credential, requestedTTL: ttl)
+    }
+
+    /// Pure parser for a 2xx mint response, shared with the conformance vectors.
+    static func parseMintResponse(
+        status: Int,
+        data: Data,
+        credential: String,
+        requestedTTL: TimeInterval
+    ) throws -> (secret: String, expiresIn: TimeInterval) {
+        guard status == 201 else {
+            throw Failure.mintResponseInvalid("mint response unexpected HTTP \(status); expected 201")
+        }
         guard let body = try? JSONCoding.decoder.decode(JSONValue.self, from: data),
               let secret = body["secret"]?.stringValue else {
-            throw Failure.mintFailed(status: status)
+            throw Failure.mintResponseInvalid("mint response was not a valid JSON object with a secret")
         }
         guard !secret.isEmpty else {
             throw Failure.mintResponseInvalid("mint response returned an empty attach secret; refused")
@@ -889,8 +965,7 @@ public actor AttachManager {
             throw Failure.mintResponseInvalid(
                 "mint response carried the admin credential as the attach secret; refused")
         }
-        completed = true
-        return (secret, grantedLease(from: body, requested: ttl))
+        return (secret, grantedLease(from: body, requested: requestedTTL))
     }
 
     /// The lease a 201 reports: `expires_in_secs` when it is a positive whole number. Otherwise the lease asked
