@@ -16,8 +16,24 @@ extension MCPHTTPEndpoint {
                   let kind = body["kind"]?.stringValue else {
                 return Self.connectRoomError(.badRequest("body must be JSON with string fields session, room and kind"))
             }
+            let from: [String]?
+            if let rawFrom = body["from"], !rawFrom.isNull {
+                guard let items = rawFrom.arrayValue else {
+                    return Self.connectRoomError(.badRequest("from must be an array of non-empty sender strings"))
+                }
+                var parsed: [String] = []
+                for item in items {
+                    guard let s = item.stringValue else {
+                        return Self.connectRoomError(.badRequest("from must be an array of non-empty sender strings"))
+                    }
+                    parsed.append(s)
+                }
+                from = parsed
+            } else {
+                from = nil
+            }
             do {
-                let st = try await manager.connect(session: session, room: room, kind: kind)
+                let st = try await manager.connect(session: session, room: room, kind: kind, from: from)
                 return .json(200, st)
             } catch let e as ConnectRoomError {
                 return Self.connectRoomError(e)

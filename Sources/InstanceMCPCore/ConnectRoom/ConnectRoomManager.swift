@@ -6,10 +6,24 @@ public struct ConnectRoomStatus: Equatable, Sendable, Codable {
     public var client: String
     public var kind: String
     public var entryName: String
+    public var from: [String]?
     /// Proves the credential and the room are reachable from this host. It does not prove the agent has loaded the tools.
     public var verified: Bool
     public var verifiedAt: String
     public var note: String?
+
+    public init(session: String, room: String, client: String, kind: String, entryName: String,
+                from: [String]? = nil, verified: Bool, verifiedAt: String, note: String? = nil) {
+        self.session = session
+        self.room = room
+        self.client = client
+        self.kind = kind
+        self.entryName = entryName
+        self.from = from
+        self.verified = verified
+        self.verifiedAt = verifiedAt
+        self.note = note
+    }
 }
 
 public enum ConnectRoomError: Error, Equatable, CustomStringConvertible {
@@ -105,10 +119,40 @@ public actor ConnectRoomManager {
         connections.values.map(\.status).sorted { $0.session < $1.session }
     }
 
-    public func connect(session: String, room: String, kind rawKind: String) async throws -> ConnectRoomStatus {
+    /// Trims, validates, and deduplicates an optional sender allowlist preserving order.
+    /// Empty or nil normalizes to nil (unfiltered).
+    static func normalizeFrom(_ raw: [String]?) throws -> [String]? {
+        guard let raw else { return nil }
+        var seen = Set<String>()
+        var out: [String] = []
+        for entry in raw {
+            let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                throw ConnectRoomError.badRequest("from entries must be non-empty strings")
+            }
+            if seen.insert(trimmed).inserted { out.append(trimmed) }
+        }
+        return out.isEmpty ? nil : out
+    }
+
+    /// Appends `?from=...` to the switchboard MCP URL only when a non-empty allowlist is configured.
+    static func mcpURL(base: URL, from: [String]?) -> URL {
+        guard let from, !from.isEmpty,
+              var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
+            return base
+        }
+        var items = components.queryItems ?? []
+        items.append(URLQueryItem(name: "from", value: from.joined(separator: ",")))
+        components.queryItems = items
+        return components.url ?? base
+    }
+
+    public func connect(session: String, room: String, kind rawKind: String,
+                        from rawFrom: [String]? = nil) async throws -> ConnectRoomStatus {
         guard Self.validSession(session) else {
             throw ConnectRoomError.badRequest("session must be 1-64 characters of [a-z0-9_-]")
         }
+        let from = try Self.normalizeFrom(rawFrom)
         guard let kind = AgentKind(rawValue: rawKind) else {
             throw ConnectRoomError.unsupportedKind("unknown agent kind '\(rawKind)'; supported: agy, opencode, kiro")
         }
@@ -122,7 +166,8 @@ public actor ConnectRoomManager {
         defer { inProgress.remove(session) }
 
         if let existing = connections[session] {
-            if existing.status.room == room, existing.status.kind == kind.rawValue { return existing.status }
+            if existing.status.room == room, existing.status.kind == kind.rawValue,
+               existing.status.from == from { return existing.status }
             try disconnectLocked(session: session)        // switch = disconnect + connect (MVP)
         }
 
@@ -135,13 +180,13 @@ public actor ConnectRoomManager {
         }
         // 3. Agent MCP entry.
         let entry = "oab-room-\(room)"
-        let mcpURL = config.switchboardURL.appendingPathComponent("mcp")
+        let mcpURL = Self.mcpURL(base: config.switchboardURL.appendingPathComponent("mcp"), from: from)
         do { try writer.install(entryName: entry, url: mcpURL, token: token) } catch {
             try? writer.remove(entryName: entry)
             throw ConnectRoomError.agentConfig("\(error)")
         }
         // 4. Verification from this host with the new credential; roll back on failure.
-        do { try await verify(room: room, token: token, mcpURL: mcpURL) } catch {
+        do { try await verify(room: room, token: token, mcpURL: mcpURL, from: from) } catch {
             do { try writer.remove(entryName: entry) } catch {
                 log("connect-room: rollback of \(writer.path.lastPathComponent) failed for session \(session)")
             }
@@ -149,12 +194,13 @@ public actor ConnectRoomManager {
         }
 
         let st = ConnectRoomStatus(session: session, room: room, client: client.client, kind: kind.rawValue,
-                                   entryName: entry, verified: true,
+                                   entryName: entry, from: from, verified: true,
                                    verifiedAt: ISO8601DateFormatter().string(from: now()),
                                    note: AgentConfigWriters.note(for: kind))
         connections[session] = Stored(status: st, configPath: writer.path.path)
         try persist()
-        log("connect-room: session \(session) connected to room \(room) as client \(client.client) (\(kind.rawValue))")
+        let filterSuffix = from.map { " [from: \($0.joined(separator: ","))]" } ?? ""
+        log("connect-room: session \(session) connected to room \(room) as client \(client.client) (\(kind.rawValue))\(filterSuffix)")
         return st
     }
 
@@ -197,8 +243,8 @@ public actor ConnectRoomManager {
         }
     }
 
-    /// `initialize`, then a `room_fetch` with `limit: 1`. Note: `room_fetch` advances that client's own read cursor.
-    private func verify(room: String, token: String, mcpURL: URL) async throws {
+    /// `initialize`, then a `room_fetch` with `limit: 1` (and optional `from` allowlist). Note: `room_fetch` advances that client's own read cursor.
+    private func verify(room: String, token: String, mcpURL: URL, from: [String]?) async throws {
         func rpc(_ body: [String: Any], session: String?) async throws -> (JSONValue, String?) {
             var req = URLRequest(url: mcpURL)
             req.httpMethod = "POST"
@@ -221,8 +267,12 @@ public actor ConnectRoomManager {
                                           "params": ["protocolVersion": "2024-11-05", "capabilities": [String: Any](),
                                                      "clientInfo": ["name": "oab-computer-connect-room", "version": "1"]]],
                                          session: nil)
+            var arguments: [String: Any] = ["room": room, "limit": 1]
+            if let from, !from.isEmpty {
+                arguments["from"] = from
+            }
             let (result, _) = try await rpc(["jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                                             "params": ["name": "room_fetch", "arguments": ["room": room, "limit": 1]]],
+                                             "params": ["name": "room_fetch", "arguments": arguments]],
                                             session: sid)
             if result["error"] != nil || result["result"]?["isError"]?.boolValue == true {
                 let why = result["result"]?["content"]?.arrayValue?.first?["text"]?.stringValue
