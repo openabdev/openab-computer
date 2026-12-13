@@ -10,7 +10,7 @@ They live on the same listener as `/mcp` and `/attach`, with the same authentica
 
 | Request | Effect |
 | --- | --- |
-| `POST /connect-room` with `{"session": "...", "room": "...", "kind": "agy", "from": ["alice", "bob"]}` | Connect, or switch if the session is already connected to another room, agent kind, or normalized `from` allowlist. `from` is optional (omit or `[]` for unfiltered; max 32 entries, max 64 chars each, no control characters). Repeating the same room, kind, and `from` does nothing. |
+| `POST /connect-room` with `{"session": "...", "room": "...", "kind": "agy", "from": ["alice", "bob"]}` | Connect, or switch if the session is already connected to another room, agent kind, or normalized `from` allowlist. `from` is optional (omit or `[]` for unfiltered; max 32 entries, max 64 chars each, no control characters or commas). Repeating the same room, kind, and `from` does nothing. |
 | `GET /connect-room` | `{"connections": [...]}`: session, room, client, kind, optional `from`, `verified`, `verifiedAt`, and a `note` where one applies. |
 | `DELETE /connect-room/{session}` | Remove the agent-side MCP entry. 404 if the session is not connected. |
 

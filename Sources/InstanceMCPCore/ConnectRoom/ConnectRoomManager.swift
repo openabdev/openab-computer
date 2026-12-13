@@ -136,6 +136,9 @@ public actor ConnectRoomManager {
             guard !entry.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
                 throw ConnectRoomError.badRequest("from entries must not contain control characters")
             }
+            guard !entry.contains(",") else {
+                throw ConnectRoomError.badRequest("from entries must not contain commas")
+            }
             let trimmed = entry.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty else {
                 throw ConnectRoomError.badRequest("from entries must be non-empty strings")
@@ -158,6 +161,10 @@ public actor ConnectRoomManager {
         var items = components.queryItems ?? []
         items.append(URLQueryItem(name: "from", value: from.joined(separator: ",")))
         components.queryItems = items
+        // URLQueryItem leaves `+` unencoded, while openab-sb form-decodes `+` as space; encode `+` as `%2B`.
+        if let encoded = components.percentEncodedQuery {
+            components.percentEncodedQuery = encoded.replacingOccurrences(of: "+", with: "%2B")
+        }
         return components.url ?? base
     }
 

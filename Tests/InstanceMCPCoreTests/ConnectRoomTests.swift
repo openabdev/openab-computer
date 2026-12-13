@@ -406,6 +406,7 @@ final class ConnectRoomTests: XCTestCase {
         // F3: blank, control-char, overlong (>64), and over-count (>32) entries fail before any network call.
         let badInputs: [[String]] = [
             ["alice", "  "],
+            ["a,b"],
             ["alice\nbob"],
             ["alice\u{0000}"],
             ["\talice"],
@@ -456,6 +457,13 @@ final class ConnectRoomTests: XCTestCase {
                        "https://sb.example.ts.net/mcp")
         XCTAssertEqual(ConnectRoomManager.mcpURL(base: baseNoQuery, from: ["alice 1", "bob&co"]).absoluteString,
                        "https://sb.example.ts.net/mcp?from=alice%201,bob%26co")
+        XCTAssertEqual(ConnectRoomManager.mcpURL(base: baseNoQuery, from: ["a+b"]).absoluteString,
+                       "https://sb.example.ts.net/mcp?from=a%2Bb")
+
+        let plusStatus = try await m.connect(session: "s-plus", room: "room-b", kind: "kiro", from: ["a+b"])
+        XCTAssertEqual(plusStatus.from, ["a+b"])
+        let kiroPlusCfg = try XCTUnwrap(read(env, ".kiro/settings/mcp.json"))
+        XCTAssertTrue(kiroPlusCfg.contains("https://sb.example.ts.net/mcp?from=a%2Bb"))
         let baseWithQuery = URL(string: "https://sb.example.ts.net/mcp?x=1")!
         XCTAssertEqual(ConnectRoomManager.mcpURL(base: baseWithQuery, from: ["alice", "bob"]).absoluteString,
                        "https://sb.example.ts.net/mcp?x=1&from=alice,bob")
