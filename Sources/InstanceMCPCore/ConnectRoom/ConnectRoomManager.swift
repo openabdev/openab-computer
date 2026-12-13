@@ -119,32 +119,33 @@ public actor ConnectRoomManager {
         connections.values.map(\.status).sorted { $0.session < $1.session }
     }
 
+    /// Aligned with `openab-sb` `MAX_LABEL_CHARS` (64).
+    static let maxFromEntryLength = 64
+    static let maxFromCount = 32
+
     /// Trims, validates, and deduplicates an optional sender allowlist preserving order.
     /// Empty or nil normalizes to nil (unfiltered).
     static func normalizeFrom(_ raw: [String]?) throws -> [String]? {
         guard let raw else { return nil }
+        guard raw.count <= maxFromCount else {
+            throw ConnectRoomError.badRequest("from may contain at most \(maxFromCount) entries")
+        }
         var seen = Set<String>()
         var out: [String] = []
         for entry in raw {
-            let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !entry.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+                throw ConnectRoomError.badRequest("from entries must not contain control characters")
+            }
+            let trimmed = entry.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty else {
                 throw ConnectRoomError.badRequest("from entries must be non-empty strings")
+            }
+            guard trimmed.count <= maxFromEntryLength else {
+                throw ConnectRoomError.badRequest("from entries must be at most \(maxFromEntryLength) characters")
             }
             if seen.insert(trimmed).inserted { out.append(trimmed) }
         }
         return out.isEmpty ? nil : out
-    }
-
-    /// Appends `?from=...` to the switchboard MCP URL only when a non-empty allowlist is configured.
-    static func mcpURL(base: URL, from: [String]?) -> URL {
-        guard let from, !from.isEmpty,
-              var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
-            return base
-        }
-        var items = components.queryItems ?? []
-        items.append(URLQueryItem(name: "from", value: from.joined(separator: ",")))
-        components.queryItems = items
-        return components.url ?? base
     }
 
     public func connect(session: String, room: String, kind rawKind: String,
@@ -180,13 +181,13 @@ public actor ConnectRoomManager {
         }
         // 3. Agent MCP entry.
         let entry = "oab-room-\(room)"
-        let mcpURL = Self.mcpURL(base: config.switchboardURL.appendingPathComponent("mcp"), from: from)
+        let mcpURL = config.switchboardURL.appendingPathComponent("mcp")
         do { try writer.install(entryName: entry, url: mcpURL, token: token) } catch {
             try? writer.remove(entryName: entry)
             throw ConnectRoomError.agentConfig("\(error)")
         }
         // 4. Verification from this host with the new credential; roll back on failure.
-        do { try await verify(room: room, token: token, mcpURL: mcpURL, from: from) } catch {
+        do { try await verify(room: room, token: token, mcpURL: mcpURL) } catch {
             do { try writer.remove(entryName: entry) } catch {
                 log("connect-room: rollback of \(writer.path.lastPathComponent) failed for session \(session)")
             }
@@ -243,8 +244,9 @@ public actor ConnectRoomManager {
         }
     }
 
-    /// `initialize`, then a `room_fetch` with `limit: 1` (and optional `from` allowlist). Note: `room_fetch` advances that client's own read cursor.
-    private func verify(room: String, token: String, mcpURL: URL, from: [String]?) async throws {
+    /// `initialize`, then an unfiltered `room_fetch` with `limit: 1` (reachability/membership probe only).
+    /// Note: `room_fetch` moves that client's own read cursor by up to one message.
+    private func verify(room: String, token: String, mcpURL: URL) async throws {
         func rpc(_ body: [String: Any], session: String?) async throws -> (JSONValue, String?) {
             var req = URLRequest(url: mcpURL)
             req.httpMethod = "POST"
@@ -267,12 +269,8 @@ public actor ConnectRoomManager {
                                           "params": ["protocolVersion": "2024-11-05", "capabilities": [String: Any](),
                                                      "clientInfo": ["name": "oab-computer-connect-room", "version": "1"]]],
                                          session: nil)
-            var arguments: [String: Any] = ["room": room, "limit": 1]
-            if let from, !from.isEmpty {
-                arguments["from"] = from
-            }
             let (result, _) = try await rpc(["jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                                             "params": ["name": "room_fetch", "arguments": arguments]],
+                                             "params": ["name": "room_fetch", "arguments": ["room": room, "limit": 1]]],
                                             session: sid)
             if result["error"] != nil || result["result"]?["isError"]?.boolValue == true {
                 let why = result["result"]?["content"]?.arrayValue?.first?["text"]?.stringValue

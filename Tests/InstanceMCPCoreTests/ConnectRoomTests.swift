@@ -12,6 +12,7 @@ private final class FakeSwitchboard: @unchecked Sendable {
         ("eve", "noise"),
         ("bob", "ping"),
     ]
+    private(set) var cursor: Int = 0
     private(set) var requests: [URLRequest] = []
     private(set) var roomFetchBodies: [Data] = []
 
@@ -40,11 +41,17 @@ private final class FakeSwitchboard: @unchecked Sendable {
         let params = body["params"] as? [String: Any]
         let args = params?["arguments"] as? [String: Any]
         let allow = args?["from"] as? [String]
-        let filtered = roomMessages.filter { msg in
-            guard let allow, !allow.isEmpty else { return true }
-            return allow.contains(msg.from)
+        let limit = (args?["limit"] as? Int) ?? roomMessages.count
+        var collected: [(from: String, body: String)] = []
+        lock.lock()
+        while cursor < roomMessages.count && collected.count < limit {
+            let msg = roomMessages[cursor]
+            cursor += 1
+            if let allow, !allow.isEmpty, !allow.contains(msg.from) { continue }
+            collected.append(msg)
         }
-        let payload = ["messages": filtered.map { ["from": $0.from, "body": $0.body] }]
+        lock.unlock()
+        let payload = ["messages": collected.map { ["from": $0.from, "body": $0.body] }]
         let payloadText = String(decoding: try! JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
         let rpc: [String: Any] = [
             "jsonrpc": "2.0",
@@ -58,21 +65,12 @@ private final class FakeSwitchboard: @unchecked Sendable {
     }
 
     var calls: [String] { lock.lock(); defer { lock.unlock() }; return requests.map { $0.url!.path } }
-    var requestURLs: [URL] { lock.lock(); defer { lock.unlock() }; return requests.compactMap(\.url) }
     func lastRoomFetchArguments() -> [String: Any]? {
         lock.lock(); defer { lock.unlock() }
         guard let data = roomFetchBodies.last,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let params = json["params"] as? [String: Any] else { return nil }
         return params["arguments"] as? [String: Any]
-    }
-    func lastRoomFetchSenders() -> [String] {
-        let args = lastRoomFetchArguments()
-        let allow = args?["from"] as? [String]
-        return roomMessages.filter { msg in
-            guard let allow, !allow.isEmpty else { return true }
-            return allow.contains(msg.from)
-        }.map(\.from)
     }
     func authorization(at i: Int) -> String? { lock.lock(); defer { lock.unlock() }; return requests[i].value(forHTTPHeaderField: "Authorization") }
 }
@@ -400,41 +398,57 @@ final class ConnectRoomTests: XCTestCase {
         XCTAssertEqual(off.status, 404, "without a connect-room config the routes do not exist")
     }
 
-    func testFromAllowlistValidationNormalizationAndAgentConfigs() async throws {
+    func testFromAllowlistValidationBoundsNormalizationAndAgentConfigs() async throws {
         let env = try makeEnv()
         let sb = FakeSwitchboard()
         let m = manager(env, sb)
 
-        // Blank entry fails before any network call.
-        do {
-            _ = try await m.connect(session: "s1", room: "room-a", kind: "agy", from: ["alice", "  "])
-            XCTFail("expected BAD_REQUEST for blank from entry")
-        } catch let e as ConnectRoomError {
-            XCTAssertEqual(e.code, "BAD_REQUEST")
+        // F3: blank, control-char, overlong (>64), and over-count (>32) entries fail before any network call.
+        let badInputs: [[String]] = [
+            ["alice", "  "],
+            ["alice\nbob"],
+            ["alice\u{0000}"],
+            ["\talice"],
+            [String(repeating: "a", count: 65)],
+            (1...33).map { "sender-\($0)" },
+        ]
+        for bad in badInputs {
+            do {
+                _ = try await m.connect(session: "s1", room: "room-a", kind: "agy", from: bad)
+                XCTFail("expected BAD_REQUEST for \(bad)")
+            } catch let e as ConnectRoomError {
+                XCTAssertEqual(e.code, "BAD_REQUEST")
+            }
         }
         XCTAssertTrue(sb.calls.isEmpty)
+
+        // Boundary: 64-char sender and 32 entries are accepted.
+        let maxLen = String(repeating: "x", count: 64)
+        let boundary = try await m.connect(session: "s-max", room: "room-a", kind: "kiro",
+                                           from: [maxLen] + (2...32).map { "u\($0)" })
+        XCTAssertEqual(boundary.from?.count, 32)
+        XCTAssertEqual(boundary.from?.first, maxLen)
 
         // Empty array normalizes to nil (unfiltered).
         let emptyStatus = try await m.connect(session: "s-empty", room: "room-a", kind: "kiro", from: [])
         XCTAssertNil(emptyStatus.from)
-        XCTAssertNil(sb.lastRoomFetchArguments()?["from"])
-        let kiroEmpty = try XCTUnwrap(read(env, ".kiro/settings/mcp.json"))
-        XCTAssertTrue(kiroEmpty.contains("https://sb.example.ts.net/mcp\"") || kiroEmpty.contains("https://sb.example.ts.net/mcp\n") || !kiroEmpty.contains("?from="))
 
-        // Trimming + deduplication preserving order across agy and kiro.
+        // F1 & F2: trimming + deduplication preserving order; MCP URL has no `?from=`; verify does not pass `from`.
         let agyStatus = try await m.connect(session: "s-agy", room: "room-a", kind: "agy", from: [" alice ", "bob", "alice"])
         XCTAssertEqual(agyStatus.from, ["alice", "bob"])
-        XCTAssertEqual(sb.lastRoomFetchArguments()?["from"] as? [String], ["alice", "bob"])
+        XCTAssertNil(sb.lastRoomFetchArguments()?["from"], "verify probe must not pass `from`")
         let agyCfg = try XCTUnwrap(read(env, ".gemini/config/mcp_config.json"))
-        XCTAssertTrue(agyCfg.contains("https://sb.example.ts.net/mcp?from=alice,bob"))
+        XCTAssertTrue(agyCfg.contains("https://sb.example.ts.net/mcp"))
+        XCTAssertFalse(agyCfg.contains("?from="))
 
         let kiroStatus = try await m.connect(session: "s-kiro", room: "room-b", kind: "kiro", from: ["carol"])
         XCTAssertEqual(kiroStatus.from, ["carol"])
         let kiroCfg = try XCTUnwrap(read(env, ".kiro/settings/mcp.json"))
-        XCTAssertTrue(kiroCfg.contains("https://sb.example.ts.net/mcp?from=carol"))
+        XCTAssertTrue(kiroCfg.contains("https://sb.example.ts.net/mcp"))
+        XCTAssertFalse(kiroCfg.contains("?from="))
     }
 
-    func testRouteFromAllowlistSwitchAndE2EAllowlistVsUnfiltered() async throws {
+    func testRouteFromAllowlistSwitchAndBacklogPreservation() async throws {
         let env = try makeEnv()
         let sb = FakeSwitchboard()
         let server = MCPServer(name: "t", version: "0", tools: [])
@@ -458,26 +472,27 @@ final class ConnectRoomTests: XCTestCase {
         }
         XCTAssertTrue(sb.calls.isEmpty)
 
-        // 1. E2E Unfiltered connect (no `from`): MCP URL has no query, room_fetch sees all 3 senders.
+        // 1. Unfiltered connect (no `from`): MCP URL has no `?from=`, verify does not pass `from`.
         let unfiltered = await ep.handle(req("POST", "/connect-room",
                                              body: ["session": "s1", "room": "room-a", "kind": "opencode"]),
                                          remoteIsLoopback: true)
         XCTAssertEqual(unfiltered.status, 200)
         XCTAssertNil(json(unfiltered)["from"])
-        XCTAssertEqual(sb.lastRoomFetchSenders(), ["alice", "eve", "bob"])
+        XCTAssertNil(sb.lastRoomFetchArguments()?["from"])
         let opencodeUnfiltered = try XCTUnwrap(read(env, ".config/opencode/opencode.json"))
         XCTAssertFalse(opencodeUnfiltered.contains("?from="))
 
-        // 2. E2E Allowlisted connect on same session/room/kind: updates MCP URL + filters room_fetch.
+        // 2. Allowlisted connect on same session/room/kind: updates persisted status/state without writing `?from=`.
         let filtered = await ep.handle(req("POST", "/connect-room",
                                            body: ["session": "s1", "room": "room-a", "kind": "opencode",
                                                   "from": ["alice", "bob"]]),
                                        remoteIsLoopback: true)
         XCTAssertEqual(filtered.status, 200)
         XCTAssertEqual(json(filtered)["from"], .array([.string("alice"), .string("bob")]))
-        XCTAssertEqual(sb.lastRoomFetchSenders(), ["alice", "bob"])
+        XCTAssertNil(sb.lastRoomFetchArguments()?["from"])
         let opencodeFiltered = try XCTUnwrap(read(env, ".config/opencode/opencode.json"))
-        XCTAssertTrue(opencodeFiltered.contains("https://sb.example.ts.net/mcp?from=alice,bob"))
+        XCTAssertTrue(opencodeFiltered.contains("https://sb.example.ts.net/mcp"))
+        XCTAssertFalse(opencodeFiltered.contains("?from="))
 
         // GET /connect-room reports `from`.
         let list = await ep.handle(req("GET", "/connect-room"), remoteIsLoopback: true)
@@ -493,14 +508,42 @@ final class ConnectRoomTests: XCTestCase {
         XCTAssertEqual(same.status, 200)
         XCTAssertEqual(sb.calls.count, callsBeforeIdempotent)
 
-        // Switching back to unfiltered (`from: []`) clears `from` and restores unfiltered MCP URL.
+        // Switching back to unfiltered (`from: []`) clears `from`.
         let cleared = await ep.handle(req("POST", "/connect-room",
                                           body: ["session": "s1", "room": "room-a", "kind": "opencode", "from": []]),
                                       remoteIsLoopback: true)
         XCTAssertEqual(cleared.status, 200)
         XCTAssertNil(json(cleared)["from"])
-        XCTAssertEqual(sb.lastRoomFetchSenders(), ["alice", "eve", "bob"])
-        let opencodeCleared = try XCTUnwrap(read(env, ".config/opencode/opencode.json"))
-        XCTAssertFalse(opencodeCleared.contains("?from="))
+
+        // 3. B10 backlog spec: fresh client, 5 messages from non-allowlisted senders, connect with `from: ["alice"]`.
+        // Connect succeeds even when filtered result is empty, and verify consumes at most 1 message.
+        let b10Env = try makeEnv()
+        let b10SB = FakeSwitchboard()
+        b10SB.roomMessages = [
+            ("eve-1", "m1"), ("eve-2", "m2"), ("eve-3", "m3"), ("eve-4", "m4"), ("eve-5", "m5"),
+        ]
+        let b10EP = MCPHTTPEndpoint(server: server, auth: AuthPolicy(allowedLogins: ["a@b"]), connectRoom: manager(b10Env, b10SB))
+        let b10Connect = await b10EP.handle(req("POST", "/connect-room",
+                                                body: ["session": "b10", "room": "room-a", "kind": "opencode",
+                                                       "from": ["alice"]]),
+                                            remoteIsLoopback: true)
+        XCTAssertEqual(b10Connect.status, 200)
+        XCTAssertEqual(json(b10Connect)["from"], .array([.string("alice")]))
+        XCTAssertEqual(b10SB.cursor, 1, "verify probe must consume at most 1 message, preserving backlog")
+
+        // Unfiltered room_fetch as the same client still receives the remaining 4 backlog messages.
+        var fetchReq = URLRequest(url: b10Env.config.switchboardURL.appendingPathComponent("mcp"))
+        fetchReq.httpMethod = "POST"
+        fetchReq.httpBody = try JSONSerialization.data(withJSONObject: [
+            "jsonrpc": "2.0", "id": 99, "method": "tools/call",
+            "params": ["name": "room_fetch", "arguments": ["room": "room-a", "limit": 10]],
+        ])
+        let (fetchData, _) = try await b10SB.handle(fetchReq)
+        let fetchRPC = try JSONSerialization.jsonObject(with: fetchData) as? [String: Any]
+        let content = ((fetchRPC?["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first
+        let text = try XCTUnwrap(content?["text"] as? String)
+        let payload = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
+        let msgs = try XCTUnwrap(payload?["messages"] as? [[String: Any]])
+        XCTAssertEqual(msgs.compactMap { $0["from"] as? String }, ["eve-2", "eve-3", "eve-4", "eve-5"])
     }
 }
