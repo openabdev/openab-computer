@@ -36,6 +36,8 @@ release tooling in this repository.
 
 ## Switchboard Configuration Boundary (#368, #375)
 
+Scope: macOS prebuilt installer (`scripts/install-prebuilt.sh`) file derivation.
+
 Under the macOS same-user threat model, `oab-computer --menu-bar` loads
 `switchboard.url`, `switchboard.secret`, and `switchboard.profile` at runtime
 only after verifying `switchboard.menu-digest` against the Keychain-backed
@@ -46,7 +48,7 @@ plist.
 
 ### Closed exception: `switchboard.secure-set-value`
 
-`~/.config/oab-computer/switchboard.secure-set-value` (exact contents `allow`)
+`~/.config/oab-computer/switchboard.secure-set-value` (first line, whitespace-stripped, equals `allow`)
 -> `--switchboard-allow-secure-set-value` is a **named, closed**
 operator-controlled exception outside the Keychain seal:
 

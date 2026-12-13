@@ -785,7 +785,7 @@ fi
 # `--switchboard-allow-secure-set-value` is the sole file-derived switchboard flag.
 SB_DIR="$HOME_DIR/.config/oab-computer"
 # ui_action set_value on secure fields is refused through the switchboard unless
-# switchboard.secure-set-value says `allow`: openab-sb audits call arguments
+# the first line of switchboard.secure-set-value (whitespace-stripped) equals `allow`: openab-sb audits call arguments
 # (redaction pending in openab-sb#16). Write `allow` only for a switchboard with
 # audit_args = false.
 if [ -s "$SB_DIR/switchboard.secure-set-value" ]; then

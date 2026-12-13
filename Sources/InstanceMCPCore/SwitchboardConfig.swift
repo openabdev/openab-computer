@@ -234,10 +234,9 @@ public final class InMemoryMenuSealKeyStore: MenuSealKeyStore, @unchecked Sendab
     }
 }
 
-/// The one reader and writer of the switchboard files that
-/// `scripts/install-prebuilt.sh` also reads: `switchboard.url`, `switchboard.secret`
-/// and `switchboard.profile`. `switchboard.secure-set-value` belongs to the installer
-/// and is never written here.
+/// The one reader and writer of the sealed switchboard files: `switchboard.url`,
+/// `switchboard.secret` and `switchboard.profile` (plus `switchboard.menu-digest`).
+/// `switchboard.secure-set-value` belongs to the installer and is never written here.
 ///
 /// Writes validate every field before the first file changes. Each file is written
 /// to a `.tmp` sibling, moved into place, then set to mode 600. The store does not log.

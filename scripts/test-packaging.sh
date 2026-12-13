@@ -155,7 +155,14 @@ echo 'allow' >"$SBC/switchboard.secure-set-value"
 SB_ALLOW_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME1" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid 2>&1 >/dev/null)
 grep -qx ' *--switchboard-allow-secure-set-value' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")
+grep -qE 'WARNING:.*switchboard\.secure-set-value' <<<"$SB_ALLOW_ERR"
 grep -q -- '--switchboard-allow-secure-set-value' <<<"$SB_ALLOW_ERR"
+printf ' allow \nsecond-line\n' >"$SBC/switchboard.secure-set-value"
+SB_ALLOW_WS_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME1" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
+  "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid 2>&1 >/dev/null)
+grep -qx ' *--switchboard-allow-secure-set-value' < <(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' "$PLIST")
+grep -qE 'WARNING:.*switchboard\.secure-set-value' <<<"$SB_ALLOW_WS_ERR"
+grep -q -- '--switchboard-allow-secure-set-value' <<<"$SB_ALLOW_WS_ERR"
 echo 'yes' >"$SBC/switchboard.secure-set-value"
 SB_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME1" SKIP_LAUNCH=1 SKIP_TAILSCALE=1 \
   "$ROOT/scripts/install-prebuilt.sh" "$APP" --allow-login test@example.invalid 2>&1 >/dev/null)

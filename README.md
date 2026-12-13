@@ -611,8 +611,10 @@ oab-computer --token-file ~/.config/oab-computer/token \
   only limit. This is outside the local-only, memory-only owner grant model: the `owner` switchboard
   profile is served from the on-disk secret, with no owner table, creation gate, expiry cap or
   per-frame currency check, and no per-grant revoke. It is a documented residual risk.
-  The retired `desktop` serves `observe` with a warning in the agent log, and the
-  installer writes `observe` for a `switchboard.profile` file that still says `desktop` (#59).
+  The retired `desktop` serves `observe` with a warning in the agent log (historically, pre-#369
+  installers also mapped a `switchboard.profile` of `desktop` to `--switchboard-profile observe`;
+  post-#369, the installer no longer derives `--switchboard-profile` from files, and a sealed
+  `desktop` profile loads as `observe` at runtime).
 - **Audit exposure:** the switchboard writes its audit line before it forwards a call, so this
   daemon cannot keep argument values out of that log. openab-sb 0.2.2 or later
   ([openabdev/openab-sb#16](https://github.com/openabdev/openab-sb/pull/16)) redacts `ui_action`
