@@ -90,15 +90,18 @@ final class SwitchboardMenu {
         await supervisor.reconnect()
     }
 
-    /// Disconnect & forget: stop dialling and delete the three files, after confirmation.
-    /// The LaunchAgent plist keeps its flags until the installer is re-run.
+    /// Disconnect and forget: stop dialling and delete the Keychain-sealed switchboard
+    /// configuration files (`switchboard.url`, `switchboard.secret`, `switchboard.profile`,
+    /// and `switchboard.menu-digest`) after confirmation. The installer's
+    /// `switchboard.secure-set-value` exception (the only installer file-derived
+    /// switchboard flag) and any existing LaunchAgent flags remain until cleared.
     func forget() async {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Disconnect and forget the switchboard?"
-        alert.informativeText = "This deletes switchboard.url, switchboard.secret and switchboard.profile and stops dialling. " +
-            "The LaunchAgent still has the switchboard flags, so re-run the installer to clear them. " +
-            "Until then this Mac starts with the switchboard off; /mcp and /attach keep working."
+        alert.informativeText = "This deletes the Keychain-sealed switchboard configuration (switchboard.url, switchboard.secret, switchboard.profile, and switchboard.menu-digest) and stops dialling. " +
+            "switchboard.secure-set-value is left untouched because it is the only file the installer derives a switchboard flag from (--switchboard-allow-secure-set-value); remove it and re-run the installer to clear that flag from the LaunchAgent. " +
+            "Until you set up the switchboard again using Configure in the menu bar, this Mac starts with the switchboard off; /mcp and /attach keep working."
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Forget")
         NSApp.activate(ignoringOtherApps: true)
