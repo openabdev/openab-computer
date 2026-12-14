@@ -88,7 +88,11 @@ impl Upstream for External {
         let last = self.last_class();
         BackendStatus {
             backend: "external",
-            reason: if last.is_empty() { "ok".into() } else { last },
+            reason: if last.is_empty() {
+                "unprobed".into()
+            } else {
+                last
+            },
             containment: "not_applicable".into(),
             hardening: "not_applicable".into(),
             display: "not_applicable",

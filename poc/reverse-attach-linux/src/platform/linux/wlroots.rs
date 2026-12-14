@@ -9,7 +9,9 @@
 use std::process::Command;
 
 use super::{frame, seat};
-use crate::platform::desktop::{Button, Capture, Combo, Desktop, DesktopError, Format, Rect};
+use crate::platform::desktop::{
+    Button, Capture, Combo, Desktop, DesktopError, DisplayProbe, Format, Rect,
+};
 
 pub struct Wlroots;
 
@@ -69,12 +71,51 @@ fn grim_geometry(r: Rect) -> String {
     format!("{},{} {}x{}", r.x, r.y, r.width, r.height)
 }
 
+pub(crate) fn probe_wayland_display(
+    wayland_display: &str,
+    xdg_runtime_dir: &str,
+    run_grim: impl FnOnce() -> std::io::Result<std::process::Output>,
+) -> DisplayProbe {
+    let socket_path = if std::path::Path::new(wayland_display).is_absolute() {
+        std::path::PathBuf::from(wayland_display)
+    } else {
+        std::path::Path::new(xdg_runtime_dir).join(wayland_display)
+    };
+    if !socket_path.exists() {
+        return DisplayProbe::Unknown("wayland_socket_missing");
+    }
+
+    match run_grim() {
+        Ok(out) if out.status.success() => DisplayProbe::Ok("grim_capture_ok"),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).to_lowercase();
+            if stderr.contains("screencopy")
+                || stderr.contains("no output")
+                || stderr.contains("denied")
+                || stderr.contains("not authorized")
+                || stderr.contains("failed to connect")
+            {
+                DisplayProbe::No("grim_capture_denied")
+            } else {
+                DisplayProbe::Unknown("grim_probe_inconclusive")
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            DisplayProbe::Unknown("grim_not_found")
+        }
+        Err(_) => DisplayProbe::Unknown("grim_spawn_failed"),
+    }
+}
+
 impl Desktop for Wlroots {
-    fn display_ok(&self) -> bool {
-        grim_command(0.05, None, "png")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+    fn display_probe(&self) -> DisplayProbe {
+        let wayland_display =
+            std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".to_string());
+        let xdg_runtime_dir = std::env::var("XDG_RUNTIME_DIR")
+            .unwrap_or_else(|_| format!("/run/user/{}", unsafe { getuid() }));
+        probe_wayland_display(&wayland_display, &xdg_runtime_dir, || {
+            grim_command(0.05, None, "png").output()
+        })
     }
 
     fn layout(&self) -> Result<Rect, DesktopError> {

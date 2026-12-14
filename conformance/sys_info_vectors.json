@@ -187,6 +187,95 @@
         "agent": { "name": "oab-computer", "version": "0.14.0" }
       },
       "expect_valid": false
+    },
+    {
+      "name": "reject-extra-capability-key",
+      "payload": {
+        "schema_version": 1,
+        "host": "node",
+        "os": "macOS 15.3.0",
+        "arch": "arm64",
+        "load": { "load1": 0.1, "load5": 0.2, "load15": 0.3 },
+        "capabilities": {
+          "screen": { "status": "ok", "probed": true, "evidence": "cg_preflight_screen_capture" },
+          "input": { "status": "ok", "probed": true, "evidence": "ax_is_process_trusted" },
+          "shell": { "status": "ok", "probed": true, "evidence": "zsh_executable" },
+          "gui": { "status": "ok", "probed": true, "evidence": "aqua_console_user_match" },
+          "browser": { "status": "unknown", "probed": false, "evidence": "no_browser_router" },
+          "load": { "status": "ok", "probed": true, "evidence": "bsd_getloadavg" },
+          "extra": { "status": "ok", "probed": true, "evidence": "unexpected" }
+        },
+        "displays": [],
+        "permissions": {},
+        "agent": { "name": "oab-computer", "version": "0.14.0" }
+      },
+      "expect_valid": false
+    },
+    {
+      "name": "reject-wrong-schema-version",
+      "payload": {
+        "schema_version": 2,
+        "host": "node",
+        "os": "macOS 15.3.0",
+        "arch": "arm64",
+        "load": { "load1": 0.1, "load5": 0.2, "load15": 0.3 },
+        "capabilities": {
+          "screen": { "status": "ok", "probed": true, "evidence": "cg_preflight_screen_capture" },
+          "input": { "status": "ok", "probed": true, "evidence": "ax_is_process_trusted" },
+          "shell": { "status": "ok", "probed": true, "evidence": "zsh_executable" },
+          "gui": { "status": "ok", "probed": true, "evidence": "aqua_console_user_match" },
+          "browser": { "status": "unknown", "probed": false, "evidence": "no_browser_router" },
+          "load": { "status": "ok", "probed": true, "evidence": "bsd_getloadavg" }
+        },
+        "displays": [],
+        "permissions": {},
+        "agent": { "name": "oab-computer", "version": "0.14.0" }
+      },
+      "expect_valid": false
+    },
+    {
+      "name": "reject-string-load-field",
+      "payload": {
+        "schema_version": 1,
+        "host": "node",
+        "os": "Linux",
+        "arch": "x86_64",
+        "load": { "load1": "0.1", "load5": 0.2, "load15": 0.3 },
+        "capabilities": {
+          "screen": { "status": "ok", "probed": true, "evidence": "grim_capture_ok" },
+          "input": { "status": "unknown", "probed": false, "evidence": "no_input_probe" },
+          "shell": { "status": "ok", "probed": true, "evidence": "bash_executable" },
+          "gui": { "status": "ok", "probed": true, "evidence": "wayland_compositor_reachable" },
+          "browser": { "status": "unknown", "probed": false, "evidence": "browser_not_started" },
+          "load": { "status": "ok", "probed": true, "evidence": "proc_loadavg" }
+        },
+        "displays": [],
+        "permissions": {},
+        "agent": { "name": "oab-computer-rpi", "version": "0.1.0-dev" }
+      },
+      "expect_valid": false
+    },
+    {
+      "name": "reject-blank-evidence",
+      "payload": {
+        "schema_version": 1,
+        "host": "node",
+        "os": "macOS 15.3.0",
+        "arch": "arm64",
+        "load": { "load1": 0.1, "load5": 0.2, "load15": 0.3 },
+        "capabilities": {
+          "screen": { "status": "ok", "probed": true, "evidence": "   " },
+          "input": { "status": "ok", "probed": true, "evidence": "ax_is_process_trusted" },
+          "shell": { "status": "ok", "probed": true, "evidence": "zsh_executable" },
+          "gui": { "status": "ok", "probed": true, "evidence": "aqua_console_user_match" },
+          "browser": { "status": "unknown", "probed": false, "evidence": "no_browser_router" },
+          "load": { "status": "ok", "probed": true, "evidence": "bsd_getloadavg" }
+        },
+        "displays": [],
+        "permissions": {},
+        "agent": { "name": "oab-computer", "version": "0.14.0" }
+      },
+      "expect_valid": false
     }
   ]
 }

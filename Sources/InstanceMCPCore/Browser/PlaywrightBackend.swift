@@ -170,6 +170,8 @@ public actor PlaywrightBackend: BrowserBackend {
         }
     }
 
+    public var isProbed: Bool { get async { health != nil } }
+
     public func tools() async -> [JSONValue] {
         let transport: any PlaywrightTransport
         if let e = external {

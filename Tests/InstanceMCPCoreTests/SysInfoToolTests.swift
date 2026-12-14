@@ -121,6 +121,45 @@ final class SysInfoToolTests: XCTestCase {
         }
     }
 
+    func testColdManagedPlaywrightReportsUnknownAndNotProbed() async throws {
+        let t = try InstallTree()
+        let backend = PlaywrightBackend(managed: t.locator)
+        let router = BrowserRouter(playwright: backend, store: MemoryPreferenceStore())
+        let tool = SysInfoTool(agentVersion: "test", browser: { await router.report() })
+
+        let coldResult = try await tool.call(arguments: [:])
+        let coldBrowser = try XCTUnwrap(coldResult.structured?["capabilities"]?["browser"]?.objectValue)
+        XCTAssertEqual(coldBrowser["status"]?.stringValue, "unknown")
+        XCTAssertEqual(coldBrowser["probed"]?.boolValue, false)
+        XCTAssertEqual(coldBrowser["evidence"]?.stringValue, "browser_not_started")
+
+        // After an actual health check/call, it becomes ok / probed: true.
+        _ = await backend.status()
+        let warmResult = try await tool.call(arguments: [:])
+        let warmBrowser = try XCTUnwrap(warmResult.structured?["capabilities"]?["browser"]?.objectValue)
+        XCTAssertEqual(warmBrowser["status"]?.stringValue, "ok")
+        XCTAssertEqual(warmBrowser["probed"]?.boolValue, true)
+        XCTAssertEqual(warmBrowser["evidence"]?.stringValue, "browser_router_ready")
+        await backend.shutdown()
+    }
+
+    func testBrowserCapabilitySkipsNotCheckedBackendForEvidence() async throws {
+        let report = BrowserReport(
+            preference: .auto,
+            active: nil,
+            backends: [
+                .init(id: .playwright, state: "unavailable", errorClass: "not_checked", mode: "managed", ownerSummary: nil),
+                .init(id: .appleEvents, state: "unavailable", errorClass: "apple_events_denied", mode: nil, ownerSummary: nil),
+            ]
+        )
+        let tool = SysInfoTool(agentVersion: "test", browser: { report })
+        let result = try await tool.call(arguments: [:])
+        let browserCap = try XCTUnwrap(result.structured?["capabilities"]?["browser"]?.objectValue)
+        XCTAssertEqual(browserCap["status"]?.stringValue, "no")
+        XCTAssertEqual(browserCap["probed"]?.boolValue, true)
+        XCTAssertEqual(browserCap["evidence"]?.stringValue, "apple_events_denied")
+    }
+
     private func validateSysInfo(_ obj: [String: Any], spec: [String: Any]) -> String? {
         guard let expectedSchema = spec["schema_version"] as? Int,
               let actualSchema = obj["schema_version"] as? Int,
@@ -154,10 +193,14 @@ final class SysInfoToolTests: XCTestCase {
             return "capabilities key set mismatch: got \(actualCaps), expected \(reqCaps)"
         }
 
+        let expectedFields = Set(spec["capability_fields"] as? [String] ?? [])
         let validStatuses = Set(spec["valid_statuses"] as? [String] ?? [])
         for (name, rawEntry) in caps {
             guard let entry = rawEntry as? [String: Any] else {
                 return "capability \(name) must be an object"
+            }
+            guard Set(entry.keys) == expectedFields else {
+                return "capability \(name) key set mismatch: got \(Set(entry.keys)), expected \(expectedFields)"
             }
             guard let status = entry["status"] as? String, validStatuses.contains(status) else {
                 return "capability \(name) has invalid status"

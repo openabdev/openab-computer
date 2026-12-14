@@ -34,6 +34,8 @@ public protocol BrowserBackend: Sendable {
     /// The last known state without starting or probing anything, for menus and `sys_info`.
     /// `nil` means nothing is known.
     func peekStatus() async -> BrowserBackendStatus?
+    /// Whether `peekStatus()` reflects an actual probe/health-check rather than a cold guess.
+    var isProbed: Bool { get async }
     /// `managed` or `external`, no URLs. `nil` for a backend with no such notion.
     var mode: String? { get async }
     /// Process name and uid of an external listener, names only.
@@ -48,6 +50,7 @@ public protocol BrowserBackend: Sendable {
 
 extension BrowserBackend {
     public func peekStatus() async -> BrowserBackendStatus? { nil }
+    public var isProbed: Bool { get async { true } }
     public var mode: String? { get async { nil } }
     public var ownerSummary: String? { get async { nil } }
     public var engineSummary: BrowserEngineSummary? { get async { nil } }

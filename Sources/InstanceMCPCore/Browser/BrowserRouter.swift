@@ -802,6 +802,8 @@ public struct BrowserReport: Equatable, Sendable {
         public let ownerSummary: String?
         /// `chrome: system 157.0.1` when the managed backend drives the user's installed Chrome, else nil.
         public var engine: String? = nil
+        /// Whether this entry reflects an actual health check/probe rather than a cold state.
+        public var probed: Bool = true
     }
     public let preference: BrowserPreference
     public let active: BrowserBackendID?
@@ -853,7 +855,7 @@ extension BrowserRouter {
             case .unavailable(let c): (state, cls) = ("unavailable", c)
             }
             entries.append(.init(id: b.id, state: state, errorClass: cls, mode: await b.mode, ownerSummary: await b.ownerSummary,
-                                    engine: await b.engineSummary?.text))
+                                    engine: await b.engineSummary?.text, probed: await b.isProbed))
         }
         var active: BrowserBackendID?
         switch pref {

@@ -227,12 +227,19 @@ public struct SysInfoTool: Tool {
 
         let browser: CapabilityEntry
         if let report = browserReport {
-            if report.active != nil {
-                browser = CapabilityEntry(status: .ok, probed: true, evidence: "browser_router_ready")
+            if let active = report.active {
+                let activeProbed = report.backends.first(where: { $0.id == active })?.probed ?? false
+                if activeProbed {
+                    browser = CapabilityEntry(status: .ok, probed: true, evidence: "browser_router_ready")
+                } else {
+                    browser = CapabilityEntry(status: .unknown, probed: false, evidence: "browser_not_started")
+                }
             } else if report.backends.isEmpty || report.backends.allSatisfy({ $0.errorClass == "not_checked" }) {
                 browser = CapabilityEntry(status: .unknown, probed: false, evidence: "browser_router_not_checked")
             } else {
-                let reason = report.backends.first?.errorClass ?? "browser_router_unavailable"
+                let reason = report.backends
+                    .first(where: { $0.errorClass != "not_checked" })?
+                    .errorClass ?? "browser_router_unavailable"
                 browser = CapabilityEntry(status: .no, probed: true, evidence: reason)
             }
         } else {

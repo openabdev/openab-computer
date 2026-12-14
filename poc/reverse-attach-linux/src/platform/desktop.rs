@@ -49,10 +49,20 @@ pub struct Combo {
     pub key: String,
 }
 
+/// Result of probing whether a desktop display is reachable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DisplayProbe {
+    /// Capture/probe succeeded.
+    Ok(&'static str),
+    /// Probe ran and confirmed display/capture is denied or no outputs exist.
+    No(&'static str),
+    /// Probe tool missing, socket absent, spawn failed, or result inconclusive.
+    Unknown(&'static str),
+}
+
 pub trait Desktop: Send + Sync {
-    /// Whether a display is reachable right now (cheap probe). Drives
-    /// `sys_info.displays` / `permissions.screen_recording`.
-    fn display_ok(&self) -> bool;
+    /// Structured display reachability probe for `sys_info.capabilities.screen`.
+    fn display_probe(&self) -> DisplayProbe;
 
     /// The whole output layout, in the coordinates `pointer_goto` takes.
     fn layout(&self) -> Result<Rect, DesktopError>;
