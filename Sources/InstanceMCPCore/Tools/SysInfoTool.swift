@@ -20,6 +20,28 @@ public struct SysInfoTool: Tool {
     public let browser: (@Sendable () async -> BrowserReport)?
     /// Resolves the active Aqua console user; defaults to SystemConfiguration's dynamic store.
     let consoleUserProvider: @Sendable () -> String?
+
+    public static let schemaVersion = 1
+
+    public enum CapabilityStatus: String, Sendable {
+        case ok
+        case no
+        case unknown
+    }
+
+    public struct CapabilityEntry: Sendable, Equatable {
+        public let status: CapabilityStatus
+        public let probed: Bool
+        public let evidence: String
+
+        public var json: JSONValue {
+            [
+                "status": .string(status.rawValue),
+                "probed": .bool(probed),
+                "evidence": .string(evidence),
+            ]
+        }
+    }
     public init(agentVersion: String,
                 browser: (@Sendable () async -> BrowserReport)? = nil) {
         self.init(agentVersion: agentVersion,
@@ -79,11 +101,31 @@ public struct SysInfoTool: Tool {
         let tail = tailnetAddresses()
 
         let browserReport = await browser?()
+        let arch = sysctlString("hw.machine") ?? Self.compileTimeArch
+        let loadAverages = Self.loadAverages()
+        let loadJSON: JSONValue = loadAverages.map {
+            ["load1": .number($0.load1), "load5": .number($0.load5), "load15": .number($0.load15)]
+        } ?? .null
+        let capabilities = Self.buildCapabilities(
+            screenRecording: screenRecording,
+            displayCount: displays.count,
+            accessibility: accessibility,
+            shellExecutable: FileManager.default.isExecutableFile(atPath: "/bin/zsh"),
+            consoleUser: console,
+            inGUISession: inGUISession,
+            browserReport: browserReport,
+            hasLoad: loadAverages != nil
+        )
+
         var structured: JSONValue = [
+            "schema_version": .number(Double(Self.schemaVersion)),
             "agent": ["name": "oab-computer", "version": .string(agentVersion), "pid": .number(Double(pi.processIdentifier))],
             "host": .string(host),
             "os": .string("macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"),
+            "arch": .string(arch),
             "hardware": .object(hw),
+            "load": loadJSON,
+            "capabilities": .object(capabilities.mapValues(\.json)),
             "user": .string(NSUserName()),
             "console_user": .string(console ?? "none"),
             "gui_session": .bool(inGUISession),
@@ -125,6 +167,99 @@ public struct SysInfoTool: Tool {
         var buf = [CChar](repeating: 0, count: size)
         guard sysctlbyname(name, &buf, &size, nil, 0) == 0 else { return nil }
         return String(cString: buf)
+    }
+
+    static var compileTimeArch: String {
+        #if arch(arm64)
+        return "arm64"
+        #elseif arch(x86_64)
+        return "x86_64"
+        #else
+        return "unknown"
+        #endif
+    }
+
+    static func loadAverages() -> (load1: Double, load5: Double, load15: Double)? {
+        var avgs = [Double](repeating: 0, count: 3)
+        guard getloadavg(&avgs, 3) == 3 else { return nil }
+        return (avgs[0], avgs[1], avgs[2])
+    }
+
+    static func buildCapabilities(
+        screenRecording: Bool,
+        displayCount: Int,
+        accessibility: Bool,
+        shellExecutable: Bool,
+        consoleUser: String?,
+        inGUISession: Bool,
+        browserReport: BrowserReport?,
+        hasLoad: Bool
+    ) -> [String: CapabilityEntry] {
+        let screen: CapabilityEntry
+        if !screenRecording {
+            screen = CapabilityEntry(status: .no, probed: true, evidence: "cg_preflight_screen_capture_denied")
+        } else if displayCount == 0 {
+            screen = CapabilityEntry(status: .no, probed: true, evidence: "cg_active_displays_empty")
+        } else {
+            screen = CapabilityEntry(status: .ok, probed: true, evidence: "cg_preflight_screen_capture+cg_active_displays")
+        }
+
+        let input = CapabilityEntry(
+            status: accessibility ? .ok : .no,
+            probed: true,
+            evidence: accessibility ? "ax_is_process_trusted" : "ax_is_process_trusted_denied"
+        )
+
+        let shell = CapabilityEntry(
+            status: shellExecutable ? .ok : .no,
+            probed: true,
+            evidence: shellExecutable ? "zsh_executable" : "zsh_missing"
+        )
+
+        let gui: CapabilityEntry
+        if inGUISession {
+            gui = CapabilityEntry(status: .ok, probed: true, evidence: "aqua_console_user_match")
+        } else if consoleUser != nil {
+            gui = CapabilityEntry(status: .no, probed: true, evidence: "aqua_console_user_mismatch")
+        } else {
+            gui = CapabilityEntry(status: .unknown, probed: true, evidence: "aqua_console_user_absent")
+        }
+
+        let browser: CapabilityEntry
+        if let report = browserReport {
+            if let active = report.active {
+                let activeProbed = report.backends.first(where: { $0.id == active })?.probed ?? false
+                if activeProbed {
+                    browser = CapabilityEntry(status: .ok, probed: true, evidence: "browser_router_ready")
+                } else {
+                    browser = CapabilityEntry(status: .unknown, probed: false, evidence: "browser_not_started")
+                }
+            } else if report.backends.isEmpty || report.backends.allSatisfy({ $0.errorClass == "not_checked" }) {
+                browser = CapabilityEntry(status: .unknown, probed: false, evidence: "browser_router_not_checked")
+            } else {
+                let reason = report.backends
+                    .first(where: { $0.errorClass != "not_checked" })?
+                    .errorClass ?? "browser_router_unavailable"
+                browser = CapabilityEntry(status: .no, probed: true, evidence: reason)
+            }
+        } else {
+            browser = CapabilityEntry(status: .unknown, probed: false, evidence: "no_browser_router")
+        }
+
+        let load = CapabilityEntry(
+            status: hasLoad ? .ok : .unknown,
+            probed: true,
+            evidence: hasLoad ? "bsd_getloadavg" : "bsd_getloadavg_failed"
+        )
+
+        return [
+            "screen": screen,
+            "input": input,
+            "shell": shell,
+            "gui": gui,
+            "browser": browser,
+            "load": load,
+        ]
     }
 
     static let nonHumanConsoleUsers: Set<String> = ["", "root", "loginwindow", "_mbsetupuser"]
