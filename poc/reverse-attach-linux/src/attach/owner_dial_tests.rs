@@ -151,7 +151,7 @@ fn registry_with(grant_ids: &[&str]) -> Registry {
                     id: (*id).to_string(),
                     runtime: String::new(),
                     session: "s1".to_string(),
-                    computer_id: "test-comp".to_string(),
+                    computer_id: Some("test-comp".to_string()),
                     profile: "owner".to_string(),
                     requested_profile: "owner".to_string(),
                     warning: None,

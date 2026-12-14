@@ -102,7 +102,7 @@ final class AttachCredentialSecrecyTests: XCTestCase {
         let ep = MCPHTTPEndpoint(server: fullServer(), auth: AuthPolicy(allowedLogins: ["a@b"]), attach: mgr)
 
         let post = await ep.handle(attachReq("POST", "/attach",
-            body: ["runtime": "ws://127.0.0.1:1", "session": "s", "secret": .string(canary)]),
+            body: ["runtime": "ws://127.0.0.1:1", "session": "s", "secret": .string(canary), "legacy_slot": true]),
             remoteIsLoopback: true)
         XCTAssertTrue((200..<300).contains(post.status), "POST /attach: \(post.status)")
         let id = try XCTUnwrap(decodeJSON(post.body)["id"]?.stringValue)

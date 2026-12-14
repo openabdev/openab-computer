@@ -168,11 +168,11 @@ final class ReverseAttachPolicyTests: XCTestCase {
                                                       secret: "s", profile: .observe, deadline: .distantFuture,
                                                       computerId: "mac-a1b2c3d4e5f6")
         XCTAssertEqual(withComputer.attachURL.absoluteString, "wss://pod.tail.ts.net/tools/attach/x/mac-a1b2c3d4e5f6")
-        let withPath = ReverseAttachClient.Config(runtime: URL(string: "wss://pod.tail.ts.net/base/")!, session: "x",
-                                                  secret: "s", profile: .observe, deadline: .distantFuture,
-                                                  computerId: "mac-a1b2c3d4e5f6",
-                                                  attachPath: "/tools/attach/x/custom-1")
-        XCTAssertEqual(withPath.attachURL.absoluteString, "wss://pod.tail.ts.net/base/tools/attach/x/custom-1")
+        // B4 F1: invalid computerId fails closed without appending unvalidated path segments.
+        let invalidComputer = ReverseAttachClient.Config(runtime: URL(string: "wss://pod.tail.ts.net/base")!, session: "x",
+                                                         secret: "s", profile: .observe, deadline: .distantFuture,
+                                                         computerId: "bad__id/evil")
+        XCTAssertEqual(invalidComputer.attachURL.absoluteString, "wss://pod.tail.ts.net/base")
     }
 
     func testRuntimeMintRequestIncludesComputerId() throws {
@@ -258,27 +258,96 @@ final class AttachEndpointTests: XCTestCase {
     /// in the response and in the grant list.
     func testDesktopRequestRunsAsObserveWithAWarning() async {
         let (ep, mgr) = makeEndpoint()
-        let r = await ep.handle(req("POST", "/attach", body: ["runtime": "ws://127.0.0.1:9", "session": "d", "secret": "abc", "profile": "desktop"]), remoteIsLoopback: true)
+        let r = await ep.handle(req("POST", "/attach", body: [
+            "runtime": "ws://127.0.0.1:9", "session": "d", "secret": "abc", "profile": "desktop",
+            "computer_id": "mac-test123",
+        ]), remoteIsLoopback: true)
         XCTAssertEqual(r.status, 202, String(decoding: r.body, as: UTF8.self))
         let g = decodeJSON(r.body)
         XCTAssertEqual(g["profile"]?.stringValue, "observe")
         XCTAssertEqual(g["requested_profile"]?.stringValue, "desktop")
         XCTAssertEqual(g["warning"]?.stringValue, ToolProfile.retiredWarning)
-        XCTAssertEqual(g["computer_id"]?.stringValue, mgr.computerId)
+        XCTAssertEqual(g["computer_id"]?.stringValue, "mac-test123")
         XCTAssertTrue(ComputerIdentity.isValid(g["computer_id"]?.stringValue ?? ""))
         let id = g["id"]!.stringValue!
         let one = decodeJSON(await ep.handle(req("GET", "/attach/\(id)"), remoteIsLoopback: true).body)
         XCTAssertEqual(one["profile"]?.stringValue, "observe")
         XCTAssertEqual(one["requested_profile"]?.stringValue, "desktop")
         XCTAssertEqual(one["warning"]?.stringValue, ToolProfile.retiredWarning)
-        XCTAssertEqual(one["computer_id"]?.stringValue, mgr.computerId)
+        XCTAssertEqual(one["computer_id"]?.stringValue, "mac-test123")
         let listBody = decodeJSON(await ep.handle(req("GET", "/attach"), remoteIsLoopback: true).body)
         XCTAssertEqual(listBody["computer_id"]?.stringValue, mgr.computerId)
         let listed = listBody["grants"]?.arrayValue?.first
         XCTAssertEqual(listed?["requested_profile"]?.stringValue, "desktop")
-        XCTAssertEqual(listed?["computer_id"]?.stringValue, mgr.computerId)
+        XCTAssertEqual(listed?["computer_id"]?.stringValue, "mac-test123")
         let grant = await mgr.get(id)
         XCTAssertEqual(grant?.profile, .observe)
+    }
+
+    func testExternalSecretAttachRequiresExplicitSlotOrLegacyFlag() async {
+        let (ep, _) = makeEndpoint()
+        // Ambiguous secret-only request without computer_id or legacy_slot fails closed (400).
+        let ambiguous = await ep.handle(req("POST", "/attach", body: [
+            "runtime": "ws://127.0.0.1:9", "session": "s1", "secret": "abc",
+        ]), remoteIsLoopback: true)
+        XCTAssertEqual(ambiguous.status, 400)
+        // Invalid computer_id fails closed (400).
+        let badCid = await ep.handle(req("POST", "/attach", body: [
+            "runtime": "ws://127.0.0.1:9", "session": "s1", "secret": "abc", "computer_id": "bad__id",
+        ]), remoteIsLoopback: true)
+        XCTAssertEqual(badCid.status, 400)
+        // Conflicting computer_id + legacy_slot fails closed (400).
+        let both = await ep.handle(req("POST", "/attach", body: [
+            "runtime": "ws://127.0.0.1:9", "session": "s1", "secret": "abc",
+            "computer_id": "mac-1", "legacy_slot": true,
+        ]), remoteIsLoopback: true)
+        XCTAssertEqual(both.status, 400)
+        // Explicit legacy_slot: true succeeds and omits computer_id.
+        let legacy = await ep.handle(req("POST", "/attach", body: [
+            "runtime": "ws://127.0.0.1:9", "session": "s2", "secret": "abc", "legacy_slot": true,
+        ]), remoteIsLoopback: true)
+        XCTAssertEqual(legacy.status, 202)
+        XCTAssertNil(decodeJSON(legacy.body)["computer_id"])
+    }
+
+    func testMintResponseSlotBindingAndOldRuntimeFallback() async {
+        // Old runtime omitting both computer_id and attach fails closed unless legacy_slot: true.
+        let oldMgr = AttachManager(
+            server: fullServer(),
+            ownerGate: FakeOwnerGate(),
+            mintSlot: { _, _, _, _, _ in
+                AttachManager.MintResult(secret: "sec-1", expiresIn: 60, computerId: nil, attach: nil)
+            },
+            computerId: "mac-112233445566"
+        )
+        let oldEp = MCPHTTPEndpoint(server: fullServer(), auth: AuthPolicy(allowedLogins: ["a@b"]), attach: oldMgr)
+        let refused = await oldEp.handle(req("POST", "/attach", body: [
+            "runtime": "ws://127.0.0.1:9", "session": "s1", "admin_credential": "adm",
+        ]), remoteIsLoopback: true)
+        XCTAssertEqual(refused.status, 502)
+
+        // Explicit legacy_slot: true allows old mint response to bind to legacy slot.
+        let allowed = await oldEp.handle(req("POST", "/attach", body: [
+            "runtime": "ws://127.0.0.1:9", "session": "s1", "admin_credential": "adm", "legacy_slot": true,
+        ]), remoteIsLoopback: true)
+        XCTAssertEqual(allowed.status, 202)
+        XCTAssertNil(decodeJSON(allowed.body)["computer_id"])
+
+        // Mismatched computer_id in mint response fails closed.
+        let mismatchMgr = AttachManager(
+            server: fullServer(),
+            ownerGate: FakeOwnerGate(),
+            mintSlot: { _, session, _, _, _ in
+                AttachManager.MintResult(secret: "sec-2", expiresIn: 60,
+                                         computerId: "other-host", attach: "/tools/attach/\(session)/other-host")
+            },
+            computerId: "mac-112233445566"
+        )
+        let mismatchEp = MCPHTTPEndpoint(server: fullServer(), auth: AuthPolicy(allowedLogins: ["a@b"]), attach: mismatchMgr)
+        let mismatchResp = await mismatchEp.handle(req("POST", "/attach", body: [
+            "runtime": "ws://127.0.0.1:9", "session": "s1", "admin_credential": "adm",
+        ]), remoteIsLoopback: true)
+        XCTAssertEqual(mismatchResp.status, 502)
     }
 
     func testUnknownProfilesGetTheSharedRejection() async {
@@ -295,7 +364,7 @@ final class AttachEndpointTests: XCTestCase {
     func testCreateListRevoke() async {
         let (ep, _) = makeEndpoint()
         // Unreachable runtime: the grant exists and the client is dialing/redialing.
-        let r = await ep.handle(req("POST", "/attach", body: ["runtime": "wss://127.0.0.1:9", "session": "laptop", "secret": "abc", "ttl_secs": 60]), remoteIsLoopback: true)
+        let r = await ep.handle(req("POST", "/attach", body: ["runtime": "wss://127.0.0.1:9", "session": "laptop", "secret": "abc", "ttl_secs": 60, "legacy_slot": true]), remoteIsLoopback: true)
         XCTAssertEqual(r.status, 202, String(decoding: r.body, as: UTF8.self))
         let g = decodeJSON(r.body)
         let id = g["id"]!.stringValue!
@@ -312,7 +381,7 @@ final class AttachEndpointTests: XCTestCase {
         XCTAssertEqual(one.status, 200)
 
         // Same target again replaces, not duplicates.
-        let again = await ep.handle(req("POST", "/attach", body: ["runtime": "wss://127.0.0.1:9", "session": "laptop", "secret": "def", "ttl_secs": 60, "profile": "observe"]), remoteIsLoopback: true)
+        let again = await ep.handle(req("POST", "/attach", body: ["runtime": "wss://127.0.0.1:9", "session": "laptop", "secret": "def", "ttl_secs": 60, "profile": "observe", "legacy_slot": true]), remoteIsLoopback: true)
         XCTAssertEqual(again.status, 202)
         let list2 = await ep.handle(req("GET", "/attach"), remoteIsLoopback: true)
         let grants = decodeJSON(list2.body)["grants"]!.arrayValue!

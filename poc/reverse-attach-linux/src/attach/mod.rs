@@ -27,7 +27,7 @@ pub(crate) struct GrantInfo {
     pub(crate) id: String,
     pub(crate) runtime: String,
     pub(crate) session: String,
-    pub(crate) computer_id: String,
+    pub(crate) computer_id: Option<String>,
     /// The effective profile (`owner` | `observe`).
     pub(crate) profile: String,
     /// The name the granter asked for; `desktop` when it was mapped (#59).
@@ -151,13 +151,15 @@ pub(crate) fn grant_json(g: &GrantInfo) -> Value {
         "id": g.id,
         "runtime": g.runtime,
         "session": g.session,
-        "computer_id": g.computer_id,
         "profile": g.profile,
         "requested_profile": g.requested_profile,
         "principal": g.principal,
         "state": g.state,
         "expires_in_secs": g.expires_at_epoch_secs.saturating_sub(now_epoch_secs()),
     });
+    if let Some(cid) = &g.computer_id {
+        out["computer_id"] = Value::String(cid.clone());
+    }
     if let Some(warning) = &g.warning {
         out["warning"] = Value::String(warning.clone());
     }
@@ -359,7 +361,7 @@ mod conformance {
                 id: "grant-test".into(),
                 runtime: "wss://127.0.0.1:9".into(),
                 session: "s1".into(),
-                computer_id: "test-comp".into(),
+                computer_id: Some("test-comp".into()),
                 profile: "observe".into(),
                 requested_profile: "observe".into(),
                 warning: None,

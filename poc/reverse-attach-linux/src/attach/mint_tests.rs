@@ -822,3 +822,62 @@ fn an_empty_minted_secret_is_refused() {
     assert!(err.contains("empty"), "{err}");
     assert_no_credential(&err);
 }
+
+#[test]
+fn mint_slot_binds_matching_slot_and_rejects_omitted_or_mismatched_slot() {
+    use super::mint_slot_with;
+    let p = pki();
+    // 1. Old runtime omitting computer_id & attach fails closed unless legacy_slot=true.
+    let old_server = fake(Some(&p), |_| {
+        http(
+            "201 Created",
+            "Content-Type: application/json\r\n",
+            br#"{"secret":"sec-old","expires_in_secs":60}"#,
+        )
+    });
+    let old_rt = format!("wss://127.0.0.1:{}", old_server.port);
+    let err = mint_slot_with(
+        &trust_for(&p),
+        &old_rt,
+        "s1",
+        CRED,
+        60,
+        Some("rpi-1"),
+        false,
+    )
+    .err()
+    .expect("old mint without slot must fail closed");
+    assert!(err.message.contains("omitted"), "{}", err.message);
+
+    // 2. Explicit legacy_slot=true allows old mint response to fall back to None.
+    let ok_legacy = mint_slot_with(&trust_for(&p), &old_rt, "s1", CRED, 60, None, true)
+        .expect("legacy_slot=true");
+    assert_eq!(ok_legacy.computer_id, None);
+
+    // 3. Mismatched computer_id in mint response fails closed.
+    let mismatch_server = fake(Some(&p), |_| {
+        http(
+            "201 Created",
+            "Content-Type: application/json\r\n",
+            br#"{"secret":"sec-mm","expires_in_secs":60,"computer_id":"other","attach":"/tools/attach/s1/other"}"#,
+        )
+    });
+    let mm_rt = format!("wss://127.0.0.1:{}", mismatch_server.port);
+    let err = mint_slot_with(&trust_for(&p), &mm_rt, "s1", CRED, 60, Some("rpi-1"), false)
+        .err()
+        .expect("mismatched slot must fail closed");
+    assert!(err.message.contains("did not match"), "{}", err.message);
+
+    // 4. Matching computer_id and attach succeeds and binds slot.
+    let ok_server = fake(Some(&p), |_| {
+        http(
+            "201 Created",
+            "Content-Type: application/json\r\n",
+            br#"{"secret":"sec-ok","expires_in_secs":60,"computer_id":"rpi-1","attach":"/tools/attach/s1/rpi-1"}"#,
+        )
+    });
+    let ok_rt = format!("wss://127.0.0.1:{}", ok_server.port);
+    let out = mint_slot_with(&trust_for(&p), &ok_rt, "s1", CRED, 60, Some("rpi-1"), false)
+        .expect("matching slot");
+    assert_eq!(out.computer_id.as_deref(), Some("rpi-1"));
+}

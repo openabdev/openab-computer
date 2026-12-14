@@ -78,7 +78,7 @@ fn start(
             id: GRANT.to_string(),
             runtime: runtime.clone(),
             session: "s1".to_string(),
-            computer_id: "test-comp".to_string(),
+            computer_id: Some("test-comp".to_string()),
             profile: "owner".to_string(),
             requested_profile: "owner".to_string(),
             warning: None,

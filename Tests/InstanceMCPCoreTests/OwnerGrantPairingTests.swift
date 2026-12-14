@@ -38,7 +38,7 @@ final class OwnerGrantPairingTests: XCTestCase {
         lock.lock(); now = now.addingTimeInterval(61); lock.unlock()
         let req = AttachManager.Request(runtime: "wss://sb.example.ts.net/tools/attach",
                                         session: "b5-agy", profile: .owner, ttl: 3600,
-                                        secret: "sec-1", adminCredential: nil)
+                                        secret: "sec-1", adminCredential: nil, legacySlot: true)
         do {
             _ = try await mgr.redeemOwnerPairingCode(expiring.code, request: req, principal: "tailnet-node:peer-1")
             XCTFail("expected expired code refusal")
@@ -65,7 +65,7 @@ final class OwnerGrantPairingTests: XCTestCase {
         let gate = FakeOwnerGate(.allowed)
         let req = AttachManager.Request(runtime: "wss://sb.example.ts.net/tools/attach",
                                         session: "b5-agy", profile: .owner, ttl: 3600,
-                                        secret: "sec-1", adminCredential: nil)
+                                        secret: "sec-1", adminCredential: nil, legacySlot: true)
 
         let unverifiedMgr = AttachManager(server: testServer(), ownerGate: gate,
                                           tailnetHostVerifier: { _ in false })
@@ -98,7 +98,8 @@ final class OwnerGrantPairingTests: XCTestCase {
             "runtime": "wss://sb.example.ts.net/tools/attach",
             "session": "b5-agy",
             "ttl_secs": 3600,
-            "secret": "sec-2"
+            "secret": "sec-2",
+            "legacy_slot": true
         ]
         let body = try JSONSerialization.data(withJSONObject: payload)
         let httpReq = HTTPRequest(method: "POST", path: "/attach",
@@ -126,7 +127,7 @@ final class OwnerGrantPairingTests: XCTestCase {
 
         let mismatched = AttachManager.Request(runtime: "wss://sb.example.ts.net/tools/attach",
                                                session: "e2e-338", profile: .owner, ttl: 3600,
-                                               secret: "sec-1", adminCredential: nil)
+                                               secret: "sec-1", adminCredential: nil, legacySlot: true)
         do {
             _ = try await mgr.redeemOwnerPairingCode(pairing.code, request: mismatched, principal: "tailnet-node:peer-1")
             XCTFail("expected session mismatch refusal")
@@ -137,7 +138,7 @@ final class OwnerGrantPairingTests: XCTestCase {
         // Retrying the same pairing code with the matching session must succeed.
         let matched = AttachManager.Request(runtime: "wss://sb.example.ts.net/tools/attach",
                                             session: "b5-agy", profile: .owner, ttl: 3600,
-                                            secret: "sec-1", adminCredential: nil)
+                                            secret: "sec-1", adminCredential: nil, legacySlot: true)
         let grant = try await mgr.redeemOwnerPairingCode(pairing.code, request: matched, principal: "tailnet-node:peer-1")
         XCTAssertEqual(grant.profile, .owner)
         XCTAssertEqual(grant.session, "b5-agy")
@@ -160,7 +161,7 @@ final class OwnerGrantPairingTests: XCTestCase {
 
         let badRuntime = AttachManager.Request(runtime: "http://sb.example.ts.net/tools/attach",
                                                session: "b5-agy", profile: .owner, ttl: 3600,
-                                               secret: "sec-1", adminCredential: nil)
+                                               secret: "sec-1", adminCredential: nil, legacySlot: true)
         do {
             _ = try await mgr.redeemOwnerPairingCode(pairing.code, request: badRuntime, principal: "tailnet-node:peer-1")
             XCTFail("expected invalid runtime refusal")
@@ -180,7 +181,7 @@ final class OwnerGrantPairingTests: XCTestCase {
 
         let valid = AttachManager.Request(runtime: "wss://sb.example.ts.net/tools/attach",
                                           session: "b5-agy", profile: .owner, ttl: 3600,
-                                          secret: "sec-1", adminCredential: nil)
+                                          secret: "sec-1", adminCredential: nil, legacySlot: true)
         let grant = try await mgr.redeemOwnerPairingCode(pairing.code, request: valid, principal: "tailnet-node:peer-1")
         XCTAssertEqual(grant.profile, .owner)
         await mgr.revoke(grant.id)
@@ -208,7 +209,8 @@ final class OwnerGrantPairingTests: XCTestCase {
                 "runtime": "wss://sb.example.ts.net/tools/attach",
                 "session": session,
                 "ttl_secs": 3600,
-                "secret": "sec-2"
+                "secret": "sec-2",
+                "legacy_slot": true
             ]
             let body = try JSONSerialization.data(withJSONObject: payload)
             return HTTPRequest(method: "POST", path: "/attach",
@@ -243,7 +245,7 @@ final class OwnerGrantPairingTests: XCTestCase {
         let pairing = try await mgr.createOwnerPairingCode(ttl: 3600)
         let req = AttachManager.Request(runtime: "wss://sb.example.ts.net/tools/attach",
                                         session: "b5-agy", profile: .owner, ttl: 3600,
-                                        secret: "sec-1", adminCredential: nil)
+                                        secret: "sec-1", adminCredential: nil, legacySlot: true)
 
         let firstTask = Task {
             try await mgr.redeemOwnerPairingCode(pairing.code, request: req, principal: "tailnet-node:peer-1")
@@ -281,7 +283,7 @@ final class OwnerGrantPairingTests: XCTestCase {
         let pairing = try await mgr.createOwnerPairingCode(ttl: 3600)
         let req = AttachManager.Request(runtime: "wss://sb.example.ts.net/tools/attach",
                                         session: "b5-agy", profile: .owner, ttl: 3600,
-                                        secret: "sec-1", adminCredential: nil)
+                                        secret: "sec-1", adminCredential: nil, legacySlot: true)
 
         do {
             _ = try await mgr.redeemOwnerPairingCode(pairing.code, request: req, principal: "tailnet-node:peer-1")

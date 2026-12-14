@@ -110,7 +110,7 @@ fn persistable(g: &GrantInfo) -> Option<Persisted> {
         id: g.id.clone(),
         runtime: g.runtime.clone(),
         session: g.session.clone(),
-        computer_id: Some(g.computer_id.clone()),
+        computer_id: g.computer_id.clone(),
         profile: g.profile.clone(),
         requested_profile: g.requested_profile.clone(),
         principal: g.principal.clone(),

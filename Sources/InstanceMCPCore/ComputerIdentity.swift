@@ -78,32 +78,6 @@ public enum ComputerIdentity {
         }
     }
 
-    /// Sanitizes an arbitrary string into a valid `ComputerId` (`[a-zA-Z0-9_-]{1,64}`, no `__`).
-    public static func sanitize(_ raw: String) -> String {
-        var out = ""
-        out.reserveCapacity(min(raw.count, maxLength))
-        for scalar in raw.unicodeScalars {
-            let v = scalar.value
-            let allowed = (v >= 0x61 && v <= 0x7A)
-                || (v >= 0x41 && v <= 0x5A)
-                || (v >= 0x30 && v <= 0x39)
-                || v == 0x5F
-                || v == 0x2D
-            if allowed {
-                if v == 0x5F, out.unicodeScalars.last?.value == 0x5F {
-                    continue
-                }
-                out.unicodeScalars.append(scalar)
-            } else if out.unicodeScalars.last?.value != 0x2D {
-                out.append("-")
-            }
-            if out.count >= maxLength { break }
-        }
-        while out.hasPrefix("-") { out.removeFirst() }
-        while out.hasSuffix("-") { out.removeLast() }
-        return out.isEmpty ? "default" : out
-    }
-
     static func sanitizeHostLabel(_ raw: String) -> String {
         // Strip common Bonjour `.local` suffix before sanitizing.
         let stripped: String

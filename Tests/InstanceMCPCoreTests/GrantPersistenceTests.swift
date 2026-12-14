@@ -99,7 +99,7 @@ final class GrantPersistenceTests: XCTestCase {
     private func request(_ session: String, secret: String = "abc", ttl: TimeInterval = 60) -> AttachManager.Request {
         // Unreachable runtime: the grant exists and its client keeps redialling.
         AttachManager.Request(runtime: "wss://127.0.0.1:9", session: session, profile: .owner,
-                              ttl: ttl, secret: secret, adminCredential: nil)
+                              ttl: ttl, secret: secret, adminCredential: nil, legacySlot: true)
     }
 
     func testAGrantIsResumedUnderTheSameIdAfterARestart() async throws {
@@ -107,7 +107,7 @@ final class GrantPersistenceTests: XCTestCase {
         let first = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate(), store: store(secrets))
         let created = try await first.create(
             AttachManager.Request(runtime: URL(string: "wss://127.0.0.1:9")!, session: "laptop", profile: .observe,
-                                  ttl: 60, secret: "k1", adminCredential: nil),
+                                  ttl: 60, secret: "k1", adminCredential: nil, legacySlot: true),
             principal: "a@b")
         XCTAssertEqual(secrets.get(account: created.id), "k1")
 
@@ -176,7 +176,7 @@ final class GrantPersistenceTests: XCTestCase {
         let first = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate(), store: store(secrets))
         let observe = try await first.create(
             AttachManager.Request(runtime: URL(string: "wss://127.0.0.1:9")!, session: "lookout", profile: .observe,
-                                  ttl: 60, secret: "k-observe", adminCredential: nil),
+                                  ttl: 60, secret: "k-observe", adminCredential: nil, legacySlot: true),
             principal: "a@b")
         let owner = try await first.createOwner(request("laptop", secret: "k-owner"), principal: "a@b")
         XCTAssertNil(secrets.get(account: owner.id), "owner secret never reaches the Keychain")
@@ -362,8 +362,9 @@ final class GrantPersistenceTests: XCTestCase {
     }
 
     /// #384: persisted grants written before `computerId` existed still load and
-    /// receive the current computer's identity on resume; new grants round-trip it.
-    func testLegacyGrantWithoutComputerIdResumesWithCurrentComputerId() async throws {
+    /// preserve legacy semantics (`computerId == nil` -> dials `/tools/attach/{session}`),
+    /// while new slotted grants round-trip `computerId`.
+    func testLegacyGrantWithoutComputerIdResumesWithLegacySlot() async throws {
         let secrets = InMemorySecretStore()
         let s = store(secrets)
         try FileManager.default.createDirectory(at: s.url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -379,10 +380,23 @@ final class GrantPersistenceTests: XCTestCase {
         let resumed = await mgr.resume()
         XCTAssertEqual(resumed, 1)
         let loaded = await mgr.get("legacy-1")
-        XCTAssertEqual(loaded?.computerId, "macmini-112233445566")
+        XCTAssertNil(loaded?.computerId, "legacy grant must stay on legacy slot (nil) so resume dials /tools/attach/{session}")
+        let legacyCfg = ReverseAttachClient.Config(
+            runtime: loaded!.runtime, session: loaded!.session, secret: "secret-legacy",
+            profile: loaded!.profile, deadline: loaded!.expiresAt, computerId: loaded!.computerId)
+        XCTAssertEqual(legacyCfg.attachURL.absoluteString, "ws://127.0.0.1:9/tools/attach/s")
 
         let reloaded = s.load()
-        XCTAssertEqual(reloaded.first?.computerId, "macmini-112233445566")
+        XCTAssertNil(reloaded.first?.computerId)
         await mgr.revoke("legacy-1")
+
+        // New slotted grant round-trips computerId.
+        let slotted = PersistedGrant(
+            id: "slotted-1", runtime: URL(string: "ws://127.0.0.1:9")!, session: "s",
+            profile: "observe", principal: "a@b", createdAt: Date(),
+            expiresAt: Date().addingTimeInterval(600), secret: "secret-slotted",
+            computerId: "macmini-112233445566")
+        s.save([slotted])
+        XCTAssertEqual(s.load().first?.computerId, "macmini-112233445566")
     }
 }

@@ -252,7 +252,7 @@ final class ConformanceVectorTests: XCTestCase {
             let mgr = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate())
             let ep = MCPHTTPEndpoint(server: fullServer(), auth: AuthPolicy(allowedLogins: ["a@b"]), attach: mgr)
             var body = c["body"] as? [String: Any] ?? [:]
-            body["runtime"] = "wss://127.0.0.1:9"; body["session"] = "v\(i)"; body["secret"] = "s"
+            body["runtime"] = "wss://127.0.0.1:9"; body["session"] = "v\(i)"; body["secret"] = "s"; body["legacy_slot"] = true
             let data = try JSONSerialization.data(withJSONObject: body)
             let r = await ep.handle(HTTPRequest(method: "POST", path: "/attach", query: nil,
                 headers: ["content-type": "application/json", "tailscale-user-login": "a@b", "x-forwarded-for": "100.1.1.1"],

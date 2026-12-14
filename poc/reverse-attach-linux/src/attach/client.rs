@@ -119,6 +119,13 @@ pub(crate) struct MintFailure {
     pub(crate) max_ttl_secs: Option<u64>,
 }
 
+pub(crate) struct MintOutcome {
+    pub(crate) secret: String,
+    pub(crate) expires_in: u64,
+    pub(crate) computer_id: Option<String>,
+}
+
+#[allow(dead_code)]
 pub(crate) fn mint_detailed(
     runtime: &str,
     session: &str,
@@ -132,6 +139,52 @@ pub(crate) fn mint_detailed(
         admin_credential,
         ttl_secs,
     )
+}
+
+pub(crate) fn mint_slot(
+    runtime: &str,
+    session: &str,
+    admin_credential: &str,
+    ttl_secs: u64,
+    computer_id: Option<&str>,
+    legacy_slot: bool,
+) -> Result<MintOutcome, MintFailure> {
+    mint_slot_with(
+        &MintTrust::system(),
+        runtime,
+        session,
+        admin_credential,
+        ttl_secs,
+        computer_id,
+        legacy_slot,
+    )
+}
+
+pub(crate) fn mint_slot_with(
+    trust: &MintTrust,
+    runtime: &str,
+    session: &str,
+    admin_credential: &str,
+    ttl_secs: u64,
+    computer_id: Option<&str>,
+    legacy_slot: bool,
+) -> Result<MintOutcome, MintFailure> {
+    let mut cap = None;
+    mint_inner(
+        trust,
+        runtime,
+        session,
+        admin_credential,
+        ttl_secs,
+        computer_id,
+        legacy_slot,
+        false,
+        &mut cap,
+    )
+    .map_err(|e| MintFailure {
+        message: redact(&e, admin_credential),
+        max_ttl_secs: cap,
+    })
 }
 
 #[cfg(test)]
@@ -155,15 +208,19 @@ pub(crate) fn mint_detailed_with(
     // Every error is redacted once more after all caller-derived text (the runtime authority
     // included) is interpolated, so no path can echo the credential.
     let mut cap = None;
+    let cid = super::computer_id::current();
     mint_inner(
         trust,
         runtime,
         session,
         admin_credential,
         ttl_secs,
-        Some(&super::computer_id::current()),
+        Some(&cid),
+        false,
+        true,
         &mut cap,
     )
+    .map(|o| (o.secret, o.expires_in))
     .map_err(|e| MintFailure {
         message: redact(&e, admin_credential),
         max_ttl_secs: cap,
@@ -273,6 +330,7 @@ pub(crate) fn validate_mint_inputs(
     mint_target(runtime, session, admin_credential).map(|_| ())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mint_inner(
     trust: &MintTrust,
     runtime: &str,
@@ -280,8 +338,10 @@ fn mint_inner(
     admin_credential: &str,
     ttl_secs: u64,
     computer_id: Option<&str>,
+    legacy_slot: bool,
+    allow_legacy_omission: bool,
     cap_out: &mut Option<u64>,
-) -> Result<(String, u64), String> {
+) -> Result<MintOutcome, String> {
     let MintTarget { https, rest } = mint_target(runtime, session, admin_credential)?;
     let authority = rest.split('/').next().unwrap_or(&rest).to_string();
     let url = format!(
@@ -383,16 +443,41 @@ fn mint_inner(
         ));
     }
 
-    parse_mint_response(status, &raw, admin_credential, ttl_secs)
+    let (secret, expires_in, resp_cid, resp_attach) =
+        parse_mint_response_with_slot(status, &raw, admin_credential, ttl_secs)?;
+    let bound_cid = bind_mint_slot(
+        session,
+        computer_id,
+        legacy_slot || allow_legacy_omission,
+        resp_cid.as_deref(),
+        resp_attach.as_deref(),
+    )?;
+    Ok(MintOutcome {
+        secret,
+        expires_in,
+        computer_id: bound_cid,
+    })
 }
 
 /// Pure parser for a 2xx mint response, shared with the conformance vectors.
+#[cfg(test)]
 pub(crate) fn parse_mint_response(
     status: u16,
     raw: &[u8],
     admin_credential: &str,
     ttl_secs: u64,
 ) -> Result<(String, u64), String> {
+    let (secret, expires_in, _, _) =
+        parse_mint_response_with_slot(status, raw, admin_credential, ttl_secs)?;
+    Ok((secret, expires_in))
+}
+
+fn parse_mint_response_with_slot(
+    status: u16,
+    raw: &[u8],
+    admin_credential: &str,
+    ttl_secs: u64,
+) -> Result<(String, u64, Option<String>, Option<String>), String> {
     if status != 201 {
         return Err(format!(
             "mint response unexpected HTTP {status}; expected 201"
@@ -426,7 +511,85 @@ pub(crate) fn parse_mint_response(
         .filter(|e| *e > 0)
         .unwrap_or(ttl_secs.min(crate::lease_cap::DEFAULT_SECS));
 
-    Ok((secret, expires_in))
+    let resp_cid = v
+        .get("computer_id")
+        .and_then(|s| s.as_str())
+        .map(String::from);
+    let resp_attach = v.get("attach").and_then(|s| s.as_str()).map(String::from);
+
+    Ok((secret, expires_in, resp_cid, resp_attach))
+}
+
+/// Verifies and binds the `(session, computer_id)` slot returned by a 201 mint response (#384).
+/// Fails closed on malformed `attach`/`computer_id`, slot mismatch, or an unrequested legacy omission.
+pub(crate) fn bind_mint_slot(
+    session: &str,
+    requested_computer_id: Option<&str>,
+    legacy_slot: bool,
+    mint_computer_id: Option<&str>,
+    mint_attach: Option<&str>,
+) -> Result<Option<String>, String> {
+    let mut attach_slot: Option<&str> = None;
+    if let Some(raw_attach) = mint_attach {
+        if !raw_attach.starts_with("/tools/attach/")
+            || raw_attach.contains('?')
+            || raw_attach.contains('#')
+            || raw_attach.contains('\\')
+            || raw_attach
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err("mint response returned an invalid attach path; refused".to_string());
+        }
+        let suffix = &raw_attach["/tools/attach/".len()..];
+        let parts: Vec<&str> = suffix.split('/').collect();
+        match parts.as_slice() {
+            [s] if *s == session => attach_slot = None,
+            [s, slot] if *s == session && super::computer_id::is_valid(slot) => {
+                attach_slot = Some(*slot)
+            }
+            _ => return Err("mint response returned an invalid attach path; refused".to_string()),
+        }
+    }
+    if let Some(cid) = mint_computer_id {
+        if !super::computer_id::is_valid(cid) {
+            return Err("mint response returned an invalid computer_id; refused".to_string());
+        }
+        if let Some(slot) = attach_slot {
+            if slot != cid {
+                return Err(
+                    "mint response computer_id did not match attach path; refused".to_string(),
+                );
+            }
+        }
+    }
+    let bound_slot = mint_computer_id.or(attach_slot).map(String::from);
+    if let Some(req_cid) = requested_computer_id {
+        match bound_slot {
+            None => {
+                if legacy_slot {
+                    Ok(None)
+                } else {
+                    Err(
+                        "mint response omitted computer_id and attach; pass legacy_slot: true for legacy runtimes"
+                            .to_string(),
+                    )
+                }
+            }
+            Some(slot) => {
+                if slot != req_cid {
+                    Err(
+                        "mint response computer_id did not match requested computer_id; refused"
+                            .to_string(),
+                    )
+                } else {
+                    Ok(Some(slot))
+                }
+            }
+        }
+    } else {
+        Ok(bound_slot)
+    }
 }
 
 // ---------------------------------------------------------------------------

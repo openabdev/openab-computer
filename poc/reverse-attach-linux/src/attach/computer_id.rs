@@ -57,32 +57,6 @@ pub(crate) fn is_valid(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// Sanitizes an arbitrary string into a valid `ComputerId` (`[a-zA-Z0-9_-]{1,64}`, no `__`).
-#[allow(dead_code)]
-pub(crate) fn sanitize(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(MAX_LENGTH));
-    for b in raw.bytes() {
-        let allowed = b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
-        if allowed {
-            if b == b'_' && out.ends_with('_') {
-                continue;
-            }
-            out.push(b as char);
-        } else if !out.ends_with('-') {
-            out.push('-');
-        }
-        if out.len() >= MAX_LENGTH {
-            break;
-        }
-    }
-    let trimmed = out.trim_matches('-');
-    if trimmed.is_empty() {
-        "default".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
 fn sanitize_host_label(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     let stripped = lower.strip_suffix(".local").unwrap_or(&lower);
