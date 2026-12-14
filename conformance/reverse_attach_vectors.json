@@ -31,7 +31,26 @@
     {"runtime": "wss://pod.tail.ts.net", "session": "s1", "expect": "wss://pod.tail.ts.net/tools/attach/s1"},
     {"runtime": "ws://host:9/base/", "session": "x", "expect": "ws://host:9/base/tools/attach/x"},
     {"runtime": "ws://host:9/base///", "session": "x", "expect": "ws://host:9/base/tools/attach/x"},
-    {"runtime": "wss://runtime.example/pod%2Fblue", "session": "mac", "expect": "wss://runtime.example/pod%2Fblue/tools/attach/mac"}
+    {"runtime": "wss://runtime.example/pod%2Fblue", "session": "mac", "expect": "wss://runtime.example/pod%2Fblue/tools/attach/mac"},
+    {"runtime": "ws://100.64.0.2:8090", "session": "abc", "computer_id": "mac-f4a29bc68178", "expect": "ws://100.64.0.2:8090/tools/attach/abc/mac-f4a29bc68178"},
+    {"runtime": "wss://pod.tail.ts.net/", "session": "s1", "computer_id": "rpi4-3eb1bd439947", "expect": "wss://pod.tail.ts.net/tools/attach/s1/rpi4-3eb1bd439947"},
+    {"runtime": "wss://runtime.example/pod%2Fblue/", "session": "mac", "computer_id": "studio_1", "expect": "wss://runtime.example/pod%2Fblue/tools/attach/mac/studio_1"}
+  ],
+  "computer_id_derive": [
+    {"hostname": "Pahud's MacBook Pro.local", "machine_id": "12345678-1234-1234-1234-1234567890AB", "expect": "pahud-s-macbook-pro-f4a29bc68178"},
+    {"hostname": "rpi4", "machine_id": "0123456789abcdef0123456789abcdef\n", "expect": "rpi4-3eb1bd439947"},
+    {"hostname": "---", "machine_id": "12345678-1234-1234-1234-1234567890ab", "expect": "computer-f4a29bc68178"},
+    {"hostname": "very-long-hostname-that-exceeds-fifty-one-characters-in-length-by-a-lot", "machine_id": "12345678-1234-1234-1234-1234567890ab", "expect": "very-long-hostname-that-exceeds-fifty-one-character-f4a29bc68178"}
+  ],
+  "computer_id_validation": [
+    {"id": "mac-f4a29bc68178", "valid": true},
+    {"id": "a_b-c1", "valid": true},
+    {"id": "", "valid": false},
+    {"id": "bad__double", "valid": false},
+    {"id": "bad/slash", "valid": false},
+    {"id": "bad.dot", "valid": false},
+    {"id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "valid": true},
+    {"id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "valid": false}
   ],
   "mint_validation": [
     {"name": "trailing slash", "runtime": "wss://runtime.example/base/", "session": "mac", "credential": "fake-admin-secret", "expect": "accept"},

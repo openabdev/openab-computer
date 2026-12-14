@@ -164,6 +164,29 @@ final class ReverseAttachPolicyTests: XCTestCase {
         let tls = ReverseAttachClient.Config(runtime: URL(string: "wss://pod.tail.ts.net/")!, session: "x",
                                              secret: "s", profile: .owner, deadline: .distantFuture)
         XCTAssertEqual(tls.attachURL.absoluteString, "wss://pod.tail.ts.net/tools/attach/x")
+        let withComputer = ReverseAttachClient.Config(runtime: URL(string: "wss://pod.tail.ts.net/")!, session: "x",
+                                                      secret: "s", profile: .observe, deadline: .distantFuture,
+                                                      computerId: "mac-a1b2c3d4e5f6")
+        XCTAssertEqual(withComputer.attachURL.absoluteString, "wss://pod.tail.ts.net/tools/attach/x/mac-a1b2c3d4e5f6")
+        let withPath = ReverseAttachClient.Config(runtime: URL(string: "wss://pod.tail.ts.net/base/")!, session: "x",
+                                                  secret: "s", profile: .observe, deadline: .distantFuture,
+                                                  computerId: "mac-a1b2c3d4e5f6",
+                                                  attachPath: "/tools/attach/x/custom-1")
+        XCTAssertEqual(withPath.attachURL.absoluteString, "wss://pod.tail.ts.net/base/tools/attach/x/custom-1")
+    }
+
+    func testRuntimeMintRequestIncludesComputerId() throws {
+        let req = try XCTUnwrap(AttachManager.runtimeMintRequest(
+            runtime: URL(string: "wss://pod.tail.ts.net")!,
+            session: "s1",
+            credential: "adm",
+            ttl: 3600,
+            computerId: "mac-a1b2c3d4e5f6"
+        ))
+        let body = try XCTUnwrap(req.httpBody)
+        let json = decodeJSON(body)
+        XCTAssertEqual(json["ttl_secs"]?.intValue, 3600)
+        XCTAssertEqual(json["computer_id"]?.stringValue, "mac-a1b2c3d4e5f6")
     }
 
     /// The socket answers frames exactly as the HTTP endpoint would, minus auth
@@ -241,13 +264,19 @@ final class AttachEndpointTests: XCTestCase {
         XCTAssertEqual(g["profile"]?.stringValue, "observe")
         XCTAssertEqual(g["requested_profile"]?.stringValue, "desktop")
         XCTAssertEqual(g["warning"]?.stringValue, ToolProfile.retiredWarning)
+        XCTAssertEqual(g["computer_id"]?.stringValue, mgr.computerId)
+        XCTAssertTrue(ComputerIdentity.isValid(g["computer_id"]?.stringValue ?? ""))
         let id = g["id"]!.stringValue!
         let one = decodeJSON(await ep.handle(req("GET", "/attach/\(id)"), remoteIsLoopback: true).body)
         XCTAssertEqual(one["profile"]?.stringValue, "observe")
         XCTAssertEqual(one["requested_profile"]?.stringValue, "desktop")
         XCTAssertEqual(one["warning"]?.stringValue, ToolProfile.retiredWarning)
-        let listed = decodeJSON(await ep.handle(req("GET", "/attach"), remoteIsLoopback: true).body)["grants"]?.arrayValue?.first
+        XCTAssertEqual(one["computer_id"]?.stringValue, mgr.computerId)
+        let listBody = decodeJSON(await ep.handle(req("GET", "/attach"), remoteIsLoopback: true).body)
+        XCTAssertEqual(listBody["computer_id"]?.stringValue, mgr.computerId)
+        let listed = listBody["grants"]?.arrayValue?.first
         XCTAssertEqual(listed?["requested_profile"]?.stringValue, "desktop")
+        XCTAssertEqual(listed?["computer_id"]?.stringValue, mgr.computerId)
         let grant = await mgr.get(id)
         XCTAssertEqual(grant?.profile, .observe)
     }

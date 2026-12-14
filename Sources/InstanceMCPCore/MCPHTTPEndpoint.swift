@@ -182,7 +182,8 @@ extension MCPHTTPEndpoint {
         switch (req.method, sub.isEmpty) {
         case ("GET", true):
             let grants = await attach.liveGrants()
-            return .json(200, JSONValue.object(["grants": .array(grants.map(\.json)),
+            return .json(200, JSONValue.object(["computer_id": .string(attach.computerId),
+                                                "grants": .array(grants.map(\.json)),
                                                 "max_lease_secs": .number(attach.maxLease),
                                                 "owner_max_lease_secs": .number(LeaseCap.ceiling(for: .owner, daemon: attach.maxLease))]))
         case ("POST", true):

@@ -229,7 +229,10 @@ fn wss_mint_succeeds_and_sends_the_contract_request() {
         r.contains(&format!("authorization: Bearer {CRED}\r\n"))
             || r.contains(&format!("Authorization: Bearer {CRED}\r\n"))
     );
-    assert!(r.ends_with(r#"{"ttl_secs":300}"#), "{r}");
+    let body: serde_json::Value =
+        serde_json::from_str(r.split("\r\n\r\n").nth(1).unwrap()).expect("json body");
+    assert_eq!(body["ttl_secs"], 300);
+    assert_eq!(body["computer_id"], crate::attach::computer_id::current());
 }
 
 #[test]
@@ -524,7 +527,10 @@ fn plain_http_behaviour_is_unchanged() {
     assert_eq!(got, ("attach-secret-1".to_string(), 600));
     let r = &server.requests()[0];
     assert!(r.starts_with("POST /admin/sessions/sess-2/tools-attach HTTP/1.1\r\n"));
-    assert!(r.ends_with(r#"{"ttl_secs":120}"#));
+    let body: serde_json::Value =
+        serde_json::from_str(r.split("\r\n\r\n").nth(1).unwrap()).expect("json body");
+    assert_eq!(body["ttl_secs"], 120);
+    assert_eq!(body["computer_id"], crate::attach::computer_id::current());
 
     let denied = fake(None, |_| http("403 Forbidden", "", b" nope \n"));
     let err = mint_with(

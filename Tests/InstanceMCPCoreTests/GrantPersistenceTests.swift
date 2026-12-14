@@ -360,4 +360,29 @@ final class GrantPersistenceTests: XCTestCase {
                        "the owner row must be gone from grants.json")
         await mgr.revoke("keep")
     }
+
+    /// #384: persisted grants written before `computerId` existed still load and
+    /// receive the current computer's identity on resume; new grants round-trip it.
+    func testLegacyGrantWithoutComputerIdResumesWithCurrentComputerId() async throws {
+        let secrets = InMemorySecretStore()
+        let s = store(secrets)
+        try FileManager.default.createDirectory(at: s.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let expires = ISO8601DateFormatter().string(from: Date().addingTimeInterval(600))
+        let created = ISO8601DateFormatter().string(from: Date())
+        try Data("""
+            {"grants":[{"createdAt":"\(created)","expiresAt":"\(expires)","id":"legacy-1","principal":"a@b","profile":"observe","runtime":"ws:\\/\\/127.0.0.1:9","session":"s"}],"version":1}
+            """.utf8).write(to: s.url)
+        _ = secrets.set("secret-legacy", account: "legacy-1")
+
+        let mgr = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate(), store: s,
+                                computerId: "macmini-112233445566")
+        let resumed = await mgr.resume()
+        XCTAssertEqual(resumed, 1)
+        let loaded = await mgr.get("legacy-1")
+        XCTAssertEqual(loaded?.computerId, "macmini-112233445566")
+
+        let reloaded = s.load()
+        XCTAssertEqual(reloaded.first?.computerId, "macmini-112233445566")
+        await mgr.revoke("legacy-1")
+    }
 }

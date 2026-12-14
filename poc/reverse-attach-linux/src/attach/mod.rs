@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 pub mod client;
+pub mod computer_id;
 #[cfg(test)]
 mod grant_secrecy_tests;
 pub mod owner_auth;
@@ -26,6 +27,7 @@ pub(crate) struct GrantInfo {
     pub(crate) id: String,
     pub(crate) runtime: String,
     pub(crate) session: String,
+    pub(crate) computer_id: String,
     /// The effective profile (`owner` | `observe`).
     pub(crate) profile: String,
     /// The name the granter asked for; `desktop` when it was mapped (#59).
@@ -149,6 +151,7 @@ pub(crate) fn grant_json(g: &GrantInfo) -> Value {
         "id": g.id,
         "runtime": g.runtime,
         "session": g.session,
+        "computer_id": g.computer_id,
         "profile": g.profile,
         "requested_profile": g.requested_profile,
         "principal": g.principal,
@@ -191,12 +194,12 @@ pub(crate) fn strip_trailing_slashes(s: &str) -> &str {
     s.trim_end_matches('/')
 }
 
-pub(crate) fn attach_url(runtime: &str, session: &str) -> String {
-    format!(
-        "{}/tools/attach/{}",
-        strip_trailing_slashes(runtime),
-        session
-    )
+pub(crate) fn attach_url(runtime: &str, session: &str, computer_id: Option<&str>) -> String {
+    let base = strip_trailing_slashes(runtime);
+    match computer_id {
+        Some(cid) if !cid.is_empty() => format!("{base}/tools/attach/{session}/{cid}"),
+        _ => format!("{base}/tools/attach/{session}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -297,10 +300,36 @@ mod conformance {
             let got = attach_url(
                 c["runtime"].as_str().unwrap(),
                 c["session"].as_str().unwrap(),
+                c["computer_id"].as_str(),
             );
             let want = c["expect"].as_str().unwrap();
             if got != want {
                 failures.push(format!("attach_url: got {got}, want {want}"));
+            }
+        }
+        for c in doc["computer_id_derive"].as_array().unwrap() {
+            n += 1;
+            let got = computer_id::derive(
+                c["hostname"].as_str().unwrap(),
+                c["machine_id"].as_str().unwrap(),
+            );
+            let want = c["expect"].as_str().unwrap();
+            if got != want {
+                failures.push(format!("computer_id_derive: got {got}, want {want}"));
+            }
+            if !computer_id::is_valid(&got) {
+                failures.push(format!("computer_id_derive: invalid id {got}"));
+            }
+        }
+        for c in doc["computer_id_validation"].as_array().unwrap() {
+            n += 1;
+            let id = c["id"].as_str().unwrap();
+            let want = c["valid"].as_bool().unwrap();
+            let got = computer_id::is_valid(id);
+            if got != want {
+                failures.push(format!(
+                    "computer_id_validation {id:?}: got {got}, want {want}"
+                ));
             }
         }
         for c in doc["mint_validation"].as_array().unwrap() {
@@ -330,6 +359,7 @@ mod conformance {
                 id: "grant-test".into(),
                 runtime: "wss://127.0.0.1:9".into(),
                 session: "s1".into(),
+                computer_id: "test-comp".into(),
                 profile: "observe".into(),
                 requested_profile: "observe".into(),
                 warning: None,

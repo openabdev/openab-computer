@@ -178,6 +178,7 @@ fn dial_loop_against_refusing_runtime(
             id: grant_id.clone(),
             runtime: runtime.clone(),
             session: "s1".to_string(),
+            computer_id: "test-comp".to_string(),
             profile: "owner".to_string(),
             requested_profile: "owner".to_string(),
             warning: None,
@@ -195,6 +196,7 @@ fn dial_loop_against_refusing_runtime(
     dial_loop(DialGrant {
         runtime,
         session: "s1".to_string(),
+        computer_id: None,
         secret: secret.to_string(),
         profile: "owner".to_string(),
         deadline_epoch_secs: now_epoch_secs() + 4,
@@ -378,6 +380,7 @@ fn wss_tls_failure_in_dial_loop_redials_and_ends_at_deadline() {
             id: grant_id.clone(),
             runtime: runtime.clone(),
             session: "s1".to_string(),
+            computer_id: "test-comp".to_string(),
             profile: "owner".to_string(),
             requested_profile: "owner".to_string(),
             warning: None,
@@ -395,6 +398,7 @@ fn wss_tls_failure_in_dial_loop_redials_and_ends_at_deadline() {
     let grant = DialGrant {
         runtime,
         session: "s1".to_string(),
+        computer_id: None,
         secret: "s3cret".to_string(),
         profile: "owner".to_string(),
         deadline_epoch_secs: now_epoch_secs() + 3,

@@ -15,6 +15,7 @@ public actor AttachManager {
         public let id: String
         public let runtime: URL
         public let session: String
+        public let computerId: String
         public let profile: ToolProfile
         /// The profile name the granter asked for. Equals `profile.rawValue` unless a
         /// retired name was mapped (`desktop` → `observe`, #59). Display only.
@@ -27,6 +28,20 @@ public actor AttachManager {
         public var state: ReverseAttachClient.State
         public var reconnectAttempts: Int = 0
         public var lastConnectedAt: Date? = nil
+
+        public init(id: String, runtime: URL, session: String,
+                    computerId: String = ComputerIdentity.current(),
+                    profile: ToolProfile, requestedProfile: String, warning: String?,
+                    principal: String, createdAt: Date, expiresAt: Date,
+                    state: ReverseAttachClient.State, reconnectAttempts: Int = 0,
+                    lastConnectedAt: Date? = nil) {
+            self.id = id; self.runtime = runtime; self.session = session
+            self.computerId = computerId; self.profile = profile
+            self.requestedProfile = requestedProfile; self.warning = warning
+            self.principal = principal; self.createdAt = createdAt; self.expiresAt = expiresAt
+            self.state = state; self.reconnectAttempts = reconnectAttempts
+            self.lastConnectedAt = lastConnectedAt
+        }
     }
 
     public struct Request: Sendable {
@@ -209,6 +224,8 @@ public actor AttachManager {
     /// The daemon-wide lease ceiling (`--max-lease`). `GET /attach` reports it as `max_lease_secs`.
     /// Non-local shell-equivalent ceilings stay bounded by `LeaseCap.ownerMaxSecs` (`30 d`).
     public nonisolated let maxLease: TimeInterval
+    /// Stable computer identity for this host (#384).
+    public nonisolated let computerId: String
 
     /// The 403 body for an owner grant asked for over `/attach` without a pairing code.
     /// Byte-identical on Linux and pinned in `conformance/profile_vectors.json`.
@@ -260,8 +277,10 @@ public actor AttachManager {
                 maxLease: TimeInterval = AttachManager.defaultMaxLease,
                 tailnetHostVerifier: @escaping TailnetHostVerifier = AttachManager.defaultTailnetHostVerifier,
                 clock: @escaping @Sendable () -> Date = { Date() },
+                computerId: String = ComputerIdentity.current(),
                 log: @escaping @Sendable (String) -> Void = { _ in }) {
         self.maxLease = maxLease
+        self.computerId = computerId
         self.baseServer = server
         self.log = log
         self.mint = mint ?? { runtime, session, credential, ttl in
@@ -269,7 +288,8 @@ public actor AttachManager {
                 runtime: runtime,
                 session: session,
                 credential: credential,
-                ttl: ttl)
+                ttl: ttl,
+                computerId: computerId)
         }
         self.store = store
         self.audit = audit
@@ -299,8 +319,9 @@ public actor AttachManager {
                 audit?.append(ProfileAudit.mapped(source: "resume", requested: resolved.requested, profile: profile,
                                                   grant: p.id, session: p.session, principal: p.principal))
             }
-            let grant = Grant(id: p.id, runtime: p.runtime, session: p.session, profile: profile,
-                              requestedProfile: resolved.requested, warning: resolved.warning,
+            let grantComputerId = p.computerId.flatMap { ComputerIdentity.isValid($0) ? $0 : nil } ?? computerId
+            let grant = Grant(id: p.id, runtime: p.runtime, session: p.session, computerId: grantComputerId,
+                              profile: profile, requestedProfile: resolved.requested, warning: resolved.warning,
                               principal: p.principal, createdAt: p.createdAt, expiresAt: p.expiresAt, state: .idle)
             if profile == .owner {
                 // Owner grants are not resumed: each one is created again after a restart.
@@ -516,8 +537,8 @@ public actor AttachManager {
             }
         }
 
-        let grant = Grant(id: id, runtime: runtimeURL, session: req.session, profile: profile,
-                          requestedProfile: resolved.requested, warning: resolved.warning,
+        let grant = Grant(id: id, runtime: runtimeURL, session: req.session, computerId: computerId,
+                          profile: profile, requestedProfile: resolved.requested, warning: resolved.warning,
                           principal: principal, createdAt: Date(), expiresAt: expiresAt, state: .idle)
         if expiresAt.timeIntervalSinceNow > TimeInterval(LeaseCap.defaultSecs) {
             audit?.append(ProfileAudit.leaseOverDefault(grant: id, session: req.session, principal: principal,
@@ -600,7 +621,8 @@ public actor AttachManager {
         let instructions = Self.grantInstructions(profile: grant.profile, base: baseServer.instructions)
         let scoped = baseServer.scoped(to: grant.profile, instructions: instructions)
         var config = ReverseAttachClient.Config(runtime: grant.runtime, session: grant.session, secret: secret,
-                                                profile: grant.profile, deadline: grant.expiresAt)
+                                                profile: grant.profile, deadline: grant.expiresAt,
+                                                computerId: grant.computerId)
         if grant.profile == .owner {
             config.owner = .init(table: ownerTable, id: id)
         }
@@ -691,7 +713,7 @@ public actor AttachManager {
             guard g.profile != .owner, g.expiresAt > now, let secret = secrets[g.id] else { return nil }
             return PersistedGrant(id: g.id, runtime: g.runtime, session: g.session, profile: g.profile.rawValue,
                                   principal: g.principal, createdAt: g.createdAt, expiresAt: g.expiresAt,
-                                  secret: secret, requestedProfile: g.requestedProfile)
+                                  secret: secret, requestedProfile: g.requestedProfile, computerId: g.computerId)
         }
         store.save(live.sorted { $0.createdAt < $1.createdAt })
     }
@@ -852,6 +874,7 @@ public actor AttachManager {
         session: String,
         credential: String,
         ttl: TimeInterval,
+        computerId: String? = nil,
         idleTimeout: TimeInterval = mintIdleTimeout
     ) -> URLRequest? {
         guard var c = URLComponents(url: runtime, resolvingAgainstBaseURL: false) else {
@@ -861,10 +884,14 @@ public actor AttachManager {
         var base = c.percentEncodedPath
         while base.unicodeScalars.last == "/" { base.unicodeScalars.removeLast() }
         c.percentEncodedPath = base + "/admin/sessions/\(session)/tools-attach"
+        var payload: [String: JSONValue] = [
+            "ttl_secs": .number(ttl.rounded(.down)),
+        ]
+        if let computerId, !computerId.isEmpty {
+            payload["computer_id"] = .string(computerId)
+        }
         guard let url = c.url,
-              let body = try? JSONCoding.encoder.encode(JSONValue.object([
-                  "ttl_secs": .number(ttl.rounded(.down)),
-              ])) else {
+              let body = try? JSONCoding.encoder.encode(JSONValue.object(payload)) else {
             return nil
         }
         var req = URLRequest(url: url)
@@ -898,6 +925,7 @@ public actor AttachManager {
         session: String,
         credential: String,
         ttl: TimeInterval,
+        computerId: String? = nil,
         idleTimeout: TimeInterval = mintIdleTimeout,
         totalTimeout: TimeInterval = mintTotalTimeout
     ) async throws -> (secret: String, expiresIn: TimeInterval) {
@@ -906,6 +934,7 @@ public actor AttachManager {
             session: session,
             credential: credential,
             ttl: ttl,
+            computerId: computerId,
             idleTimeout: idleTimeout
         ) else {
             throw Failure.badRequest("runtime could not be converted into a mint request")
@@ -1011,6 +1040,7 @@ extension AttachManager.Grant {
             "id": .string(id),
             "runtime": .string(runtime.absoluteString),
             "session": .string(session),
+            "computer_id": .string(computerId),
             "profile": .string(profile.rawValue),
             "requested_profile": .string(requestedProfile),
             "principal": .string(principal),

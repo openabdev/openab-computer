@@ -161,6 +161,7 @@ pub(crate) fn mint_detailed_with(
         session,
         admin_credential,
         ttl_secs,
+        Some(&super::computer_id::current()),
         &mut cap,
     )
     .map_err(|e| MintFailure {
@@ -278,6 +279,7 @@ fn mint_inner(
     session: &str,
     admin_credential: &str,
     ttl_secs: u64,
+    computer_id: Option<&str>,
     cap_out: &mut Option<u64>,
 ) -> Result<(String, u64), String> {
     let MintTarget { https, rest } = mint_target(runtime, session, admin_credential)?;
@@ -288,7 +290,12 @@ fn mint_inner(
         rest,
         session
     );
-    let body = json!({ "ttl_secs": ttl_secs }).to_string();
+    let body = match computer_id {
+        Some(cid) if !cid.is_empty() => {
+            json!({ "ttl_secs": ttl_secs, "computer_id": cid }).to_string()
+        }
+        _ => json!({ "ttl_secs": ttl_secs }).to_string(),
+    };
 
     let tls = ureq::tls::TlsConfig::builder()
         .root_certs(trust.roots.clone())
@@ -429,6 +436,7 @@ pub(crate) fn parse_mint_response(
 pub(crate) struct DialGrant {
     pub(crate) runtime: String,
     pub(crate) session: String,
+    pub(crate) computer_id: Option<String>,
     pub(crate) secret: String,
     pub(crate) profile: String,
     pub(crate) deadline_epoch_secs: u64,
@@ -498,6 +506,7 @@ pub(crate) fn dial_loop(config: DialGrant) {
     let DialGrant {
         runtime,
         session,
+        computer_id,
         secret,
         profile,
         deadline_epoch_secs,
@@ -547,7 +556,7 @@ pub(crate) fn dial_loop(config: DialGrant) {
             set_ended(&registry, &grant_id, "owner no longer current");
             return;
         }
-        let url = attach_url(&runtime, &session);
+        let url = attach_url(&runtime, &session, computer_id.as_deref());
 
         let disconnect_reason: String;
         if let Ok(req) = build_ws_request(&url, &secret) {

@@ -916,6 +916,7 @@ fn spawn_dial(
     grant_id: String,
     runtime: String,
     session: String,
+    computer_id: Option<String>,
     profile: String,
     secret: String,
     deadline_epoch_secs: u64,
@@ -926,6 +927,7 @@ fn spawn_dial(
         dial_loop(DialGrant {
             runtime,
             session,
+            computer_id,
             secret,
             profile,
             deadline_epoch_secs,
@@ -949,6 +951,12 @@ pub(crate) fn start_owner_dial(
 ) -> Result<(), String> {
     let text = |k: &str| created.get(k).and_then(Value::as_str).unwrap_or("");
     let (id, runtime, session) = (text("id"), text("runtime"), text("session"));
+    let cid = created
+        .get("computer_id")
+        .and_then(Value::as_str)
+        .filter(|s| crate::attach::computer_id::is_valid(s))
+        .map(String::from)
+        .unwrap_or_else(crate::attach::computer_id::current);
     let Some(row) = table.lookup(id, now) else {
         return Err("owner row is gone".to_string());
     };
@@ -980,6 +988,7 @@ pub(crate) fn start_owner_dial(
                 id: id.to_string(),
                 runtime: runtime.to_string(),
                 session: session.to_string(),
+                computer_id: cid.clone(),
                 profile: "owner".to_string(),
                 requested_profile: "owner".to_string(),
                 warning: None,
@@ -998,6 +1007,7 @@ pub(crate) fn start_owner_dial(
     let grant = DialGrant {
         runtime: runtime.to_string(),
         session: session.to_string(),
+        computer_id: Some(cid),
         secret: row.secret,
         profile: "owner".to_string(),
         deadline_epoch_secs: row.expires_at_epoch_secs,
@@ -1043,12 +1053,18 @@ fn resume_grants_from(registry: &Registry, grants: Vec<store::Persisted>) {
         .collect();
     if let Ok(mut map) = registry.lock() {
         for g in &grants {
+            let cid = g
+                .computer_id
+                .clone()
+                .filter(|c| crate::attach::computer_id::is_valid(c))
+                .unwrap_or_else(crate::attach::computer_id::current);
             map.insert(
                 g.id.clone(),
                 GrantInfo {
                     id: g.id.clone(),
                     runtime: g.runtime.clone(),
                     session: g.session.clone(),
+                    computer_id: cid,
                     profile: g.profile.clone(),
                     requested_profile: g.requested_profile.clone(),
                     warning: crate::mcp::profile_warning(&g.requested_profile).map(String::from),
@@ -1092,11 +1108,17 @@ fn resume_grants_from(registry: &Registry, grants: Vec<store::Persisted>) {
             .ok()
             .and_then(|m| m.get(&g.id).map(|x| x.cancelled.clone()))
             .unwrap_or_default();
+        let cid = g
+            .computer_id
+            .clone()
+            .filter(|c| crate::attach::computer_id::is_valid(c))
+            .unwrap_or_else(crate::attach::computer_id::current);
         spawn_dial(
             registry,
             g.id,
             g.runtime,
             g.session,
+            Some(cid),
             g.profile,
             g.secret,
             g.expires_at_epoch_secs,
@@ -1391,6 +1413,7 @@ fn handle_attach(
 
     let deadline = now_epoch_secs().saturating_add(expires_in_secs);
     let grant_id = new_grant_id();
+    let computer_id = crate::attach::computer_id::current();
     let cancelled = Arc::new(AtomicBool::new(false));
 
     {
@@ -1420,6 +1443,7 @@ fn handle_attach(
                 id: grant_id.clone(),
                 runtime: runtime.to_string(),
                 session: session.to_string(),
+                computer_id: computer_id.clone(),
                 profile: profile.clone(),
                 requested_profile: resolved.requested.clone(),
                 warning: resolved.warning.map(String::from),
@@ -1461,6 +1485,7 @@ fn handle_attach(
         grant_id.clone(),
         runtime.to_string(),
         session.to_string(),
+        Some(computer_id),
         profile.clone(),
         effective_secret,
         deadline,
@@ -1492,6 +1517,7 @@ fn handle_attachments(
         map.values().map(grant_json).collect()
     };
     let body = json!({
+        "computer_id": crate::attach::computer_id::current(),
         "grants": grants,
         "max_lease_secs": lease.max_lease_secs,
         "owner_max_lease_secs": crate::lease_cap::ceiling("owner", lease.max_lease_secs),
@@ -1855,6 +1881,7 @@ mod owner_grant_socket_tests {
             id: id.into(),
             runtime: "wss://127.0.0.1:9".into(),
             session: "s1".into(),
+            computer_id: "test-comp".into(),
             profile: "owner".into(),
             requested_profile: "owner".into(),
             warning: None,
@@ -2152,6 +2179,7 @@ mod owner_grant_socket_tests {
             id: id.into(),
             runtime,
             session: "s1".into(),
+            computer_id: None,
             profile: profile.into(),
             requested_profile: profile.into(),
             principal: "a@b".into(),

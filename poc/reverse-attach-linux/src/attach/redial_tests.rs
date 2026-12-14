@@ -78,6 +78,7 @@ fn start(
             id: GRANT.to_string(),
             runtime: runtime.clone(),
             session: "s1".to_string(),
+            computer_id: "test-comp".to_string(),
             profile: "owner".to_string(),
             requested_profile: "owner".to_string(),
             warning: None,
@@ -95,6 +96,7 @@ fn start(
     let grant = DialGrant {
         runtime,
         session: "s1".to_string(),
+        computer_id: None,
         secret: "s".to_string(),
         profile: "owner".to_string(),
         deadline_epoch_secs,
