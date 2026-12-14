@@ -1,0 +1,192 @@
+{
+  "description": "L1 computer-selection contract for sys_info (#385): schema_version, aligned top-level keys, and the fixed-vocabulary capabilities block. Verified by SysInfoToolTests / ConformanceVectorTests (Swift) and tools::sysinfo::tests (Rust).",
+  "schema_version": 1,
+  "required_top_level_keys": [
+    "schema_version",
+    "host",
+    "os",
+    "arch",
+    "load",
+    "capabilities",
+    "displays",
+    "permissions",
+    "agent"
+  ],
+  "required_capability_keys": [
+    "screen",
+    "input",
+    "shell",
+    "gui",
+    "browser",
+    "load"
+  ],
+  "valid_statuses": [
+    "ok",
+    "no",
+    "unknown"
+  ],
+  "capability_fields": [
+    "status",
+    "probed",
+    "evidence"
+  ],
+  "load_fields": [
+    "load1",
+    "load5",
+    "load15"
+  ],
+  "validation_cases": [
+    {
+      "name": "valid-all-ok",
+      "payload": {
+        "schema_version": 1,
+        "host": "mac-studio",
+        "os": "macOS 15.3.0",
+        "arch": "arm64",
+        "load": { "load1": 1.25, "load5": 1.10, "load15": 0.95 },
+        "capabilities": {
+          "screen": { "status": "ok", "probed": true, "evidence": "cg_preflight_screen_capture+cg_active_displays" },
+          "input": { "status": "ok", "probed": true, "evidence": "ax_is_process_trusted" },
+          "shell": { "status": "ok", "probed": true, "evidence": "zsh_executable" },
+          "gui": { "status": "ok", "probed": true, "evidence": "aqua_console_user_match" },
+          "browser": { "status": "ok", "probed": true, "evidence": "browser_router_ready" },
+          "load": { "status": "ok", "probed": true, "evidence": "bsd_getloadavg" }
+        },
+        "displays": [],
+        "permissions": {},
+        "agent": { "name": "oab-computer", "version": "0.14.0" }
+      },
+      "expect_valid": true
+    },
+    {
+      "name": "valid-with-unknown-and-null-load",
+      "payload": {
+        "schema_version": 1,
+        "host": "rpi-node",
+        "os": "Debian GNU/Linux 13 (trixie)",
+        "arch": "aarch64",
+        "load": null,
+        "capabilities": {
+          "screen": { "status": "no", "probed": true, "evidence": "desktop_display_unavailable" },
+          "input": { "status": "unknown", "probed": false, "evidence": "no_input_probe" },
+          "shell": { "status": "ok", "probed": true, "evidence": "bash_executable" },
+          "gui": { "status": "no", "probed": true, "evidence": "desktop_display_unavailable" },
+          "browser": { "status": "unknown", "probed": false, "evidence": "browser_router_not_started" },
+          "load": { "status": "unknown", "probed": true, "evidence": "proc_loadavg_unavailable" }
+        },
+        "displays": [],
+        "permissions": {},
+        "agent": { "name": "oab-computer-rpi", "version": "0.1.0-dev" }
+      },
+      "expect_valid": true
+    },
+    {
+      "name": "reject-missing-capability-key",
+      "payload": {
+        "schema_version": 1,
+        "host": "node",
+        "os": "Linux",
+        "arch": "x86_64",
+        "load": { "load1": 0.1, "load5": 0.2, "load15": 0.3 },
+        "capabilities": {
+          "screen": { "status": "ok", "probed": true, "evidence": "desktop_display_ok" },
+          "input": { "status": "unknown", "probed": false, "evidence": "no_input_probe" },
+          "shell": { "status": "ok", "probed": true, "evidence": "bash_executable" },
+          "gui": { "status": "ok", "probed": true, "evidence": "desktop_display_ok" },
+          "load": { "status": "ok", "probed": true, "evidence": "proc_loadavg" }
+        },
+        "displays": [],
+        "permissions": {},
+        "agent": { "name": "oab-computer-rpi", "version": "0.1.0-dev" }
+      },
+      "expect_valid": false
+    },
+    {
+      "name": "reject-invalid-capability-status",
+      "payload": {
+        "schema_version": 1,
+        "host": "node",
+        "os": "Linux",
+        "arch": "x86_64",
+        "load": { "load1": 0.1, "load5": 0.2, "load15": 0.3 },
+        "capabilities": {
+          "screen": { "status": "available", "probed": true, "evidence": "desktop_display_ok" },
+          "input": { "status": "unknown", "probed": false, "evidence": "no_input_probe" },
+          "shell": { "status": "ok", "probed": true, "evidence": "bash_executable" },
+          "gui": { "status": "ok", "probed": true, "evidence": "desktop_display_ok" },
+          "browser": { "status": "unknown", "probed": false, "evidence": "browser_router_not_started" },
+          "load": { "status": "ok", "probed": true, "evidence": "proc_loadavg" }
+        },
+        "displays": [],
+        "permissions": {},
+        "agent": { "name": "oab-computer-rpi", "version": "0.1.0-dev" }
+      },
+      "expect_valid": false
+    },
+    {
+      "name": "reject-empty-evidence",
+      "payload": {
+        "schema_version": 1,
+        "host": "node",
+        "os": "macOS 15.3.0",
+        "arch": "arm64",
+        "load": { "load1": 0.1, "load5": 0.2, "load15": 0.3 },
+        "capabilities": {
+          "screen": { "status": "ok", "probed": true, "evidence": "" },
+          "input": { "status": "ok", "probed": true, "evidence": "ax_is_process_trusted" },
+          "shell": { "status": "ok", "probed": true, "evidence": "zsh_executable" },
+          "gui": { "status": "ok", "probed": true, "evidence": "aqua_console_user_match" },
+          "browser": { "status": "unknown", "probed": false, "evidence": "no_browser_router" },
+          "load": { "status": "ok", "probed": true, "evidence": "bsd_getloadavg" }
+        },
+        "displays": [],
+        "permissions": {},
+        "agent": { "name": "oab-computer", "version": "0.14.0" }
+      },
+      "expect_valid": false
+    },
+    {
+      "name": "reject-non-bool-probed",
+      "payload": {
+        "schema_version": 1,
+        "host": "node",
+        "os": "macOS 15.3.0",
+        "arch": "arm64",
+        "load": { "load1": 0.1, "load5": 0.2, "load15": 0.3 },
+        "capabilities": {
+          "screen": { "status": "ok", "probed": "yes", "evidence": "cg_preflight_screen_capture" },
+          "input": { "status": "ok", "probed": true, "evidence": "ax_is_process_trusted" },
+          "shell": { "status": "ok", "probed": true, "evidence": "zsh_executable" },
+          "gui": { "status": "ok", "probed": true, "evidence": "aqua_console_user_match" },
+          "browser": { "status": "unknown", "probed": false, "evidence": "no_browser_router" },
+          "load": { "status": "ok", "probed": true, "evidence": "bsd_getloadavg" }
+        },
+        "displays": [],
+        "permissions": {},
+        "agent": { "name": "oab-computer", "version": "0.14.0" }
+      },
+      "expect_valid": false
+    },
+    {
+      "name": "reject-missing-schema-version",
+      "payload": {
+        "host": "node",
+        "os": "macOS 15.3.0",
+        "arch": "arm64",
+        "load": { "load1": 0.1, "load5": 0.2, "load15": 0.3 },
+        "capabilities": {
+          "screen": { "status": "ok", "probed": true, "evidence": "cg_preflight_screen_capture" },
+          "input": { "status": "ok", "probed": true, "evidence": "ax_is_process_trusted" },
+          "shell": { "status": "ok", "probed": true, "evidence": "zsh_executable" },
+          "gui": { "status": "ok", "probed": true, "evidence": "aqua_console_user_match" },
+          "browser": { "status": "unknown", "probed": false, "evidence": "no_browser_router" },
+          "load": { "status": "ok", "probed": true, "evidence": "bsd_getloadavg" }
+        },
+        "displays": [],
+        "permissions": {},
+        "agent": { "name": "oab-computer", "version": "0.14.0" }
+      },
+      "expect_valid": false
+    }
+  ]
+}
