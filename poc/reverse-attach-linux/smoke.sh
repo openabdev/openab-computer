@@ -88,6 +88,8 @@ r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:180
 check "reject both secret+admin" "[[ '$r' == *'exactly one'* ]]"
 r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"a"}')
 check "reject neither secret nor admin" "[[ '$r' == *'exactly one'* ]]"
+r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"a","secret":"s"}')
+check "reject ambiguous secret-only without computer_id or legacy_slot" "[[ '$r' == *'legacy_slot'* ]]"
 r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"a","secret":"s","profile":"Sandbox"}')
 check "reject unknown profile (no silent widening)" "[[ '$r' == *'profile must be one of [owner, observe]'* ]]"
 r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"a","secret":"s","profile":"sandbox"}')
@@ -184,7 +186,7 @@ check "ping → pong" "[[ \$(py pong) == True ]]"
 
 echo "== pre-minted secret path + observe profile (session pre) =="
 : > $LOG
-r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"pre","profile":"observe","ttl_secs":30,"secret":"preminted-xyz"}')
+r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"pre","profile":"observe","ttl_secs":30,"secret":"preminted-xyz","legacy_slot":true}')
 echo "$r"
 check "grant reports profile observe" "[[ '$r' == *'\"profile\":\"observe\"'* && '$r' == *'\"requested_profile\":\"observe\"'* && '$r' != *'warning'* ]]"
 for i in $(seq 1 20); do grep -q '"ev": "closed"' $LOG 2>/dev/null && break; sleep 0.5; done
@@ -225,7 +227,7 @@ check "DELETE /attach/{id} revokes the owner grant → 204" "[[ \$(c -o /dev/nul
 
 echo "== bare attach (no profile) → observe surface (#59) =="
 : > $LOG
-r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"bare","ttl_secs":30,"secret":"bare-xyz"}')
+r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"bare","ttl_secs":30,"secret":"bare-xyz","legacy_slot":true}')
 echo "$r"
 check "bare grant reports profile observe" "[[ '$r' == *'\"profile\":\"observe\"'* && '$r' == *'\"requested_profile\":\"observe\"'* && '$r' != *'warning'* ]]"
 for i in $(seq 1 20); do grep -q '"ev": "closed"' $LOG 2>/dev/null && break; sleep 0.5; done
@@ -233,7 +235,7 @@ check "bare tools/list = sys_info,screenshot" "[[ \$(py tools) == sys_info,scree
 
 echo "== desktop request → observe with a warning (#59) =="
 : > $LOG
-r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"dsk","profile":"desktop","ttl_secs":30,"secret":"dsk-xyz"}')
+r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"dsk","profile":"desktop","ttl_secs":30,"secret":"dsk-xyz","legacy_slot":true}')
 echo "$r"
 check "desktop grant runs as observe, never owner" "[[ '$r' == *'\"profile\":\"observe\"'* && '$r' != *'\"profile\":\"owner\"'* ]]"
 check "desktop grant reports requested_profile desktop" "[[ '$r' == *'\"requested_profile\":\"desktop\"'* ]]"
@@ -247,14 +249,14 @@ check "audit file is mode 600" "[[ \$(stat -c %a \"$MCP_AUDIT_FILE\" 2>/dev/null
 
 echo "== wrong secret → handshake 401 → stop =="
 : > $LOG
-r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"pre","ttl_secs":30,"secret":"WRONG"}')
+r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"pre","ttl_secs":30,"secret":"WRONG","legacy_slot":true}')
 sleep 1.5
 st=$(c https://100.64.0.1:18443/attach)
 check "401 handshake → ended/handshake_rejected_401" "[[ \$(echo '$st' | state_of pre) == ended && \$(echo '$st' | ended_of pre) == handshake_rejected_401 ]]"
-check "no redial storm on 401 (exactly one attach attempt)" "[[ \$(grep -c '\"ev\": \"attach\", \"session\": \"pre\", \"status\": 401' $LOG) == 1 ]]"
+check "no redial storm on 401 (exactly one attach attempt)" "[[ \$(grep -c '\"ev\": \"attach\", \"session\": \"pre\",.*\"status\": 401' $LOG) == 1 ]]"
 
 echo "== runtime unreachable → redial with backoff until deadline =="
-r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:1","session":"dead","ttl_secs":4,"secret":"s"}')
+r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:1","session":"dead","ttl_secs":4,"secret":"s","legacy_slot":true}')
 sleep 5.5
 st=$(c https://100.64.0.1:18443/attach)
 check "unreachable runtime ends at deadline" "[[ \$(echo '$st' | state_of dead) == ended && \$(echo '$st' | ended_of dead) == deadline ]]"
@@ -269,9 +271,9 @@ PORT=18090 ADMIN=admin-secret CLOSES=1000 SECRETS=keep=k1 LOG=$LOG \
   python3 mock_runtime.py > /tmp/mock-runtime.out 2>&1 &
 MOCK=$!
 start_ra() { start_smoke_ra; }
-attaches() { grep -c '"ev": "attach", "session": "keep", "status": 101' $LOG 2>/dev/null || echo 0; }
+attaches() { grep -c '"ev": "attach", "session": "keep",.*"status": 101' $LOG 2>/dev/null || echo 0; }
 start_ra
-r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"keep","profile":"observe","ttl_secs":120,"secret":"k1"}')
+r=$(c -X POST https://100.64.0.1:18443/attach -d '{"runtime":"ws://127.0.0.1:18090","session":"keep","profile":"observe","ttl_secs":120,"secret":"k1","legacy_slot":true}')
 GID=$(echo "$r" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
 for i in $(seq 1 20); do [[ $(attaches) -ge 1 ]] && break; sleep 0.3; done
 check "grants file written with mode 600" "[[ \$(stat -c %a \"$MCP_GRANTS_FILE\" 2>/dev/null || stat -f %Lp \"$MCP_GRANTS_FILE\") == 600 ]]"

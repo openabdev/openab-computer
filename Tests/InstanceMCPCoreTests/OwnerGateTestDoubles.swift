@@ -61,5 +61,6 @@ let ownerTestRuntime = URL(string: "wss://127.0.0.1:9")!
 
 func ownerRequest(_ session: String, secret: String? = "fake-secret", admin: String? = nil) -> AttachManager.Request {
     AttachManager.Request(runtime: ownerTestRuntime, session: session, profile: .owner,
-                          ttl: 60, secret: secret, adminCredential: admin)
+                          ttl: 60, secret: secret, adminCredential: admin,
+                          legacySlot: secret != nil)
 }

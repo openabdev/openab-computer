@@ -121,8 +121,20 @@ final class ConformanceVectorTests: XCTestCase {
             n += 1
             let config = ReverseAttachClient.Config(
                 runtime: URL(string: c["runtime"]!)!, session: c["session"]!, secret: "x",
-                profile: .observe, deadline: Date())
+                profile: .observe, deadline: Date(), computerId: c["computer_id"])
             XCTAssertEqual(config.attachURL.absoluteString, c["expect"])
+        }
+        for c in try XCTUnwrap(doc["computer_id_derive"] as? [[String: String]]) {
+            n += 1
+            let got = ComputerIdentity.derive(hostname: c["hostname"]!, machineId: c["machine_id"]!)
+            XCTAssertEqual(got, c["expect"])
+            XCTAssertTrue(ComputerIdentity.isValid(got), got)
+        }
+        for c in try XCTUnwrap(doc["computer_id_validation"] as? [[String: Any]]) {
+            n += 1
+            let id = try XCTUnwrap(c["id"] as? String)
+            let valid = try XCTUnwrap(c["valid"] as? Bool)
+            XCTAssertEqual(ComputerIdentity.isValid(id), valid, "computer_id \(id)")
         }
         for c in try XCTUnwrap(doc["mint_error_hints"] as? [[String: Any]]) {
             n += 1
@@ -240,7 +252,7 @@ final class ConformanceVectorTests: XCTestCase {
             let mgr = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate())
             let ep = MCPHTTPEndpoint(server: fullServer(), auth: AuthPolicy(allowedLogins: ["a@b"]), attach: mgr)
             var body = c["body"] as? [String: Any] ?? [:]
-            body["runtime"] = "wss://127.0.0.1:9"; body["session"] = "v\(i)"; body["secret"] = "s"
+            body["runtime"] = "wss://127.0.0.1:9"; body["session"] = "v\(i)"; body["secret"] = "s"; body["legacy_slot"] = true
             let data = try JSONSerialization.data(withJSONObject: body)
             let r = await ep.handle(HTTPRequest(method: "POST", path: "/attach", query: nil,
                 headers: ["content-type": "application/json", "tailscale-user-login": "a@b", "x-forwarded-for": "100.1.1.1"],

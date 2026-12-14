@@ -30,16 +30,21 @@ public struct PersistedGrant: Codable, Sendable, Equatable {
     /// `observe`, #59). Display only: `ToolProfile.resolve(stored:requested:)` never
     /// lets it widen `profile`. Absent in files written by 0.8.x, ignored by them.
     public var requestedProfile: String?
+    /// Stable computer identity (#384). Absent in files written before #384;
+    /// `AttachManager.resume` populates it from `ComputerIdentity.current()`.
+    public var computerId: String?
     /// Not encoded into the record file; carried to and from the secret store.
     public var secret: String
 
-    enum CodingKeys: String, CodingKey { case id, runtime, session, profile, principal, createdAt, expiresAt, requestedProfile }
+    enum CodingKeys: String, CodingKey { case id, runtime, session, profile, principal, createdAt, expiresAt, requestedProfile, computerId }
 
     public init(id: String, runtime: URL, session: String, profile: String, principal: String,
-                createdAt: Date, expiresAt: Date, secret: String, requestedProfile: String? = nil) {
+                createdAt: Date, expiresAt: Date, secret: String, requestedProfile: String? = nil,
+                computerId: String? = nil) {
         self.id = id; self.runtime = runtime; self.session = session; self.profile = profile
         self.principal = principal; self.createdAt = createdAt; self.expiresAt = expiresAt
         self.secret = secret; self.requestedProfile = requestedProfile
+        self.computerId = computerId
     }
 
     public init(from decoder: Decoder) throws {
@@ -54,6 +59,7 @@ public struct PersistedGrant: Codable, Sendable, Equatable {
         // A non-string value (hand-edited file) counts as absent, as on Linux: the row
         // keeps its stored profile and the rest of the file still loads.
         requestedProfile = (try? c.decodeIfPresent(String.self, forKey: .requestedProfile)) ?? nil
+        computerId = (try? c.decodeIfPresent(String.self, forKey: .computerId)) ?? nil
         secret = ""
     }
 
@@ -64,6 +70,7 @@ public struct PersistedGrant: Codable, Sendable, Equatable {
         try c.encode(principal, forKey: .principal)
         try c.encode(createdAt, forKey: .createdAt); try c.encode(expiresAt, forKey: .expiresAt)
         try c.encodeIfPresent(requestedProfile, forKey: .requestedProfile)
+        try c.encodeIfPresent(computerId, forKey: .computerId)
     }
 }
 

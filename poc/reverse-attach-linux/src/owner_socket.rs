@@ -219,6 +219,7 @@ pub(crate) fn create_grant(
             "profile": "owner",
             "session": session,
             "runtime": runtime,
+            "computer_id": crate::attach::computer_id::current(),
             "expires_in_secs": ttl_secs,
         }),
     )

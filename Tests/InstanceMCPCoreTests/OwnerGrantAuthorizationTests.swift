@@ -125,7 +125,7 @@ final class OwnerGrantAuthorizationTests: XCTestCase {
         let mgr = AttachManager(server: fullServer(), ownerGate: gate, notifier: notes)
         let g = try await mgr.create(
             AttachManager.Request(runtime: URL(string: "ws://127.0.0.1:9")!, session: "s6", profile: .observe,
-                                  ttl: 60, secret: "fake-secret", adminCredential: nil),
+                                  ttl: 60, secret: "fake-secret", adminCredential: nil, legacySlot: true),
             principal: "a@b")
         XCTAssertEqual(g.profile, .observe)
         XCTAssertEqual(gate.callCount, 0)
@@ -140,7 +140,7 @@ final class OwnerGrantAuthorizationTests: XCTestCase {
         let first = AttachManager(server: fullServer(), store: store(secrets))
         let observe = try await first.create(
             AttachManager.Request(runtime: URL(string: "ws://127.0.0.1:9")!, session: "s9", profile: .observe,
-                                  ttl: 60, secret: "fake-secret", adminCredential: nil),
+                                  ttl: 60, secret: "fake-secret", adminCredential: nil, legacySlot: true),
             principal: "a@b")
 
         let gate = FakeOwnerGate(.denied)
@@ -205,7 +205,7 @@ final class OwnerGrantAuthorizationTests: XCTestCase {
         let ep = MCPHTTPEndpoint(server: fullServer(), auth: AuthPolicy(allowedLogins: ["a@b"]), attach: mgr)
 
         let r = await ep.handle(attachRequest("POST", "/attach", body: [
-            "runtime": "ws://127.0.0.1:9", "session": "s11o", "profile": "observe", "secret": "fake-secret",
+            "runtime": "ws://127.0.0.1:9", "session": "s11o", "profile": "observe", "secret": "fake-secret", "legacy_slot": true,
         ]), remoteIsLoopback: true)
         XCTAssertEqual(r.status, 202)
         XCTAssertEqual(decodeJSON(r.body)["profile"]?.stringValue, "observe")

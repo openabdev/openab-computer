@@ -32,6 +32,8 @@ pub(crate) struct Persisted {
     pub(crate) id: String,
     pub(crate) runtime: String,
     pub(crate) session: String,
+    /// Stable computer identity (#384). Absent in files written before #384.
+    pub(crate) computer_id: Option<String>,
     /// The effective profile, already resolved (never `desktop`).
     pub(crate) profile: String,
     /// The name the granter asked for (`desktop` for a mapped 0.8.x grant, #59).
@@ -108,6 +110,7 @@ fn persistable(g: &GrantInfo) -> Option<Persisted> {
         id: g.id.clone(),
         runtime: g.runtime.clone(),
         session: g.session.clone(),
+        computer_id: g.computer_id.clone(),
         profile: g.profile.clone(),
         requested_profile: g.requested_profile.clone(),
         principal: g.principal.clone(),
@@ -136,16 +139,22 @@ impl GrantStore {
         }
         let body = json!({
             "version": VERSION,
-            "grants": grants.iter().map(|g| json!({
-                "id": g.id,
-                "runtime": g.runtime,
-                "session": g.session,
-                "profile": g.profile,
-                "requested_profile": g.requested_profile,
-                "principal": g.principal,
-                "expires_at_epoch_secs": g.expires_at_epoch_secs,
-                "secret": g.secret,
-            })).collect::<Vec<_>>(),
+            "grants": grants.iter().map(|g| {
+                let mut obj = json!({
+                    "id": g.id,
+                    "runtime": g.runtime,
+                    "session": g.session,
+                    "profile": g.profile,
+                    "requested_profile": g.requested_profile,
+                    "principal": g.principal,
+                    "expires_at_epoch_secs": g.expires_at_epoch_secs,
+                    "secret": g.secret,
+                });
+                if let Some(cid) = &g.computer_id {
+                    obj["computer_id"] = Value::String(cid.clone());
+                }
+                obj
+            }).collect::<Vec<_>>(),
         });
         let tmp = tmp_path(&self.path);
         let _ = fs::remove_file(&tmp);
@@ -214,6 +223,10 @@ pub(crate) fn parse(text: &str, now: u64) -> Result<Vec<Persisted>, String> {
                 id: s(g, "id")?,
                 runtime: s(g, "runtime")?,
                 session: s(g, "session")?,
+                computer_id: g["computer_id"]
+                    .as_str()
+                    .filter(|c| !c.is_empty())
+                    .map(String::from),
                 profile: resolved.profile.to_string(),
                 requested_profile: resolved.requested,
                 principal: s(g, "principal")?,
@@ -234,6 +247,7 @@ mod tests {
             id: id.into(),
             runtime: "ws://127.0.0.1:1".into(),
             session: "s".into(),
+            computer_id: Some("rpi4-0123456789ab".into()),
             profile: "observe".into(),
             requested_profile: "observe".into(),
             principal: "you@example.com".into(),
@@ -432,5 +446,6 @@ mod tests {
         let grants = parse(&text, now).unwrap();
         assert_eq!(grants.len(), 1);
         assert_eq!(grants[0].expires_at_epoch_secs, now + thirty_days);
+        assert_eq!(grants[0].computer_id, None);
     }
 }

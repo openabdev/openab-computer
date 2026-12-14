@@ -52,7 +52,7 @@ final class LeaseCapTests: XCTestCase {
     }
 
     private func secretBody(ttl: Int) -> JSONValue {
-        ["runtime": "ws://127.0.0.1:9", "session": "s", "secret": "x", "ttl_secs": .number(Double(ttl))]
+        ["runtime": "ws://127.0.0.1:9", "session": "s", "secret": "x", "ttl_secs": .number(Double(ttl)), "legacy_slot": true]
     }
 
     func testDefaultStaysTwentyFourHoursWithTheOldTextAndTheNewField() async {
@@ -172,7 +172,7 @@ final class LeaseCapTests: XCTestCase {
             XCTAssertEqual(Int(LeaseCap.ceiling(for: profile, daemon: TimeInterval(daemon))), effective, label)
             let (ep, mgr) = endpoint(maxLease: Double(daemon))
             let r = await post(ep, ["runtime": "ws://127.0.0.1:9", "session": "s", "secret": "x",
-                                    "ttl_secs": .number(Double(requested)), "profile": .string(name)])
+                                    "ttl_secs": .number(Double(requested)), "profile": .string(name), "legacy_slot": true])
             if profile == .owner {
                 XCTAssertEqual(r.status, 403, label)
             } else {
@@ -195,7 +195,7 @@ final class LeaseCapTests: XCTestCase {
         let ep = MCPHTTPEndpoint(server: fullServer(), auth: AuthPolicy(allowedLogins: ["a@b"]), attach: mgr)
         let owner = try await mgr.createOwner(
             AttachManager.Request(runtime: "wss://127.0.0.1:9", session: "s", profile: .owner,
-                                  ttl: AttachManager.ownerGrantMaxSeconds, secret: "x"),
+                                  ttl: AttachManager.ownerGrantMaxSeconds, secret: "x", legacySlot: true),
             principal: "a@b")
         XCTAssertEqual(audit.entries.count, 1)
         let entry = try XCTUnwrap(audit.entries.first)
@@ -264,7 +264,7 @@ final class LeaseCapTests: XCTestCase {
         defer { stub.stop() }
         let (ep, mgr) = endpoint(maxLease: 604_800)
         let r = await post(ep, ["runtime": .string("ws://127.0.0.1:\(stub.port)"), "session": "s",
-                                "admin_credential": "cred", "ttl_secs": 604_800])
+                                "admin_credential": "cred", "ttl_secs": 604_800, "legacy_slot": true])
         XCTAssertEqual(r.status, 202, String(decoding: r.body, as: UTF8.self))
         let left = decodeJSON(r.body)["expires_in_secs"]?.intValue ?? -1
         XCTAssertTrue(left <= 86_400 && left >= 86_395, "\(left)")
@@ -327,7 +327,7 @@ final class LeaseCapTests: XCTestCase {
         defer { stub.stop() }
         let (ep, mgr) = endpoint(maxLease: Double(LeaseCap.maxSecs))
         let r = await post(ep, ["runtime": .string("ws://127.0.0.1:\(stub.port)"), "session": "s",
-                                "admin_credential": "cred", "ttl_secs": 2_592_000, "profile": "observe"])
+                                "admin_credential": "cred", "ttl_secs": 2_592_000, "profile": "observe", "legacy_slot": true])
         XCTAssertEqual(r.status, 202, String(decoding: r.body, as: UTF8.self))
         let left = decodeJSON(r.body)["expires_in_secs"]?.intValue ?? -1
         XCTAssertTrue(left <= 86_400 && left >= 86_395, "absent field: \(left)")
@@ -352,7 +352,7 @@ final class LeaseCapTests: XCTestCase {
         defer { stub.stop() }
         let (ep, mgr) = endpoint(maxLease: Double(LeaseCap.maxSecs))
         let r = await post(ep, ["runtime": .string("ws://127.0.0.1:\(stub.port)"), "session": "s",
-                                "admin_credential": "cred", "ttl_secs": 2_592_000, "profile": "observe"])
+                                "admin_credential": "cred", "ttl_secs": 2_592_000, "profile": "observe", "legacy_slot": true])
         XCTAssertEqual(r.status, 202, String(decoding: r.body, as: UTF8.self))
         for g in await mgr.list() { await mgr.revoke(g.id) }
         return decodeJSON(r.body)["expires_in_secs"]?.intValue ?? -1

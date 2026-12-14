@@ -58,7 +58,7 @@ final class OwnerRuntimePolicyTests: XCTestCase {
         let mgr = AttachManager(server: fullServer())
         let g = try await mgr.create(
             AttachManager.Request(runtime: URL(string: "ws://127.0.0.1:9")!, session: "c6", profile: .observe,
-                                  ttl: 60, secret: "fake-secret", adminCredential: nil),
+                                  ttl: 60, secret: "fake-secret", adminCredential: nil, legacySlot: true),
             principal: "a@b")
         XCTAssertEqual(g.profile, .observe)
         await mgr.revoke(g.id)

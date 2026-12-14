@@ -151,6 +151,7 @@ fn registry_with(grant_ids: &[&str]) -> Registry {
                     id: (*id).to_string(),
                     runtime: String::new(),
                     session: "s1".to_string(),
+                    computer_id: Some("test-comp".to_string()),
                     profile: "owner".to_string(),
                     requested_profile: "owner".to_string(),
                     warning: None,
@@ -205,6 +206,7 @@ fn spawn_dial(
     let grant = DialGrant {
         runtime: format!("ws://127.0.0.1:{}", rt.port),
         session: "s1".to_string(),
+        computer_id: None,
         secret: presented.to_string(),
         profile: "owner".to_string(),
         deadline_epoch_secs,
@@ -516,6 +518,7 @@ fn dial_at(
     let grant = DialGrant {
         runtime: format!("ws://127.0.0.1:{port}"),
         session: "s1".to_string(),
+        computer_id: None,
         secret: SECRET.to_string(),
         profile: "owner".to_string(),
         deadline_epoch_secs,

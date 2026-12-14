@@ -129,6 +129,9 @@ public actor ReverseAttachClient {
         /// Owner grants only: the owner row every dial must bind before it may attach.
         /// nil for observe grants and switchboard dials.
         public var owner: OwnerLink? = nil
+        /// Stable computer identity for `/tools/attach/{session}/{computer_id}` (#384).
+        /// When nil/empty, `attachURL` uses the legacy `/tools/attach/{session}` route.
+        public var computerId: String? = nil
         /// The clock for every owner-binding check. Tests pass a fake one.
         public var now: @Sendable () -> Date = { Date() }
 
@@ -143,9 +146,11 @@ public actor ReverseAttachClient {
             }
         }
 
-        public init(runtime: URL, session: String, secret: String, profile: ToolProfile, deadline: Date) {
+        public init(runtime: URL, session: String, secret: String, profile: ToolProfile, deadline: Date,
+                    computerId: String? = nil) {
             self.runtime = runtime; self.session = session; self.secret = secret
             self.profile = profile; self.deadline = deadline
+            self.computerId = computerId
         }
 
         /// A switchboard dial: `url` is the full `…/vm/attach` URL, used as-is.
@@ -166,7 +171,14 @@ public actor ReverseAttachClient {
             }
             var base = c.percentEncodedPath
             while base.unicodeScalars.last == "/" { base.unicodeScalars.removeLast() }
-            c.percentEncodedPath = base + "/tools/attach/" + session
+            if let computerId, !computerId.isEmpty {
+                guard ComputerIdentity.isValid(computerId) else {
+                    return runtime
+                }
+                c.percentEncodedPath = base + "/tools/attach/" + session + "/" + computerId
+            } else {
+                c.percentEncodedPath = base + "/tools/attach/" + session
+            }
             return c.url ?? runtime
         }
     }

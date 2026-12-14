@@ -182,7 +182,8 @@ extension MCPHTTPEndpoint {
         switch (req.method, sub.isEmpty) {
         case ("GET", true):
             let grants = await attach.liveGrants()
-            return .json(200, JSONValue.object(["grants": .array(grants.map(\.json)),
+            return .json(200, JSONValue.object(["computer_id": .string(attach.computerId),
+                                                "grants": .array(grants.map(\.json)),
                                                 "max_lease_secs": .number(attach.maxLease),
                                                 "owner_max_lease_secs": .number(LeaseCap.ceiling(for: .owner, daemon: attach.maxLease))]))
         case ("POST", true):
@@ -204,10 +205,18 @@ extension MCPHTTPEndpoint {
                 return .json(400, JSONValue.object(["error": .string(ToolProfile.rejectionMessage)]))
             }
             let ttl = TimeInterval(body["ttl_secs"]?.intValue ?? Int(AttachManager.defaultTTL))
+            if body["computer_id"] != nil && body["computer_id"]?.stringValue == nil {
+                return .json(400, JSONValue.object(["error": "computer_id must be a string"]))
+            }
+            if body["legacy_slot"] != nil && body["legacy_slot"]?.boolValue == nil {
+                return .json(400, JSONValue.object(["error": "legacy_slot must be a boolean"]))
+            }
             let request = AttachManager.Request(runtime: runtimeStr, session: session, profile: resolved.profile, ttl: ttl,
                                                 secret: body["secret"]?.stringValue,
                                                 adminCredential: body["admin_credential"]?.stringValue,
-                                                requestedProfile: resolved.requested)
+                                                requestedProfile: resolved.requested,
+                                                computerId: body["computer_id"]?.stringValue,
+                                                legacySlot: body["legacy_slot"]?.boolValue ?? false)
             do {
                 let grant = try await attach.create(request, principal: principal)
                 return .json(202, grant.json)
@@ -241,10 +250,18 @@ extension MCPHTTPEndpoint {
             return .json(400, JSONValue.object(["error": "session is required"]))
         }
         let ttl = TimeInterval(body["ttl_secs"]?.intValue ?? Int(AttachManager.ownerGrantMaxSeconds))
+        if body["computer_id"] != nil && body["computer_id"]?.stringValue == nil {
+            return .json(400, JSONValue.object(["error": "computer_id must be a string"]))
+        }
+        if body["legacy_slot"] != nil && body["legacy_slot"]?.boolValue == nil {
+            return .json(400, JSONValue.object(["error": "legacy_slot must be a boolean"]))
+        }
         let request = AttachManager.Request(runtime: runtimeStr, session: session, profile: .owner, ttl: ttl,
                                             secret: body["secret"]?.stringValue,
                                             adminCredential: body["admin_credential"]?.stringValue,
-                                            requestedProfile: ToolProfile.owner.rawValue)
+                                            requestedProfile: ToolProfile.owner.rawValue,
+                                            computerId: body["computer_id"]?.stringValue,
+                                            legacySlot: body["legacy_slot"]?.boolValue ?? false)
         do {
             let grant = try await attach.redeemOwnerPairingCode(code, request: request, principal: principal)
             return .json(202, grant.json)

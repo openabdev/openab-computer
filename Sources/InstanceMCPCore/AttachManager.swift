@@ -15,6 +15,8 @@ public actor AttachManager {
         public let id: String
         public let runtime: URL
         public let session: String
+        /// Nil for legacy pre-#384 grants or explicit `legacy_slot: true` grants, which dial `/tools/attach/{session}`.
+        public let computerId: String?
         public let profile: ToolProfile
         /// The profile name the granter asked for. Equals `profile.rawValue` unless a
         /// retired name was mapped (`desktop` → `observe`, #59). Display only.
@@ -27,6 +29,20 @@ public actor AttachManager {
         public var state: ReverseAttachClient.State
         public var reconnectAttempts: Int = 0
         public var lastConnectedAt: Date? = nil
+
+        public init(id: String, runtime: URL, session: String,
+                    computerId: String? = nil,
+                    profile: ToolProfile, requestedProfile: String, warning: String?,
+                    principal: String, createdAt: Date, expiresAt: Date,
+                    state: ReverseAttachClient.State, reconnectAttempts: Int = 0,
+                    lastConnectedAt: Date? = nil) {
+            self.id = id; self.runtime = runtime; self.session = session
+            self.computerId = computerId; self.profile = profile
+            self.requestedProfile = requestedProfile; self.warning = warning
+            self.principal = principal; self.createdAt = createdAt; self.expiresAt = expiresAt
+            self.state = state; self.reconnectAttempts = reconnectAttempts
+            self.lastConnectedAt = lastConnectedAt
+        }
     }
 
     public struct Request: Sendable {
@@ -45,9 +61,14 @@ public actor AttachManager {
         /// The name the caller sent, when it differs from `profile` (`desktop`, #59).
         /// nil ⇒ `profile.rawValue`.
         public var requestedProfile: String? = nil
+        /// Explicit computer slot for secret-only `/attach` or override (#384).
+        public var computerId: String? = nil
+        /// Explicit opt-in to the legacy `/tools/attach/{session}` slot (#384).
+        public var legacySlot: Bool = false
 
         public init(runtime: String, session: String, profile: ToolProfile, ttl: TimeInterval,
-                    secret: String? = nil, adminCredential: String? = nil, requestedProfile: String? = nil) {
+                    secret: String? = nil, adminCredential: String? = nil, requestedProfile: String? = nil,
+                    computerId: String? = nil, legacySlot: Bool = false) {
             self.runtime = runtime
             self.session = session
             self.profile = profile
@@ -55,12 +76,16 @@ public actor AttachManager {
             self.secret = secret
             self.adminCredential = adminCredential
             self.requestedProfile = requestedProfile
+            self.computerId = computerId
+            self.legacySlot = legacySlot
         }
 
         public init(runtime: URL, session: String, profile: ToolProfile, ttl: TimeInterval,
-                    secret: String? = nil, adminCredential: String? = nil, requestedProfile: String? = nil) {
+                    secret: String? = nil, adminCredential: String? = nil, requestedProfile: String? = nil,
+                    computerId: String? = nil, legacySlot: Bool = false) {
             self.init(runtime: runtime.absoluteString, session: session, profile: profile, ttl: ttl,
-                      secret: secret, adminCredential: adminCredential, requestedProfile: requestedProfile)
+                      secret: secret, adminCredential: adminCredential, requestedProfile: requestedProfile,
+                      computerId: computerId, legacySlot: legacySlot)
         }
     }
 
@@ -209,6 +234,8 @@ public actor AttachManager {
     /// The daemon-wide lease ceiling (`--max-lease`). `GET /attach` reports it as `max_lease_secs`.
     /// Non-local shell-equivalent ceilings stay bounded by `LeaseCap.ownerMaxSecs` (`30 d`).
     public nonisolated let maxLease: TimeInterval
+    /// Stable computer identity for this host (#384).
+    public nonisolated let computerId: String
 
     /// The 403 body for an owner grant asked for over `/attach` without a pairing code.
     /// Byte-identical on Linux and pinned in `conformance/profile_vectors.json`.
@@ -234,8 +261,23 @@ public actor AttachManager {
     private let store: GrantStore?
     /// nil ⇒ no audit trail (tests). Records every `desktop` → `observe` mapping (#59).
     private let audit: AuditLog?
+    public struct MintResult: Sendable {
+        public let secret: String
+        public let expiresIn: TimeInterval
+        public let computerId: String?
+        public let attach: String?
+
+        public init(secret: String, expiresIn: TimeInterval,
+                    computerId: String? = nil, attach: String? = nil) {
+            self.secret = secret
+            self.expiresIn = expiresIn
+            self.computerId = computerId
+            self.attach = attach
+        }
+    }
+
     /// Seam for tests: mint against the runtime's admin plane.
-    private let mint: @Sendable (URL, String, String, TimeInterval) async throws -> (secret: String, expiresIn: TimeInterval)
+    private let mintSlot: @Sendable (URL, String, String, TimeInterval, String?) async throws -> MintResult
     /// Presence check for owner grants. The default refuses every owner grant (fail closed).
     private let ownerGate: OwnerPresenceGate
     private let notifier: GrantNotifier
@@ -255,21 +297,39 @@ public actor AttachManager {
                 ownerGate: OwnerPresenceGate = DenyingOwnerGate(),
                 notifier: GrantNotifier = NullGrantNotifier(),
                 mint: (@Sendable (URL, String, String, TimeInterval) async throws -> (secret: String, expiresIn: TimeInterval))? = nil,
+                mintSlot: (@Sendable (URL, String, String, TimeInterval, String?) async throws -> MintResult)? = nil,
                 store: GrantStore? = nil,
                 audit: AuditLog? = nil,
                 maxLease: TimeInterval = AttachManager.defaultMaxLease,
                 tailnetHostVerifier: @escaping TailnetHostVerifier = AttachManager.defaultTailnetHostVerifier,
                 clock: @escaping @Sendable () -> Date = { Date() },
+                computerId: String = ComputerIdentity.current(),
                 log: @escaping @Sendable (String) -> Void = { _ in }) {
         self.maxLease = maxLease
+        self.computerId = computerId
         self.baseServer = server
         self.log = log
-        self.mint = mint ?? { runtime, session, credential, ttl in
-            try await AttachManager.mintAtRuntime(
-                runtime: runtime,
-                session: session,
-                credential: credential,
-                ttl: ttl)
+        if let mintSlot {
+            self.mintSlot = mintSlot
+        } else if let mint {
+            self.mintSlot = { runtime, session, credential, ttl, reqCid in
+                let res = try await mint(runtime, session, credential, ttl)
+                return MintResult(
+                    secret: res.secret,
+                    expiresIn: res.expiresIn,
+                    computerId: reqCid,
+                    attach: reqCid.map { "/tools/attach/\(session)/\($0)" }
+                )
+            }
+        } else {
+            self.mintSlot = { runtime, session, credential, ttl, reqCid in
+                try await AttachManager.mintAtRuntimeWithSlot(
+                    runtime: runtime,
+                    session: session,
+                    credential: credential,
+                    ttl: ttl,
+                    computerId: reqCid)
+            }
         }
         self.store = store
         self.audit = audit
@@ -299,8 +359,11 @@ public actor AttachManager {
                 audit?.append(ProfileAudit.mapped(source: "resume", requested: resolved.requested, profile: profile,
                                                   grant: p.id, session: p.session, principal: p.principal))
             }
-            let grant = Grant(id: p.id, runtime: p.runtime, session: p.session, profile: profile,
-                              requestedProfile: resolved.requested, warning: resolved.warning,
+            // Pre-#384 persisted grants lack `computerId`, meaning their secret is bound to the
+            // legacy `(session, default)` slot: keep `nil` so resume dials `/tools/attach/{session}`.
+            let grantComputerId = p.computerId.flatMap { ComputerIdentity.isValid($0) ? $0 : nil }
+            let grant = Grant(id: p.id, runtime: p.runtime, session: p.session, computerId: grantComputerId,
+                              profile: profile, requestedProfile: resolved.requested, warning: resolved.warning,
                               principal: p.principal, createdAt: p.createdAt, expiresAt: p.expiresAt, state: .idle)
             if profile == .owner {
                 // Owner grants are not resumed: each one is created again after a restart.
@@ -412,7 +475,8 @@ public actor AttachManager {
         let effectiveTTL = min(req.ttl, entry.ttl)
         let ownerReq = Request(runtime: req.runtime, session: req.session, profile: .owner,
                                ttl: effectiveTTL, secret: req.secret, adminCredential: req.adminCredential,
-                               requestedProfile: ToolProfile.owner.rawValue)
+                               requestedProfile: ToolProfile.owner.rawValue,
+                               computerId: req.computerId, legacySlot: req.legacySlot)
         inFlightPairingCodes.insert(code)
         defer { inFlightPairingCodes.remove(code) }
         let grant = try await admit(ownerReq, principal: principal, local: true, presenceAlreadyVerified: true)
@@ -459,14 +523,30 @@ public actor AttachManager {
                 throw Failure.ttlTooLong(max: Int(cap), profile: profile)
             }
         }
+        if req.computerId != nil && req.legacySlot {
+            throw Failure.badRequest("provide at most one of computer_id or legacy_slot")
+        }
+        if let cid = req.computerId {
+            guard ComputerIdentity.isValid(cid) else {
+                throw Failure.badRequest("computer_id must match [a-zA-Z0-9_-]{1,64} without __")
+            }
+        }
         // The id exists before the mint, so an owner's pending row can be found by a revoke that runs during it.
         let id = UUID().uuidString.lowercased()
         let secret: String
+        let grantComputerId: String?
         var expiresAt = Date().addingTimeInterval(req.ttl)
         do {
             switch (req.secret, req.adminCredential) {
             case (let s?, nil) where !s.isEmpty:
                 try Self.validateRuntimeShape(req.runtime)
+                if let cid = req.computerId {
+                    grantComputerId = cid
+                } else if req.legacySlot {
+                    grantComputerId = nil
+                } else {
+                    throw Failure.badRequest("secret-only /attach requires computer_id or legacy_slot: true")
+                }
                 try await requireOwnerAuthorization(req, runtimeURL: runtimeURL, profile: profile,
                                                     presenceAlreadyVerified: presenceAlreadyVerified)
                 reserveOwnerRow(id, profile: profile, session: req.session, expiresAt: expiresAt)
@@ -482,9 +562,10 @@ public actor AttachManager {
                 try await requireOwnerAuthorization(req, runtimeURL: runtimeURL, profile: profile,
                                                     presenceAlreadyVerified: presenceAlreadyVerified)
                 reserveOwnerRow(id, profile: profile, session: req.session, expiresAt: expiresAt)
-                let minted: (secret: String, expiresIn: TimeInterval)
+                let reqCid: String? = req.legacySlot ? nil : (req.computerId ?? self.computerId)
+                let minted: MintResult
                 do {
-                    minted = try await mint(runtimeURL, req.session, cred, req.ttl)
+                    minted = try await mintSlot(runtimeURL, req.session, cred, req.ttl, reqCid)
                 } catch let f as Failure {
                     throw f
                 } catch {
@@ -492,6 +573,13 @@ public actor AttachManager {
                     // runtime's side of the fence as far as the caller is concerned: 502.
                     throw Failure.mintTransportFailed(TransportFailureKind.classify(error))
                 }
+                grantComputerId = try Self.bindMintSlot(
+                    session: req.session,
+                    requestedComputerId: reqCid,
+                    legacySlot: req.legacySlot,
+                    mintComputerId: minted.computerId,
+                    mintAttach: minted.attach
+                )
                 secret = minted.secret
                 // The runtime's TTL wins; ours is a request, theirs is the grant.
                 expiresAt = min(expiresAt, Date().addingTimeInterval(minted.expiresIn))
@@ -516,8 +604,8 @@ public actor AttachManager {
             }
         }
 
-        let grant = Grant(id: id, runtime: runtimeURL, session: req.session, profile: profile,
-                          requestedProfile: resolved.requested, warning: resolved.warning,
+        let grant = Grant(id: id, runtime: runtimeURL, session: req.session, computerId: grantComputerId,
+                          profile: profile, requestedProfile: resolved.requested, warning: resolved.warning,
                           principal: principal, createdAt: Date(), expiresAt: expiresAt, state: .idle)
         if expiresAt.timeIntervalSinceNow > TimeInterval(LeaseCap.defaultSecs) {
             audit?.append(ProfileAudit.leaseOverDefault(grant: id, session: req.session, principal: principal,
@@ -600,7 +688,8 @@ public actor AttachManager {
         let instructions = Self.grantInstructions(profile: grant.profile, base: baseServer.instructions)
         let scoped = baseServer.scoped(to: grant.profile, instructions: instructions)
         var config = ReverseAttachClient.Config(runtime: grant.runtime, session: grant.session, secret: secret,
-                                                profile: grant.profile, deadline: grant.expiresAt)
+                                                profile: grant.profile, deadline: grant.expiresAt,
+                                                computerId: grant.computerId)
         if grant.profile == .owner {
             config.owner = .init(table: ownerTable, id: id)
         }
@@ -691,7 +780,7 @@ public actor AttachManager {
             guard g.profile != .owner, g.expiresAt > now, let secret = secrets[g.id] else { return nil }
             return PersistedGrant(id: g.id, runtime: g.runtime, session: g.session, profile: g.profile.rawValue,
                                   principal: g.principal, createdAt: g.createdAt, expiresAt: g.expiresAt,
-                                  secret: secret, requestedProfile: g.requestedProfile)
+                                  secret: secret, requestedProfile: g.requestedProfile, computerId: g.computerId)
         }
         store.save(live.sorted { $0.createdAt < $1.createdAt })
     }
@@ -852,6 +941,7 @@ public actor AttachManager {
         session: String,
         credential: String,
         ttl: TimeInterval,
+        computerId: String? = nil,
         idleTimeout: TimeInterval = mintIdleTimeout
     ) -> URLRequest? {
         guard var c = URLComponents(url: runtime, resolvingAgainstBaseURL: false) else {
@@ -861,10 +951,14 @@ public actor AttachManager {
         var base = c.percentEncodedPath
         while base.unicodeScalars.last == "/" { base.unicodeScalars.removeLast() }
         c.percentEncodedPath = base + "/admin/sessions/\(session)/tools-attach"
+        var payload: [String: JSONValue] = [
+            "ttl_secs": .number(ttl.rounded(.down)),
+        ]
+        if let computerId, !computerId.isEmpty {
+            payload["computer_id"] = .string(computerId)
+        }
         guard let url = c.url,
-              let body = try? JSONCoding.encoder.encode(JSONValue.object([
-                  "ttl_secs": .number(ttl.rounded(.down)),
-              ])) else {
+              let body = try? JSONCoding.encoder.encode(JSONValue.object(payload)) else {
             return nil
         }
         var req = URLRequest(url: url)
@@ -898,14 +992,37 @@ public actor AttachManager {
         session: String,
         credential: String,
         ttl: TimeInterval,
+        computerId: String? = nil,
         idleTimeout: TimeInterval = mintIdleTimeout,
         totalTimeout: TimeInterval = mintTotalTimeout
     ) async throws -> (secret: String, expiresIn: TimeInterval) {
+        let res = try await mintAtRuntimeWithSlot(
+            runtime: runtime,
+            session: session,
+            credential: credential,
+            ttl: ttl,
+            computerId: computerId,
+            idleTimeout: idleTimeout,
+            totalTimeout: totalTimeout
+        )
+        return (res.secret, res.expiresIn)
+    }
+
+    static func mintAtRuntimeWithSlot(
+        runtime: URL,
+        session: String,
+        credential: String,
+        ttl: TimeInterval,
+        computerId: String? = nil,
+        idleTimeout: TimeInterval = mintIdleTimeout,
+        totalTimeout: TimeInterval = mintTotalTimeout
+    ) async throws -> MintResult {
         guard let req = runtimeMintRequest(
             runtime: runtime,
             session: session,
             credential: credential,
             ttl: ttl,
+            computerId: computerId,
             idleTimeout: idleTimeout
         ) else {
             throw Failure.badRequest("runtime could not be converted into a mint request")
@@ -966,7 +1083,7 @@ public actor AttachManager {
             }
         }
         completed = true
-        return try parseMintResponse(status: status, data: data, credential: credential, requestedTTL: ttl)
+        return try parseMintResponseWithSlot(status: status, data: data, credential: credential, requestedTTL: ttl)
     }
 
     /// Pure parser for a 2xx mint response, shared with the conformance vectors.
@@ -976,6 +1093,17 @@ public actor AttachManager {
         credential: String,
         requestedTTL: TimeInterval
     ) throws -> (secret: String, expiresIn: TimeInterval) {
+        let res = try parseMintResponseWithSlot(status: status, data: data, credential: credential, requestedTTL: requestedTTL)
+        return (res.secret, res.expiresIn)
+    }
+
+    /// Parses a 201 mint response including optional `computer_id` and `attach` slot metadata (#384).
+    static func parseMintResponseWithSlot(
+        status: Int,
+        data: Data,
+        credential: String,
+        requestedTTL: TimeInterval
+    ) throws -> MintResult {
         guard status == 201 else {
             throw Failure.mintResponseInvalid("mint response unexpected HTTP \(status); expected 201")
         }
@@ -992,7 +1120,68 @@ public actor AttachManager {
             throw Failure.mintResponseInvalid(
                 "mint response carried the admin credential as the attach secret; refused")
         }
-        return (secret, grantedLease(from: body, requested: requestedTTL))
+        let respComputerId = body["computer_id"]?.stringValue
+        let respAttach = body["attach"]?.stringValue
+        return MintResult(
+            secret: secret,
+            expiresIn: grantedLease(from: body, requested: requestedTTL),
+            computerId: respComputerId,
+            attach: respAttach
+        )
+    }
+
+    /// Verifies and binds the `(session, computer_id)` slot returned by a 201 mint response (#384).
+    /// Fails closed on malformed `attach`/`computer_id`, slot mismatch, or an unrequested legacy omission.
+    static func bindMintSlot(
+        session: String,
+        requestedComputerId: String?,
+        legacySlot: Bool,
+        mintComputerId: String?,
+        mintAttach: String?
+    ) throws -> String? {
+        var attachSlot: String? = nil
+        if let rawAttach = mintAttach {
+            guard rawAttach.hasPrefix("/tools/attach/"),
+                  !rawAttach.contains("?"), !rawAttach.contains("#"), !rawAttach.contains("\\"),
+                  !rawAttach.unicodeScalars.contains(where: {
+                      $0.properties.generalCategory == .control || $0.properties.isWhitespace
+                  }) else {
+                throw Failure.mintResponseInvalid("mint response returned an invalid attach path; refused")
+            }
+            let suffix = String(rawAttach.dropFirst("/tools/attach/".count))
+            let parts = suffix.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            switch parts.count {
+            case 1 where parts[0] == session:
+                attachSlot = nil
+            case 2 where parts[0] == session && ComputerIdentity.isValid(parts[1]):
+                attachSlot = parts[1]
+            default:
+                throw Failure.mintResponseInvalid("mint response returned an invalid attach path; refused")
+            }
+        }
+        if let cid = mintComputerId {
+            guard ComputerIdentity.isValid(cid) else {
+                throw Failure.mintResponseInvalid("mint response returned an invalid computer_id; refused")
+            }
+            if let attachSlot, attachSlot != cid {
+                throw Failure.mintResponseInvalid("mint response computer_id did not match attach path; refused")
+            }
+        }
+        let boundSlot = mintComputerId ?? attachSlot
+        if let reqCid = requestedComputerId {
+            guard let slot = boundSlot else {
+                if legacySlot { return nil }
+                throw Failure.mintResponseInvalid(
+                    "mint response omitted computer_id and attach; pass legacy_slot: true for legacy runtimes")
+            }
+            guard slot == reqCid else {
+                throw Failure.mintResponseInvalid(
+                    "mint response computer_id did not match requested computer_id; refused")
+            }
+            return slot
+        } else {
+            return boundSlot
+        }
     }
 
     /// The lease a 201 reports: `expires_in_secs` when it is a positive whole number. Otherwise the lease asked
@@ -1018,6 +1207,7 @@ extension AttachManager.Grant {
             "expires_at": .string(ISO8601DateFormatter().string(from: expiresAt)),
             "expires_in_secs": .number(max(0, expiresAt.timeIntervalSinceNow).rounded()),
         ]
+        if let computerId { o["computer_id"] = .string(computerId) }
         if let warning { o["warning"] = .string(warning) }
         if reconnectAttempts > 0 { o["reconnect_attempts"] = .number(Double(reconnectAttempts)) }
         if let lastConnectedAt {

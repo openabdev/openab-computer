@@ -17,18 +17,23 @@ Env:
               (default "1000,4010"); last one repeats
   LOG         JSON-lines file for observed traffic (default /tmp/mock-runtime.jsonl)
 """
-import base64, hashlib, json, os, socket, struct, sys, threading, time, urllib.parse
+import base64, hashlib, json, os, re, socket, struct, sys, threading, time, urllib.parse
 
 PORT = int(os.environ.get("PORT", "18090"))
 ADMIN = os.environ.get("ADMIN", "admin-secret")
 CLOSES = [int(c) for c in os.environ.get("CLOSES", "1000,4010").split(",")]
 LOG = os.environ.get("LOG", "/tmp/mock-runtime.jsonl")
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+COMPUTER_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
 secrets = {}
 for pair in filter(None, os.environ.get("SECRETS", "").split(",")):
-    s, v = pair.split("=", 1)
-    secrets[s] = v
+    k, v = pair.split("=", 1)
+    if "/" in k:
+        s, cid = k.split("/", 1)
+        secrets[(s, cid)] = v
+    else:
+        secrets[(k, None)] = v
 attach_count = 0
 lock = threading.Lock()
 
@@ -199,19 +204,31 @@ def handle(conn, addr):
             if bearer != ADMIN:
                 log({"ev": "mint", "session": session, "status": 401})
                 return respond(conn, 401, "Unauthorized", {"error": "bad admin credential"})
-            ttl = json.loads(body or "{}").get("ttl_secs")
+            req_body = json.loads(body or "{}")
+            ttl = req_body.get("ttl_secs")
+            computer_id = req_body.get("computer_id")
+            if computer_id is not None:
+                if not isinstance(computer_id, str) or not COMPUTER_ID_RE.match(computer_id) or "__" in computer_id:
+                    return respond(conn, 400, "Bad Request", {"error": "invalid computer_id"})
             secret = "minted-" + base64.urlsafe_b64encode(os.urandom(9)).decode()
             with lock:
-                secrets[session] = secret
-            log({"ev": "mint", "session": session, "status": 201, "ttl_secs": ttl})
-            return respond(conn, 201, "Created", {"secret": secret, "expires_in_secs": ttl})
+                secrets[(session, computer_id)] = secret
+            ev = {"ev": "mint", "session": session, "status": 201, "ttl_secs": ttl}
+            resp = {"secret": secret, "expires_in_secs": ttl}
+            if computer_id is not None:
+                ev["computer_id"] = computer_id
+                resp["computer_id"] = computer_id
+                resp["attach"] = f"/tools/attach/{session}/{computer_id}"
+            log(ev)
+            return respond(conn, 201, "Created", resp)
 
-        if method == "GET" and p[:2] == ["tools", "attach"] and len(p) == 3:
+        if method == "GET" and p[:2] == ["tools", "attach"] and len(p) in (3, 4):
             session = p[2]
+            computer_id = p[3] if len(p) == 4 else None
             if headers.get("upgrade", "").lower() != "websocket":
                 return respond(conn, 400, "Bad Request", {"error": "expected websocket"})
-            if bearer != secrets.get(session):
-                log({"ev": "attach", "session": session, "status": 401})
+            if bearer != secrets.get((session, computer_id)):
+                log({"ev": "attach", "session": session, "computer_id": computer_id, "status": 401})
                 return respond(conn, 401, "Unauthorized", {"error": "bad attach secret"})
             key = headers["sec-websocket-key"]
             accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
@@ -222,10 +239,10 @@ def handle(conn, addr):
                 attach_count += 1
                 nth = attach_count
             close_code = CLOSES[min(nth - 1, len(CLOSES) - 1)]
-            log({"ev": "attach", "session": session, "status": 101, "nth": nth, "will_close": close_code})
+            log({"ev": "attach", "session": session, "computer_id": computer_id, "status": 101, "nth": nth, "will_close": close_code})
             drive_mcp(conn, session, nth)
             ws_close(conn, close_code)
-            log({"ev": "closed", "session": session, "code": close_code, "nth": nth})
+            log({"ev": "closed", "session": session, "computer_id": computer_id, "code": close_code, "nth": nth})
             return
 
         respond(conn, 404, "Not Found", {"error": "not found"})

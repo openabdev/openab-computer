@@ -13,7 +13,7 @@ use std::time::Duration;
 use rustls::{ServerConnection, StreamOwned};
 use serde_json::{json, Value};
 
-use crate::attach::client::{dial_loop, mint_detailed, DialGrant, DialTuning, OwnerDial};
+use crate::attach::client::{dial_loop, mint_slot, DialGrant, DialTuning, OwnerDial};
 use crate::attach::owner_auth;
 use crate::attach::owner_table::OwnerTable;
 use crate::attach::store;
@@ -916,6 +916,7 @@ fn spawn_dial(
     grant_id: String,
     runtime: String,
     session: String,
+    computer_id: Option<String>,
     profile: String,
     secret: String,
     deadline_epoch_secs: u64,
@@ -926,6 +927,7 @@ fn spawn_dial(
         dial_loop(DialGrant {
             runtime,
             session,
+            computer_id,
             secret,
             profile,
             deadline_epoch_secs,
@@ -949,6 +951,12 @@ pub(crate) fn start_owner_dial(
 ) -> Result<(), String> {
     let text = |k: &str| created.get(k).and_then(Value::as_str).unwrap_or("");
     let (id, runtime, session) = (text("id"), text("runtime"), text("session"));
+    let cid = created
+        .get("computer_id")
+        .and_then(Value::as_str)
+        .filter(|s| crate::attach::computer_id::is_valid(s))
+        .map(String::from)
+        .unwrap_or_else(crate::attach::computer_id::current);
     let Some(row) = table.lookup(id, now) else {
         return Err("owner row is gone".to_string());
     };
@@ -980,6 +988,7 @@ pub(crate) fn start_owner_dial(
                 id: id.to_string(),
                 runtime: runtime.to_string(),
                 session: session.to_string(),
+                computer_id: Some(cid.clone()),
                 profile: "owner".to_string(),
                 requested_profile: "owner".to_string(),
                 warning: None,
@@ -998,6 +1007,7 @@ pub(crate) fn start_owner_dial(
     let grant = DialGrant {
         runtime: runtime.to_string(),
         session: session.to_string(),
+        computer_id: Some(cid),
         secret: row.secret,
         profile: "owner".to_string(),
         deadline_epoch_secs: row.expires_at_epoch_secs,
@@ -1043,12 +1053,19 @@ fn resume_grants_from(registry: &Registry, grants: Vec<store::Persisted>) {
         .collect();
     if let Ok(mut map) = registry.lock() {
         for g in &grants {
+            // Pre-#384 persisted grants lack `computer_id`, meaning their secret is bound to the
+            // legacy `(session, default)` slot: keep `None` so resume dials `/tools/attach/{session}`.
+            let cid = g
+                .computer_id
+                .clone()
+                .filter(|c| crate::attach::computer_id::is_valid(c));
             map.insert(
                 g.id.clone(),
                 GrantInfo {
                     id: g.id.clone(),
                     runtime: g.runtime.clone(),
                     session: g.session.clone(),
+                    computer_id: cid,
                     profile: g.profile.clone(),
                     requested_profile: g.requested_profile.clone(),
                     warning: crate::mcp::profile_warning(&g.requested_profile).map(String::from),
@@ -1092,11 +1109,16 @@ fn resume_grants_from(registry: &Registry, grants: Vec<store::Persisted>) {
             .ok()
             .and_then(|m| m.get(&g.id).map(|x| x.cancelled.clone()))
             .unwrap_or_default();
+        let cid = g
+            .computer_id
+            .clone()
+            .filter(|c| crate::attach::computer_id::is_valid(c));
         spawn_dial(
             registry,
             g.id,
             g.runtime,
             g.session,
+            cid,
             g.profile,
             g.secret,
             g.expires_at_epoch_secs,
@@ -1365,29 +1387,73 @@ fn handle_attach(
             "exactly one of secret / admin_credential must be provided",
         );
     }
-    // Resolve secret + deadline.
-    let (effective_secret, expires_in_secs): (String, u64) = if has_admin {
-        match mint_detailed(runtime, session, admin_credential, ttl_secs) {
-            Ok((s, expires_in)) => {
-                // The runtime refuses a lease above its ceiling itself (400 with max_ttl_secs), so nothing is
-                // refused after a 201: the stored deadline is the shorter of the request and what it reported.
-                (s, ttl_secs.min(expires_in))
-            }
-            Err(f) => match f.max_ttl_secs {
-                Some(n) => {
-                    return bad_request_with(
-                        stream,
-                        &format!("the runtime allows a lease of at most {n} seconds"),
-                        n,
-                        "runtime",
-                    )
-                }
-                None => return bad_gateway(stream, &format!("mint failed: {}", f.message)),
-            },
-        }
-    } else {
-        (secret.to_string(), ttl_secs)
+    let req_computer_id = match parsed.get("computer_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return bad_request(stream, "computer_id must be a string"),
     };
+    let legacy_slot = match parsed.get("legacy_slot") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return bad_request(stream, "legacy_slot must be a boolean"),
+    };
+    if req_computer_id.is_some() && legacy_slot {
+        return bad_request(stream, "provide at most one of computer_id or legacy_slot");
+    }
+    if let Some(ref cid) = req_computer_id {
+        if !crate::attach::computer_id::is_valid(cid) {
+            return bad_request(
+                stream,
+                "computer_id must match [a-zA-Z0-9_-]{1,64} without __",
+            );
+        }
+    }
+    // Resolve secret + deadline + slot.
+    let (effective_secret, expires_in_secs, computer_id): (String, u64, Option<String>) =
+        if has_admin {
+            let req_cid: Option<String> = if legacy_slot {
+                None
+            } else {
+                Some(req_computer_id.unwrap_or_else(crate::attach::computer_id::current))
+            };
+            match mint_slot(
+                runtime,
+                session,
+                admin_credential,
+                ttl_secs,
+                req_cid.as_deref(),
+                legacy_slot,
+            ) {
+                Ok(out) => {
+                    // The runtime refuses a lease above its ceiling itself (400 with max_ttl_secs), so nothing is
+                    // refused after a 201: the stored deadline is the shorter of the request and what it reported.
+                    (out.secret, ttl_secs.min(out.expires_in), out.computer_id)
+                }
+                Err(f) => match f.max_ttl_secs {
+                    Some(n) => {
+                        return bad_request_with(
+                            stream,
+                            &format!("the runtime allows a lease of at most {n} seconds"),
+                            n,
+                            "runtime",
+                        )
+                    }
+                    None => return bad_gateway(stream, &format!("mint failed: {}", f.message)),
+                },
+            }
+        } else {
+            let slot = if let Some(cid) = req_computer_id {
+                Some(cid)
+            } else if legacy_slot {
+                None
+            } else {
+                return bad_request(
+                    stream,
+                    "secret-only /attach requires computer_id or legacy_slot: true",
+                );
+            };
+            (secret.to_string(), ttl_secs, slot)
+        };
 
     let deadline = now_epoch_secs().saturating_add(expires_in_secs);
     let grant_id = new_grant_id();
@@ -1420,6 +1486,7 @@ fn handle_attach(
                 id: grant_id.clone(),
                 runtime: runtime.to_string(),
                 session: session.to_string(),
+                computer_id: computer_id.clone(),
                 profile: profile.clone(),
                 requested_profile: resolved.requested.clone(),
                 warning: resolved.warning.map(String::from),
@@ -1461,6 +1528,7 @@ fn handle_attach(
         grant_id.clone(),
         runtime.to_string(),
         session.to_string(),
+        computer_id,
         profile.clone(),
         effective_secret,
         deadline,
@@ -1492,6 +1560,7 @@ fn handle_attachments(
         map.values().map(grant_json).collect()
     };
     let body = json!({
+        "computer_id": crate::attach::computer_id::current(),
         "grants": grants,
         "max_lease_secs": lease.max_lease_secs,
         "owner_max_lease_secs": crate::lease_cap::ceiling("owner", lease.max_lease_secs),
@@ -1855,6 +1924,7 @@ mod owner_grant_socket_tests {
             id: id.into(),
             runtime: "wss://127.0.0.1:9".into(),
             session: "s1".into(),
+            computer_id: Some("test-comp".into()),
             profile: "owner".into(),
             requested_profile: "owner".into(),
             warning: None,
@@ -2117,7 +2187,7 @@ mod owner_grant_socket_tests {
         start_owner_dial(&registry, &table, &created, now).unwrap();
         let cancelled = registry.lock().unwrap()[&id].cancelled.clone();
 
-        let observe = json!({"runtime": "wss://127.0.0.1:9", "session": "s-repl", "secret": "k", "profile": "observe"});
+        let observe = json!({"runtime": "wss://127.0.0.1:9", "session": "s-repl", "secret": "k", "profile": "observe", "legacy_slot": true});
         assert_eq!(send(addr, ATTACH, &observe.to_string()).0, 202);
 
         assert!(
@@ -2136,11 +2206,38 @@ mod owner_grant_socket_tests {
         let registry = registry();
         let addr = serve(registry.clone());
 
-        let body = json!({"runtime": "ws://127.0.0.1:9", "session": "s1", "secret": "k", "profile": "observe"});
+        let body = json!({"runtime": "ws://127.0.0.1:9", "session": "s1", "secret": "k", "profile": "observe", "legacy_slot": true});
         assert_eq!(send(addr, ATTACH, &body.to_string()).0, 202);
         let map = registry.lock().unwrap();
         assert_eq!(map.len(), 1);
         assert!(map.values().all(|g| g.profile == "observe"));
+    }
+
+    #[test]
+    fn external_secret_attach_requires_computer_id_or_legacy_slot() {
+        let registry = registry();
+        let addr = serve(registry.clone());
+
+        let ambiguous = json!({"runtime": "ws://127.0.0.1:9", "session": "s1", "secret": "k"});
+        assert_eq!(send(addr, ATTACH, &ambiguous.to_string()).0, 400);
+
+        let bad_cid = json!({"runtime": "ws://127.0.0.1:9", "session": "s1", "secret": "k", "computer_id": "bad__id"});
+        assert_eq!(send(addr, ATTACH, &bad_cid.to_string()).0, 400);
+
+        let both = json!({"runtime": "ws://127.0.0.1:9", "session": "s1", "secret": "k", "computer_id": "rpi-1", "legacy_slot": true});
+        assert_eq!(send(addr, ATTACH, &both.to_string()).0, 400);
+
+        let slotted = json!({"runtime": "ws://127.0.0.1:9", "session": "s1", "secret": "k", "computer_id": "rpi-1"});
+        let (code, resp) = send(addr, ATTACH, &slotted.to_string());
+        assert_eq!(code, 202, "{resp}");
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v["computer_id"], "rpi-1");
+
+        let legacy = json!({"runtime": "ws://127.0.0.1:9", "session": "s2", "secret": "k", "legacy_slot": true});
+        let (code, resp) = send(addr, ATTACH, &legacy.to_string());
+        assert_eq!(code, 202, "{resp}");
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert!(v.get("computer_id").is_none(), "{v}");
     }
 
     #[test]
@@ -2152,6 +2249,7 @@ mod owner_grant_socket_tests {
             id: id.into(),
             runtime,
             session: "s1".into(),
+            computer_id: None,
             profile: profile.into(),
             requested_profile: profile.into(),
             principal: "a@b".into(),
@@ -2212,7 +2310,7 @@ mod owner_grant_socket_tests {
     fn attach_refuses_a_foreign_host_and_any_origin_before_the_handler() {
         let registry = registry();
         let addr = serve(registry.clone());
-        let body = json!({"runtime": "ws://127.0.0.1:9", "session": "s1", "secret": "k", "profile": "observe"}).to_string();
+        let body = json!({"runtime": "ws://127.0.0.1:9", "session": "s1", "secret": "k", "profile": "observe", "legacy_slot": true}).to_string();
         let bad_host = format!("POST /attach HTTP/1.1\r\nHost: evil.test\r\n{CONTENT_TYPE}");
         let (status, text) = send(addr, &bad_host, &body);
         assert_eq!((status, text.as_str()), (403, "host not allowed\n"));
@@ -2429,7 +2527,7 @@ mod lease_cap_handler_tests {
     }
 
     fn secret_body(ttl: u64) -> String {
-        json!({"runtime": "ws://127.0.0.1:9", "session": "s", "secret": "x", "ttl_secs": ttl})
+        json!({"runtime": "ws://127.0.0.1:9", "session": "s", "secret": "x", "ttl_secs": ttl, "legacy_slot": true})
             .to_string()
     }
 
@@ -2524,7 +2622,7 @@ mod lease_cap_handler_tests {
 
     fn observe_admin_body(port: u16, ttl: u64) -> String {
         json!({"runtime": format!("ws://127.0.0.1:{port}"), "session": "s",
-               "admin_credential": "adm-cred-1", "ttl_secs": ttl, "profile": "observe"})
+               "admin_credential": "adm-cred-1", "ttl_secs": ttl, "profile": "observe", "legacy_slot": true})
         .to_string()
     }
 
@@ -2624,7 +2722,7 @@ mod lease_cap_handler_tests {
                 "{label}"
             );
             let body = json!({"runtime": "ws://127.0.0.1:9", "session": "s", "secret": "x",
-                              "ttl_secs": requested, "profile": profile})
+                              "ttl_secs": requested, "profile": profile, "legacy_slot": true})
             .to_string();
             let (got, v) = call(daemon(daemon_secs), "POST", &body);
             if profile == "owner" {
@@ -2645,7 +2743,7 @@ mod lease_cap_handler_tests {
     fn a_grant_over_the_default_is_audited_from_the_attach_handler() {
         let addr = daemon(crate::lease_cap::MAX_SECS);
         let grant = |session: &str, ttl: u64| {
-            json!({"runtime": "ws://127.0.0.1:9", "session": session, "secret": "x", "ttl_secs": ttl, "profile": "observe"})
+            json!({"runtime": "ws://127.0.0.1:9", "session": session, "secret": "x", "ttl_secs": ttl, "profile": "observe", "legacy_slot": true})
                 .to_string()
         };
         let before = now_epoch_secs();
@@ -2689,7 +2787,7 @@ mod lease_cap_handler_tests {
 
     fn admin_body(port: u16, ttl: u64) -> String {
         json!({"runtime": format!("ws://127.0.0.1:{port}"), "session": "s",
-               "admin_credential": "adm-cred-1", "ttl_secs": ttl})
+               "admin_credential": "adm-cred-1", "ttl_secs": ttl, "legacy_slot": true})
         .to_string()
     }
 
