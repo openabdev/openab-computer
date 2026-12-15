@@ -766,9 +766,16 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         String(repeating: "•", count: min(max(code.count, 8), 16))
     }
 
+    static let concealedPasteboardType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+
+    /// Copies the pairing code to `pasteboard` and marks the item with `org.nspasteboard.ConcealedType`
+    /// as a voluntary hint to cooperating clipboard-history managers not to persist it.
     static func copyPairingCode(_ code: String, to pasteboard: NSPasteboard = .general) {
+        let item = NSPasteboardItem()
+        item.setString(code, forType: .string)
+        item.setData(Data(), forType: concealedPasteboardType)
         pasteboard.clearContents()
-        pasteboard.setString(code, forType: .string)
+        pasteboard.writeObjects([item])
     }
 
     static func makePairingCodeAlert(_ pairing: AttachManager.PairingCode) -> (alert: NSAlert, codeField: NSTextField) {

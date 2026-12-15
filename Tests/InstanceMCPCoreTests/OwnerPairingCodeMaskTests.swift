@@ -40,5 +40,10 @@ final class OwnerPairingCodeMaskTests: XCTestCase {
         StatusItemController.copyPairingCode(pairing.code, to: pb)
         XCTAssertEqual(pb.string(forType: .string), secretCode)
         XCTAssertEqual(codeField.stringValue, "••••••••••••••••")
+
+        let types = pb.types ?? []
+        XCTAssertTrue(types.contains(.string))
+        XCTAssertTrue(types.contains(StatusItemController.concealedPasteboardType))
+        XCTAssertTrue(types.contains(NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")))
     }
 }
