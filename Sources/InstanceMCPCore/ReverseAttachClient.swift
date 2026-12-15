@@ -302,21 +302,33 @@ public actor ReverseAttachClient {
         seconds < 10 ? String(format: "%.1fs", seconds) : "\(Int(seconds.rounded()))s"
     }
 
+    private struct DialOutcome {
+        let disposition: Disposition
+        let attachedDuration: TimeInterval?
+        let retryAfter: TimeInterval?
+
+        init(_ disposition: Disposition, attachedDuration: TimeInterval? = nil, retryAfter: TimeInterval? = nil) {
+            self.disposition = disposition
+            self.attachedDuration = attachedDuration
+            self.retryAfter = retryAfter
+        }
+    }
+
     private func run() async {
         var backoff = config.initialBackoff
         while !Task.isCancelled {
             if Date() >= config.deadline { set(.ended(.deadline)); return }
             set(.dialing)
-            let (outcome, attachedDuration) = await dialOnce()
+            let outcome = await dialOnce()
             await server.browser?.releaseOwner("attach:\(config.session)")
             if Task.isCancelled { return }
             // Reset backoff only when the socket actually attached and stayed healthy long enough,
             // never because a stalled dial attempt timed out after `stableAfter`.
-            if let attachedDuration, attachedDuration >= config.stableAfter {
+            if let attachedDuration = outcome.attachedDuration, attachedDuration >= config.stableAfter {
                 backoff = config.initialBackoff
             }
             let base: TimeInterval
-            switch outcome {
+            switch outcome.disposition {
             case .stop(let t):
                 log("attach \(config.session): stopping (\(t))")
                 set(.ended(t)); return
@@ -328,16 +340,50 @@ public actor ReverseAttachClient {
             }
             let remaining = config.deadline.timeIntervalSinceNow
             guard remaining > 0 else { set(.ended(.deadline)); return }
-            let scheduled = config.kind == .switchboard
+            let jittered = config.kind == .switchboard
                 ? Self.jitter(base)
                 : Self.redialDelay(base, unit: Double.random(in: 0...1))
+            let scheduled = Self.effectiveRedialDelay(scheduled: jittered, retryAfter: outcome.retryAfter)
             // The grant expires before the redial would happen: no redial.
             guard scheduled < remaining else { set(.ended(.deadline)); return }
             reconnectAttempts += 1
             set(.waitingToRedial(seconds: scheduled))
-            log("attach \(config.session): redial attempt #\(reconnectAttempts) in \(Self.formatDelay(scheduled)) (backoff \(Self.formatDelay(base)), max \(Self.formatDelay(config.maxBackoff)))")
-            try? await Task.sleep(nanoseconds: UInt64(scheduled * 1_000_000_000))
+            let retryNote = outcome.retryAfter.map { ", Retry-After \(Self.formatDelay($0))" } ?? ""
+            log("attach \(config.session): redial attempt #\(reconnectAttempts) in \(Self.formatDelay(scheduled)) (backoff \(Self.formatDelay(base)), max \(Self.formatDelay(config.maxBackoff))\(retryNote))")
+            let sleepSeconds = min(max(scheduled, 0), 365 * 24 * 3600)
+            try? await Task.sleep(nanoseconds: UInt64(sleepSeconds * 1_000_000_000))
         }
+    }
+
+    /// Parses an HTTP `Retry-After` header (non-negative delay-seconds or HTTP-date).
+    static func parseRetryAfter(_ value: String?, now: Date = Date()) -> TimeInterval? {
+        guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        if let seconds = Double(raw), seconds.isFinite {
+            return seconds >= 0 ? seconds : nil
+        }
+        let formats = [
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy"
+        ]
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        for format in formats {
+            formatter.dateFormat = format
+            if let date = formatter.date(from: raw) {
+                return max(0, date.timeIntervalSince(now))
+            }
+        }
+        return nil
+    }
+
+    /// Ensures a redial wait never occurs earlier than a server-supplied `Retry-After`.
+    static func effectiveRedialDelay(scheduled: TimeInterval, retryAfter: TimeInterval?) -> TimeInterval {
+        guard let retryAfter, retryAfter.isFinite, retryAfter > 0 else { return scheduled }
+        return max(scheduled, retryAfter)
     }
 
     /// ±20 %, so many daemons restarted together do not redial in lockstep.
@@ -382,14 +428,14 @@ public actor ReverseAttachClient {
     /// The receive loop never waits on a tool: each frame is answered in its own
     /// task and the reply is queued to a single writer, so a `receive()` is
     /// always outstanding and URLSession keeps answering the runtime's pings.
-    private func dialOnce() async -> (Disposition, TimeInterval?) {
+    private func dialOnce() async -> DialOutcome {
         let gen = generation.next()
         // Owner grants: bind the presented secret under the table lock before dialling. A refused bind never opens a socket.
         let secret = currentSecret()
         var binding: OwnerTable.Binding?
         if let link = config.owner {
             guard let bound = link.table.bind(link.id, secret: secret, now: config.now()) else {
-                return (ownerRefusal(link, otherwise: .handshakeRejected(401)), nil)
+                return DialOutcome(ownerRefusal(link, otherwise: .handshakeRejected(401)))
             }
             binding = bound
         }
@@ -455,40 +501,51 @@ public actor ReverseAttachClient {
                 message = try await ws.receive()
             } catch {
                 let upDuration = attachedAt.map { Date().timeIntervalSince($0) }
-                if Task.isCancelled { return (.stop(.cancelled), upDuration) }
+                if Task.isCancelled { return DialOutcome(.stop(.cancelled), attachedDuration: upDuration) }
                 if ownerGone.isSet, let link = config.owner {
                     log("attach \(config.session): owner grant is no longer current (expired, revoked or superseded); closed")
                     finishAttached(ws)
-                    return (ownerRefusal(link, otherwise: .replaced), upDuration)
+                    return DialOutcome(ownerRefusal(link, otherwise: .replaced), attachedDuration: upDuration)
                 }
                 if deadPeer.isSet {
                     log("attach \(config.session): silent for \(Int(config.deadPeerAfter))s, aborting socket to redial")
                     lastClose = CloseRecord(code: nil, handshakeStatus: nil, at: Date())
                     finishAttached(ws)
-                    return (.redial, upDuration)
+                    return DialOutcome(.redial, attachedDuration: upDuration)
                 }
                 if pingFailed.isSet {
                     log("attach \(config.session): keepalive ping failed, aborting socket to redial")
                     lastClose = CloseRecord(code: nil, handshakeStatus: nil, at: Date())
                     finishAttached(ws)
-                    return (.redial, upDuration)
+                    return DialOutcome(.redial, attachedDuration: upDuration)
                 }
                 if let http = ws.response as? HTTPURLResponse, http.statusCode != 101, firstFrame {
-                    log("attach \(config.session): handshake rejected HTTP \(http.statusCode)")
+                    let retryAfter = http.statusCode == 429
+                        ? Self.parseRetryAfter(http.value(forHTTPHeaderField: "Retry-After"), now: config.now())
+                        : nil
+                    if let retryAfter {
+                        log("attach \(config.session): handshake rejected HTTP \(http.statusCode) (Retry-After \(Self.formatDelay(retryAfter)))")
+                    } else {
+                        log("attach \(config.session): handshake rejected HTTP \(http.statusCode)")
+                    }
                     lastClose = CloseRecord(code: nil, handshakeStatus: http.statusCode, at: Date())
-                    return (Self.disposition(handshakeStatus: http.statusCode, kind: config.kind), upDuration)
+                    return DialOutcome(
+                        Self.disposition(handshakeStatus: http.statusCode, kind: config.kind),
+                        attachedDuration: upDuration,
+                        retryAfter: retryAfter
+                    )
                 }
                 let code = ws.closeCode.rawValue
                 if code != 0, !sendFailed.isSet {
                     log("attach \(config.session): closed \(code) after \(callsServed) calls")
                     lastClose = CloseRecord(code: code, handshakeStatus: nil, at: Date())
                     finishAttached(ws)
-                    return (Self.disposition(closeCode: code, kind: config.kind), upDuration)
+                    return DialOutcome(Self.disposition(closeCode: code, kind: config.kind), attachedDuration: upDuration)
                 }
                 log("attach \(config.session): socket error \(error.localizedDescription)")
                 lastClose = CloseRecord(code: nil, handshakeStatus: nil, at: Date())
                 finishAttached(ws)
-                return (.redial, upDuration)
+                return DialOutcome(.redial, attachedDuration: upDuration)
             }
             clock.heard(at: Date())
             if firstFrame {
@@ -496,14 +553,14 @@ public actor ReverseAttachClient {
                 guard generation.accepts(gen), !Task.isCancelled else {
                     log("attach \(config.session): stale dial closed")
                     ws.cancel(with: .goingAway, reason: nil)
-                    return (.stop(.cancelled), nil)
+                    return DialOutcome(.stop(.cancelled))
                 }
                 // Owner grants: attach only while this dial's binding is still the newest and the row is live.
                 // A revoke or a newer bind during the handshake makes it stale.
                 if let link = config.owner, let bound = binding, !link.table.isCurrent(bound, now: config.now()) {
                     log("attach \(config.session): owner grant is no longer current; not attaching")
                     ws.cancel(with: .goingAway, reason: nil)
-                    return (ownerRefusal(link, otherwise: .replaced), nil)
+                    return DialOutcome(ownerRefusal(link, otherwise: .replaced))
                 }
                 firstFrame = false
                 let now = Date()
@@ -526,7 +583,7 @@ public actor ReverseAttachClient {
                 log("attach \(config.session): owner grant is no longer current; closing")
                 ws.cancel(with: .goingAway, reason: nil)
                 finishAttached(ws)
-                return (ownerRefusal(link, otherwise: .replaced), attachedAt.map { Date().timeIntervalSince($0) })
+                return DialOutcome(ownerRefusal(link, otherwise: .replaced), attachedDuration: attachedAt.map { Date().timeIntervalSince($0) })
             }
             let text: String
             switch message {
