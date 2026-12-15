@@ -158,12 +158,17 @@ public actor ConnectRoomManager {
               var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
             return base
         }
-        var items = components.queryItems ?? []
-        items.append(URLQueryItem(name: "from", value: from.joined(separator: ",")))
-        components.queryItems = items
+        // Encode `from` separately so `+` -> `%2B` only rewrites the added item, not pre-existing base query items.
+        var fromComponents = URLComponents()
+        fromComponents.queryItems = [URLQueryItem(name: "from", value: from.joined(separator: ","))]
         // URLQueryItem leaves `+` unencoded, while openab-sb form-decodes `+` as space; encode `+` as `%2B`.
-        if let encoded = components.percentEncodedQuery {
-            components.percentEncodedQuery = encoded.replacingOccurrences(of: "+", with: "%2B")
+        guard let encodedFrom = fromComponents.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B") else {
+            return base
+        }
+        if let existing = components.percentEncodedQuery, !existing.isEmpty {
+            components.percentEncodedQuery = "\(existing)&\(encodedFrom)"
+        } else {
+            components.percentEncodedQuery = encodedFrom
         }
         return components.url ?? base
     }
