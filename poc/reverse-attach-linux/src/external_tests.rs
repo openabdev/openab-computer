@@ -776,6 +776,47 @@ mod paging {
     }
 
     #[test]
+    fn small_deadline_reserves_quarter_budget_for_initialized_notification() {
+        // With a 400 ms walk deadline, min(200ms, l/4) reserves 100 ms for
+        // notifications/initialized, capping initialize at 300 ms. A 350 ms initialize
+        // would fit inside the unreserved 400 ms deadline, so the reservation is the
+        // deciding factor that cuts it off before it can starve the follow-up notification.
+        let notified = Arc::new(AtomicBool::new(false));
+        let listed = Arc::new(AtomicBool::new(false));
+        let (n_flag, l_flag) = (Arc::clone(&notified), Arc::clone(&listed));
+        let f = fake(Box::new(move |req| {
+            let id = req["id"].clone();
+            match req["method"].as_str().unwrap_or("") {
+                "initialize" => {
+                    std::thread::sleep(Duration::from_millis(350));
+                    http(
+                        "200 OK",
+                        "Mcp-Session-Id: s\r\nContent-Type: application/json\r\n",
+                        &json!({"jsonrpc":"2.0","id":id,"result":{}}).to_string(),
+                    )
+                }
+                "notifications/initialized" => {
+                    n_flag.store(true, Ordering::SeqCst);
+                    http("202 Accepted", "", "")
+                }
+                "tools/list" => {
+                    l_flag.store(true, Ordering::SeqCst);
+                    json_ok(&id, json!({"tools": [{"name": "a"}]}))
+                }
+                _ => http("400 Bad Request", "", ""),
+            }
+        }));
+        let e = External::for_test("browser", &f.url).with_deadline(Duration::from_millis(400));
+        assert!(e.tools().is_empty());
+        assert_eq!(e.last_class(), "upstream_timeout");
+        assert!(
+            !notified.load(Ordering::SeqCst),
+            "initialize should time out at the reserved budget before notifications/initialized is sent"
+        );
+        assert!(!listed.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn a_server_that_stops_reading_ends_the_request_by_the_deadline() {
         // Accepts and never reads: a request larger than the socket buffers cannot be written.
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
