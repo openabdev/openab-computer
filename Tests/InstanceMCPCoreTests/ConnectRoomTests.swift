@@ -467,6 +467,12 @@ final class ConnectRoomTests: XCTestCase {
         let baseWithQuery = URL(string: "https://sb.example.ts.net/mcp?x=1")!
         XCTAssertEqual(ConnectRoomManager.mcpURL(base: baseWithQuery, from: ["alice", "bob"]).absoluteString,
                        "https://sb.example.ts.net/mcp?x=1&from=alice,bob")
+        let baseWithPlusQuery = URL(string: "https://sb.example.ts.net/mcp?x=a+b")!
+        XCTAssertEqual(ConnectRoomManager.mcpURL(base: baseWithPlusQuery, from: ["c+d"]).absoluteString,
+                       "https://sb.example.ts.net/mcp?x=a+b&from=c%2Bd")
+        let baseWithMultiPlusQuery = URL(string: "https://sb.example.ts.net/mcp?x=a+b&y=1+2")!
+        XCTAssertEqual(ConnectRoomManager.mcpURL(base: baseWithMultiPlusQuery, from: ["alice", "b+c"]).absoluteString,
+                       "https://sb.example.ts.net/mcp?x=a+b&y=1+2&from=alice,b%2Bc")
     }
 
     func testRouteFromAllowlistSwitchAndBacklogPreservation() async throws {
