@@ -410,8 +410,8 @@ final class OwnerGrantPairingTests: XCTestCase {
         let store = MemoryGrantStore()
         let mgr = AttachManager(
             server: testServer(),
-            store: store,
             ownerGate: FakeOwnerGate(.allowed),
+            store: store,
             clock: { clock.now() }
         )
         let endpoint = MCPHTTPEndpoint(
