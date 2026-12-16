@@ -1,9 +1,13 @@
 name: Linux systemd units (optional)
 
-# The tests that need a real `systemd --user` manager: the containment self-test, the hardening
-# probes and the CLI-child signal tests (docs/requirements/linux-browser-tier.md, section 3.3,
-# "optional per-PR systemd job"). They are `#[ignore]`d in `cargo test` and run here with
-# OAB_L2_SYSTEMD=1.
+# The tests that need a real `systemd --user` manager:
+#   - `transient-units`: the containment self-test, the hardening probes and the CLI-child signal
+#     tests (docs/requirements/linux-browser-tier.md, section 3.3, "optional per-PR systemd job").
+#     They are `#[ignore]`d in `cargo test` and run here with OAB_L2_SYSTEMD=1.
+#   - `restricted-userns`: exercises the #222/#225 fallback on Ubuntu 24.04 (amd64 and arm64) with
+#     kernel.apparmor_restrict_unprivileged_userns=1, asserting reduced mode (`systemd`),
+#     `hardening_mount=dropped`, `hardening_unverified=kernel_tunables,control_groups,kernel_modules`,
+#     and a successful managed Chromium launch with the per-browser AppArmor profile.
 #
 # Optional on purpose: a separate workflow, not a job of `CI`, so it cannot change the result of a
 # required check, and it is not itself required. Where the runner cannot provide a user manager the
@@ -90,5 +94,171 @@ jobs:
           left=$(systemctl --user list-units 'oab-l4-test-*' --all --no-legend | wc -l)
           if [ "$left" -ne 0 ]; then
             systemctl --user list-units 'oab-l4-test-*' --all --no-legend
+            exit 1
+          fi
+
+  restricted-userns:
+    name: Restricted userns (${{ matrix.arch }}, optional)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: poc/reverse-attach-linux
+          key: systemd-${{ matrix.arch }}
+      - name: Ensure kernel.apparmor_restrict_unprivileged_userns=1
+        run: |
+          set -euo pipefail
+          f=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          test -e "$f"
+          if [ "$(cat "$f")" != 1 ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+          fi
+          test "$(cat "$f")" = 1
+      - id: um
+        name: Provide a user manager (linger, the per-user service of the runner uid, XDG_RUNTIME_DIR)
+        # Never fails the job: it only answers whether a manager is there.
+        run: |
+          set -u
+          uid=$(id -u)
+          rt="/run/user/$uid"
+          available=false
+          if [ -d /run/systemd/system ]; then
+            sudo loginctl enable-linger "$USER" || true
+            sudo systemctl start "user@${uid}.service" || true
+            for _ in $(seq 1 30); do
+              state=$(XDG_RUNTIME_DIR="$rt" systemctl --user is-system-running 2>/dev/null || true)
+              if [ -S "$rt/bus" ] && { [ "$state" = running ] || [ "$state" = degraded ]; }; then
+                available=true
+                break
+              fi
+              sleep 2
+            done
+          fi
+          if [ "$available" = true ]; then
+            {
+              echo "XDG_RUNTIME_DIR=$rt"
+              echo "DBUS_SESSION_BUS_ADDRESS=unix:path=$rt/bus"
+            } >> "$GITHUB_ENV"
+          fi
+          echo "available=$available" >> "$GITHUB_OUTPUT"
+      - name: No user manager on this runner
+        if: steps.um.outputs.available != 'true'
+        run: echo "::notice::no systemd user manager on this runner; the restricted-userns test was skipped (this job is optional)"
+      - name: Build the binary and the end-to-end harness
+        if: steps.um.outputs.available == 'true'
+        working-directory: poc/reverse-attach-linux
+        run: |
+          set -euo pipefail
+          cargo build --release
+          cargo test --release --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null and .target.name == "oab-computer") | .executable' \
+            | tail -n 1 > "$RUNNER_TEMP/harness-path"
+          test -x "$(cat "$RUNNER_TEMP/harness-path")"
+      - name: Preflight (with per-browser AppArmor profile) and browser install
+        if: steps.um.outputs.available == 'true'
+        run: |
+          set -euo pipefail
+          bin="$PWD/poc/reverse-attach-linux/target/release/oab-computer"
+          tmp=$(mktemp -d "$RUNNER_TEMP/oab-userns-smoke.XXXXXX")
+          echo "SMOKE_TMP=$tmp" >> "$GITHUB_ENV"
+          export HOME="$tmp/home"
+          export XDG_DATA_HOME="$HOME/.local/share"
+          mkdir -p "$HOME" "$XDG_DATA_HOME"
+          {
+            echo "HOME=$HOME"
+            echo "XDG_DATA_HOME=$XDG_DATA_HOME"
+          } >> "$GITHUB_ENV"
+          "$bin" browser preflight --root-actions > "$tmp/root-actions.tsv" || true
+          while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            act=${line%%$'\t'*}
+            echo "root action: $act"
+            sh -c "$act"
+          done < "$tmp/root-actions.tsv"
+          "$bin" browser install
+      - name: Launch managed Chromium and assert reduced mode and unverified tokens
+        if: steps.um.outputs.available == 'true'
+        run: |
+          set -euo pipefail
+          bin="$PWD/poc/reverse-attach-linux/target/release/oab-computer"
+          harness=$(cat "$RUNNER_TEMP/harness-path")
+          unit="oab-l4-test-userns-$$"
+          log="$SMOKE_TMP/e2e.log"
+          : > "$log"
+          echo "SMOKE_UNIT=$unit" >> "$GITHUB_ENV"
+          systemd-run --user --quiet --collect --unit "$unit" \
+            -E HOME="$HOME" -E XDG_DATA_HOME="$XDG_DATA_HOME" \
+            -E OAB_L2_E2E=1 -E OAB_L2_E2E_BASE="$XDG_DATA_HOME" -E OAB_L2_E2E_OUT="$log" \
+            "$harness" --ignored --test-threads=1 e2e_daemon_harness
+          for _ in $(seq 1 240); do
+            grep -q '^READY \|^TOOLS_LIST_FAILED ' "$log" && break
+            sleep 1
+          done
+          cat "$log"
+          grep -q '^READY ' "$log"
+          grep -q '^NAVIGATE ok$' "$log"
+          grep -q '^SNAPSHOT_HAS_TEXT true$' "$log"
+          grep -q '^CONTAINMENT systemd$' "$log"
+
+          status_out=$("$bin" browser status --json --retry)
+          echo "$status_out"
+          status_json=$(printf '%s\n' "$status_out" | grep '^{' | tail -n 1)
+          python3 - "$status_json" <<'PY'
+          import json, sys
+          s = json.loads(sys.argv[1])
+          assert s["containment"] == "systemd", f"containment={s.get('containment')!r}"
+          assert s["hardening_base"] == "partial", f"hardening_base={s.get('hardening_base')!r}"
+          assert s["hardening_mount"] == "dropped", f"hardening_mount={s.get('hardening_mount')!r}"
+          assert s["hardening_unverified"] == "kernel_tunables,control_groups,kernel_modules", (
+              f"hardening_unverified={s.get('hardening_unverified')!r}"
+          )
+          assert s["state"] == "installed", f"state={s.get('state')!r}"
+          PY
+
+          systemctl --user kill --kill-who=main --signal=KILL "$unit.service" || true
+          install_dir="$XDG_DATA_HOME/oab-computer/playwright"
+          left=1
+          for _ in $(seq 1 300); do
+            survivors=""
+            for p in /proc/[0-9]*; do
+              exe=$(readlink "$p/exe" 2>/dev/null || true)
+              case "$exe" in
+                "$install_dir"/*) survivors="$survivors ${p#/proc/}" ;;
+              esac
+            done
+            if [ -z "$survivors" ]; then
+              left=0
+              break
+            fi
+            sleep 0.2
+          done
+          test "$left" -eq 0
+      - name: Nothing left behind
+        if: always() && steps.um.outputs.available == 'true'
+        run: |
+          set -euo pipefail
+          if [ -n "${SMOKE_UNIT:-}" ]; then
+            systemctl --user stop "$SMOKE_UNIT.service" >/dev/null 2>&1 || true
+            systemctl --user reset-failed "$SMOKE_UNIT.service" >/dev/null 2>&1 || true
+          fi
+          if [ -n "${SMOKE_TMP:-}" ]; then
+            rm -rf "$SMOKE_TMP"
+          fi
+          left=$(systemctl --user list-units 'oab-l[45]-test-*' --all --no-legend | wc -l)
+          if [ "$left" -ne 0 ]; then
+            systemctl --user list-units 'oab-l[45]-test-*' --all --no-legend
             exit 1
           fi
