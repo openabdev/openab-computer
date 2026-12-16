@@ -113,7 +113,8 @@ fn the_recorded_refusal_is_reported_by_class() {
     );
 
     // Without D17 refusal.json, daemon_status.json is reported, and corrupt records report unreadable.
-    std::fs::remove_file(root.abs_path().join("run").join(crate::run_record::REFUSAL_NAME)).unwrap();
+    let refusal_path = root.abs_path().join("run").join(crate::run_record::REFUSAL_NAME);
+    std::fs::remove_file(refusal_path).unwrap();
     let x = gather(&t.base(), true, None, &Tables(HashMap::new()), &|| {
         Err(UNVERIFIED)
     });

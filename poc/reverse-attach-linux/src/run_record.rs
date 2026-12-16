@@ -361,7 +361,7 @@ fn write_slot_atomic(root: &Root, name: &str, allowed: &[&str], class: &str) -> 
             Some(st) => {
                 let is_reg = rustix::fs::FileType::from_raw_mode(st.st_mode)
                     == rustix::fs::FileType::RegularFile;
-                if is_reg && st.st_size >= 0 && (st.st_size as usize) <= RUN_RECORD_CAP {
+                if is_reg && st.st_size >= 0 && (st.st_size as u64) <= RUN_RECORD_CAP {
                     let (cur_bytes, _) = state::read_file_id(&run, name, RUN_RECORD_CAP)?;
                     return state::write_record_cas(&run, name, body.as_bytes(), &cur_bytes);
                 }

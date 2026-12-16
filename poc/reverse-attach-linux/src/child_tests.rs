@@ -872,6 +872,12 @@ fn a_run_directory_too_full_to_sweep_is_its_own_class_and_starts_nothing() {
 
 #[test]
 fn verify_now_persists_and_clears_daemon_status_without_clobbering_concurrent_writes() {
+    struct EmptySrc;
+    impl crate::procnet::Source for EmptySrc {
+        fn table(&self, _: &str) -> std::io::Result<String> {
+            Ok(String::new())
+        }
+    }
     struct HookMech {
         root: state::Root,
     }
@@ -881,7 +887,12 @@ fn verify_now_persists_and_clears_daemon_status_without_clobbering_concurrent_wr
             run_record::daemon_status_set(&self.root, UNVERIFIED).unwrap();
             Ok(SYSTEMD)
         }
-        fn spawn(&self, _: Mode, _: crate::containment::SpawnKind, _: &crate::containment::Launch) -> std::io::Result<crate::containment::Spawned> {
+        fn spawn(
+            &self,
+            _: Mode,
+            _: crate::containment::SpawnKind,
+            _: &crate::containment::Launch,
+        ) -> std::io::Result<crate::containment::Spawned> {
             unreachable!()
         }
         fn stop_unit(&self, _: &str) {}
@@ -889,12 +900,11 @@ fn verify_now_persists_and_clears_daemon_status_without_clobbering_concurrent_wr
 
     let fx = Fx::new(GOOD);
     let probe_fn = || Ok(SYSTEMD);
-    let empty_tables = crate::procnet::Tables(std::collections::HashMap::new());
 
     // 1) Failing verify_now records daemon_status.json and probe::gather reports it.
     let s_fail = sup(&fx, Err(UNVERIFIED));
     s_fail.sup.verify_now();
-    let status = crate::probe::gather(fx.t.base(), false, None, &empty_tables, &probe_fn);
+    let status = crate::probe::gather(&fx.t.base(), false, None, &EmptySrc, &probe_fn);
     assert_eq!(status.refusal, UNVERIFIED);
 
     // 2) Interleaving during verify_now: seed daemon_not_unit_main, then during avail.get()
