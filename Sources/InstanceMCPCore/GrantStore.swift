@@ -30,7 +30,7 @@ public struct PersistedGrant: Codable, Sendable, Equatable {
     /// `observe`, #59). Display only: `ToolProfile.resolve(stored:requested:)` never
     /// lets it widen `profile`. Absent in files written by 0.8.x, ignored by them.
     public var requestedProfile: String?
-    /// Stable computer identity (#384). Absent in files written before #384;
+    /// Stable `computer_id` routing label (#384, #389). Absent in files written before #384;
     /// `AttachManager.resume` populates it from `ComputerIdentity.current()`.
     public var computerId: String?
     /// Not encoded into the record file; carried to and from the secret store.

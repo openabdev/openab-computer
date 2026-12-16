@@ -129,7 +129,7 @@ public actor ReverseAttachClient {
         /// Owner grants only: the owner row every dial must bind before it may attach.
         /// nil for observe grants and switchboard dials.
         public var owner: OwnerLink? = nil
-        /// Stable computer identity for `/tools/attach/{session}/{computer_id}` (#384).
+        /// Stable `computer_id` routing label for `/tools/attach/{session}/{computer_id}` (#384, #389).
         /// When nil/empty, `attachURL` uses the legacy `/tools/attach/{session}` route.
         public var computerId: String? = nil
         /// The clock for every owner-binding check. Tests pass a fake one.

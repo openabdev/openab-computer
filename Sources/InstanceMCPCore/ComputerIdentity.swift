@@ -2,8 +2,18 @@ import CryptoKit
 import Foundation
 import IOKit
 
-/// Stable, collision-free computer identity (`computer_id`) for multi-computer
-/// reverse-attach (`openab-computer#384`, `openab-pty#123`).
+/// Stable `computer_id` routing label for multi-computer reverse-attach
+/// (`openab-computer#384`, `openab-computer#389`, `openab-pty#123`).
+///
+/// Threat model (`#389`):
+/// - `computer_id` is a **routing label, not an identity claim** or authentication boundary.
+/// - It is derived from controllable inputs (hostname + machine id) and exposed in attach URLs,
+///   grant JSON, mint responses, runtime audit records (`computer={computer}`), and tool-name
+///   prefixes (`<computer>__<tool>`). Anyone who can read those surfaces learns the label, and a
+///   caller holding the admin credential can mint a secret for another computer's slot (the runtime
+///   verifies `(session, computer_id)` + secret hash, not cryptographic possession of the machine).
+/// - Verifiable computer identity, if ever needed, requires its own design (keypair signing or
+///   runtime-registered certificates); a longer hash does not provide it.
 ///
 /// Format contract (shared with `openab-pty` `ToolsHub` and `poc/reverse-attach-linux`):
 /// - Matches `[a-zA-Z0-9_-]{1,64}`
@@ -15,8 +25,9 @@ import IOKit
 ///   run to `-`, trims leading/trailing `-`, truncates to 51 chars (trimming trailing `-`),
 ///   and falls back to `"computer"` if empty.
 /// - `machine_id` on macOS is `IOPlatformUUID` (hardware UUID, stable across restarts
-///   and app reinstalls), falling back to a persisted UUID in Application Support,
-///   then `ProcessInfo.processInfo.hostName`.
+///   and app reinstalls), falling back to a persisted lowercase UUID in Application Support,
+///   then `ProcessInfo.processInfo.hostName`. (Linux fallback generates 32 lowercase hex chars;
+///   both are SHA-256 hashed in `derive(hostname:machineId:)`, keeping final `computer_id` parity.)
 public enum ComputerIdentity {
     public static let maxLength = 64
     private static let maxLabelLength = 51
@@ -52,7 +63,7 @@ public enum ComputerIdentity {
     /// Shared with `conformance/reverse_attach_vectors.json` and Rust `computer_id::derive`.
     public static func derive(hostname: String, machineId: String) -> String {
         let label = sanitizeHostLabel(hostname)
-        let cleanMachine = machineId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanMachine = asciiLowercased(machineId.trimmingCharacters(in: .whitespacesAndNewlines))
         guard !cleanMachine.isEmpty else {
             return label
         }
@@ -78,10 +89,24 @@ public enum ComputerIdentity {
         }
     }
 
+    private static func asciiLowercased(_ raw: String) -> String {
+        var out = ""
+        out.unicodeScalars.reserveCapacity(raw.unicodeScalars.count)
+        for scalar in raw.unicodeScalars {
+            if scalar.value >= 0x41 && scalar.value <= 0x5A,
+               let lower = UnicodeScalar(scalar.value + 0x20) {
+                out.unicodeScalars.append(lower)
+            } else {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
+    }
+
     static func sanitizeHostLabel(_ raw: String) -> String {
         // Strip common Bonjour `.local` suffix before sanitizing.
         let stripped: String
-        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lower = asciiLowercased(raw.trimmingCharacters(in: .whitespacesAndNewlines))
         if lower.hasSuffix(".local") {
             stripped = String(lower.dropLast(".local".count))
         } else {
@@ -127,26 +152,120 @@ public enum ComputerIdentity {
 
     /// Fallback persistent ID in `~/Library/Application Support/oab-computer/computer-id`
     /// if IOKit is ever unavailable.
-    private static func readOrCreatePersistedMachineId() -> String? {
-        let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/oab-computer")
-        let file = dir.appendingPathComponent("computer-id")
-        if let existing = try? String(contentsOf: file, encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !existing.isEmpty {
+    ///
+    /// Hardened (#389):
+    /// - Created directory uses mode `0700` and created file uses mode `0600`; existing
+    ///   directory/file is accepted iff it is a non-symlink owned by `geteuid()` with no
+    ///   group/other bits (`(mode & 0o077) == 0`, e.g. `0700`/`0500` dir or `0600`/`0400` file).
+    /// - Legacy fallback dirs/files with group/other bits (e.g. `0755`/`0644`) are intentionally
+    ///   rejected (fail-closed) rather than silently `chmod`-migrated.
+    /// - An existing blank file is rejected rather than silently overwritten.
+    /// - New files are published with `renamex_np(..., RENAME_EXCL)` so concurrent creators
+    ///   never overwrite each other; a creator that loses with `EEXIST` unlinks its temp file
+    ///   and re-reads the winner's validated file.
+    static func readOrCreatePersistedMachineId(
+        at file: URL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/oab-computer/computer-id"),
+        expectedUid: uid_t = geteuid(),
+        beforePublish: (@Sendable () -> Void)? = nil
+    ) -> String? {
+        let dir = file.deletingLastPathComponent()
+        guard ensurePrivateDirectory(dir, expectedUid: expectedUid) else { return nil }
+
+        switch readValidatedPersistedMachineId(at: file, expectedUid: expectedUid) {
+        case .ok(let existing):
             return existing
+        case .invalid:
+            return nil
+        case .notFound:
+            break
         }
+
         let generated = UUID().uuidString.lowercased()
+        let tmp = dir.appendingPathComponent("computer-id.tmp.\(UUID().uuidString)")
+        let tmpFd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard tmpFd >= 0 else { return nil }
+
+        let bytes = Array(generated.utf8)
+        let written = bytes.withUnsafeBytes { ptr -> Int in
+            guard let base = ptr.baseAddress else { return 0 }
+            return write(tmpFd, base, bytes.count)
+        }
+        let chmodOk = fchmod(tmpFd, 0o600) == 0
+        close(tmpFd)
+
+        guard written == bytes.count, chmodOk else {
+            unlink(tmp.path)
+            return nil
+        }
+
+        beforePublish?()
+
+        if renamex_np(tmp.path, file.path, UInt32(RENAME_EXCL)) == 0 {
+            return generated
+        }
+        let publishErr = errno
+        unlink(tmp.path)
+        if publishErr == EEXIST {
+            if case .ok(let winner) = readValidatedPersistedMachineId(at: file, expectedUid: expectedUid) {
+                return winner
+            }
+        }
+        return nil
+    }
+
+    private enum PersistedReadResult {
+        case ok(String)
+        case notFound
+        case invalid
+    }
+
+    private static func readValidatedPersistedMachineId(
+        at file: URL,
+        expectedUid: uid_t
+    ) -> PersistedReadResult {
+        let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            return errno == ENOENT ? .notFound : .invalid
+        }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == expectedUid,
+              (st.st_mode & 0o077) == 0 else {
+            return .invalid
+        }
+        var buf = [UInt8](repeating: 0, count: 256)
+        let n = read(fd, &buf, buf.count)
+        guard n > 0, let raw = String(bytes: buf[0..<n], encoding: .utf8) else {
+            return .invalid
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? .invalid : .ok(trimmed)
+    }
+
+    private static func ensurePrivateDirectory(_ dir: URL, expectedUid: uid_t) -> Bool {
+        var st = stat()
+        if lstat(dir.path, &st) == 0 {
+            return (st.st_mode & S_IFMT) == S_IFDIR
+                && st.st_uid == expectedUid
+                && (st.st_mode & 0o077) == 0
+        }
+        guard errno == ENOENT else { return false }
         do {
             try FileManager.default.createDirectory(
                 at: dir,
                 withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700]
             )
-            try generated.write(to: file, atomically: true, encoding: .utf8)
-            return generated
         } catch {
-            return nil
+            return false
         }
+        chmod(dir.path, 0o700)
+        guard lstat(dir.path, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFDIR
+            && st.st_uid == expectedUid
+            && (st.st_mode & 0o077) == 0
     }
 }

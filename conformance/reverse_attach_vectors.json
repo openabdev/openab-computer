@@ -43,7 +43,9 @@
     {"hostname": "very-long-hostname-that-exceeds-fifty-one-characters-in-length-by-a-lot", "machine_id": "12345678-1234-1234-1234-1234567890ab", "expect": "very-long-hostname-that-exceeds-fifty-one-character-f4a29bc68178"},
     {"hostname": "MyHost.local", "machine_id": "", "expect": "myhost"},
     {"hostname": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbb", "machine_id": "12345678-1234-1234-1234-1234567890ab", "expect": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-f4a29bc68178"},
-    {"hostname": "café-host", "machine_id": "12345678-1234-1234-1234-1234567890ab", "expect": "caf-host-f4a29bc68178"}
+    {"hostname": "café-host", "machine_id": "12345678-1234-1234-1234-1234567890ab", "expect": "caf-host-f4a29bc68178"},
+    {"hostname": "\u212Aelvin-host", "machine_id": "12345678-1234-1234-1234-1234567890ab", "expect": "elvin-host-f4a29bc68178"},
+    {"hostname": "host", "machine_id": "\u212A123", "expect": "host-746bbf88c07a"}
   ],
   "computer_id_validation": [
     {"id": "mac-f4a29bc68178", "valid": true},
