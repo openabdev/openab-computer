@@ -38,7 +38,7 @@ public final class PlaywrightInstaller: @unchecked Sendable {
     /// framework signature check.
     public static func standard(root: URL,
                                 stopManaged: @escaping @Sendable () async -> Void,
-                                invalidateLaunch: @escaping @Sendable () async -> Void = {},
+                                invalidateLaunch: @escaping @Sendable () async -> Void,
                                 verifyServing: @escaping @Sendable () async -> Bool,
                                 onRemoved: @escaping @Sendable () -> Void,
                                 log: @escaping @Sendable (String) -> Void,
@@ -60,7 +60,7 @@ public final class PlaywrightInstaller: @unchecked Sendable {
          freeDisk: @escaping @Sendable (URL) -> Int64, now: @escaping @Sendable () -> Date,
          lockTries: Int, lockInterval: UInt64, npmTimeout: TimeInterval, healthTimeout: TimeInterval,
          stopManaged: @escaping @Sendable () async -> Void,
-         invalidateLaunch: @escaping @Sendable () async -> Void = {},
+         invalidateLaunch: @escaping @Sendable () async -> Void,
          verifyServing: @escaping @Sendable () async -> Bool,
          onRemoved: @escaping @Sendable () -> Void, log: @escaping @Sendable (String) -> Void,
          chromeChecker: any InstalledChromeChecking = InstalledChromeChecker()) {

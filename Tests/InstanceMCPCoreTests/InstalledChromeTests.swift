@@ -787,6 +787,58 @@ final class InstalledChromeStartCheckTests: XCTestCase {
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: tree.root.appendingPathComponent("install.json").path))
     }
+
+    func testNilChromeRemoveAfterBeforeCheckDrainsAndRefusesLaunch() async throws {
+        let (tree, chrome, locator) = try setup(StubChromeVerifier())
+        defer { withExtendedLifetime(tree) {} }
+        try record(tree, chrome, systemChrome: false)
+        guard case .success(let spec) = locator.locate() else { return XCTFail() }
+        XCTAssertNil(spec.chromeAppPath)
+
+        let gate = locator.launchGate(for: spec)
+        XCTAssertNil(gate(.before))
+
+        let drained = MutableBox(false)
+        let drainTask = Task {
+            await locator.invalidateAndDrain()
+            drained.value = true
+        }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertFalse(drained.value, "invalidateAndDrain must wait while pre-spawn token is in flight")
+
+        _ = gate(.failed)
+        await drainTask.value
+        XCTAssertTrue(drained.value)
+
+        let launcher = FakeLauncher(.healthy)
+        let t = ManagedPlaywrightTransport(
+            spec: spec,
+            launcher: launcher,
+            initializeTimeout: 2,
+            launchGate: gate
+        )
+        do {
+            try await t.healthCheck()
+            XCTFail("expected post-drain nil-Chrome launch to refuse")
+        } catch let e as PlaywrightTransportError {
+            XCTAssertEqual(e.errorClass, "playwright_not_installed")
+        }
+        XCTAssertEqual(launcher.launches, 0)
+
+        let t2 = ManagedPlaywrightTransport(
+            spec: spec,
+            launcher: launcher,
+            initializeTimeout: 2,
+            launchGate: locator.launchGate(for: spec)
+        )
+        do {
+            try await t2.healthCheck()
+            XCTFail("expected post-drain nil-Chrome launchGate(for: spec) to refuse")
+        } catch let e as PlaywrightTransportError {
+            XCTAssertEqual(e.errorClass, "playwright_not_installed")
+        }
+        XCTAssertEqual(launcher.launches, 0)
+    }
 }
 
 private actor StopManagedGate {

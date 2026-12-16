@@ -189,7 +189,18 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
             }
             if mismatch { return .init(errorClass: "playwright_not_installed") }
         }
-        guard let raw = chromeAppPath else { forgetChromeCheck(); return nil }
+        guard let raw = chromeAppPath else {
+            let invalidated: Bool = lock.withLock {
+                last = nil; pending = nil; staged = nil
+                if let expectedGeneration, generation != expectedGeneration { return true }
+                return false
+            }
+            if invalidated {
+                releaseGateToken(token)
+                return .init(errorClass: "playwright_not_installed")
+            }
+            return nil
+        }
         let appPath = Self.standardized(raw)
         lock.withLock { staged = nil }
         for attempt in 0..<2 {
