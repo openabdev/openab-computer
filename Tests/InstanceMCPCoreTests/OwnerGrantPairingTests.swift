@@ -557,6 +557,85 @@ final class OwnerGrantPairingTests: XCTestCase {
             }
         }
     }
+
+    func testUIAndCLIInputWiringBearerDefaultWhitespaceRejectionAndBoundRedemption() async throws {
+        let gate = FakeOwnerGate(.allowed)
+        let verifier = ToggleVerifier(allow: true)
+        let mgr = AttachManager(
+            server: testServer(),
+            ownerGate: gate,
+            verifyTailnetHost: { host in await verifier.verify(host) }
+        )
+
+        // 1) Empty UI field / omitted CLI flag -> bearer default (expectedPrincipal == nil).
+        let uiBearer = OwnerPairingCodeInput(rawSession: "", rawExpectedPrincipal: "", duration: 3600)
+        XCTAssertNil(uiBearer.expectedPrincipal)
+        let cliBearer = try OwnerPairingCodeCLI.parse([])
+        XCTAssertNil(cliBearer.expectedPrincipal)
+        let bearerCode = try await OwnerPairingCodeCLI.run(cliBearer, attach: mgr)
+        XCTAssertNil(bearerCode.expectedPrincipal)
+        let bearerRedeem = await mgr.redeemOwnerPairingCode(
+            code: bearerCode.code,
+            runtimeURL: URL(string: "wss://sb.tail1234.ts.net/ws")!,
+            session: "any-sess",
+            principal: "anyone@example.com"
+        )
+        guard case .ok(let bearerGrant) = bearerRedeem else {
+            return XCTFail("expected bearer code to redeem for any principal, got \(bearerRedeem)")
+        }
+        await mgr.revoke(bearerGrant.id)
+
+        // 2) Whitespace-only UI input / CLI flag must NOT silently downgrade to bearer.
+        let uiWhitespace = OwnerPairingCodeInput(rawSession: "", rawExpectedPrincipal: "   \t ", duration: 3600)
+        XCTAssertNotNil(uiWhitespace.expectedPrincipal)
+        do {
+            _ = try await mgr.createOwnerPairingCode(
+                ttl: uiWhitespace.duration,
+                sessionHint: uiWhitespace.sessionHint,
+                expectedPrincipal: uiWhitespace.expectedPrincipal
+            )
+            XCTFail("expected badRequest for whitespace-only UI expectedPrincipal")
+        } catch let f as AttachManager.Failure {
+            XCTAssertEqual(f, .badRequest("expected_principal must not be empty"))
+        }
+
+        let cliWhitespace = try OwnerPairingCodeCLI.parse(["--expected-principal", "   "])
+        do {
+            _ = try await OwnerPairingCodeCLI.run(cliWhitespace, attach: mgr)
+            XCTFail("expected badRequest for whitespace-only CLI expectedPrincipal")
+        } catch let f as AttachManager.Failure {
+            XCTAssertEqual(f, .badRequest("expected_principal must not be empty"))
+        }
+
+        // 3) Bound issuance through CLI/UI wiring refuses mismatched principal and redeems for bound principal.
+        let uiBound = OwnerPairingCodeInput(rawSession: "s1", rawExpectedPrincipal: " alice@example.com ", duration: 3600)
+        let cliBound = try OwnerPairingCodeCLI.parse(["--session", "s1", "--ttl", "3600", "--expected-principal", "alice@example.com"])
+        XCTAssertEqual(cliBound.sessionHint, uiBound.sessionHint)
+        let boundCode = try await OwnerPairingCodeCLI.run(cliBound, attach: mgr)
+        XCTAssertEqual(boundCode.expectedPrincipal, "alice@example.com")
+
+        let mismatch = await mgr.redeemOwnerPairingCode(
+            code: boundCode.code,
+            runtimeURL: URL(string: "wss://sb.tail1234.ts.net/ws")!,
+            session: "s1",
+            principal: "bob@example.com"
+        )
+        guard case .failure(let mismatchFailure) = mismatch else {
+            return XCTFail("expected mismatch failure for bob@example.com")
+        }
+        XCTAssertEqual(mismatchFailure.status, .forbidden)
+
+        let matched = await mgr.redeemOwnerPairingCode(
+            code: boundCode.code,
+            runtimeURL: URL(string: "wss://sb.tail1234.ts.net/ws")!,
+            session: "s1",
+            principal: "alice@example.com"
+        )
+        guard case .ok(let boundGrant) = matched else {
+            return XCTFail("expected bound code to redeem for alice@example.com, got \(matched)")
+        }
+        await mgr.revoke(boundGrant.id)
+    }
 }
 
 private final class MemoryGrantStore: GrantStore, @unchecked Sendable {

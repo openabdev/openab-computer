@@ -725,7 +725,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         guard let attach, let input = standaloneOwnerGrantInput() else { return }
         Task {
             do {
-                let pairing = try await attach.createOwnerPairingCode(ttl: input.duration, sessionHint: input.sessionHint)
+                let pairing = try await attach.createOwnerPairingCode(
+                    ttl: input.duration,
+                    sessionHint: input.sessionHint,
+                    expectedPrincipal: input.expectedPrincipal
+                )
                 showPairingCodeAlert(pairing)
             } catch let failure as AttachManager.Failure {
                 showOwnerGrantFailure(failure.description)
@@ -736,17 +740,19 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         }
     }
 
-    private func standaloneOwnerGrantInput() -> (sessionHint: String?, duration: TimeInterval)? {
+    private func standaloneOwnerGrantInput() -> OwnerPairingCodeInput? {
         let alert = NSAlert()
         alert.alertStyle = .critical
         alert.messageText = "Create owner grant pairing code"
         alert.informativeText = "Generates a one-time pairing code (valid 10 minutes) that an agent can redeem over direct :8444 /attach for full owner control of this Mac. Touch ID or your password is asked next."
-        let sessionField = NSTextField(frame: NSRect(x: 0, y: 66, width: 320, height: 24))
+        let sessionField = NSTextField(frame: NSRect(x: 0, y: 96, width: 320, height: 24))
         sessionField.placeholderString = "Optional session name (e.g. mac)"
         let sessionHintLabel = NSTextField(wrappingLabelWithString: "Leave blank or enter the session on this Mac (e.g. mac), not the pod/connection name.")
-        sessionHintLabel.frame = NSRect(x: 0, y: 32, width: 320, height: 28)
+        sessionHintLabel.frame = NSRect(x: 0, y: 62, width: 320, height: 28)
         sessionHintLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         sessionHintLabel.textColor = .secondaryLabelColor
+        let expectedPrincipalField = NSTextField(frame: NSRect(x: 0, y: 32, width: 320, height: 24))
+        expectedPrincipalField.placeholderString = "Optional expected principal (default: bearer)"
         let lifetime = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 320, height: 26), pullsDown: false)
         let options: [(String, TimeInterval)] = [("1 hour", 3600), ("24 hours", 86400),
                                                  ("365 days", AttachManager.ownerGrantMaxSeconds)]
@@ -754,17 +760,21 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             lifetime.addItem(withTitle: title)
             lifetime.lastItem?.tag = Int(seconds)
         }
-        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 94))
+        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 124))
         accessory.addSubview(sessionField)
         accessory.addSubview(sessionHintLabel)
+        accessory.addSubview(expectedPrincipalField)
         accessory.addSubview(lifetime)
         alert.accessoryView = accessory
         alert.addButton(withTitle: "Continue")
         alert.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return nil }
-        let rawSession = sessionField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (rawSession.isEmpty ? nil : rawSession, TimeInterval(lifetime.selectedItem?.tag ?? Int(AttachManager.defaultTTL)))
+        return OwnerPairingCodeInput(
+            rawSession: sessionField.stringValue,
+            rawExpectedPrincipal: expectedPrincipalField.stringValue,
+            duration: TimeInterval(lifetime.selectedItem?.tag ?? Int(AttachManager.defaultTTL))
+        )
     }
 
     static func maskedPairingCode(_ code: String) -> String {

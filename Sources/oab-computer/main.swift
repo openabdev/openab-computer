@@ -44,6 +44,42 @@ if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "rotate-token
     }
 }
 
+// Subcommand: `oab-computer create-owner-pairing-code [--session <name>] [--ttl <secs>] [--expected-principal <principal>]`.
+if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "create-owner-pairing-code" {
+    let parsed: OwnerPairingCodeCLI.Parsed
+    do {
+        parsed = try OwnerPairingCodeCLI.parse(Array(CommandLine.arguments.dropFirst(2)))
+    } catch {
+        fputs("create-owner-pairing-code: \(error)\n", stderr)
+        exit(2)
+    }
+    if parsed.showHelp {
+        print(OwnerPairingCodeCLI.usage)
+        exit(0)
+    }
+    let semaphore = DispatchSemaphore(value: 0)
+    var exitStatus: Int32 = 1
+    Task {
+        defer { semaphore.signal() }
+        let attach = AttachManager(
+            grantStore: nil,
+            ownerStore: nil,
+            ownerGate: LocalAuthOwnerGate(),
+            ownerMaxSeconds: AttachManager.ownerGrantMaxSeconds
+        )
+        do {
+            let pairing = try await OwnerPairingCodeCLI.run(parsed, attach: attach)
+            print("pairing_code=\(pairing.code) expires_at=\(ISO8601DateFormatter().string(from: pairing.expiresAt))")
+            exitStatus = 0
+        } catch {
+            fputs("create-owner-pairing-code: \(error)\n", stderr)
+            exitStatus = 1
+        }
+    }
+    semaphore.wait()
+    exit(exitStatus)
+}
+
 struct Options {
     var path = "/mcp"
     var allowLogins: Set<String> = []
@@ -81,6 +117,7 @@ func usage() -> Never {
                         [--allow-login <email>]... (--token <str> | --token-file <path>)
                         [--quiet] [--menu-bar] [--public-url <https://…/mcp>]
            oab-computer rotate-token [--token-file <path>]
+           oab-computer create-owner-pairing-code [--session <name>] [--ttl <secs>] [--expected-principal <principal>]
 
     With no arguments (a Finder launch): starts the menu bar app and binds only the node's
     tailnet IPv4 address on port 8444 with TLS, with a bearer token at ~/.config/oab-computer/token
