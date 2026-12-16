@@ -523,6 +523,7 @@ fn a_label_with_unprivileged_userns_exits_77_and_any_other_label_does_not() {
             "unprivileged_userns//&oab-computer-chromium-b14d4180 (enforce)\n",
             77,
         ),
+        ("unprivileged_userns (kill)\n", 77),
         // A complain-mode label denies nothing: no reduction.
         ("unprivileged_userns (complain)\n", 0),
         ("unprivileged_userns (unconfined)\n", 0),
@@ -533,8 +534,13 @@ fn a_label_with_unprivileged_userns_exits_77_and_any_other_label_does_not() {
         // Another profile's child or look-alike name: not the profile.
         ("unprivileged_userns//child (enforce)\n", 0),
         ("my&unprivileged_userns (enforce)\n", 0),
-        // A label inside another AppArmor namespace is still the profile.
+        // A label inside another AppArmor namespace (kernel `:ns:name` or `:ns://name`), including
+        // non-first components, is still the profile; contrived mid-string `://` is not.
         (":ns://unprivileged_userns (enforce)\n", 77),
+        (":ns:unprivileged_userns (enforce)\n", 77),
+        ("foo//&:ns:unprivileged_userns (kill)\n", 77),
+        ("foo//&:ns://unprivileged_userns (mixed)\n", 77),
+        (":ns:foo//&bar://unprivileged_userns (enforce)\n", 0),
         ("unconfined\n", 0),
         ("oab-computer-chromium-b14d4180 (unconfined)\n", 0),
         ("/usr/bin/foo (enforce)\n", 0),

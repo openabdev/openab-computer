@@ -169,9 +169,9 @@ fn unverified(names: &[&'static str], v: &[Val]) -> Vec<&'static str> {
 /// (bit 16) clear in both `CapEff` and `CapPrm`, else the script prints `cap_sys_module=1` and exits
 /// 1), `$6` the status file to read (`/proc/self/status` in production; a file in the tests), `$7`
 /// the AppArmor label file (`/proc/self/attr/current`) and `$8` `/sys/module/apparmor/parameters/enabled`.
-/// Every list is probed for the label: when the unit runs in `unprivileged_userns` (an `enforce` or
-/// `mixed` label with that name as one of its `//&` components, optionally behind a `:ns:`
-/// prefix) the script prints `userns=1` and exits 77 (#222; a `complain` or `unconfined` mode
+/// Every list is probed for the label: when the unit runs in `unprivileged_userns` (an `enforce`,
+/// `mixed`, or `kill` label with that name as one of its `//&` components, optionally behind a `:ns:`
+/// or `:ns://` prefix) the script prints `userns=1` and exits 77 (#222, #227; a `complain` or `unconfined` mode
 /// denies nothing and is not matched). A label that cannot be read exits 1 unless `$8` is absent
 /// (no AppArmor module) or reads `N` (`apparmor=0` on a kernel with AppArmor built in).
 pub const BASE_SCRIPT: &str = r#"
@@ -211,12 +211,23 @@ if [ -r "$1" ]; then
 fi
 label=
 if [ -r "$7" ]; then read -r label < "$7"; fi
-x=${label#:*://}
 case "$label" in
-  *' (enforce)'|*' (mixed)')
-    case "//&$x" in
-      *'//&unprivileged_userns (enforce)'|*'//&unprivileged_userns (mixed)'|*'//&unprivileged_userns//&'*) echo userns=1; exit 77;;
-    esac;;
+  *' (enforce)'|*' (mixed)'|*' (kill)')
+    body=${label% \(*\)}
+    while :; do
+      comp=${body%%//&*}
+      case "$comp" in
+        :*://*) comp=${comp#*://};;
+        :*:*) comp=${comp#:*:};;
+      esac
+      if [ "$comp" = unprivileged_userns ]; then
+        echo userns=1; exit 77
+      fi
+      case "$body" in
+        *//&*) body=${body#*//&};;
+        *) break;;
+      esac
+    done;;
 esac
 if [ -z "$label" ] && [ -e "$8" ]; then
   en=
