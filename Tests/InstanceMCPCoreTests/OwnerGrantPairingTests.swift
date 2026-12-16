@@ -618,11 +618,11 @@ final class OwnerGrantPairingTests: XCTestCase {
         }
 
         // 3) Bound issuance through CLI/UI wiring refuses mismatched principal and redeems for bound principal.
-        let uiBound = OwnerPairingCodeInput(rawSession: "s1", rawExpectedPrincipal: " alice@example.com ", duration: 3600)
-        let cliBound = try OwnerPairingCodeCLI.parse(["--session", "s1", "--ttl", "3600", "--expected-principal", "alice@example.com"])
+        let uiBound = OwnerPairingCodeInput(rawSession: "s1", rawExpectedPrincipal: " tailnet-node:alice ", duration: 3600)
+        let cliBound = try OwnerPairingCodeCLI.parse(["--session", "s1", "--ttl", "3600", "--expected-principal", "tailnet-node:alice"])
         XCTAssertEqual(cliBound.sessionHint, uiBound.sessionHint)
         let boundCode = try await OwnerPairingCodeCLI.run(cliBound, attach: mgr)
-        XCTAssertEqual(boundCode.expectedPrincipal, "alice@example.com")
+        XCTAssertEqual(boundCode.expectedPrincipal, "tailnet-node:alice")
 
         let boundBody = try JSONSerialization.data(withJSONObject: [
             "pairing_code": boundCode.code,
@@ -633,10 +633,10 @@ final class OwnerGrantPairingTests: XCTestCase {
             "ttl_secs": 3600,
         ])
         let boundReq = HTTPRequest(method: "POST", path: "/attach", headers: ["content-type": "application/json"], body: boundBody)
-        let mismatch = await endpoint.handle(boundReq, remoteIsLoopback: false, direct: true, peerNode: "bob@example.com")
+        let mismatch = await endpoint.handle(boundReq, remoteIsLoopback: false, direct: true, peerNode: "bob")
         XCTAssertEqual(mismatch.status, 403)
 
-        let matched = await endpoint.handle(boundReq, remoteIsLoopback: false, direct: true, peerNode: "alice@example.com")
+        let matched = await endpoint.handle(boundReq, remoteIsLoopback: false, direct: true, peerNode: "alice")
         XCTAssertEqual(matched.status, 202)
         if let id = (try? JSONSerialization.jsonObject(with: matched.body) as? [String: Any])?["id"] as? String {
             await mgr.revoke(id)
