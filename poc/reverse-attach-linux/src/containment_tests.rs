@@ -385,8 +385,7 @@ fn the_base_probe_reports_every_token_it_can_observe_and_prints_a_transcript() {
                     base: Some(base),
                     mount,
                 },
-                false,
-                true,
+                unit::BaseHardening::WithoutKernelModules,
             )
         }
     };
@@ -478,7 +477,7 @@ fn the_mount_tier_is_dropped_when_the_data_root_is_missing_and_reported_not_appl
         return;
     }
     let mut s = systemd_with(Sys::from_env());
-    let base = unit::base_props_for(1 << 30, 4096, false, true);
+    let base = unit::base_props_for(1 << 30, 4096, unit::BaseHardening::WithoutKernelModules);
     // No install root yet: not applicable, nothing probed, no unit started.
     s.data_root = None;
     assert_eq!(s.probe_mount_tier(&base), MountTier::NotApplicable);
@@ -732,7 +731,7 @@ fn the_mode_follows_what_the_mount_probe_applied() {
             "partial",
         ),
     ] {
-        let m = mode_for(Tiers { base, mount }, true, true);
+        let m = mode_for(Tiers { base, mount }, unit::BaseHardening::Full);
         assert_eq!(
             (m.name, m.mount_tier, m.tiers.mount_state()),
             (name, on, state)
@@ -761,14 +760,17 @@ fn a_218_refusal_retries_once_without_only_protect_kernel_modules() {
         }
     })
     .expect("the reduced list starts");
-    assert!(!got.0 && got.1, "only ProtectKernelModules is dropped");
+    assert_eq!(got.0, unit::BaseHardening::WithoutKernelModules);
     assert_eq!(seen.len(), 2);
     assert_eq!(flags, [false, true]);
-    assert_eq!(seen[0], unit::base_props_for(1 << 30, 4096, true, true));
+    assert_eq!(
+        seen[0],
+        unit::base_props_for(1 << 30, 4096, unit::BaseHardening::Full)
+    );
     let expect: Vec<String> = seen[0].iter().filter(|p| *p != NO_KM).cloned().collect();
     assert_eq!(seen[1], expect);
     assert_eq!(seen[0].len(), seen[1].len() + 1);
-    assert_eq!(got.2, expect);
+    assert_eq!(got.1, expect);
 }
 
 #[test]
@@ -779,7 +781,7 @@ fn a_host_that_starts_the_full_list_keeps_the_property_and_probes_once() {
         Ok(vals())
     })
     .unwrap();
-    assert!(got.0 && got.1);
+    assert_eq!(got.0, unit::BaseHardening::Full);
     assert_eq!(n, 1);
 }
 
@@ -837,13 +839,13 @@ fn a_host_whose_probe_unit_lands_in_unprivileged_userns_drops_the_three_properti
         }
     })
     .expect("the list without the three properties starts");
-    assert_eq!((got.0, got.1), (false, false));
+    assert_eq!(got.0, unit::BaseHardening::WithoutMountNamespace);
     assert_eq!(seen.len(), 3);
-    let least = unit::base_props_for(1 << 30, 4096, false, false);
+    let least = unit::base_props_for(1 << 30, 4096, unit::BaseHardening::WithoutMountNamespace);
     assert_eq!(seen[2], least);
-    assert_eq!(got.2, least);
+    assert_eq!(got.1, least);
     // Exactly the three properties are gone, nothing else.
-    let full = unit::base_props_for(1 << 30, 4096, true, true);
+    let full = unit::base_props_for(1 << 30, 4096, unit::BaseHardening::Full);
     let mut gone: Vec<&str> = full
         .iter()
         .filter(|p| !least.contains(p))
@@ -865,7 +867,7 @@ fn a_host_whose_probe_unit_lands_in_unprivileged_userns_drops_the_three_properti
         }
     })
     .unwrap();
-    assert_eq!((got.0, got.1, n), (false, false, 2));
+    assert_eq!((got.0, n), (unit::BaseHardening::WithoutMountNamespace, 2));
 }
 
 #[test]
@@ -880,9 +882,10 @@ fn any_other_label_never_reduces_more_than_protect_kernel_modules() {
         }
     })
     .unwrap();
-    assert!(!got.0 && got.1 && has(&got.2, &NO_TUNABLES));
+    assert_eq!(got.0, unit::BaseHardening::WithoutKernelModules);
+    assert!(has(&got.1, &NO_TUNABLES));
     let got = probe_base_list(1 << 30, 4096, |_, _| Ok(vals())).unwrap();
-    assert!(got.0 && got.1);
+    assert_eq!(got.0, unit::BaseHardening::Full);
 }
 
 #[test]
@@ -1062,9 +1065,9 @@ fn a_property_the_probed_list_omits_is_never_reported_verified() {
     })
     .unwrap();
     for t in ["kernel_tunables", "control_groups", "kernel_modules"] {
-        assert_eq!(at(&got.3, t), Val::Zero, "{t}");
+        assert_eq!(at(&got.2, t), Val::Zero, "{t}");
     }
-    assert_eq!(at(&got.3, "no_new_privs"), Val::One);
+    assert_eq!(at(&got.2, "no_new_privs"), Val::One);
     // The 218 retry omits only ProtectKernelModules.
     let got = probe_base_list(1 << 30, 4096, |p, _| {
         if has(p, &[NO_KM]) {
@@ -1074,8 +1077,8 @@ fn a_property_the_probed_list_omits_is_never_reported_verified() {
         }
     })
     .unwrap();
-    assert_eq!(at(&got.3, "kernel_modules"), Val::Zero);
-    assert_eq!(at(&got.3, "kernel_tunables"), Val::One);
+    assert_eq!(at(&got.2, "kernel_modules"), Val::Zero);
+    assert_eq!(at(&got.2, "kernel_tunables"), Val::One);
 }
 
 // ---- no systemd needed: the mount tier is not probed after the label reduction (#222) ---------
