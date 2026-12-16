@@ -451,6 +451,10 @@ if [ "$1" = "bootout" ] && [ -n "${TEST_LCTL_STATE:-}" ]; then
   rm -f "$TEST_LCTL_STATE"
   exit 0
 fi
+if [ "$1" = "bootstrap" ] && [ -n "${TEST_LCTL_STATE:-}" ]; then
+  : > "$TEST_LCTL_STATE"
+  exit 0
+fi
 if [ "$1" = "print" ]; then
   if [ -n "${TEST_LCTL_STATE:-}" ] && [ -e "$TEST_LCTL_STATE" ]; then
     exit 0
@@ -530,7 +534,9 @@ if RB_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_USR8444_LIVE" \
   exit 1
 fi
 grep -q 'bootstrapping the previous agent again' <<<"$RB_ERR"
-grep -q 'bootstrap ' "$LCTL_LOG_RB"
+! grep -q 'RECOVERY FAILED' <<<"$RB_ERR"
+awk '/^bootout /{bo=NR} /^bootstrap /{bs=NR} END{exit !(bo && bs && bo < bs)}' "$LCTL_LOG_RB"
+TEST_LCTL_LOG="$TMP/lctl-rb-check.log" TEST_LCTL_STATE="$LCTL_STATE_RB" "$FAKE_LCTL" print "gui/$(id -u)/dev.openab.computer"
 cmp -s "$TMP/old_app.orig" "$OLD_APP_DIR/oab-computer"
 cmp -s "$TMP/old_plist.orig" "$OLD_PLIST"
 

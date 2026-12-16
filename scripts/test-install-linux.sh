@@ -387,6 +387,11 @@ has foreign9443 "tailscale serve is holding :9443" err
 [ ! -e "$T/foreign9443/home/.config/systemd/user/oab-computer.service.proposed" ] || fail "foreign9443: proposed unit written despite :9443 conflict"
 
 # R3-F1 (ER-B10-R3-1): stub sudo failing serve off (exit 3) aborts before daemon enable/restart & never prints 'already removed'.
+mkdir -p "$T/serveofffail/home/.config/systemd/user" "$T/serveofffail/home/.local/oab-computer"
+printf '# oab-computer-installer: marker\n[Service]\nExecStart=/old\nEnvironment=BIND=127.0.0.1:8795\n' >"$T/serveofffail/home/.config/systemd/user/oab-computer.service"
+printf '#!/bin/sh\necho LEGACY_BIN\n' >"$T/serveofffail/home/.local/oab-computer/oab-computer"
+cp "$T/serveofffail/home/.config/systemd/user/oab-computer.service" "$T/sof_unit.orig"
+cp "$T/serveofffail/home/.local/oab-computer/oab-computer" "$T/sof_bin.orig"
 stub sudo 'case "$*" in *serve*off*) exit 3;; esac; exit 0'
 export STUB_SERVE_JSON='{"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}}}}'
 run_rc serveofffail 1 --browser none --apply-system-changes
@@ -394,6 +399,8 @@ has serveofffail "failed to remove stale tailscale serve :8444; aborting before 
 lacks serveofffail "systemctl --user enable --now oab-computer.service" calls
 lacks serveofffail "systemctl --user restart oab-computer.service" calls
 lacks serveofffail "already removed" err
+cmp -s "$T/sof_unit.orig" "$T/serveofffail/home/.config/systemd/user/oab-computer.service" || fail "serveofffail: unit was not restored byte-for-byte"
+cmp -s "$T/sof_bin.orig" "$T/serveofffail/home/.local/oab-computer/oab-computer" || fail "serveofffail: binary was not restored byte-for-byte"
 stub sudo 'exit 0'
 unset STUB_SERVE_JSON
 # 6) ER-B11-3: invalid JSON from tailscale serve status fails closed before unit/daemon.
