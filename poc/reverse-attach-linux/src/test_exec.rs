@@ -39,7 +39,11 @@ pub(crate) fn write_exec(path: &Path, bytes: &[u8]) {
         stdin.write_all(bytes).unwrap();
     }
     let st = child.wait().unwrap();
-    assert!(st.success(), "write_exec failed for {}: {st}", path.display());
+    assert!(
+        st.success(),
+        "write_exec failed for {}: {st}",
+        path.display()
+    );
 }
 
 /// Copies `src` to `dst` as an executable, through memory (not `fs::copy`, which leaves the
