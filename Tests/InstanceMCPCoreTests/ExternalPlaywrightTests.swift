@@ -346,6 +346,111 @@ final class ExternalPlaywrightHealthTests: XCTestCase {
         XCTAssertNil(sid, "sessionID must be cleared when notifications/initialized fails")
         XCTAssertFalse(s.requests.contains { methodOf($0) == "tools/list" })
     }
+
+    func testTransportFailureDuringInitializedNotificationClearsSessionAndReinitializes() async throws {
+        let lock = NSLock()
+        nonisolated(unsafe) var shouldDropNotify = true
+        nonisolated(unsafe) var initCount = 0
+        let s = try StubHTTPServer { req in
+            switch self.methodOf(req) {
+            case "initialize":
+                let n = lock.withLock { initCount += 1; return initCount }
+                return .init(
+                    status: 200,
+                    headers: [("Mcp-Session-Id", "s-\(n)"), ("Content-Type", "application/json")],
+                    body: try! JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 0, "result": [:]])
+                )
+            case "notifications/initialized":
+                return .init(status: 202)
+            case "tools/list":
+                return sse(["jsonrpc": "2.0", "id": 1, "result": ["tools": [["name": "a"]]]])
+            default:
+                return .init(status: 400)
+            }
+        }
+        s.dropIf = { req in
+            guard self.methodOf(req) == "notifications/initialized" else { return false }
+            return lock.withLock {
+                let d = shouldDropNotify
+                shouldDropNotify = false
+                return d
+            }
+        }
+        defer { s.stop() }
+        let c = ExternalPlaywrightClient(url: URL(string: "http://127.0.0.1:\(s.port)/mcp")!, timeout: 5)
+        do {
+            _ = try await c.listTools()
+            XCTFail("expected upstream_unreachable when notifications/initialized drops")
+        } catch let e as ExternalPlaywrightError {
+            XCTAssertEqual(e.errorClass, "upstream_unreachable")
+        }
+        let sidAfterFail = await c.sessionIDForTests
+        XCTAssertNil(sidAfterFail, "sessionID must be cleared on notification transport failure")
+        XCTAssertFalse(s.requests.contains { methodOf($0) == "tools/list" })
+
+        let tools = try await c.listTools()
+        XCTAssertEqual(tools.count, 1)
+        let initReqs = s.requests.filter { methodOf($0) == "initialize" }
+        XCTAssertEqual(initReqs.count, 2)
+        XCTAssertNil(initReqs[1].header("mcp-session-id"), "re-initialize must not carry stale Mcp-Session-Id")
+    }
+
+    func testTimeoutDuringInitializedNotificationCoversDeadlineAndHealthCheck() async throws {
+        let lock = NSLock()
+        nonisolated(unsafe) var notifyDelay: TimeInterval = 0.8
+        nonisolated(unsafe) var initCount = 0
+        let s = try StubHTTPServer { req in
+            switch self.methodOf(req) {
+            case "initialize":
+                let n = lock.withLock { initCount += 1; return initCount }
+                return .init(
+                    status: 200,
+                    headers: [("Mcp-Session-Id", "s-\(n)"), ("Content-Type", "application/json")],
+                    body: try! JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 0, "result": [:]])
+                )
+            case "notifications/initialized":
+                let d = lock.withLock { notifyDelay }
+                if d > 0 { Thread.sleep(forTimeInterval: d) }
+                return .init(status: 202)
+            case "ping":
+                return sse(["jsonrpc": "2.0", "id": 1, "result": [:]])
+            case "tools/list":
+                return sse(["jsonrpc": "2.0", "id": 1, "result": ["tools": [["name": "a"]]]])
+            default:
+                return .init(status: 400)
+            }
+        }
+        defer { s.stop() }
+
+        // Variant 1: listTools() overall deadline -> playwright_timeout, clears session, next call re-initializes.
+        let c1 = ExternalPlaywrightClient(url: URL(string: "http://127.0.0.1:\(s.port)/mcp")!, timeout: 0.4)
+        do {
+            _ = try await c1.listTools()
+            XCTFail("expected playwright_timeout")
+        } catch let e as ExternalPlaywrightError {
+            XCTAssertEqual(e.errorClass, "playwright_timeout")
+        }
+        let sid1 = await c1.sessionIDForTests
+        XCTAssertNil(sid1)
+        XCTAssertFalse(s.requests.contains { methodOf($0) == "tools/list" })
+        lock.withLock { notifyDelay = 0 }
+        let tools = try await c1.listTools()
+        XCTAssertEqual(tools.count, 1)
+
+        // Variant 2: healthCheck() 2s request-timeout -> upstream_timeout, clears session, next call re-initializes.
+        lock.withLock { notifyDelay = 2.8 }
+        let c2 = ExternalPlaywrightClient(url: URL(string: "http://127.0.0.1:\(s.port)/mcp")!, timeout: 90)
+        do {
+            try await c2.healthCheck()
+            XCTFail("expected upstream_timeout")
+        } catch let e as PlaywrightTransportError {
+            XCTAssertEqual(e.errorClass, "upstream_timeout")
+        }
+        let sid2 = await c2.sessionIDForTests
+        XCTAssertNil(sid2)
+        lock.withLock { notifyDelay = 0 }
+        try await c2.healthCheck()
+    }
 }
 
 final class BrowserUpstreamEndpointTests: XCTestCase {
