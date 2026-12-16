@@ -351,6 +351,7 @@ let playwrightBackend: PlaywrightBackend = {
 let playwrightInstaller = PlaywrightInstaller.standard(
     root: playwrightLocator.root,
     stopManaged: { await playwrightBackend.shutdown() },
+    invalidateLaunch: { playwrightLocator.invalidate() },
     // With an external provider the router serves that one, so the managed copy cannot be "serving" yet; its own
     // health check already ran before this point.
     verifyServing: { await BrowserWizardWiring.verifyServing(upstreams: opts.upstreams, managedIsReady: { await playwrightBackend.status().isReady }) },

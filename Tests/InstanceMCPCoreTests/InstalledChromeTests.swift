@@ -626,6 +626,77 @@ final class InstalledChromeStartCheckTests: XCTestCase {
         _ = locator.locate()
         XCTAssertEqual(v.calls.value, 4, "and what it checked is not reusable by the next locate()")
     }
+
+    func testRemoveInvalidatesPreRemovalLaunchGateBeforeStopManaged() async throws {
+        let v = StubChromeVerifier()
+        let (tree, _, locator) = try setup(v)
+        defer { withExtendedLifetime(tree) {} }
+        guard case .success(let spec) = locator.locate() else { return XCTFail() }
+        let gate = locator.launchGate(for: spec)
+
+        let gateActor = StopManagedGate()
+        let installer = PlaywrightInstaller.standard(
+            root: tree.root,
+            stopManaged: { await gateActor.pause() },
+            invalidateLaunch: { locator.invalidate() },
+            verifyServing: { false },
+            onRemoved: {},
+            log: { _ in }
+        )
+
+        let removeTask = Task { await installer.remove() }
+        await gateActor.waitUntilEntered()
+
+        // While remove() is paused inside stopManaged(), an in-flight transport holding a
+        // pre-removal spec + launchGate must be refused before spawning a child (#208).
+        let launcher = FakeLauncher(.healthy)
+        let t = ManagedPlaywrightTransport(
+            spec: spec,
+            launcher: launcher,
+            initializeTimeout: 2,
+            launchGate: gate
+        )
+        do {
+            try await t.healthCheck()
+            XCTFail("expected launchGate to refuse pre-removal spec")
+        } catch let e as PlaywrightTransportError {
+            XCTAssertEqual(e.errorClass, "playwright_not_installed")
+        }
+        XCTAssertEqual(launcher.launches, 0)
+
+        await gateActor.release()
+        let result = await removeTask.value
+        if case .failure(let err) = result {
+            XCTFail("expected remove() to succeed, got \(err)")
+        }
+    }
+}
+
+private actor StopManagedGate {
+    private var entered = false
+    private var enteredCont: CheckedContinuation<Void, Never>?
+    private var releaseCont: CheckedContinuation<Void, Never>?
+
+    func pause() async {
+        entered = true
+        enteredCont?.resume()
+        enteredCont = nil
+        await withCheckedContinuation { cont in
+            releaseCont = cont
+        }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { cont in
+            enteredCont = cont
+        }
+    }
+
+    func release() {
+        releaseCont?.resume()
+        releaseCont = nil
+    }
 }
 
 @MainActor

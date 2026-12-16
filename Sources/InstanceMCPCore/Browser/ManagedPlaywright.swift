@@ -56,6 +56,9 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
     /// A launch-time pass waiting for the child's initialize to succeed. One slot for all transports: a stale
     /// `.succeeded` may promote another transport's pass, which is harmless because `last` only serves `locate()`.
     private var staged: (appPath: String, identity: ChromeIdentity, executable: String)?
+    /// Bumped by `invalidate()` before `PlaywrightInstaller.remove()` unlinks `install.json`
+    /// so any transport holding a pre-removal launch spec refuses to launch (#208).
+    private var generation: UInt64 = 0
 
     public init(root: URL, chrome: any InstalledChromeChecking = InstalledChromeChecker(),
                 clock: @escaping @Sendable () -> Date = { Date() }) {
@@ -86,6 +89,17 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
     /// Drops every remembered check, so the next `locate()` runs the full check.
     public func forgetChromeCheck() { lock.withLock { last = nil; pending = nil; staged = nil } }
 
+    /// Invalidates every previously issued `launchGate(for:)` and clears remembered Chrome checks.
+    /// Called by `PlaywrightInstaller.remove()` before unlinking `install.json` (#208).
+    public func invalidate() {
+        lock.withLock {
+            generation &+= 1
+            last = nil
+            pending = nil
+            staged = nil
+        }
+    }
+
     /// The gate a transport runs around every child launch (first start, a changed install, a restart after a crash).
     /// `.before` is the full signature check of `chromeAppPath`, the Chrome the spec launches (nil: the downloaded
     /// Chromium, nothing to check). `install.json` is not read again, so a record changed after `locate()` can
@@ -95,7 +109,8 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
     /// if it still differs the launch is refused with the retryable class `chrome_changed_during_check`. A passing
     /// check is only staged: it becomes the pass `locate()` reuses when the child's initialize succeeds (`.succeeded`),
     /// and is dropped with the old pass when the spawn or initialize fails (`.failed`).
-    public func checkAtLaunch(_ phase: ManagedLaunchPhase = .before, chromeAppPath: String?) -> PlaywrightTransportError? {
+    public func checkAtLaunch(_ phase: ManagedLaunchPhase = .before, chromeAppPath: String?,
+                              expectedGeneration: UInt64? = nil) -> PlaywrightTransportError? {
         switch phase {
         case .succeeded:
             lock.withLock { if let st = staged { last = st }; staged = nil }
@@ -104,7 +119,9 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
             forgetChromeCheck()
             return nil
         case .before:
-            break
+            if let expectedGeneration, lock.withLock({ generation }) != expectedGeneration {
+                return .init(errorClass: "playwright_not_installed")
+            }
         }
         guard let raw = chromeAppPath else { forgetChromeCheck(); return nil }
         let appPath = Self.standardized(raw)
@@ -145,10 +162,12 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
         lock.withLock { last.flatMap { $0.appPath == appPath && $0.identity == identity ? $0.executable : nil } }
     }
 
-    /// The launch gate for a transport built from `spec`: it checks the Chrome that spec launches.
+    /// The launch gate for a transport built from `spec`: it checks the Chrome that spec launches
+    /// and refuses to launch if `invalidate()` ran after this gate was issued (#208).
     public func launchGate(for spec: ManagedLaunchSpec) -> ManagedLaunchGate {
         let appPath = spec.chromeAppPath
-        return { self.checkAtLaunch($0, chromeAppPath: appPath) }
+        let expectedGeneration = lock.withLock { generation }
+        return { self.checkAtLaunch($0, chromeAppPath: appPath, expectedGeneration: expectedGeneration) }
     }
 
     /// Reads the install and returns the launch vector. It starts no child. For the user's Chrome it runs the full
