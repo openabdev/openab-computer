@@ -23,6 +23,10 @@
 #                         `tailscale set --operator`, removing stale `tailscale serve` mappings,
 #                         the AppArmor profile, missing libraries, fonts).
 #                         Without it they are only printed. Nothing here runs sudo by itself.
+# --apply-browser-root-actions
+#                         run only the browser preflight root actions (AppArmor profile, missing
+#                         libraries) with sudo before `browser install`, without running
+#                         `tailscale serve`, `tailscale set --operator`, or `loginctl enable-linger`.
 # --headless-seat         for a server install with no desktop (Ubuntu Server, a mini PC in a
 #                         closet): needs sway already installed (apt-get install sway; exit 78
 #                         if missing) and runs it headless (one 1920x1080 virtual output) as
@@ -34,7 +38,7 @@ BASE="$HOME/.local/oab-computer"
 CFG="$HOME/.config/oab-computer"
 UNITS="$HOME/.config/systemd/user"
 # Deprecation shim: accept --access-mode direct and reject serve with exit 64.
-ALLOW_LOGIN=""; BROWSER_MODE=""; NO_BROWSER=0; YES=0; APPLY=0; SERVE_PORT=8444; HEADLESS_SEAT=0; ACCESS_MODE=direct
+ALLOW_LOGIN=""; BROWSER_MODE=""; NO_BROWSER=0; YES=0; APPLY=0; APPLY_BROWSER_ROOT=0; SERVE_PORT=8444; HEADLESS_SEAT=0; ACCESS_MODE=direct
 USER="${USER:-$(id -un)}"
 
 usage_err() { echo "install-linux.sh: $*" >&2; exit 64; }
@@ -46,6 +50,7 @@ while [ $# -gt 0 ]; do
     --no-browser) NO_BROWSER=1; shift;;
     --yes) YES=1; shift;;
     --apply-system-changes) APPLY=1; shift;;
+    --apply-browser-root-actions) APPLY_BROWSER_ROOT=1; shift;;
     --access-mode) val $# "$1"; ACCESS_MODE="$2"; shift 2;;
     --headless-seat) HEADLESS_SEAT=1; shift;;   # no desktop on this box: run a headless sway as the seat
     --serve-port) val $# "$1"; SERVE_PORT="$2"; shift 2;;
@@ -230,15 +235,15 @@ ensure_tailscale_operator() {
   fi
 }
 flush_root() {
-  local i rc
+  local i rc should_apply="${1:-$APPLY}" label="${2:---apply-system-changes}"
   [ "${#ROOT_CMDS[@]}" -gt 0 ] || return 0
-  if [ "$APPLY" = 1 ]; then
-    echo "root actions (--apply-system-changes):"
+  if [ "$should_apply" = 1 ]; then
+    echo "root actions ($label):"
   else
     echo "root actions, NOT run (add --apply-system-changes to run them with sudo, or run them yourself):"
   fi
   for i in "${!ROOT_CMDS[@]}"; do
-    if [ "$APPLY" = 1 ]; then
+    if [ "$should_apply" = 1 ]; then
       echo "  running: ${ROOT_CMDS[$i]}"
       echo "    why: ${ROOT_WHY[$i]}"
       rc=0; run_root "${ROOT_CMDS[$i]}" || rc=$?
@@ -628,7 +633,12 @@ browser_step() {
   done < <("$BASE/oab-computer" browser preflight --root-actions 2>/dev/null || true)
   PRE_ACTIONS=${#ROOT_CMDS[@]}
   ROOT_RAN=0
-  flush_root
+  local apply_browser=$(( APPLY | APPLY_BROWSER_ROOT ))
+  local browser_label="--apply-system-changes"
+  if [ "$APPLY" = 0 ] && [ "$APPLY_BROWSER_ROOT" = 1 ]; then
+    browser_label="--apply-browser-root-actions"
+  fi
+  flush_root "$apply_browser" "$browser_label"
   if [ "$ROOT_RAN" = 1 ]; then "$BASE/oab-computer" browser preflight || true; fi
   # Fonts: a server install has none, and pages render as boxes. Printed at the end with the rest.
   # grep reads to EOF (no -q): fc-list prints one line per font file, and under pipefail a -q grep
@@ -641,8 +651,8 @@ browser_step() {
     BROWSER_READY=1
   else
     echo "browser: install failed (exit $rc); the daemon and the token are in place." >&2
-    if [ "$PRE_ACTIONS" -gt 0 ] && [ "$APPLY" = 0 ]; then
-      echo "If it failed on the sandbox or on missing libraries, run the root actions printed above (or re-run with --apply-system-changes)." >&2
+    if [ "$PRE_ACTIONS" -gt 0 ] && [ "$APPLY" = 0 ] && [ "$APPLY_BROWSER_ROOT" = 0 ]; then
+      echo "If it failed on the sandbox or on missing libraries, run the root actions printed above (or re-run with --apply-system-changes or --apply-browser-root-actions)." >&2
     fi
     echo "Fix what is reported above, then: $BASE/oab-computer browser install" >&2
     BROWSER_FAILED=1

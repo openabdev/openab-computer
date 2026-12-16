@@ -522,6 +522,20 @@ has printed "sudo apt-get install -y fonts-dejavu-core" out
 has printed "NOT run" out
 no_root_ran printed
 [ -n "$(line_of printed "oab-computer browser install")" ] || fail "printed: the install did not run"
+# --apply-browser-root-actions: runs only the browser preflight root actions (AppArmor / libraries)
+# without touching tailscale serve, tailscale set --operator, linger, or fonts (#218).
+STUB_ROOT_ACTIONS="$ACT" STUB_NOFONTS=1 STUB_LINGER=no run applybrowser --browser managed --apply-browser-root-actions
+has applybrowser "root actions (--apply-browser-root-actions):" out
+has applybrowser "sudo tee /etc/apparmor.d/$AA" calls
+has applybrowser "sudo apparmor_parser -r /etc/apparmor.d/$AA" calls
+lacks applybrowser "sudo tailscale set --operator" calls
+lacks applybrowser "sudo tailscale serve" calls
+lacks applybrowser "sudo loginctl enable-linger" calls
+lacks applybrowser "sudo apt-get install -y fonts-dejavu-core" calls
+ab=$(line_of applybrowser "sudo apparmor_parser -r /etc/apparmor.d/$AA"); ib=$(line_of applybrowser "oab-computer browser install")
+if ! { [ -n "$ab" ] && [ -n "$ib" ] && [ "$ab" -lt "$ib" ]; }; then fail "applybrowser: apparmor did not run before install ($ab $ib)"; fi
+nb=$(grep -c '^oab-computer browser preflight$' "$T/applybrowser/calls" || true)
+[ "$nb" = 2 ] || fail "applybrowser: wanted preflight twice, saw $nb"
 # No root action is handed to a shell (#132): a plain command runs as argv, the AppArmor pipeline runs
 # only in its exact shape, and anything else is printed as refused, not run, and fails the install.
 # Each command below would, run by `sh -c`, create a file, expand a glob or run a substitution.
