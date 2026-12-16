@@ -323,7 +323,7 @@ final class ExternalPlaywrightHealthTests: XCTestCase {
             case "initialize":
                 return .init(
                     status: 200,
-                    headers: ["Mcp-Session-Id": "s", "Content-Type": "application/json"],
+                    headers: [("Mcp-Session-Id", "s"), ("Content-Type", "application/json")],
                     body: try! JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 0, "result": [:]])
                 )
             case "notifications/initialized":
@@ -342,7 +342,7 @@ final class ExternalPlaywrightHealthTests: XCTestCase {
         } catch let e as ExternalPlaywrightError {
             XCTAssertEqual(e.errorClass, "upstream_http_500")
         }
-        let sid = await c.sessionIDForTests
+        let sid = c.sessionIDForTests
         XCTAssertNil(sid, "sessionID must be cleared when notifications/initialized fails")
         XCTAssertFalse(s.requests.contains { methodOf($0) == "tools/list" })
     }
