@@ -222,12 +222,20 @@ public final class ManagedProcess: StdioChannel, @unchecked Sendable {
         t.start()
     }
 
-    private static func makeCloexecPipe() -> [Int32]? {
+    static func makeCloexecPipe(
+        setCloexec: (Int32) -> Bool = { fd in
+            let flags = fcntl(fd, F_GETFD)
+            return flags >= 0 && fcntl(fd, F_SETFD, flags | FD_CLOEXEC) != -1
+        }
+    ) -> [Int32]? {
         var fds = [Int32](repeating: -1, count: 2)
         guard pipe(&fds) == 0 else { return nil }
         for fd in fds {
-            let flags = fcntl(fd, F_GETFD)
-            if flags >= 0 { _ = fcntl(fd, F_SETFD, flags | FD_CLOEXEC) }
+            guard setCloexec(fd) else {
+                Darwin.close(fds[0])
+                Darwin.close(fds[1])
+                return nil
+            }
         }
         return fds
     }

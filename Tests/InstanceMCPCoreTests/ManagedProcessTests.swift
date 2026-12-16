@@ -181,6 +181,31 @@ final class ManagedProcessTests: XCTestCase {
         XCTAssertNotEqual(flags, -1)
         XCTAssertNotEqual(flags & FD_CLOEXEC, 0, "parent-side pipe fd must have FD_CLOEXEC")
         await p.terminate()
+
+        // Verify all 6 pipe FDs across 3 pipes (stdin/stdout/stderr) have FD_CLOEXEC set.
+        var allFds: [Int32] = []
+        defer { for f in allFds { Darwin.close(f) } }
+        for _ in 0..<3 {
+            let pair = try XCTUnwrap(ManagedProcess.makeCloexecPipe())
+            allFds.append(contentsOf: pair)
+        }
+        XCTAssertEqual(allFds.count, 6)
+        for f in allFds {
+            let fl = fcntl(f, F_GETFD)
+            XCTAssertNotEqual(fl, -1)
+            XCTAssertNotEqual(fl & FD_CLOEXEC, 0, "all 6 pipe FDs must have FD_CLOEXEC")
+        }
+
+        // Fault-injection: makeCloexecPipe must fail closed and close both ends if fcntl fails.
+        var seenFds: [Int32] = []
+        let failed = ManagedProcess.makeCloexecPipe { f in
+            seenFds.append(f)
+            return false
+        }
+        XCTAssertNil(failed, "makeCloexecPipe must return nil when FD_CLOEXEC cannot be set")
+        XCTAssertEqual(seenFds.count, 1)
+        XCTAssertEqual(fcntl(seenFds[0], F_GETFD), -1)
+        XCTAssertEqual(errno, EBADF, "both pipe FDs must be closed on fcntl failure")
     }
 
     /// If a child dies on its own after its detached grandchild was snapshotted, terminate() still sweeps the grandchild.
@@ -200,39 +225,47 @@ final class ManagedProcessTests: XCTestCase {
         XCTAssertTrue(gone, "snapshotted detached grandchild must be swept when dead child is terminated")
     }
 
-    /// A helper forked by a surviving descendant after the root died is still found and swept.
+    /// A helper forked by a surviving descendant after the root died is swept via production terminate()/collectDescendants() and terminateAllSync().
     func testDescendantForkedAfterRootDiedIsSwept() async throws {
+        // 1. Production ManagedProcess.terminate() -> collectDescendants(into:) -> ProcessTree.sweep
         let p = try ManagedProcess.spawn(
             executable: "/bin/sh",
-            arguments: ["-c", "sleep 300 & echo $!; wait"],
+            arguments: ["-c", "sh -c 'trap \"\" TERM; /bin/sleep 300 & echo $!; wait' & wait"],
             environment: ["PATH": "/usr/bin:/bin"],
             workingDirectory: NSTemporaryDirectory()
         )
-        // Spawn a detached /bin/sh that forks /bin/sleep 300 after a short delay, or spawn a sh directly via detached-grandchild-like setup.
-        await p.terminate()
-
-        // Directly verify ProcessTree.sweep re-walks descendants of live survivors:
-        // Start a detached /bin/sh that immediately forks a child /bin/sleep 300 and ignores SIGTERM.
-        let holder = Process()
-        holder.executableURL = URL(fileURLWithPath: "/bin/sh")
-        holder.arguments = ["-c", "trap '' TERM; /bin/sleep 300 & echo $!; wait"]
-        let out = Pipe(); holder.standardOutput = out
-        try holder.run()
-        var buf = Data()
-        while true {
-            let chunk = out.fileHandleForReading.availableData
-            if chunk.isEmpty { break }
-            buf.append(chunk)
-            if buf.contains(UInt8(ascii: "\n")) { break }
+        var out = Data()
+        for await chunk in p.incoming {
+            out.append(chunk)
+            if out.contains(UInt8(ascii: "\n")) { break }
         }
-        let childPid = try XCTUnwrap(Int32(String(decoding: buf, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)))
-        let holderId = try XCTUnwrap(ProcessTree.identity(of: holder.processIdentifier))
-        XCTAssertTrue(ProcessTree.isAlive(childPid))
-        // Sweep only holderId (not childPid); sweep must re-walk descendants of live survivors before SIGKILL.
-        await ProcessTree.sweep([holderId])
-        let gone = await waitGone(childPid)
-        if !gone { kill(childPid, SIGKILL) }
-        XCTAssertTrue(gone, "helper forked by surviving descendant must be swept")
+        let line = String(decoding: out, as: UTF8.self).split(separator: "\n").first.map(String.init) ?? ""
+        let helperPid = try XCTUnwrap(Int32(line.trimmingCharacters(in: .whitespacesAndNewlines)))
+        XCTAssertTrue(ProcessTree.isAlive(helperPid))
+        await p.terminate()
+        let gone1 = await waitGone(helperPid)
+        if !gone1 { kill(helperPid, SIGKILL) }
+        XCTAssertTrue(gone1, "helper forked by surviving descendant must be swept by ManagedProcess.terminate()")
+
+        // 2. Production ManagedChildRegistry.shared.terminateAllSync()
+        let p2 = try ManagedProcess.spawn(
+            executable: "/bin/sh",
+            arguments: ["-c", "sh -c 'trap \"\" TERM; /bin/sleep 300 & echo $!; wait' & wait"],
+            environment: ["PATH": "/usr/bin:/bin"],
+            workingDirectory: NSTemporaryDirectory()
+        )
+        var out2 = Data()
+        for await chunk in p2.incoming {
+            out2.append(chunk)
+            if out2.contains(UInt8(ascii: "\n")) { break }
+        }
+        let line2 = String(decoding: out2, as: UTF8.self).split(separator: "\n").first.map(String.init) ?? ""
+        let helperPid2 = try XCTUnwrap(Int32(line2.trimmingCharacters(in: .whitespacesAndNewlines)))
+        XCTAssertTrue(ProcessTree.isAlive(helperPid2))
+        ManagedChildRegistry.shared.terminateAllSync()
+        let gone2 = await waitGone(helperPid2)
+        if !gone2 { kill(helperPid2, SIGKILL) }
+        XCTAssertTrue(gone2, "helper forked by surviving descendant must be swept by ManagedChildRegistry.terminateAllSync()")
     }
 }
 

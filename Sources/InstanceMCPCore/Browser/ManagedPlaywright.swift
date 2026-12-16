@@ -529,7 +529,11 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
 
     public func listTools() async throws -> [JSONValue] {
         try await ensureRunning()
-        do { return try await client!.listTools(timeout: callTimeout) }
+        do {
+            let tools = try await client!.listTools(timeout: callTimeout)
+            child?.refreshDescendants()
+            return tools
+        }
         catch {
             // A cap, cycle or bad cursor is the server's answer on a live channel, not a crash or a hang.
             // Whether the child died while answering is still checked, and still counts.
@@ -546,7 +550,11 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
 
     public func callTool(_ name: String, arguments: JSONValue) async throws -> JSONValue {
         try await ensureRunning()
-        do { return try await client!.callTool(name, arguments: arguments, timeout: callTimeout) }
+        do {
+            let result = try await client!.callTool(name, arguments: arguments, timeout: callTimeout)
+            child?.refreshDescendants()
+            return result
+        }
         catch { await noteFailure(error); throw error }
     }
 

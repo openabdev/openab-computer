@@ -36,6 +36,7 @@ public actor PlaywrightBackend: BrowserBackend {
     private var toolCache: (at: Date, list: [JSONValue])?
     private var managedTransport: (spec: ManagedLaunchSpec, transport: any PlaywrightTransport)?
     private var shuttingDown: Task<Void, Never>?
+    private var transportEpoch: UInt64 = 0
     public private(set) var lastOwner: PortOwner?
 
     /// Managed mode: the child under `locator`'s root, started on demand.
@@ -66,11 +67,12 @@ public actor PlaywrightBackend: BrowserBackend {
     /// Stops the managed child, if one was started. Call on app quit.
     public func shutdown() async {
         health = nil; toolCache = nil   // a restarted child is judged afresh, never by the old one's cached status
+        let epochAtEntry = transportEpoch
         while let active = shuttingDown {
             await active.value
             if shuttingDown == active { shuttingDown = nil }
         }
-        if let t = managedTransport?.transport {
+        if transportEpoch == epochAtEntry, let t = managedTransport?.transport {
             managedTransport = nil
             let task = Task { await t.shutdown() }
             shuttingDown = task
@@ -142,6 +144,7 @@ public actor PlaywrightBackend: BrowserBackend {
                     continue
                 }
                 let t = m.makeTransport(spec, m.locator.launchGate(for: spec), log)
+                transportEpoch &+= 1
                 managedTransport = (spec, t)
                 return .success(t)
             }
@@ -177,7 +180,10 @@ public actor PlaywrightBackend: BrowserBackend {
     }
 
     public func peekStatus() async -> BrowserBackendStatus? {
-        if external != nil { return health?.status }
+        if let e = external {
+            if let bad = ownerCheck(e) { health = nil; return bad }
+            return health?.status
+        }
         guard let m = managed else { return .needsSetup("playwright_not_installed") }
         switch m.locator.locate(createDirectories: false) {
         case .failure(let e):
@@ -241,6 +247,14 @@ public actor PlaywrightBackend: BrowserBackend {
             switch await managedTransportFor() {
             case .failure(let e): throw BrowserBackendError(e.errorClass, setupLost: true)
             case .success(let t): transport = t
+            }
+            if await transport.isLatched {
+                health = nil
+                throw BrowserBackendError("playwright_unavailable", setupLost: true)
+            }
+            if await transport.isRestarting {
+                health = nil
+                throw BrowserBackendError("playwright_restarting")
             }
         }
         do { return try await transport.callTool(name, arguments: arguments) }

@@ -681,7 +681,12 @@ final class ManagedInstallChangeTests: XCTestCase {
         let call1 = Task {
             _ = try? await t.callTool("browser_navigate", arguments: [:])
         }
-        try await Task.sleep(nanoseconds: 120_000_000)
+        // Deterministically wait until c1.terminate() has actually started before advancing clock and sending call2.
+        let deadline = Date().addingTimeInterval(5)
+        while !events.all.contains("term_start c1") && Date() < deadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(events.all.contains("term_start c1"), "c1.terminate() did not start within 5s")
         // Advance clock past the 1s backoff while c1.terminate() is still running!
         clock.advance(2)
         let call2 = Task {
@@ -690,9 +695,299 @@ final class ManagedInstallChangeTests: XCTestCase {
         await call1.value
         try await call2.value
 
+        let termStart1 = try XCTUnwrap(events.all.firstIndex(of: "term_start c1"))
         let termEnd1 = try XCTUnwrap(events.all.firstIndex(of: "term_end c1"))
         let launch2 = try XCTUnwrap(events.all.firstIndex(of: "launch c2"))
+        XCTAssertLessThan(termStart1, termEnd1)
         XCTAssertLessThan(termEnd1, launch2, "replacement child must not launch while hung child is still terminating")
         await t.shutdown()
+    }
+
+    // F2 / B6: call() spawns a detached grandchild -> SIGKILL root within TTL (no manual refresh) -> shutdown sweeps grandchild.
+    func testCallSpawnsDetachedGrandchildAndSigkillWithinTTLStillSweepsIt() async throws {
+        final class RealShLauncher: ChildLauncher, @unchecked Sendable {
+            private let lock = NSLock()
+            private var _lastProcess: ManagedProcess?
+            var lastProcess: ManagedProcess? { lock.withLock { _lastProcess } }
+            func launch(_ spec: ManagedLaunchSpec) throws -> any ManagedChild {
+                let script = #"""
+                while IFS= read -r line; do
+                  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                  case "$line" in
+                    *\"initialize\"*)
+                      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"t","version":"1"}}}\n' "$id"
+                      ;;
+                    *\"ping\"*)
+                      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+                      ;;
+                    *\"tools/call\"*)
+                      pidfile=$(mktemp)
+                      rm -f "$pidfile"
+                      /usr/bin/python3 -c 'import os, sys, subprocess; p = subprocess.Popen(["/bin/sleep", "300"], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); open(sys.argv[1], "w").write(str(p.pid)); os.waitpid(p.pid, 0)' "$pidfile" &
+                      while [ ! -s "$pidfile" ]; do /bin/sleep 0.01; done
+                      gc=$(cat "$pidfile")
+                      rm -f "$pidfile"
+                      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"%s"}]}}\n' "$id" "$gc"
+                      ;;
+                  esac
+                done
+                """#
+                let proc = try ManagedProcess.spawn(
+                    executable: "/bin/sh",
+                    arguments: ["-c", script],
+                    environment: ["PATH": "/usr/bin:/bin"],
+                    workingDirectory: NSTemporaryDirectory()
+                )
+                lock.withLock { _lastProcess = proc }
+                return proc
+            }
+        }
+        let tree = try InstallTree()
+        let clock = TestClock()
+        let launcher = RealShLauncher()
+        let backend = PlaywrightBackend(
+            managed: tree.locator,
+            makeTransport: { spec, gate, log in
+                ManagedPlaywrightTransport(spec: spec, launcher: launcher, clock: { clock.date() }, log: log, launchGate: gate)
+            },
+            clock: { clock.date() }
+        )
+        let s = await backend.status()
+        XCTAssertEqual(s, .ready)
+        let res = try await backend.call("spawn_gc", arguments: [:])
+        let gcText = try XCTUnwrap(res["content"]?.arrayValue?.first?["text"]?.stringValue)
+        let gcPid = try XCTUnwrap(Int32(gcText.trimmingCharacters(in: .whitespacesAndNewlines)))
+        XCTAssertTrue(ProcessTree.isAlive(gcPid), "grandchild must be alive after call()")
+
+        let root = try XCTUnwrap(launcher.lastProcess)
+        kill(root.pid, SIGKILL)
+        let exitDeadline = Date().addingTimeInterval(3)
+        while !root.hasExited && Date() < exitDeadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(root.hasExited)
+        XCTAssertTrue(ProcessTree.isAlive(gcPid), "detached grandchild survives root SIGKILL until swept")
+
+        // Still within 30s healthTTL and without any manual refreshDescendants(): shutdown must sweep gcPid.
+        await backend.shutdown()
+        let sweepDeadline = Date().addingTimeInterval(5)
+        while ProcessTree.isAlive(gcPid) && Date() < sweepDeadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let aliveAfter = ProcessTree.isAlive(gcPid)
+        if aliveAfter { kill(gcPid, SIGKILL) }
+        XCTAssertFalse(aliveAfter, "detached grandchild spawned during call() must be swept after root SIGKILL within TTL")
+    }
+
+    // F3: Concurrent shutdown() + managedTransportFor() during active shuttingDown must not wipe out newer transport.
+    func testConcurrentShutdownDoesNotWipeOutNewerTransport() async throws {
+        final class SlowT: PlaywrightTransport, @unchecked Sendable {
+            let name: String
+            let events: EventLog
+            init(_ name: String, _ events: EventLog) { self.name = name; self.events = events; events.add("create \(name)") }
+            func healthCheck() async throws {}
+            func listTools() async throws -> [JSONValue] { [] }
+            func callTool(_ name: String, arguments: JSONValue) async throws -> JSONValue { .object([:]) }
+            func shutdown() async {
+                events.add("shutdown_start \(name)")
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                events.add("shutdown_end \(name)")
+            }
+        }
+        let tree = try InstallTree()
+        let events = EventLog()
+        let lock = NSLock(); nonisolated(unsafe) var count = 0
+        let backend = PlaywrightBackend(managed: tree.locator, makeTransport: { _, _, _ in
+            let i = lock.withLock { count += 1; return count }
+            return SlowT("t\(i)", events)
+        })
+        let s1 = await backend.status()
+        XCTAssertEqual(s1, .ready)
+
+        // Start shutdown of t1; while t1 is shutting down, call status() to create t2.
+        let shut1 = Task { await backend.shutdown() }
+        let waitDeadline = Date().addingTimeInterval(3)
+        while !events.all.contains("shutdown_start t1") && Date() < waitDeadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(events.all.contains("shutdown_start t1"))
+
+        let status2 = Task { await backend.status() }
+        await shut1.value
+        let s2 = await status2.value
+        XCTAssertEqual(s2, .ready)
+        let end1 = try XCTUnwrap(events.all.firstIndex(of: "shutdown_end t1"))
+        let create2 = try XCTUnwrap(events.all.firstIndex(of: "create t2"))
+        XCTAssertLessThan(end1, create2, "t2 must not be created before t1 shutdown finishes")
+
+        // Verify t2 is still active (calling status() does not create t3), then shutdown() tears down t2 cleanly.
+        let s3 = await backend.status()
+        XCTAssertEqual(s3, .ready)
+        XCTAssertEqual(events.all.filter { $0.hasPrefix("create ") }, ["create t1", "create t2"])
+        await backend.shutdown()
+        XCTAssertTrue(events.all.contains("shutdown_end t2"))
+        let peekAfter = await backend.peekStatus()
+        XCTAssertNil(peekAfter)
+    }
+
+    // F7(1) + F4: ManagedPlaywrightTransport + TestClock real restart/cache matrix across status/peekStatus/tools/call.
+    func testManagedRestartAndCacheMatrixWithTestClock() async throws {
+        final class ScriptedChild: ManagedChild, @unchecked Sendable {
+            let script = ScriptedChannel()
+            var channel: any StdioChannel { script }
+            private let lock = NSLock()
+            private var _exit: ExitInfo?
+            var stderrClass: StderrClass?
+            var hasExited: Bool { lock.withLock { _exit != nil } }
+            var exitInfo: ExitInfo? { lock.withLock { _exit } }
+            init() {
+                script.onSend = { [script] v in
+                    guard let id = v["id"]?.intValue else { return }
+                    let m = v["method"]?.stringValue
+                    if m == "tools/list" {
+                        script.feed("{\"jsonrpc\":\"2.0\",\"id\":\(id),\"result\":{\"tools\":[{\"name\":\"browser_navigate\"}]}}\n")
+                    } else if m == "tools/call" {
+                        script.feed("{\"jsonrpc\":\"2.0\",\"id\":\(id),\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n")
+                    } else {
+                        script.feed("{\"jsonrpc\":\"2.0\",\"id\":\(id),\"result\":{}}\n")
+                    }
+                }
+            }
+            func crash() {
+                lock.withLock { _exit = .exited(1) }
+                script.finish()
+            }
+            func terminate() async {
+                lock.withLock { if _exit == nil { _exit = .exited(0) } }
+                script.finish()
+            }
+        }
+        final class SeqLauncher: ChildLauncher, @unchecked Sendable {
+            private let lock = NSLock()
+            private var children: [ScriptedChild] = []
+            var count: Int { lock.withLock { children.count } }
+            func child(at index: Int) -> ScriptedChild { lock.withLock { children[index] } }
+            func launch(_ spec: ManagedLaunchSpec) throws -> any ManagedChild {
+                let c = ScriptedChild()
+                lock.withLock { children.append(c) }
+                return c
+            }
+        }
+        let tree = try InstallTree()
+        let clock = TestClock()
+        let launcher = SeqLauncher()
+        let backend = PlaywrightBackend(
+            managed: tree.locator,
+            makeTransport: { spec, gate, log in
+                ManagedPlaywrightTransport(
+                    spec: spec,
+                    launcher: launcher,
+                    initializeTimeout: 1,
+                    healthTimeout: 0.2,
+                    callTimeout: 0.2,
+                    clock: { clock.date() },
+                    log: log,
+                    launchGate: gate
+                )
+            },
+            clock: { clock.date() }
+        )
+
+        // 1. Ready state: status, tools, call all work and populate caches.
+        let s1 = await backend.status()
+        XCTAssertEqual(s1, .ready)
+        let tools1 = await backend.tools()
+        XCTAssertEqual(tools1.count, 1)
+        let call1 = try await backend.call("browser_navigate", arguments: [:])
+        XCTAssertEqual(call1["content"]?.arrayValue?.first?["text"]?.stringValue, "ok")
+
+        // 2. Child 1 dies -> call() detects dead child, records failure, enters 1s backoff (isRestarting).
+        launcher.child(at: 0).crash()
+        do {
+            _ = try await backend.call("browser_navigate", arguments: [:])
+            XCTFail("expected error after child crash")
+        } catch let err as BrowserBackendError {
+            XCTAssertNotEqual(err.errorClass, "playwright_unavailable")
+        }
+        let probedAfterError = await backend.isProbed
+        XCTAssertFalse(probedAfterError, "health must be cleared after transport error")
+
+        // 3. While in backoff: status, peekStatus, tools, and call() all report restarting and never resurrect stale .ready or tools.
+        let sRestart = await backend.status()
+        XCTAssertEqual(sRestart, .unavailable("playwright_restarting"))
+        let pRestart = await backend.peekStatus()
+        XCTAssertEqual(pRestart, .unavailable("playwright_restarting"))
+        let tRestart = await backend.tools()
+        XCTAssertTrue(tRestart.isEmpty, "tools() must not return stale toolCache while restarting")
+        do {
+            _ = try await backend.call("browser_navigate", arguments: [:])
+            XCTFail("expected playwright_restarting from call()")
+        } catch let err as BrowserBackendError {
+            XCTAssertEqual(err.errorClass, "playwright_restarting")
+            XCTAssertFalse(err.setupLost)
+        }
+        let probedWhileRestarting = await backend.isProbed
+        XCTAssertFalse(probedWhileRestarting)
+
+        // 4. Advance clock past 1s backoff -> recovers with child 2.
+        clock.advance(2)
+        let sRecover = await backend.status()
+        XCTAssertEqual(sRecover, .ready)
+        let toolsRecover = await backend.tools()
+        XCTAssertEqual(toolsRecover.count, 1)
+        let callRecover = try await backend.call("browser_navigate", arguments: [:])
+        XCTAssertEqual(callRecover["content"]?.arrayValue?.first?["text"]?.stringValue, "ok")
+        XCTAssertEqual(launcher.count, 2)
+        await backend.shutdown()
+    }
+
+    // F7(2): shuttingDown path matrix — locate() failure and launch-gate failure both call shutdown().
+    func testShuttingDownLocateFailureAndLaunchGateFailureMatrix() async throws {
+        // Case A: locate() failure after transport was active calls shutdown() and clears health.
+        let tree = try InstallTree()
+        let events = EventLog()
+        let backend = PlaywrightBackend(managed: tree.locator, makeTransport: { _, _, _ in
+            RecordingTransport("t1", events)
+        })
+        let s1 = await backend.status()
+        XCTAssertEqual(s1, .ready)
+        let manifestURL = tree.root.appendingPathComponent("install.json")
+        try FileManager.default.removeItem(at: manifestURL)
+        let sLocateFail = await backend.status()
+        XCTAssertEqual(sLocateFail, .needsSetup("playwright_not_installed"))
+        XCTAssertTrue(events.all.contains("shutdown t1"), "locate() failure must shut down active transport")
+        let probedAfterLocateFail = await backend.isProbed
+        XCTAssertFalse(probedAfterLocateFail)
+
+        // Case B: launch-gate failure (chromeCheckFailedAtLaunch) calls shutdown() and clears health.
+        final class GateFailTransport: PlaywrightTransport, @unchecked Sendable {
+            let events: EventLog
+            private let lock = NSLock()
+            private var checks = 0
+            init(_ events: EventLog) { self.events = events }
+            func healthCheck() async throws {
+                let n = lock.withLock { checks += 1; return checks }
+                if n > 1 { throw PlaywrightTransportError(errorClass: "chrome_missing") }
+            }
+            func listTools() async throws -> [JSONValue] { [] }
+            func callTool(_ name: String, arguments: JSONValue) async throws -> JSONValue { .object([:]) }
+            func shutdown() async { events.add("shutdown gate_t") }
+        }
+        let tree2 = try InstallTree()
+        let events2 = EventLog()
+        let clock = TestClock()
+        let backend2 = PlaywrightBackend(
+            managed: tree2.locator,
+            makeTransport: { _, _, _ in GateFailTransport(events2) },
+            clock: { clock.date() }
+        )
+        let s2 = await backend2.status()
+        XCTAssertEqual(s2, .ready)
+        clock.advance(PlaywrightBackend.healthTTL + 1)
+        let sGateFail = await backend2.status()
+        XCTAssertEqual(sGateFail, .needsSetup("chrome_missing"))
+        XCTAssertTrue(events2.all.contains("shutdown gate_t"), "chromeCheckFailedAtLaunch must shut down active transport")
+        let probedAfterGateFail = await backend2.isProbed
+        XCTAssertFalse(probedAfterGateFail)
     }
 }

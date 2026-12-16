@@ -160,6 +160,25 @@ final class PortOwnerProbeTests: XCTestCase {
         XCTAssertEqual(probe.asked.count, 6, "a failed check must not be cached")
     }
 
+    func testPeekStatusRunsLiveOwnerCheckAndClearsHealthOnMismatch() async throws {
+        let s = try fake(); defer { s.stop() }
+        let probe = FakePortOwnerProbe(result: PortOwner(pid: 7, uid: 501, name: "node"))
+        let b = PlaywrightBackend(external: ExternalPlaywrightClient(url: URL(string: "http://127.0.0.1:\(s.port)/mcp")!, timeout: 5),
+                                  endpoint: .init(family: .v4, port: s.port), probe: probe, trust: .operatorFlag, euid: 501)
+        let s1 = await b.status()
+        XCTAssertEqual(s1, .ready)
+        let peek1 = await b.peekStatus()
+        XCTAssertEqual(peek1, .ready)
+        let probedBefore = await b.isProbed
+        XCTAssertTrue(probedBefore)
+
+        probe.result = PortOwner(pid: 8, uid: 502, name: "other")
+        let peek2 = await b.peekStatus()
+        XCTAssertEqual(peek2, .unavailable("listener_owner_mismatch"))
+        let probedAfter = await b.isProbed
+        XCTAssertFalse(probedAfter, "owner mismatch on external peekStatus must clear cached health")
+    }
+
     func testToolListKeepsLastKnownOnATransientFailure() async throws {
         let s = try fake()
         let clock = TestClock()
