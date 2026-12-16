@@ -77,7 +77,7 @@ final class WizardSnapshotTests: XCTestCase {
         let store = SetupWizardStore(defaults: suite)
         let relaunch = RelaunchCoordinator(store: store, launch: { false }, terminate: {})
         let installer = PlaywrightInstaller.standard(root: URL(fileURLWithPath: "/tmp/oab-snapshot-root"),
-                                                     stopManaged: {}, invalidateLaunch: {}, verifyServing: { false }, onRemoved: {}, log: { _ in })
+                                                     stopManaged: {}, invalidateLaunch: {}, endRemoval: {}, verifyServing: { false }, onRemoved: {}, log: { _ in })
         let tools = BrowserToolsController(installer: installer, store: BrowserToolsStore(defaults: suite),
                                            signIn: { _, _ in .null }, log: { _ in })
         let controller = PermissionSetupWindowController(store: store, relaunch: relaunch, browserTools: tools)

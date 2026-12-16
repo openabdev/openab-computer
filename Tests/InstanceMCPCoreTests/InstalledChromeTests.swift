@@ -893,6 +893,8 @@ final class InstalledChromeStartCheckTests: XCTestCase {
         let removeTask = Task { await installer.remove() }
         await postDrainGate.waitUntilEntered()
 
+        // On the owned path, install.json is unlinked before invalidateAndDrain() runs.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tree.root.appendingPathComponent("install.json").path))
         // F1: during remove() after invalidateAndDrain() returns, locate() must fail closed.
         switch locator.locate() {
         case .success:
@@ -1037,6 +1039,7 @@ final class InstalledChromeStartCheckTests: XCTestCase {
                 await locator.invalidateAndDrain()
                 await drainedGate.markEntered()
             },
+            endRemoval: { locator.endRemoval() },
             verifyServing: { false },
             onRemoved: {},
             log: { _ in }

@@ -61,9 +61,10 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
     /// A launch-time pass waiting for the child's initialize to succeed. One slot for all transports: a stale
     /// `.succeeded` may promote another transport's pass, which is harmless because `last` only serves `locate()`.
     private var staged: (appPath: String, identity: ChromeIdentity, executable: String)?
-    /// Bumped by `invalidate()` / `invalidateAndDrain()` after `PlaywrightInstaller.remove()` unlinks
-    /// an owned `install.json` (while `removing` blocks any new `locate()` from minting a spec)
-    /// so any transport holding a pre-removal launch spec refuses to launch (#208).
+    /// Once `invalidateAndDrain()` performs its locked state transition, `locate()` cannot mint a
+    /// new spec until `endRemoval()`; every spec stamped before that transition is refused if it
+    /// has not spawned; a launch already inside `launcher.launch` is drained and then terminated
+    /// through `stopManaged()` before directory deletion (#208).
     private var generation: UInt64 = 0
     /// True while `PlaywrightInstaller.remove()` is in progress; causes `locate()` to fail closed
     /// even when `ownsRoot == false` leaves `install.json` on disk (#208).

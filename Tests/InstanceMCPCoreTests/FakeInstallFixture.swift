@@ -173,7 +173,7 @@ final class FakeInstallFixture {
     }
 
     func installer(root: URL, manifest m: PlaywrightManifest? = nil, verifier: StubVerifier = StubVerifier(),
-                   stop: @escaping @Sendable () async -> Void = {}, invalidateLaunch: @escaping @Sendable () async -> Void = {}, serving: @escaping @Sendable () async -> Bool = { true },
+                   stop: @escaping @Sendable () async -> Void = {}, invalidateLaunch: @escaping @Sendable () async -> Void = {}, endRemoval: @escaping @Sendable () -> Void = {}, serving: @escaping @Sendable () async -> Bool = { true },
                    removed: @escaping @Sendable () -> Void = {}, logs: MutableBox<[String]> = MutableBox([]),
                    freeDisk: @escaping @Sendable (URL) -> Int64 = { _ in Int64.max / 4 },
                    lockTries: Int = 50, npmTimeout: TimeInterval = 30, healthTimeout: TimeInterval = 20,
@@ -186,7 +186,7 @@ final class FakeInstallFixture {
             downloader: downloader ?? URLSessionArtifactDownloader(policy: DownloadPolicy(allowedHosts: Set(man.hosts), allowLoopbackHTTP: true), requestTimeout: 10),
             verifier: verifier, packageJSON: packageJSON, lockfileJSON: lockfile ?? lockfileJSON, allowLoopbackHTTP: true,
             freeDisk: freeDisk, now: now, lockTries: lockTries, lockInterval: 20_000_000, npmTimeout: npmTimeout,
-            healthTimeout: healthTimeout, stopManaged: stop, invalidateLaunch: invalidateLaunch, verifyServing: serving, onRemoved: removed,
+            healthTimeout: healthTimeout, stopManaged: stop, invalidateLaunch: invalidateLaunch, endRemoval: endRemoval, verifyServing: serving, onRemoved: removed,
             log: { l in logs.value += [l] }, chromeChecker: chromeChecker)
     }
 }
