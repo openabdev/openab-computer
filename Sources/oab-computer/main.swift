@@ -62,7 +62,7 @@ if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "create-owner
     Task {
         defer { semaphore.signal() }
         let attach = AttachManager(
-            server: MCPServer(name: "oab-computer", version: version, instructions: ""),
+            server: MCPServer(name: "oab-computer", version: version, instructions: "", tools: []),
             ownerGate: LocalAuthOwnerGate()
         )
         do {
