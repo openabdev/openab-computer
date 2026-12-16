@@ -41,7 +41,7 @@
     {"runtime": "wss://localhost:", "expect": "allow"}
   ],
   "owner_ttl_cap": {
-    "about": "Lifetime cap for locally created owner grants (macOS menu action and Linux owner socket). profile=owner over POST /attach is always refused with 403 and is not covered by this table. max_seconds is 365 * 24 * 3600. A value of 1 to max_seconds is allowed; 0 and anything above max_seconds is rejected before any mint. Observe grants keep their 24 h cap and are not in this table. Swift: ConformanceVectorTests.testOwnerTTLCapVectors. Rust: attach::owner_auth_tests::owner_ttl_cap_matches_the_shared_vector.",
+    "about": "Lifetime cap for locally created owner grants (macOS menu action and Linux owner socket). profile=owner over POST /attach without a pairing_code is refused with 403 before any mint or grant; a valid pairing_code from a verified direct tailnet peer redeems an owner grant capped by min(req.ttl, entry.ttl) and max_seconds. max_seconds is 365 * 24 * 3600. A value of 1 to max_seconds is allowed; 0 and anything above max_seconds is rejected before any mint. Observe grants keep their 24 h cap and are not in this table. Swift: ConformanceVectorTests.testOwnerTTLCapVectors. Rust: attach::owner_auth_tests::owner_ttl_cap_matches_the_shared_vector.",
     "max_seconds": 31536000,
     "cases": [
       {"ttl_secs": 1, "expect": "allow"},
