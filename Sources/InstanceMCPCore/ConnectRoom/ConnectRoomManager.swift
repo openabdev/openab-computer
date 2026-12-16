@@ -139,7 +139,9 @@ public actor ConnectRoomManager {
             guard !entry.contains(",") else {
                 throw ConnectRoomError.badRequest("from entries must not contain commas")
             }
-            let trimmed = entry.trimmingCharacters(in: .whitespaces)
+            // Use .whitespacesAndNewlines (Unicode White_Space, including U+2028/U+2029) to match
+            // openab-sb's Rust `str::trim()` and prevent whitespace-only entries from emptying out on the switchboard.
+            let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
                 throw ConnectRoomError.badRequest("from entries must be non-empty strings")
             }
