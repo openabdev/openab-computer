@@ -215,7 +215,7 @@ case "$label" in
   *' (enforce)'|*' (mixed)'|*' (kill)')
     body=${label% \(*\)}
     while :; do
-      comp=${body%%//&*}
+      comp=${body%%'//&'*}
       case "$comp" in
         :*://*) comp=${comp#*://};;
         :*:*) comp=${comp#:*:};;
@@ -224,7 +224,7 @@ case "$label" in
         echo userns=1; exit 77
       fi
       case "$body" in
-        *//&*) body=${body#*//&};;
+        *'//&'*) body=${body#*'//&'};;
         *) break;;
       esac
     done;;
