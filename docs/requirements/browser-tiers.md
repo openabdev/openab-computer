@@ -583,7 +583,7 @@ Applies from the next release after 0.12.0. Decided answers: Q3 and Q5 of the AD
   executable. The user's Chrome profile never appears in it.
 - R7.3.1.7 **Status.** The menu shows "Browser: your installed Google Chrome <version> (not pinned, no
   digest checked)" and the backend reports `chrome: system <version>` (version read from the bundle) in
-  `sys_info`. Updates keep the chosen browser. **Use the downloaded Chromium instead…** runs the normal
+  `sys_info`, omitting the version when the Chrome check fails. Updates keep the chosen browser. **Use the downloaded Chromium instead…** runs the normal
   install and, only if it succeeds, replaces the setting; a failed switch leaves the Chrome choice working.
 - R7.3.1.8 **Remove.** Removes the setting with `install.json` under the rules of R7.7. Chrome, its
   profile and its bundle are never copied, moved, changed or deleted by the app, and

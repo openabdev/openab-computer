@@ -1053,6 +1053,27 @@ final class InstalledChromeFlowTests: InstallerTestCase {
         await backend.shutdown()
     }
 
+    func testTheReportOmitsTheChromeVersionWhenTheCheckFails() async throws {
+        let fx = try FakeInstallFixture()
+        guard let (c, _) = await refusedController(fx: fx) else { return }
+        XCTAssertNotNil(c.requestChromeConsent())
+        _ = await finish(c) { c.confirmChromeConsent(finished: $0) }
+        let v = StubChromeVerifier()
+        v.result.value = false
+        let backend = PlaywrightBackend(managed: ManagedPlaywrightLocator(root: root, chrome: chrome.checker(v)))
+        let router = BrowserRouter(playwright: backend, store: MemoryPreferenceStore(), log: { _ in })
+        let report = await router.report()
+        XCTAssertEqual(report.backends.first?.state, "needs_setup")
+        XCTAssertEqual(report.backends.first?.errorClass, "chrome_invalid_signature")
+        XCTAssertEqual(report.backends.first?.engine, "chrome: system")
+        XCTAssertFalse(report.line.contains("157.0.8103.79"), report.line)
+        XCTAssertTrue(report.line.contains("chrome: system"), report.line)
+        XCTAssertTrue(report.line.contains("chrome_invalid_signature"), report.line)
+        XCTAssertEqual(report.json["backends"]?.arrayValue?.first?["engine"]?.stringValue, "chrome: system")
+        XCTAssertEqual(NetworkBrowser(report: report).playwrightText, "Playwright cannot use your Chrome (chrome_invalid_signature)")
+        await backend.shutdown()
+    }
+
     func testTheDownloadedChromiumReportsNoEngineAndAFailingChromeSaysSo() async throws {
         let fx = try FakeInstallFixture()
         let installer = fx.installer(root: root)
