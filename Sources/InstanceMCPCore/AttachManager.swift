@@ -695,6 +695,7 @@ public actor AttachManager {
         var config = ReverseAttachClient.Config(runtime: grant.runtime, session: grant.session, secret: secret,
                                                 profile: grant.profile, deadline: grant.expiresAt,
                                                 computerId: grant.computerId)
+        config.now = clock
         if grant.profile == .owner {
             config.owner = .init(table: ownerTable, id: id)
         }
