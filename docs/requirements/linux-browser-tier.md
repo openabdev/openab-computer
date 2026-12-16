@@ -197,7 +197,7 @@ together after one week of normal use on the class N host with no browser incide
 5. **Cutover, in one short window.**
    1. Stop and disable the old browser unit with `systemctl --user disable --now <old unit>`. A plain
       stop would bring the unauthenticated listener back at the next login or boot.
-   2. Remove the `MCP_UPSTREAM` line (class N) or the drop-in (class O), as `docs/linux-cutover.md` step 5.2 describes. Edit after the backup
+   2. Move/remove the active `MCP_UPSTREAM` line (class N) or drop-in (class O), as `docs/linux-cutover.md` step 5.2 describes (the original pre-cutover unit and drop-in remain preserved in the step 1 dated backup). Edit after the backup
       of step 1, and do not delete anything else. A unit written before the installer's ownership
       marker existed is never updated by the installer. If an installer run left
       `oab-computer.service.proposed`, review it and adopt it only after checking its
@@ -234,9 +234,9 @@ output directory.
 The installer never deletes these. A person does, from the list that `browser status` prints with
 sizes. Each command is documented in `docs/linux-setup.md` and marked if it needs root.
 
-1. Disable and delete the old unit files. Step 5.2 already removed the `MCP_UPSTREAM` line or the
-   drop-in, by the content rule in `docs/linux-cutover.md` step 5.2, which keeps any file that differs
-   from the dedicated shape; the step 1 backup keeps the original. Then run `daemon-reload`.
+1. Disable and delete the old unit files. Step 5.2 already removed the active `MCP_UPSTREAM` line or
+   drop-in (with the original preserved in the step 1 dated backup), by the content rule in `docs/linux-cutover.md` step 5.2, which keeps any file that differs
+   from the dedicated shape; step 4 below deletes that dated backup after the soak. Then run `daemon-reload`.
 2. Delete the legacy directories. The old profile holds cookies, so check it first.
 3. Delete the old AppArmor profile (root) and the stale `pw-config.json`.
 4. Optionally delete the dated backup directory from step 1 (it holds the pre-cutover unit, drop-in
@@ -308,10 +308,10 @@ unit, and restart the daemon.
      executable is under the fake version directory while a look-alike outside it survives.
    - The thread-versus-process `PR_SET_PDEATHSIG` rule has its own test.
    - CLI children (sign-in and health check, with a detached grandchild) are stopped with `SIGHUP`,
-     `SIGTERM` and `SIGKILL`. After the first two nothing survives. After `SIGKILL` the next start's
-     sweep removes the survivor, while a live sign-in protected by its run record and a look-alike
+     `SIGTERM` and `SIGKILL`. The CLI's `systemd-run --user --pipe` relay child carries `PR_SET_PDEATHSIG(SIGKILL)` so `SIGKILL` of the CLI empties its transient scope and fires `BindsTo` within a five-second bound (verified by a real `SIGKILL` test). After `SIGHUP`/`SIGTERM` nothing survives. After `SIGKILL` the next start's
+     sweep removes any survivor carrying `.oab-owned` or `.oab-staging` (matching the ADR deletion rule), while a live sign-in protected by its run record and a look-alike
      outside the root are left alone.
-   - With a test double whose self-test fails, the backend is `unavailable: containment_unverified`
+   - The cheap containment self-test parent stub uses `Restart=no` and no `BindsTo`, starts the browser stub through `systemd-run --user --pipe` from inside the `KillMode=process` parent, and verifies that the relay process is gone. With a test double whose self-test fails, the backend is `unavailable: containment_unverified`
      and nothing is spawned. With one that succeeds, the child starts.
    - A production start waits up to 10 s for `.sweep.lock` and holds it until its run record exists,
      so another start's sweep cannot kill it in between. A start that cannot get the lock in that time
@@ -328,7 +328,7 @@ unit, and restart the daemon.
 11. **No listener.** With a stub standing in for Playwright, the self-check reports none. A stub that
     binds a TCP, a UDP and a Unix listener makes the check report each. A Unix listener outside the
     private directory, a `0755` directory and a directory of another uid each make it fail.
-12. **Router.** Managed beats a stale `MCP_UPSTREAM` unless `MCP_BROWSER_BACKEND=external`. External
+12. **Router.** Managed beats a stale `MCP_UPSTREAM` unless `MCP_BROWSER_BACKEND=external`. With `OAB_BROWSER=off`, a managed install, and a stale `MCP_UPSTREAM`, the backend is `off` and the stale `MCP_UPSTREAM` is ignored. External
     requires a literal loopback host, including `http://[::1]:<port>/mcp`. A 301, 302, 307 or 308 is
     refused and a second listener sees no connection. Errors use fixed classes with a canary in the
     upstream body. A different owner uid and an unreadable table fail closed (the table reader takes
@@ -421,7 +421,7 @@ separately where noted. These are estimates.
 | **L1a Download and extract** | `manifest.rs`, `download.rs`, `extract.rs`, dependency additions, fake server and hostile-archive tests, the 6 MiB size check. | L0, D3 | L |
 | **L1b State and install** | `state.rs`, `install.rs`, `preflight.rs`, ownership markers, lock, update, remove, and the `plan`, `preflight`, `install` (with `--from-dir`), `update`, `remove` and `status` subcommands. | L1a, D16, D17 | L |
 | **L2 Managed child and router** | `child.rs`, `stdio_client.rs`, `backend.rs`, the signal handler, process-tree layers, the transient service with `env -i`, run records, the containment self-test and availability check, the CLI-child supervisor, `OAB_BROWSER=off`, the `Upstream` refactor, the external-listener checks, `sys_info` fields and router precedence. | L1b, D4, D5, D15 | L |
-| **L3 Installer and docs** | `install-linux.sh` prompts and flags, no browser unit and no `MCP_UPSTREAM`, `test-install-linux.sh`, the generated docs table, `linux-setup.md`, the support declaration, `--apply-system-changes` including the printed linger and `tailscale serve` commands, launch-vector tests, README, parity checklist, and `browser signin`. | L2, D6, D7, D8, D11, D16 | M |
+| **L3 Installer and docs** | `install-linux.sh` prompts and flags (including non-interactive default per D6), no browser unit and no `MCP_UPSTREAM`, `test-install-linux.sh`, the generated docs table, `linux-setup.md`, the support declaration, `--apply-system-changes` including the printed linger and `tailscale serve` commands, launch-vector tests, README, parity checklist (noting candidate commit before health check per R3.1 vs R7.2 order, and that network preflight does not apply in `--from-dir` mode), and `browser signin`. | L2, D6, D7, D8, D11, D16 | M |
 | **L4 Hardening** | Hardening tiers and probes, `status` reporting, the containment self-test fixture and cleanup, and the optional systemd CI job. | L2 | M |
 | **L5 Release and cutover** | The release smoke matrix and Debian 12 container job, the per-release manual record, pins verification for all platforms, build-provenance attestation and its documented command, `pw-mcp.sh` marked deprecated, the legacy listing in `status`, and the cutover and rollback document. | L3, L4, D10, D12, D14 | S to M |
 | **L6 PID-namespace mechanism** | The PID-namespace supervisor and its self-test for hosts without a user manager. It does not block L5. Until it lands, those hosts have no managed tier. | L2, L4 | M |
