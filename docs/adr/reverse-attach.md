@@ -182,6 +182,10 @@ sits on the Mac.
 - Residual, by design: a compromised agent can call the tools it *was* granted. Every design
   that gives an agent hands carries this; here the hands are exactly as large, and last exactly
   as long, as the human chose.
+- **Pairing-code bearer semantics, optional redeemer binding, and threat model (#335):**
+  - *Who may redeem:* In default bearer mode (`expectedPrincipal == nil`), any WhoIs-verified direct-bind tailnet peer holding the one-time pairing code within its validity window may redeem it; the WhoIs identity is recorded as the audit principal and `sessionHint` is an optional anti-confusion check. When `expectedPrincipal` is set at issuance, redemption is additionally bound to that exact WhoIs-verified principal and mismatches are refused with HTTP `403` before grant creation, `OwnerTable` insertion, or code consumption.
+  - *Mitigations:* Single-use (`inFlightPairingCodes` serialization + removal on commit), 10-minute default expiry (`defaultPairingCodeTTL = 600s`), local owner presence-gated issuance (`OwnerPresenceGate`), memory-only storage (`pairingCodes` never persisted to disk), revocable grants (`OwnerTable` + `revoke`), and optional `sessionHint` + `expectedPrincipal` binding.
+  - *Accepted residual risk (bearer mode):* When `expectedPrincipal` is omitted, a compromised agent process or any tailnet node that obtains the pairing code (and optional `sessionHint`) inside its 10-minute window can redeem it, including toward a different verifier-approved runtime.
 
 ## Non-goals
 
