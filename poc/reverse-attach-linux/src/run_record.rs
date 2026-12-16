@@ -158,7 +158,11 @@ fn scan(run: &OwnedFd) -> Scan {
             break;
         }
         let n = e.file_name().to_bytes();
-        if n.ends_with(b".json") && n != LATCH_NAME.as_bytes() && n != REFUSAL_NAME.as_bytes() {
+        if n.ends_with(b".json")
+            && n != LATCH_NAME.as_bytes()
+            && n != REFUSAL_NAME.as_bytes()
+            && n != DAEMON_STATUS_NAME.as_bytes()
+        {
             s.candidates += 1;
             // Past the cap the names are counted but not read: reads stay bounded.
             if names.len() < MAX_RECORDS {
@@ -362,12 +366,27 @@ fn write_slot_atomic(root: &Root, name: &str, allowed: &[&str], class: &str) -> 
                 let is_reg = rustix::fs::FileType::from_raw_mode(st.st_mode)
                     == rustix::fs::FileType::RegularFile;
                 if is_reg && st.st_size >= 0 && (st.st_size as u64) <= RUN_RECORD_CAP {
-                    let (cur_bytes, _) = state::read_file_id(&run, name, RUN_RECORD_CAP)?;
-                    return state::write_record_cas(&run, name, body.as_bytes(), &cur_bytes);
+                    match state::read_file_id(&run, name, RUN_RECORD_CAP) {
+                        Ok((cur_bytes, _)) => {
+                            match state::write_record_cas(&run, name, body.as_bytes(), &cur_bytes) {
+                                Ok(()) => return Ok(()),
+                                Err(Fail("record_changed")) => continue,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Err(_) => continue,
+                    }
                 }
                 // Oversized or non-regular file (e.g. symlink/FIFO): unlink it and write fresh.
-                state::unlink_if_same(&run, name, &st)?;
-                return state::write_record(&run, name, body.as_bytes());
+                match state::unlink_if_same(&run, name, &st) {
+                    Ok(()) => match state::write_record(&run, name, body.as_bytes()) {
+                        Ok(()) => return Ok(()),
+                        Err(_) if matches!(state::lstat_at(&run, name), Ok(Some(_))) => continue,
+                        Err(e) => return Err(e),
+                    },
+                    Err(Fail("record_changed")) => continue,
+                    Err(e) => return Err(e),
+                }
             }
         }
     }
@@ -432,7 +451,14 @@ pub fn daemon_status_get(root: &Root) -> SlotStatus {
     slot_status(root, DAEMON_STATUS_NAME, &DAEMON_STATUSES)
 }
 
+/// Returns the current `lstat` identity of `daemon_status.json` if any entry exists (valid or unreadable).
+pub fn daemon_status_lstat(root: &Root) -> Option<rustix::fs::Stat> {
+    let run = open_run(root).ok()?;
+    state::lstat_at(&run, DAEMON_STATUS_NAME).ok().flatten()
+}
+
 /// Reads the daemon status along with its file identity (`Stat`) for CAS clearing.
+#[cfg(test)]
 pub fn daemon_status_read_id(root: &Root) -> Option<(String, rustix::fs::Stat)> {
     let run = open_run(root).ok()?;
     let (bytes, id) = state::read_file_id(&run, DAEMON_STATUS_NAME, RUN_RECORD_CAP).ok()?;
@@ -452,6 +478,7 @@ pub fn daemon_status_clear_if(root: &Root, expected_id: &rustix::fs::Stat) -> R<
 }
 
 /// Removes `daemon_status.json` if present (including corrupt/oversized regular files).
+#[cfg(test)]
 pub fn daemon_status_clear(root: &Root) -> R<bool> {
     let run = open_run(root)?;
     match state::lstat_at(&run, DAEMON_STATUS_NAME)? {

@@ -727,12 +727,18 @@ impl Supervisor {
         now: Duration,
     ) -> &'static str {
         if sandbox {
-            let _ = run_record::refusal_set(root, "sandbox_unavailable");
-            let _ = run_record::latch_set(root);
+            if let Err(e) = run_record::refusal_set(root, "sandbox_unavailable") {
+                eprintln!("child: refusal_set(sandbox_unavailable) failed: {e:?}");
+            }
+            if let Err(e) = run_record::latch_set(root) {
+                eprintln!("child: latch_set failed: {e:?}");
+            }
             g.health.permanent("sandbox_unavailable");
             "sandbox_unavailable"
         } else if locked && !run_record::live(root).is_empty() {
-            let _ = run_record::latch_set(root);
+            if let Err(e) = run_record::latch_set(root) {
+                eprintln!("child: latch_set failed: {e:?}");
+            }
             g.health.permanent("profile_locked");
             "profile_locked"
         } else {
@@ -831,23 +837,15 @@ impl Supervisor {
     /// Runs the containment self-test now if it has not run, and records a failure as the latch
     /// (`browser status --retry` clears it) so the answer is the same whether a call came first.
     pub fn verify_now(&self) {
-        let pre = self.root().ok().map(|root| {
-            let id = run_record::daemon_status_read_id(&root).map(|(_, id)| id);
-            let unreadable =
-                run_record::daemon_status_get(&root) == run_record::SlotStatus::Unreadable;
-            (root, id, unreadable)
-        });
+        let pre = self
+            .root()
+            .ok()
+            .and_then(|root| run_record::daemon_status_lstat(&root).map(|id| (root, id)));
         match self.avail.get() {
             Ok(_) => {
-                if let Some((root, id, unreadable)) = pre {
-                    if let Some(id) = id {
-                        if let Err(e) = run_record::daemon_status_clear_if(&root, &id) {
-                            eprintln!("child: daemon_status_clear_if failed: {e:?}");
-                        }
-                    } else if unreadable {
-                        if let Err(e) = run_record::daemon_status_clear(&root) {
-                            eprintln!("child: daemon_status_clear failed: {e:?}");
-                        }
+                if let Some((root, id)) = pre {
+                    if let Err(e) = run_record::daemon_status_clear_if(&root, &id) {
+                        eprintln!("child: daemon_status_clear_if failed: {e:?}");
                     }
                 }
             }
