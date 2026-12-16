@@ -234,7 +234,7 @@ public actor AttachManager {
     /// The daemon-wide lease ceiling (`--max-lease`). `GET /attach` reports it as `max_lease_secs`.
     /// Non-local shell-equivalent ceilings stay bounded by `LeaseCap.ownerMaxSecs` (`30 d`).
     public nonisolated let maxLease: TimeInterval
-    /// Stable computer identity for this host (#384).
+    /// Stable `computer_id` routing label for this host (#384, #389).
     public nonisolated let computerId: String
 
     /// The 403 body for an owner grant asked for over `/attach` without a pairing code.

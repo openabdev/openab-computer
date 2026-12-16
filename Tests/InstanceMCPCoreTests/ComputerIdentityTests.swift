@@ -125,4 +125,93 @@ final class ComputerIdentityTests: XCTestCase {
 
         XCTAssertNil(ComputerIdentity.readOrCreatePersistedMachineId(at: fileAsDir))
     }
+
+    func testRejectsZeroByteBlankFileWithoutOverwriting() throws {
+        let root = try makeTempDir()
+        let dir = root.appendingPathComponent("oab-computer")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let file = dir.appendingPathComponent("computer-id")
+        FileManager.default.createFile(atPath: file.path, contents: Data(),
+                                       attributes: [.posixPermissions: 0o600])
+        chmod(file.path, 0o600)
+
+        XCTAssertNil(ComputerIdentity.readOrCreatePersistedMachineId(at: file))
+        XCTAssertEqual(try Data(contentsOf: file).count, 0)
+    }
+
+    func testRejectsOwnerMismatchFileAndDirectoryWithoutOverwriting() throws {
+        let root = try makeTempDir()
+        let dir = root.appendingPathComponent("oab-computer")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let file = dir.appendingPathComponent("computer-id")
+        let wrongUid = geteuid() &+ 1
+
+        // Directory owner mismatch: must not create file.
+        XCTAssertNil(ComputerIdentity.readOrCreatePersistedMachineId(at: file, expectedUid: wrongUid))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+
+        // File owner mismatch: must reject without overwriting.
+        try "existing-id".write(to: file, atomically: true, encoding: .utf8)
+        chmod(file.path, 0o600)
+        XCTAssertNil(ComputerIdentity.readOrCreatePersistedMachineId(at: file, expectedUid: wrongUid))
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "existing-id")
+    }
+
+    func testConcurrentFirstCreateRaceReturnsSingleWinnerId() throws {
+        let root = try makeTempDir()
+        let dir = root.appendingPathComponent("oab-computer")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let file = dir.appendingPathComponent("computer-id")
+
+        final class Barrier: @unchecked Sendable {
+            private let cond = NSCondition()
+            private var arrived = 0
+            private let count: Int
+            init(count: Int) { self.count = count }
+            func wait() {
+                cond.lock()
+                arrived += 1
+                if arrived >= count {
+                    cond.broadcast()
+                } else {
+                    while arrived < count {
+                        cond.wait()
+                    }
+                }
+                cond.unlock()
+            }
+        }
+
+        let barrier = Barrier(count: 2)
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var results: [String?] = []
+
+        for _ in 0..<2 {
+            group.enter()
+            DispatchQueue.global().async {
+                let id = ComputerIdentity.readOrCreatePersistedMachineId(
+                    at: file,
+                    beforePublish: { barrier.wait() }
+                )
+                lock.lock()
+                results.append(id)
+                lock.unlock()
+                group.leave()
+            }
+        }
+
+        XCTAssertEqual(group.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(results.count, 2)
+        let first = try XCTUnwrap(results[0])
+        let second = try XCTUnwrap(results[1])
+        XCTAssertEqual(first, second, "loser must re-read and return winner's ID")
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), first)
+        XCTAssertEqual(try posixMode(of: file), 0o600)
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        XCTAssertEqual(leftovers, ["computer-id"], "no temp files should remain")
+    }
 }

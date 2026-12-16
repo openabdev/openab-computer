@@ -124,12 +124,11 @@ fn read_or_create_persisted_machine_id() -> Option<String> {
     read_or_create_persisted_machine_id_at(&path)
 }
 
-fn ensure_private_dir(dir: &Path) -> bool {
-    let me = rustix::process::geteuid().as_raw();
+fn ensure_private_dir(dir: &Path, expected_uid: u32) -> bool {
     match rustix::fs::lstat(dir) {
         Ok(st) => {
             rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::Directory
-                && st.st_uid == me
+                && st.st_uid == expected_uid
                 && (st.st_mode & 0o077) == 0
         }
         Err(rustix::io::Errno::NOENT) => {
@@ -148,7 +147,7 @@ fn ensure_private_dir(dir: &Path) -> bool {
                 Ok(st) => {
                     rustix::fs::FileType::from_raw_mode(st.st_mode)
                         == rustix::fs::FileType::Directory
-                        && st.st_uid == me
+                        && st.st_uid == expected_uid
                         && (st.st_mode & 0o077) == 0
                 }
                 Err(_) => false,
@@ -165,20 +164,14 @@ fn random_hex_128() -> Option<String> {
     Some(buf.iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
 
-/// Hardened persisted fallback machine-id reader/creator (#389):
-/// - Directory must be a non-symlink `0700` dir owned by `geteuid()`.
-/// - Existing file is opened with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, verified via `fstat`
-///   to be a regular file owned by `geteuid()` with no group/other bits (`mode & 0o077 == 0`).
-/// - An existing blank file is rejected (`None`) rather than silently overwritten.
-/// - New files are created atomically via `O_CREAT | O_EXCL | O_NOFOLLOW` mode `0600` + `rename`.
-fn read_or_create_persisted_machine_id_at(path: &Path) -> Option<String> {
-    let dir = path.parent()?;
-    if !ensure_private_dir(dir) {
-        return None;
-    }
+enum PersistedReadResult {
+    Ok(String),
+    NotFound,
+    Invalid,
+}
 
-    let me = rustix::process::geteuid().as_raw();
-    match rustix::fs::open(
+fn read_validated_persisted_machine_id(path: &Path, expected_uid: u32) -> PersistedReadResult {
+    let fd = match rustix::fs::open(
         path,
         rustix::fs::OFlags::RDONLY
             | rustix::fs::OFlags::NOFOLLOW
@@ -186,62 +179,136 @@ fn read_or_create_persisted_machine_id_at(path: &Path) -> Option<String> {
             | rustix::fs::OFlags::CLOEXEC,
         rustix::fs::Mode::empty(),
     ) {
-        Ok(fd) => {
-            let st = rustix::fs::fstat(&fd).ok()?;
-            if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::RegularFile
-                || st.st_uid != me
-                || (st.st_mode & 0o077) != 0
-            {
-                return None;
-            }
-            let mut text = String::new();
-            fs::File::from(fd)
-                .take(256)
-                .read_to_string(&mut text)
-                .ok()?;
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                // Do not silently overwrite an existing blank file.
-                return None;
-            }
-            Some(trimmed.to_string())
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return PersistedReadResult::NotFound,
+        Err(_) => return PersistedReadResult::Invalid,
+    };
+    let Ok(st) = rustix::fs::fstat(&fd) else {
+        return PersistedReadResult::Invalid;
+    };
+    if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::RegularFile
+        || st.st_uid != expected_uid
+        || (st.st_mode & 0o077) != 0
+    {
+        return PersistedReadResult::Invalid;
+    }
+    let mut text = String::new();
+    if fs::File::from(fd)
+        .take(256)
+        .read_to_string(&mut text)
+        .is_err()
+    {
+        return PersistedReadResult::Invalid;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        // Do not silently overwrite an existing blank file.
+        return PersistedReadResult::Invalid;
+    }
+    PersistedReadResult::Ok(trimmed.to_string())
+}
+
+/// Hardened persisted fallback machine-id reader/creator (#389):
+/// - Created directory uses mode `0700` and created file uses mode `0600`; existing
+///   directory/file is accepted iff it is a non-symlink owned by `geteuid()` with no
+///   group/other bits (`(mode & 0o077) == 0`, e.g. `0700`/`0500` dir or `0600`/`0400` file).
+/// - Legacy fallback dirs/files with group/other bits (e.g. `0755`/`0644`) are intentionally
+///   rejected (fail-closed) rather than silently `chmod`-migrated.
+/// - Existing file is opened with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`.
+/// - An existing blank file is rejected (`None`) rather than silently overwritten.
+/// - New files are created via `O_CREAT | O_EXCL | O_NOFOLLOW` mode `0600` and published with
+///   `renameat_with(RenameFlags::NOREPLACE)` so concurrent creators never overwrite each other;
+///   a creator that loses with `EEXIST` unlinks its temp file and re-reads the winner's file.
+fn read_or_create_persisted_machine_id_at(path: &Path) -> Option<String> {
+    read_or_create_persisted_machine_id_at_with_hooks(
+        path,
+        rustix::process::geteuid().as_raw(),
+        || {},
+    )
+}
+
+fn read_or_create_persisted_machine_id_at_with_hooks(
+    path: &Path,
+    expected_uid: u32,
+    before_publish: impl FnOnce(),
+) -> Option<String> {
+    let dir = path.parent()?;
+    let file_name = path.file_name()?;
+    if !ensure_private_dir(dir, expected_uid) {
+        return None;
+    }
+
+    match read_validated_persisted_machine_id(path, expected_uid) {
+        PersistedReadResult::Ok(existing) => return Some(existing),
+        PersistedReadResult::Invalid => return None,
+        PersistedReadResult::NotFound => {}
+    }
+
+    let generated = random_hex_128()?;
+    let tmp_name = format!(
+        "computer-id.tmp.{}.{}",
+        std::process::id(),
+        random_hex_128().unwrap_or_default()
+    );
+    let tmp = dir.join(&tmp_name);
+    let tmp_fd = rustix::fs::open(
+        &tmp,
+        rustix::fs::OFlags::WRONLY
+            | rustix::fs::OFlags::CREATE
+            | rustix::fs::OFlags::EXCL
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::from_raw_mode(0o600),
+    )
+    .ok()?;
+    let mut f = fs::File::from(tmp_fd);
+    if f.write_all(generated.as_bytes()).is_err()
+        || f.set_permissions(fs::Permissions::from_mode(0o600))
+            .is_err()
+        || f.sync_all().is_err()
+    {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return None;
+    }
+    drop(f);
+
+    let dir_fd = match rustix::fs::open(
+        dir,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(_) => {
+            let _ = fs::remove_file(&tmp);
+            return None;
         }
-        Err(rustix::io::Errno::NOENT) => {
-            let generated = random_hex_128()?;
-            let tmp_name = format!(
-                "computer-id.tmp.{}.{}",
-                std::process::id(),
-                random_hex_128().unwrap_or_default()
-            );
-            let tmp = dir.join(tmp_name);
-            let tmp_fd = rustix::fs::open(
-                &tmp,
-                rustix::fs::OFlags::WRONLY
-                    | rustix::fs::OFlags::CREATE
-                    | rustix::fs::OFlags::EXCL
-                    | rustix::fs::OFlags::NOFOLLOW
-                    | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::from_raw_mode(0o600),
-            )
-            .ok()?;
-            let mut f = fs::File::from(tmp_fd);
-            if f.write_all(generated.as_bytes()).is_err()
-                || f.set_permissions(fs::Permissions::from_mode(0o600))
-                    .is_err()
-                || f.sync_all().is_err()
-            {
-                drop(f);
-                let _ = fs::remove_file(&tmp);
-                return None;
+    };
+
+    before_publish();
+
+    match rustix::fs::renameat_with(
+        &dir_fd,
+        &tmp_name,
+        &dir_fd,
+        file_name,
+        rustix::fs::RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => Some(generated),
+        Err(rustix::io::Errno::EXIST) => {
+            let _ = fs::remove_file(&tmp);
+            match read_validated_persisted_machine_id(path, expected_uid) {
+                PersistedReadResult::Ok(winner) => Some(winner),
+                _ => None,
             }
-            drop(f);
-            if fs::rename(&tmp, path).is_err() {
-                let _ = fs::remove_file(&tmp);
-                return None;
-            }
-            Some(generated)
         }
-        Err(_) => None,
+        Err(_) => {
+            let _ = fs::remove_file(&tmp);
+            None
+        }
     }
 }
 
@@ -385,5 +452,83 @@ mod tests {
             .unwrap();
 
         assert_eq!(read_or_create_persisted_machine_id_at(&file_as_dir), None);
+    }
+
+    #[test]
+    fn rejects_zero_byte_blank_file_without_overwriting() {
+        let root = TempDir::new("zero-byte");
+        let dir = root.0.join("oab-computer");
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let file = dir.join("computer-id");
+        fs::write(&file, b"").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        assert_eq!(read_or_create_persisted_machine_id_at(&file), None);
+        assert_eq!(fs::metadata(&file).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn rejects_owner_mismatch_file_and_directory_without_overwriting() {
+        let root = TempDir::new("owner-mismatch");
+        let dir = root.0.join("oab-computer");
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let file = dir.join("computer-id");
+        let wrong_uid = rustix::process::geteuid().as_raw().wrapping_add(1);
+
+        // Directory owner mismatch: must not create file.
+        assert_eq!(
+            read_or_create_persisted_machine_id_at_with_hooks(&file, wrong_uid, || {}),
+            None
+        );
+        assert!(!file.exists());
+
+        // File owner mismatch: must reject without overwriting.
+        fs::write(&file, "existing-id").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_or_create_persisted_machine_id_at_with_hooks(&file, wrong_uid, || {}),
+            None
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "existing-id");
+    }
+
+    #[test]
+    fn concurrent_first_create_race_returns_single_winner_id() {
+        use std::sync::{Arc, Barrier};
+
+        let root = TempDir::new("race");
+        let dir = root.0.join("oab-computer");
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let file = dir.join("computer-id");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let uid = rustix::process::geteuid().as_raw();
+
+        let f1 = file.clone();
+        let b1 = Arc::clone(&barrier);
+        let t1 = std::thread::spawn(move || {
+            read_or_create_persisted_machine_id_at_with_hooks(&f1, uid, || {
+                b1.wait();
+            })
+        });
+
+        let f2 = file.clone();
+        let b2 = Arc::clone(&barrier);
+        let t2 = std::thread::spawn(move || {
+            read_or_create_persisted_machine_id_at_with_hooks(&f2, uid, || {
+                b2.wait();
+            })
+        });
+
+        let id1 = t1.join().unwrap().expect("thread 1 should succeed");
+        let id2 = t2.join().unwrap().expect("thread 2 should succeed");
+        assert_eq!(id1, id2, "loser must re-read and return winner's ID");
+        assert_eq!(fs::read_to_string(&file).unwrap(), id1);
+        assert_eq!(mode(&file), 0o600);
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["computer-id"]);
     }
 }

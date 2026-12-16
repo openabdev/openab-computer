@@ -32,7 +32,7 @@ pub(crate) struct Persisted {
     pub(crate) id: String,
     pub(crate) runtime: String,
     pub(crate) session: String,
-    /// Stable computer identity (#384). Absent in files written before #384.
+    /// Stable `computer_id` routing label (#384, #389). Absent in files written before #384.
     pub(crate) computer_id: Option<String>,
     /// The effective profile, already resolved (never `desktop`).
     pub(crate) profile: String,

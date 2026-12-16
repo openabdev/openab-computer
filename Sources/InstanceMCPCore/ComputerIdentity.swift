@@ -63,7 +63,7 @@ public enum ComputerIdentity {
     /// Shared with `conformance/reverse_attach_vectors.json` and Rust `computer_id::derive`.
     public static func derive(hostname: String, machineId: String) -> String {
         let label = sanitizeHostLabel(hostname)
-        let cleanMachine = machineId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanMachine = asciiLowercased(machineId.trimmingCharacters(in: .whitespacesAndNewlines))
         guard !cleanMachine.isEmpty else {
             return label
         }
@@ -89,10 +89,24 @@ public enum ComputerIdentity {
         }
     }
 
+    private static func asciiLowercased(_ raw: String) -> String {
+        var out = ""
+        out.unicodeScalars.reserveCapacity(raw.unicodeScalars.count)
+        for scalar in raw.unicodeScalars {
+            if scalar.value >= 0x41 && scalar.value <= 0x5A,
+               let lower = UnicodeScalar(scalar.value + 0x20) {
+                out.unicodeScalars.append(lower)
+            } else {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
+    }
+
     static func sanitizeHostLabel(_ raw: String) -> String {
         // Strip common Bonjour `.local` suffix before sanitizing.
         let stripped: String
-        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lower = asciiLowercased(raw.trimmingCharacters(in: .whitespacesAndNewlines))
         if lower.hasSuffix(".local") {
             stripped = String(lower.dropLast(".local".count))
         } else {
@@ -139,36 +153,33 @@ public enum ComputerIdentity {
     /// Fallback persistent ID in `~/Library/Application Support/oab-computer/computer-id`
     /// if IOKit is ever unavailable.
     ///
-    /// Hardened (#389): directory must be a non-symlink `0700` dir owned by `geteuid()`,
-    /// file must be a non-symlink regular file owned by `geteuid()` with mode `0600` (no
-    /// group/other bits). An existing blank file is rejected rather than silently overwritten.
+    /// Hardened (#389):
+    /// - Created directory uses mode `0700` and created file uses mode `0600`; existing
+    ///   directory/file is accepted iff it is a non-symlink owned by `geteuid()` with no
+    ///   group/other bits (`(mode & 0o077) == 0`, e.g. `0700`/`0500` dir or `0600`/`0400` file).
+    /// - Legacy fallback dirs/files with group/other bits (e.g. `0755`/`0644`) are intentionally
+    ///   rejected (fail-closed) rather than silently `chmod`-migrated.
+    /// - An existing blank file is rejected rather than silently overwritten.
+    /// - New files are published with `renamex_np(..., RENAME_EXCL)` so concurrent creators
+    ///   never overwrite each other; a creator that loses with `EEXIST` unlinks its temp file
+    ///   and re-reads the winner's validated file.
     static func readOrCreatePersistedMachineId(
         at file: URL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/oab-computer/computer-id")
+            .appendingPathComponent("Library/Application Support/oab-computer/computer-id"),
+        expectedUid: uid_t = geteuid(),
+        beforePublish: (@Sendable () -> Void)? = nil
     ) -> String? {
         let dir = file.deletingLastPathComponent()
-        guard ensurePrivateDirectory(dir) else { return nil }
+        guard ensurePrivateDirectory(dir, expectedUid: expectedUid) else { return nil }
 
-        let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        if fd >= 0 {
-            defer { close(fd) }
-            var st = stat()
-            guard fstat(fd, &st) == 0,
-                  (st.st_mode & S_IFMT) == S_IFREG,
-                  st.st_uid == geteuid(),
-                  (st.st_mode & 0o077) == 0 else {
-                return nil
-            }
-            var buf = [UInt8](repeating: 0, count: 256)
-            let n = read(fd, &buf, buf.count)
-            guard n > 0, let raw = String(bytes: buf[0..<n], encoding: .utf8) else {
-                return nil
-            }
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
+        switch readValidatedPersistedMachineId(at: file, expectedUid: expectedUid) {
+        case .ok(let existing):
+            return existing
+        case .invalid:
+            return nil
+        case .notFound:
+            break
         }
-
-        guard errno == ENOENT else { return nil }
 
         let generated = UUID().uuidString.lowercased()
         let tmp = dir.appendingPathComponent("computer-id.tmp.\(UUID().uuidString)")
@@ -183,18 +194,62 @@ public enum ComputerIdentity {
         let chmodOk = fchmod(tmpFd, 0o600) == 0
         close(tmpFd)
 
-        guard written == bytes.count, chmodOk, rename(tmp.path, file.path) == 0 else {
+        guard written == bytes.count, chmodOk else {
             unlink(tmp.path)
             return nil
         }
-        return generated
+
+        beforePublish?()
+
+        if renamex_np(tmp.path, file.path, UInt32(RENAME_EXCL)) == 0 {
+            return generated
+        }
+        let publishErr = errno
+        unlink(tmp.path)
+        if publishErr == EEXIST {
+            if case .ok(let winner) = readValidatedPersistedMachineId(at: file, expectedUid: expectedUid) {
+                return winner
+            }
+        }
+        return nil
     }
 
-    private static func ensurePrivateDirectory(_ dir: URL) -> Bool {
+    private enum PersistedReadResult {
+        case ok(String)
+        case notFound
+        case invalid
+    }
+
+    private static func readValidatedPersistedMachineId(
+        at file: URL,
+        expectedUid: uid_t
+    ) -> PersistedReadResult {
+        let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            return errno == ENOENT ? .notFound : .invalid
+        }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == expectedUid,
+              (st.st_mode & 0o077) == 0 else {
+            return .invalid
+        }
+        var buf = [UInt8](repeating: 0, count: 256)
+        let n = read(fd, &buf, buf.count)
+        guard n > 0, let raw = String(bytes: buf[0..<n], encoding: .utf8) else {
+            return .invalid
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? .invalid : .ok(trimmed)
+    }
+
+    private static func ensurePrivateDirectory(_ dir: URL, expectedUid: uid_t) -> Bool {
         var st = stat()
         if lstat(dir.path, &st) == 0 {
             return (st.st_mode & S_IFMT) == S_IFDIR
-                && st.st_uid == geteuid()
+                && st.st_uid == expectedUid
                 && (st.st_mode & 0o077) == 0
         }
         guard errno == ENOENT else { return false }
@@ -210,7 +265,7 @@ public enum ComputerIdentity {
         chmod(dir.path, 0o700)
         guard lstat(dir.path, &st) == 0 else { return false }
         return (st.st_mode & S_IFMT) == S_IFDIR
-            && st.st_uid == geteuid()
+            && st.st_uid == expectedUid
             && (st.st_mode & 0o077) == 0
     }
 }
