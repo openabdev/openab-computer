@@ -239,7 +239,7 @@ class SwiftWatchdogTests(unittest.TestCase):
 
         gh = FailingFirstGH()
         rc = sw.cmd_watch(gh, REPO)
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 1)
         # PR #101 dispatch failed so label was NOT posted; PR #102 still dispatched and labelled.
         self.assertEqual(len(gh.posts), 2)
         self.assertEqual(
@@ -319,12 +319,12 @@ class SwiftWatchdogTests(unittest.TestCase):
 
         gh = LabelFailGH()
         # Pass 1: dispatches #201 (label fails) and still processes #202 (dispatch + label succeed).
-        self.assertEqual(sw.cmd_watch(gh, REPO), 0)
+        self.assertEqual(sw.cmd_watch(gh, REPO), 1)
         self.assertEqual(gh.dispatches, [(201, "sha201"), (202, "sha202")])
         self.assertEqual(gh.labels, [202])
 
         # Pass 2: #201 still has no label, but active fallback run exists -> NO second dispatch for #201.
-        self.assertEqual(sw.cmd_watch(gh, REPO), 0)
+        self.assertEqual(sw.cmd_watch(gh, REPO), 1)
         self.assertEqual(gh.dispatches.count((201, "sha201")), 1)
 
     def test_h3_no_run_timer_ignores_comment_updated_at_and_uses_commit_ts(self) -> None:
