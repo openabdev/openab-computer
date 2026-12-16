@@ -57,6 +57,10 @@ public struct AuthPolicy: Sendable, Equatable {
     /// On the direct (TLS) listener the caller replaces `tailscale-user-login` with the login from `tailscale whois`
     /// for the peer, and drops any login the client sent (openabdev/openab-computer#257). The same two checks then
     /// apply there: a valid bearer and an allowed login.
+    ///
+    /// Exception (`isPairingRedemption == true`): direct-bind pairing-code redemption (`POST /attach` with
+    /// `pairing_code`) skips both bearer and `allowedLogins` checks and requires only `direct == true` plus
+    /// a WhoIs-verified `peerNode`, because the one-time pairing code + local owner presence gate is the credential (#332, #336).
     public func decide(headers: [String: String], remoteIsLoopback: Bool,
                        direct: Bool = false, peerNode: String? = nil,
                        isPairingRedemption: Bool = false) -> Decision {
@@ -65,18 +69,9 @@ public struct AuthPolicy: Sendable, Equatable {
 
         if isPairingRedemption {
             // Pairing-code redemption is strictly direct-bind + WhoIs-verified peer only (#332, #336);
-            // the one-time pairing code itself is the credential rather than a bearer token.
+            // the one-time pairing code itself is the credential rather than a bearer token or login allowlist.
             guard direct, let peerNode, !peerNode.isEmpty else {
                 return .forbidden(reason: "pairing code redemption requires a verified direct tailnet connection")
-            }
-            if !allowedLogins.isEmpty {
-                guard let login else {
-                    return .forbidden(reason: DirectBindWhoIs.Reason.taggedNodeNoUser)
-                }
-                guard allowedLogins.contains(login) else {
-                    return .forbidden(reason: DirectBindWhoIs.Reason.loginNotInAllowList)
-                }
-                return .allow(principal: login)
             }
             return .allow(principal: login ?? "tailnet-node:\(peerNode)")
         }
