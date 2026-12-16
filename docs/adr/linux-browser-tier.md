@@ -160,8 +160,7 @@ containment check passed. Measured on Ubuntu 24.04.3 (systemd 255): each of `Pro
 `ProtectControlGroups`, `PrivateTmp`, `ProtectHome` and `ProtectSystem` alone gives the label;
 `NoNewPrivileges`, `UMask`, `MemoryMax` and `TasksMax` do not. So the base probe unit also reads
 `/proc/self/attr/current`, on every list it probes. If the label is the `unprivileged_userns` profile
-(exactly that profile name as the whole label or one `//&` component of a stack, in `enforce` or `mixed` mode, optionally behind a `:ns:` namespace prefix; `complain` and `unconfined` deny nothing and do not match), the probe prints `userns=1` and exits 77; only that
-pair is read as the label refusal. The next step drops `ProtectKernelTunables=yes`,
+(exactly that profile name as the whole label or one non-empty `//&` component of a stack, in `enforce`, `mixed`, or `kill` mode, optionally behind a `:ns:` or `:ns://` namespace prefix; `complain` and `unconfined` deny nothing and do not match), the probe prints `apparmor_label=<raw>` and Rust classifies it as `ProbeFail::Userns` (so no shell label parser is needed). The next step drops `ProtectKernelTunables=yes`,
 `ProtectControlGroups=yes` and `ProtectKernelModules=yes`, with the same capability check as the 218
 retry, and that list is probed for the label too: one that is still in `unprivileged_userns` stays
 `containment_unverified`. The decision follows the label, not a version number and not "the first

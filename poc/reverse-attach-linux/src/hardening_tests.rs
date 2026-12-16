@@ -513,47 +513,57 @@ fn run_label(
 
 #[test]
 fn a_label_with_unprivileged_userns_exits_77_and_any_other_label_does_not() {
-    for (label, code) in [
-        ("unprivileged_userns (enforce)\n", 77),
+    for (label, expected_match) in [
+        ("unprivileged_userns (enforce)\n", true),
         (
             "oab-computer-chromium-b14d4180//&unprivileged_userns (mixed)\n",
-            77,
+            true,
         ),
         (
             "unprivileged_userns//&oab-computer-chromium-b14d4180 (enforce)\n",
-            77,
+            true,
         ),
-        ("unprivileged_userns (kill)\n", 77),
-        // A complain-mode label denies nothing: no reduction.
-        ("unprivileged_userns (complain)\n", 0),
-        ("unprivileged_userns (unconfined)\n", 0),
+        ("unprivileged_userns (kill)\n", true),
+        // A complain-mode or unconfined label denies nothing: no reduction.
+        ("unprivileged_userns (complain)\n", false),
+        ("unprivileged_userns (unconfined)\n", false),
         (
             "oab-computer-chromium-b14d4180//&unprivileged_userns (unconfined)\n",
-            0,
+            false,
         ),
         // Another profile's child or look-alike name: not the profile.
-        ("unprivileged_userns//child (enforce)\n", 0),
-        ("my&unprivileged_userns (enforce)\n", 0),
+        ("unprivileged_userns//child (enforce)\n", false),
+        ("my&unprivileged_userns (enforce)\n", false),
         // A label inside another AppArmor namespace (kernel `:ns:name` or `:ns://name`), including
-        // non-first components, is still the profile; contrived mid-string `://` is not.
-        (":ns://unprivileged_userns (enforce)\n", 77),
-        (":ns:unprivileged_userns (enforce)\n", 77),
-        ("foo//&:ns:unprivileged_userns (kill)\n", 77),
-        ("foo//&:ns://unprivileged_userns (mixed)\n", 77),
-        (":ns:foo//&bar://unprivileged_userns (enforce)\n", 0),
-        ("unconfined\n", 0),
-        ("oab-computer-chromium-b14d4180 (unconfined)\n", 0),
-        ("/usr/bin/foo (enforce)\n", 0),
-        ("/opt/unprivileged_userns_tools/x (enforce)\n", 0),
+        // non-first components, is still the profile; contrived mid-string `://` or empty parts are not.
+        (":ns://unprivileged_userns (enforce)\n", true),
+        (":ns:unprivileged_userns (enforce)\n", true),
+        ("foo//&:ns:unprivileged_userns (kill)\n", true),
+        ("foo//&:ns://unprivileged_userns (mixed)\n", true),
+        (":ns:foo//&bar://unprivileged_userns (enforce)\n", false),
+        (":ns:foo://unprivileged_userns (enforce)\n", false),
+        ("foo///&unprivileged_userns (enforce)\n", false),
+        ("foo//&//&unprivileged_userns (enforce)\n", false),
+        ("foo//&//&unprivileged_userns\n", false),
+        ("://unprivileged_userns (enforce)\n", false),
+        ("::unprivileged_userns (enforce)\n", false),
+        ("foo//&:ns:bar://unprivileged_userns (enforce)\n", false),
+        ("unconfined\n", false),
+        ("oab-computer-chromium-b14d4180 (unconfined)\n", false),
+        ("/usr/bin/foo (enforce)\n", false),
+        ("/opt/unprivileged_userns_tools/x (enforce)\n", false),
     ] {
         let t = crate::state::tests::TempDir::new();
         let (got, out) = run_label(&t, Some(label), Some("Y\n"));
-        assert_eq!(got, code, "{label:?}: {out}");
-        if code == 0 {
-            assert!(parse(&out, &BASE_TOKENS).is_some(), "{label:?}");
-        } else {
-            assert_eq!(out, "userns=1\n", "{label:?}");
-        }
+        assert_eq!(got, 0, "{label:?}: {out}");
+        let (extracted, rest) = split_base_output(&out);
+        let extracted = extracted.expect("apparmor_label line must be emitted");
+        assert_eq!(
+            is_unprivileged_userns_label(extracted),
+            expected_match,
+            "{label:?} -> extracted {extracted:?}"
+        );
+        assert!(parse(&rest, &BASE_TOKENS).is_some(), "{label:?}: {rest}");
     }
 }
 
