@@ -58,9 +58,28 @@ public struct AuthPolicy: Sendable, Equatable {
     /// for the peer, and drops any login the client sent (openabdev/openab-computer#257). The same two checks then
     /// apply there: a valid bearer and an allowed login.
     public func decide(headers: [String: String], remoteIsLoopback: Bool,
-                       direct: Bool = false, peerNode: String? = nil) -> Decision {
+                       direct: Bool = false, peerNode: String? = nil,
+                       isPairingRedemption: Bool = false) -> Decision {
         let login = headers["tailscale-user-login"]?.lowercased()
         let viaTailscale = login != nil || headers["x-forwarded-for"] != nil
+
+        if isPairingRedemption {
+            // Pairing-code redemption is strictly direct-bind + WhoIs-verified peer only (#332, #336);
+            // the one-time pairing code itself is the credential rather than a bearer token.
+            guard direct, let peerNode, !peerNode.isEmpty else {
+                return .forbidden(reason: "pairing code redemption requires a verified direct tailnet connection")
+            }
+            if !allowedLogins.isEmpty {
+                guard let login else {
+                    return .forbidden(reason: DirectBindWhoIs.Reason.taggedNodeNoUser)
+                }
+                guard allowedLogins.contains(login) else {
+                    return .forbidden(reason: DirectBindWhoIs.Reason.loginNotInAllowList)
+                }
+                return .allow(principal: login)
+            }
+            return .allow(principal: login ?? "tailnet-node:\(peerNode)")
+        }
 
         // Bearer check first: a wrong token is a deny even for an allowlisted login.
         if let expected = bearerToken {
