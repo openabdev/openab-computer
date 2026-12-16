@@ -3816,19 +3816,26 @@ mod direct_tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let base_ctx = direct_ctx(WhoIsMode::Audit, addr);
+        // Tight PreAuth budget (2) so steps 2 & 3 saturate the pre-auth limiter while
+        // steps 4 & 5 (Unbounded) still write their audit records (#325).
+        let tight_limiter = Arc::new(direct_bind::PreAuthAuditLimiter::with_limits(
+            2,
+            Duration::from_secs(60),
+        ));
 
-        // 1) Unknown path (404): auth="not-found", decision="deny", served="deny"
-        // 2) Auth deny (401): auth="deny", decision="deny", served="deny"
-        // 3) Known path allow (200 in Audit mode): auth="allow", decision="allow", served="allow"
-        // 4) Known path enforce-deny (403 in Enforce mode with mismatched user):
-        //    auth="allow", decision="deny", served="deny"
+        // 0) Unknown path (404, PreAuth, CachedOnly): recorded (budget 1/2), node=null
+        // 1) Auth deny (401, PreAuth, CachedOnly): recorded (budget 2/2), node=null
+        // 2) Unknown path (404, PreAuth): dropped (budget exhausted)
+        // 3) Auth deny (401, PreAuth): dropped (budget exhausted)
+        // 4) Known path allow (200 in Audit mode, Unbounded, FreshLookup): recorded with identity
+        // 5) Known path enforce-deny (403 in Enforce mode with mismatched user, Unbounded, FreshLookup): recorded with identity
         let server = {
             let audit_path = audit_path.clone();
             thread::spawn(move || {
-                for step in 0..4 {
+                for step in 0..6 {
                     let (s, _) = listener.accept().unwrap();
                     let mut cfg = base_ctx.cfg.clone();
-                    if step == 3 {
+                    if step == 5 {
                         cfg.mode = WhoIsMode::Enforce;
                         cfg.require_users = vec!["other@example.com".into()];
                     }
@@ -3837,7 +3844,7 @@ mod direct_tests {
                         cfg,
                         whois: Arc::clone(&base_ctx.whois),
                         audit_path: Some(audit_path.clone()),
-                        audit_limiter: Arc::clone(&base_ctx.audit_limiter),
+                        audit_limiter: Arc::clone(&tight_limiter),
                         audit_max_bytes: base_ctx.audit_max_bytes,
                         allowed_hosts: base_ctx.allowed_hosts.clone(),
                     });
@@ -3846,8 +3853,9 @@ mod direct_tests {
             })
         };
 
-        // Step 0: unknown path 404
-        {
+        // Step 0 & Step 2: unknown path 404
+        for _ in 0..2 {
+            // Interleave 404 and 401 so both paths are tested before and after budget exhaustion.
             let mut c = TcpStream::connect(addr).unwrap();
             write!(
                 c,
@@ -3857,16 +3865,14 @@ mod direct_tests {
             let mut raw = String::new();
             c.read_to_string(&mut raw).unwrap();
             assert!(raw.starts_with("HTTP/1.1 404"), "{raw}");
-        }
-        // Step 1: bad/missing auth 401
-        {
+
             let mut c = TcpStream::connect(addr).unwrap();
             request(&mut c, false);
             let mut raw = String::new();
             c.read_to_string(&mut raw).unwrap();
             assert!(raw.starts_with("HTTP/1.1 401"), "{raw}");
         }
-        // Step 2: valid auth 200 (Audit)
+        // Step 4: valid auth 200 (Audit, Unbounded) — succeeds & writes despite saturated PreAuth limiter
         {
             let mut c = TcpStream::connect(addr).unwrap();
             request(&mut c, true);
@@ -3874,7 +3880,7 @@ mod direct_tests {
             c.read_to_string(&mut raw).unwrap();
             assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
         }
-        // Step 3: valid bearer auth, Enforce WhoIs mismatch -> 403
+        // Step 5: valid bearer auth, Enforce WhoIs mismatch -> 403 (Unbounded)
         {
             let mut c = TcpStream::connect(addr).unwrap();
             request(&mut c, true);
@@ -3889,38 +3895,103 @@ mod direct_tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
+        // Pre-auth hits 2 & 3 were dropped by the budget of 2; both Unbounded hits were kept.
         assert_eq!(recs.len(), 4, "{text}");
+        // CachedOnly on cold cache leaves node/node_id/user explicitly null and tags empty.
         assert_eq!(
             (
                 recs[0]["auth"].as_str(),
                 recs[0]["decision"].as_str(),
-                recs[0]["served"].as_str()
+                recs[0]["served"].as_str(),
+                recs[0].get("node") == Some(&Value::Null),
+                recs[0].get("node_id") == Some(&Value::Null),
+                recs[0].get("user") == Some(&Value::Null),
+                recs[0]["tags"].as_array().map(|a| a.is_empty()),
+                recs[0]["would"].as_str(),
+                recs[0]["reason"].as_str(),
             ),
-            (Some("not-found"), Some("deny"), Some("deny"))
+            (
+                Some("not-found"),
+                Some("deny"),
+                Some("deny"),
+                true,
+                true,
+                true,
+                Some(true),
+                Some("deny"),
+                Some("no-whois"),
+            )
         );
         assert_eq!(
             (
                 recs[1]["auth"].as_str(),
                 recs[1]["decision"].as_str(),
-                recs[1]["served"].as_str()
+                recs[1]["served"].as_str(),
+                recs[1].get("node") == Some(&Value::Null),
+                recs[1].get("node_id") == Some(&Value::Null),
+                recs[1].get("user") == Some(&Value::Null),
+                recs[1]["tags"].as_array().map(|a| a.is_empty()),
+                recs[1]["would"].as_str(),
+                recs[1]["reason"].as_str(),
             ),
-            (Some("deny"), Some("deny"), Some("deny"))
+            (
+                Some("deny"),
+                Some("deny"),
+                Some("deny"),
+                true,
+                true,
+                true,
+                Some(true),
+                Some("deny"),
+                Some("no-whois"),
+            )
         );
+        // FreshLookup on the allow path resolves real identity fields.
         assert_eq!(
             (
                 recs[2]["auth"].as_str(),
                 recs[2]["decision"].as_str(),
-                recs[2]["served"].as_str()
+                recs[2]["served"].as_str(),
+                recs[2]["node"].as_str(),
+                recs[2]["node_id"].as_str(),
+                recs[2]["user"].as_str(),
+                recs[2]["tags"].as_array().map(|a| a.is_empty()),
+                recs[2]["would"].as_str(),
+                recs[2]["reason"].as_str(),
             ),
-            (Some("allow"), Some("allow"), Some("allow"))
+            (
+                Some("allow"),
+                Some("allow"),
+                Some("allow"),
+                Some("node"),
+                Some("n1"),
+                Some("user@example.com"),
+                Some(true),
+                Some("allow"),
+                Some("user-matched"),
+            )
         );
         assert_eq!(
             (
                 recs[3]["auth"].as_str(),
                 recs[3]["decision"].as_str(),
-                recs[3]["served"].as_str()
+                recs[3]["served"].as_str(),
+                recs[3]["node"].as_str(),
+                recs[3]["node_id"].as_str(),
+                recs[3]["user"].as_str(),
+                recs[3]["would"].as_str(),
+                recs[3]["reason"].as_str(),
             ),
-            (Some("allow"), Some("deny"), Some("deny"))
+            (
+                Some("allow"),
+                Some("deny"),
+                Some("deny"),
+                Some("node"),
+                Some("n1"),
+                Some("user@example.com"),
+                Some("deny"),
+                Some("binding-not-matched"),
+            )
         );
         let _ = fs::remove_dir_all(&dir);
     }
