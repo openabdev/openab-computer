@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import Network
 import XCTest
@@ -209,9 +210,15 @@ final class ReverseAttachRetryAfterTests: XCTestCase {
         XCTAssertEqual(ReverseAttachClient.parseRetryAfter("5", now: now), 5.0)
         XCTAssertEqual(ReverseAttachClient.parseRetryAfter("  12  ", now: now), 12.0)
         XCTAssertEqual(ReverseAttachClient.parseRetryAfter("0", now: now), 0.0)
-        XCTAssertEqual(ReverseAttachClient.parseRetryAfter("1.5", now: now), 1.5)
+        // RFC 9110 delay-seconds is 1*DIGIT (ASCII digits only); non-digit forms must return nil.
+        XCTAssertNil(ReverseAttachClient.parseRetryAfter("1.5", now: now))
+        XCTAssertNil(ReverseAttachClient.parseRetryAfter("1e-3", now: now))
+        XCTAssertNil(ReverseAttachClient.parseRetryAfter("+2", now: now))
         XCTAssertNil(ReverseAttachClient.parseRetryAfter("-3", now: now))
         XCTAssertNil(ReverseAttachClient.parseRetryAfter("", now: now))
+        XCTAssertNil(ReverseAttachClient.parseRetryAfter("   ", now: now))
+        XCTAssertNil(ReverseAttachClient.parseRetryAfter("1_0", now: now))
+        XCTAssertNil(ReverseAttachClient.parseRetryAfter("٢", now: now))
         XCTAssertNil(ReverseAttachClient.parseRetryAfter("not-a-date", now: now))
         XCTAssertNil(ReverseAttachClient.parseRetryAfter(nil, now: now))
 
@@ -234,6 +241,26 @@ final class ReverseAttachRetryAfterTests: XCTestCase {
         XCTAssertEqual(ReverseAttachClient.effectiveRedialDelay(scheduled: 8.0, retryAfter: 5.0), 8.0)
         XCTAssertEqual(ReverseAttachClient.effectiveRedialDelay(scheduled: 0.6, retryAfter: nil), 0.6)
         XCTAssertEqual(ReverseAttachClient.effectiveRedialDelay(scheduled: 0.6, retryAfter: 0.0), 0.6)
+        XCTAssertEqual(
+            ReverseAttachClient.effectiveRedialDelay(scheduled: 0.6, retryAfter: 1e22),
+            ReverseAttachClient.maxRedialDelaySeconds
+        )
+    }
+
+    func testHugeRetryAfterClampsWithoutOverflowAndFormatDelayIsSafe() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let huge = ReverseAttachClient.parseRetryAfter("10000000000000000000000", now: now)
+        XCTAssertEqual(huge, ReverseAttachClient.maxRedialDelaySeconds)
+
+        let overflowDouble = ReverseAttachClient.parseRetryAfter(String(repeating: "9", count: 400), now: now)
+        XCTAssertEqual(overflowDouble, ReverseAttachClient.maxRedialDelaySeconds)
+
+        // formatDelay must never trap on any finite or non-finite Double.
+        XCTAssertEqual(ReverseAttachClient.formatDelay(1e22), String(format: "%.0fs", 1e22))
+        XCTAssertEqual(ReverseAttachClient.formatDelay(Double(Int.max)), String(format: "%.0fs", Double(Int.max)))
+        XCTAssertEqual(ReverseAttachClient.formatDelay(.infinity), "inf")
+        XCTAssertEqual(ReverseAttachClient.formatDelay(-5.0), "0.0s")
+        XCTAssertEqual(ReverseAttachClient.formatDelay(ReverseAttachClient.maxRedialDelaySeconds), "31536000s")
     }
 
     func testClientHonorsRetryAfterOn429BeforeRedialing() async throws {
@@ -322,7 +349,7 @@ final class ReverseAttachRetryAfterTests: XCTestCase {
 
     func testSwitchboardModeAlsoHonorsRetryAfterOn429() async throws {
         let runtime = try ScriptedHTTPUpgradeRuntime(responses: [
-            .init(status: 429, reason: "Too Many Requests", headers: [("Retry-After", "1.5")]),
+            .init(status: 429, reason: "Too Many Requests", headers: [("Retry-After", "2")]),
             .init(status: 403, reason: "Forbidden", headers: []),
         ])
         defer { runtime.stop() }
@@ -353,7 +380,188 @@ final class ReverseAttachRetryAfterTests: XCTestCase {
         let events = runtime.events
         XCTAssertGreaterThanOrEqual(events.count, 2)
         let wallElapsed = events[1].at.timeIntervalSince(events[0].at)
-        XCTAssertGreaterThanOrEqual(wallElapsed, 1.4, "switchboard dialer must honor Retry-After (elapsed=\(wallElapsed)s)")
+        XCTAssertGreaterThanOrEqual(wallElapsed, 1.9, "switchboard dialer must honor Retry-After (elapsed=\(wallElapsed)s)")
+    }
+
+    func testHugeRetryAfterWithDistantFutureDeadlineAdvertisedWaitEqualsActualWait() async throws {
+        let runtime = try ScriptedHTTPUpgradeRuntime(responses: [
+            .init(status: 429, reason: "Too Many Requests", headers: [("Retry-After", "10000000000000000000000")]),
+            .init(status: 401, reason: "Unauthorized", headers: []),
+        ])
+        defer { runtime.stop() }
+
+        var config = ReverseAttachClient.Config.switchboard(
+            url: URL(string: "ws://127.0.0.1:\(runtime.port)/vm/attach")!,
+            secret: "s",
+            profile: .owner
+        )
+        config.initialBackoff = 0.05
+        config.maxBackoff = 0.1
+        config.deadline = .distantFuture
+
+        let states = LockedArray<ReverseAttachClient.State>()
+        let logs = LockedArray<String>()
+        let client = ReverseAttachClient(
+            config: config,
+            server: MCPServer(name: "t", version: "0", tools: [EchoTool()]),
+            onStateChange: { states.append($0) },
+            log: { logs.append($0) }
+        )
+        await client.start()
+
+        for _ in 0..<100 {
+            let hasWaiting = states.snapshot().contains {
+                if case .waitingToRedial = $0 { return true }
+                return false
+            }
+            if hasWaiting && !logs.snapshot().isEmpty { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        // Let a short window pass to confirm the client stays in waitingToRedial rather than redialing early.
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let currentState = await client.state
+        await client.cancel()
+
+        let advertisedWaits = states.snapshot().compactMap { state -> TimeInterval? in
+            if case .waitingToRedial(let sec) = state { return sec }
+            return nil
+        }
+        XCTAssertEqual(advertisedWaits, [ReverseAttachClient.maxRedialDelaySeconds])
+        XCTAssertEqual(currentState, .waitingToRedial(seconds: ReverseAttachClient.maxRedialDelaySeconds))
+        XCTAssertEqual(runtime.events.count, 1, "client must remain waiting for the clamped delay, not redial early")
+
+        let expectedFormatted = ReverseAttachClient.formatDelay(ReverseAttachClient.maxRedialDelaySeconds)
+        let redialLogs = logs.snapshot().filter { $0.contains("redial attempt #1") }
+        XCTAssertEqual(redialLogs.count, 1)
+        XCTAssertTrue(redialLogs[0].contains("in \(expectedFormatted)"), "log must advertise exact clamped wait: \(redialLogs[0])")
+        XCTAssertTrue(redialLogs[0].contains("Retry-After \(expectedFormatted)"), "log must advertise exact clamped Retry-After: \(redialLogs[0])")
+    }
+
+    func testInvalidRetryAfterFallsBackToLocalBackoff() async throws {
+        let runtime = try ScriptedHTTPUpgradeRuntime(responses: [
+            .init(status: 429, reason: "Too Many Requests", headers: [("Retry-After", "1e-3")]),
+            .init(status: 401, reason: "Unauthorized", headers: []),
+        ])
+        defer { runtime.stop() }
+
+        var config = ReverseAttachClient.Config(
+            runtime: URL(string: "ws://127.0.0.1:\(runtime.port)")!,
+            session: "s",
+            secret: "right",
+            profile: .owner,
+            deadline: Date().addingTimeInterval(15),
+            computerId: "cid-invalid-ra"
+        )
+        config.initialBackoff = 0.4
+        config.maxBackoff = 0.4
+
+        let states = LockedArray<ReverseAttachClient.State>()
+        let client = ReverseAttachClient(
+            config: config,
+            server: MCPServer(name: "t", version: "0", tools: [EchoTool()]),
+            onStateChange: { states.append($0) }
+        )
+        await client.start()
+
+        var state = await client.state
+        for _ in 0..<100 {
+            if case .ended = state { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+            state = await client.state
+        }
+
+        XCTAssertEqual(state, .ended(.handshakeRejected(401)))
+        let waitSeconds = states.snapshot().compactMap { s -> Double? in
+            if case .waitingToRedial(let sec) = s { return sec }
+            return nil
+        }
+        XCTAssertEqual(waitSeconds.count, 1)
+        // redialDelay(0.4, unit: 0...1) is in [0.2, 0.4]; 1e-3 must be ignored.
+        XCTAssertGreaterThanOrEqual(waitSeconds[0], 0.2)
+    }
+
+    func testTimeWaitOracleDetectsGracefulLoopbackCloseAndRejectsBadOutput() throws {
+        // Negative controls: unparseable output must throw, not return 0.
+        XCTAssertThrowsError(try Self.parseNetstatTimeWaitCount(output: "", port: 12345))
+        XCTAssertThrowsError(try Self.parseNetstatTimeWaitCount(output: "garbage output without header", port: 12345))
+        XCTAssertThrowsError(try Self.parseSysctlPcbCount(output: ""))
+        XCTAssertThrowsError(try Self.parseSysctlPcbCount(output: "not-an-int"))
+
+        let cleanHeader = "Active Internet connections (including servers)\nProto Recv-Q Send-Q  Local Address          Foreign Address        (state)\n"
+        XCTAssertEqual(try Self.parseNetstatTimeWaitCount(output: cleanHeader, port: 12345), 0)
+        XCTAssertEqual(try Self.parseSysctlPcbCount(output: "95\n"), 95)
+
+        // Positive control: graceful loopback closes from client side must produce real TIME_WAIT
+        // sockets visible to the oracle (either per-port netstat or sysctl TCP PCB count).
+        let listenFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(listenFD, 0)
+        defer { Darwin.close(listenFD) }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+
+        let bindResult = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(bindResult, 0)
+        XCTAssertEqual(Darwin.listen(listenFD, 16), 0)
+
+        var boundAddr = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameResult = withUnsafeMutablePointer(to: &boundAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(listenFD, $0, &boundLen)
+            }
+        }
+        XCTAssertEqual(nameResult, 0)
+        let boundPort = UInt16(bigEndian: boundAddr.sin_port)
+        XCTAssertGreaterThan(boundPort, 0)
+
+        let baseline = try Self.sampleSocketOracle(port: boundPort)
+        if case .netstatPortTimeWait(let count) = baseline {
+            XCTAssertEqual(count, 0)
+        }
+
+        for _ in 0..<10 {
+            let clientFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            XCTAssertGreaterThanOrEqual(clientFD, 0)
+            var serverAddr = boundAddr
+            let connectResult = withUnsafePointer(to: &serverAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(clientFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            XCTAssertEqual(connectResult, 0)
+
+            let acceptedFD = Darwin.accept(listenFD, nil, nil)
+            XCTAssertGreaterThanOrEqual(acceptedFD, 0)
+
+            // Active close from clientFD puts client endpoint into TIME_WAIT once peer closes.
+            Darwin.close(clientFD)
+            var buf = [UInt8](repeating: 0, count: 16)
+            _ = Darwin.read(acceptedFD, &buf, buf.count)
+            Darwin.close(acceptedFD)
+        }
+
+        var observedDelta = 0
+        let deadline = Date().addingTimeInterval(1.0)
+        while Date() < deadline {
+            let sample = try Self.sampleSocketOracle(port: boundPort)
+            observedDelta = Self.oracleDelta(sample: sample, baseline: baseline)
+            if observedDelta >= 5 { break }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        XCTAssertGreaterThanOrEqual(
+            observedDelta,
+            5,
+            "TIME_WAIT oracle failed to observe 10 graceful loopback closes on port \(boundPort)"
+        )
     }
 
     /// Regression soak with the real dialer: same-`computerId` rapid reconnect loop.
@@ -387,18 +595,25 @@ final class ReverseAttachRetryAfterTests: XCTestCase {
             }
         )
 
+        let baselineSample = try Self.sampleSocketOracle(port: runtime.port)
         var timeWaitSamples: [(elapsed: Double, count: Int)] = []
         let start = Date()
-        timeWaitSamples.append((0.0, Self.countTimeWaitSockets(port: runtime.port)))
+        timeWaitSamples.append((0.0, Self.oracleDelta(sample: baselineSample, baseline: baselineSample)))
 
         await client.start()
         while Date().timeIntervalSince(start) < soakSeconds {
             try await Task.sleep(nanoseconds: 1_000_000_000)
             let elapsed = Date().timeIntervalSince(start)
-            timeWaitSamples.append((elapsed, Self.countTimeWaitSockets(port: runtime.port)))
+            let sample = try Self.sampleSocketOracle(port: runtime.port)
+            timeWaitSamples.append((elapsed, Self.oracleDelta(sample: sample, baseline: baselineSample)))
+        }
+        let stateBeforeCancel = await client.state
+        if case .ended = stateBeforeCancel {
+            XCTFail("client ended early during soak: \(stateBeforeCancel)")
         }
         await client.cancel()
-        timeWaitSamples.append((Date().timeIntervalSince(start), Self.countTimeWaitSockets(port: runtime.port)))
+        let endSample = try Self.sampleSocketOracle(port: runtime.port)
+        timeWaitSamples.append((Date().timeIntervalSince(start), Self.oracleDelta(sample: endSample, baseline: baselineSample)))
 
         let records = runtime.records
         let statuses = records.map(\.status)
@@ -422,8 +637,11 @@ final class ReverseAttachRetryAfterTests: XCTestCase {
         max_time_wait=\(maxTimeWait) end_time_wait=\(endTimeWait)
         """)
 
+        let minExpectedDials = max(3, Int(soakSeconds / 3.0))
+        XCTAssertGreaterThanOrEqual(records.count, minExpectedDials, "expected at least \(minExpectedDials) dials during \(soakSeconds)s soak")
         XCTAssertGreaterThanOrEqual(count101, 1, "expected at least one 101 upgrade")
         XCTAssertGreaterThanOrEqual(count429, 1, "expected at least one 429 throttle response")
+        XCTAssertFalse(post429Deltas.isEmpty, "expected at least one post-429 redial delta")
         XCTAssertTrue(records.allSatisfy { $0.path == "/tools/attach/soak/soak-same-id" }, "all dials must use same computerId path")
 
         for delta in post429Deltas {
@@ -436,29 +654,93 @@ final class ReverseAttachRetryAfterTests: XCTestCase {
         XCTAssertLessThan(maxTimeWait, 50, "TIME_WAIT storm detected: max TIME_WAIT=\(maxTimeWait)")
     }
 
-    private static func countTimeWaitSockets(port: UInt16) -> Int {
+    private enum TimeWaitMeasurementError: Error, CustomStringConvertible {
+        case launchFailed(String)
+        case nonZeroExit(String, Int32, String)
+        case unparseableOutput(String)
+
+        var description: String {
+            switch self {
+            case .launchFailed(let msg): return "socket oracle launch failed: \(msg)"
+            case .nonZeroExit(let tool, let code, let err): return "\(tool) exited \(code): \(err)"
+            case .unparseableOutput(let msg): return "socket oracle output unparseable: \(msg)"
+            }
+        }
+    }
+
+    private enum SocketOracleSample: Sendable {
+        case netstatPortTimeWait(Int)
+        case sysctlTcpPcbCount(Int)
+    }
+
+    private static func oracleDelta(sample: SocketOracleSample, baseline: SocketOracleSample) -> Int {
+        switch (sample, baseline) {
+        case (.netstatPortTimeWait(let count), _):
+            return count
+        case (.sysctlTcpPcbCount(let current), .sysctlTcpPcbCount(let base)):
+            return max(0, current - base)
+        case (.sysctlTcpPcbCount(let current), _):
+            return current
+        }
+    }
+
+    private static func sampleSocketOracle(port: UInt16) throws -> SocketOracleSample {
+        let (status, out, err) = try runTool("/usr/sbin/netstat", arguments: ["-an", "-p", "tcp"])
+        guard status == 0 else {
+            throw TimeWaitMeasurementError.nonZeroExit("netstat", status, err)
+        }
+        if !out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .netstatPortTimeWait(try parseNetstatTimeWaitCount(output: out, port: port))
+        }
+        // Under Xcode/xctest on newer macOS, `netstat -an -p tcp` can emit empty output
+        // when `net.inet.tcp.pcblist_n` is restricted; fall back to `sysctl net.inet.tcp.pcbcount`.
+        let (sysStatus, sysOut, sysErr) = try runTool("/usr/sbin/sysctl", arguments: ["-n", "net.inet.tcp.pcbcount"])
+        guard sysStatus == 0 else {
+            throw TimeWaitMeasurementError.nonZeroExit("sysctl", sysStatus, sysErr)
+        }
+        return .sysctlTcpPcbCount(try parseSysctlPcbCount(output: sysOut))
+    }
+
+    private static func runTool(_ path: String, arguments: [String]) throws -> (Int32, String, String) {
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/netstat")
-        proc.arguments = ["-an", "-p", "tcp"]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
+        proc.executableURL = URL(fileURLWithPath: path)
+        proc.arguments = arguments
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
         do {
             try proc.run()
         } catch {
-            return 0
+            throw TimeWaitMeasurementError.launchFailed("\(path): \(error.localizedDescription)")
         }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
-        let output = String(decoding: data, as: UTF8.self)
+        let out = String(decoding: data, as: UTF8.self)
+        let err = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (proc.terminationStatus, out, err)
+    }
+
+    static func parseNetstatTimeWaitCount(output: String, port: UInt16) throws -> Int {
+        let lines = output.components(separatedBy: "\n")
+        let hasHeader = lines.contains { $0.contains("Proto") && $0.contains("Local Address") }
+        guard hasHeader else {
+            throw TimeWaitMeasurementError.unparseableOutput("missing Proto/Local Address header")
+        }
         let dotPort = ".\(port) "
         let colonPort = ":\(port) "
-        return output
-            .components(separatedBy: "\n")
-            .filter { line in
-                line.contains("TIME_WAIT") && (line.contains(dotPort) || line.contains(colonPort))
-            }
-            .count
+        return lines.filter { line in
+            line.contains("TIME_WAIT") && (line.contains(dotPort) || line.contains(colonPort))
+        }.count
+    }
+
+    static func parseSysctlPcbCount(output: String) throws -> Int {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let count = Int(trimmed), count >= 0 else {
+            throw TimeWaitMeasurementError.unparseableOutput("invalid pcbcount: \(trimmed)")
+        }
+        return count
     }
 }
 

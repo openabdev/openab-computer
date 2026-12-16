@@ -298,8 +298,20 @@ public actor ReverseAttachClient {
         onStateChange(s)
     }
 
+    /// Upper bound on any scheduled redial delay or parsed `Retry-After` (365 days).
+    static let maxRedialDelaySeconds: TimeInterval = 365 * 24 * 3600
+
     static func formatDelay(_ seconds: TimeInterval) -> String {
-        seconds < 10 ? String(format: "%.1fs", seconds) : "\(Int(seconds.rounded()))s"
+        guard seconds.isFinite else { return seconds < 0 ? "0.0s" : "inf" }
+        let nonNegative = max(0, seconds)
+        if nonNegative < 10 {
+            return String(format: "%.1fs", nonNegative)
+        }
+        let rounded = nonNegative.rounded()
+        if rounded >= Double(Int.max) {
+            return String(format: "%.0fs", rounded)
+        }
+        return "\(Int(rounded))s"
     }
 
     private struct DialOutcome {
@@ -350,18 +362,19 @@ public actor ReverseAttachClient {
             set(.waitingToRedial(seconds: scheduled))
             let retryNote = outcome.retryAfter.map { ", Retry-After \(Self.formatDelay($0))" } ?? ""
             log("attach \(config.session): redial attempt #\(reconnectAttempts) in \(Self.formatDelay(scheduled)) (backoff \(Self.formatDelay(base)), max \(Self.formatDelay(config.maxBackoff))\(retryNote))")
-            let sleepSeconds = min(max(scheduled, 0), 365 * 24 * 3600)
-            try? await Task.sleep(nanoseconds: UInt64(sleepSeconds * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(scheduled * 1_000_000_000))
         }
     }
 
-    /// Parses an HTTP `Retry-After` header (non-negative delay-seconds or HTTP-date).
+    /// Parses an HTTP `Retry-After` header (RFC 9110 `1*DIGIT` delay-seconds or HTTP-date),
+    /// clamped to `maxRedialDelaySeconds` before any integer conversion.
     static func parseRetryAfter(_ value: String?, now: Date = Date()) -> TimeInterval? {
         guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
         }
-        if let seconds = Double(raw), seconds.isFinite {
-            return seconds >= 0 ? seconds : nil
+        if raw.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) {
+            let seconds = Double(raw) ?? .infinity
+            return min(seconds, maxRedialDelaySeconds)
         }
         let formats = [
             "EEE, dd MMM yyyy HH:mm:ss zzz",
@@ -374,16 +387,23 @@ public actor ReverseAttachClient {
         for format in formats {
             formatter.dateFormat = format
             if let date = formatter.date(from: raw) {
-                return max(0, date.timeIntervalSince(now))
+                return min(max(0, date.timeIntervalSince(now)), maxRedialDelaySeconds)
             }
         }
         return nil
     }
 
-    /// Ensures a redial wait never occurs earlier than a server-supplied `Retry-After`.
+    /// Ensures a redial wait never occurs earlier than a server-supplied `Retry-After`,
+    /// clamped consistently to `maxRedialDelaySeconds`.
     static func effectiveRedialDelay(scheduled: TimeInterval, retryAfter: TimeInterval?) -> TimeInterval {
-        guard let retryAfter, retryAfter.isFinite, retryAfter > 0 else { return scheduled }
-        return max(scheduled, retryAfter)
+        let clampedScheduled = scheduled.isFinite
+            ? min(max(scheduled, 0), maxRedialDelaySeconds)
+            : maxRedialDelaySeconds
+        guard let retryAfter, retryAfter > 0 else { return clampedScheduled }
+        let clampedRetryAfter = retryAfter.isFinite
+            ? min(retryAfter, maxRedialDelaySeconds)
+            : maxRedialDelaySeconds
+        return max(clampedScheduled, clampedRetryAfter)
     }
 
     /// ±20 %, so many daemons restarted together do not redial in lockstep.
