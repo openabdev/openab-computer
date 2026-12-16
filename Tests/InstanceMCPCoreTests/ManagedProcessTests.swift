@@ -267,6 +267,28 @@ final class ManagedProcessTests: XCTestCase {
         if !gone2 { kill(helperPid2, SIGKILL) }
         XCTAssertTrue(gone2, "helper forked by surviving descendant must be swept by ManagedChildRegistry.terminateAllSync()")
     }
+
+    func testSendToChildThatNeverReadsStdinIsBoundedAndDoesNotBlockTerminate() async throws {
+        // Child sleeps and never reads stdin; flooding past the pipe buffer must time out / trip
+        // the queued-bytes cap without wedging writeQueue or terminate().
+        let p = try ManagedProcess.spawn(
+            executable: "/bin/sleep",
+            arguments: ["60"],
+            environment: [:],
+            workingDirectory: NSTemporaryDirectory(),
+            writeTimeoutSeconds: 0.25,
+            maxQueuedWriteBytes: 128 * 1024
+        )
+        let chunk = Data(repeating: 0x41, count: 64 * 1024)
+        for _ in 0..<8 {
+            p.send(chunk)
+        }
+        let start = Date()
+        await p.terminate()
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertTrue(p.hasExited)
+        XCTAssertLessThan(elapsed, 4.0, "terminate() should not wedge behind a full stdin pipe")
+    }
 }
 
 final class ShutdownSignalsTests: XCTestCase {
