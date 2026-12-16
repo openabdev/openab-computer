@@ -158,7 +158,11 @@ pub const TUNABLES_CGROUPS_PROPS: [&str; 2] =
 /// `ProtectKernelModules=yes` unless `base_hardening.has_kernel_modules()`, minus
 /// `TUNABLES_CGROUPS_PROPS` unless `base_hardening.has_tunables_cgroups()`. The hardening probes
 /// build their units from this same function (a diagnostic uses the rule of the shipping code).
-pub fn base_props_for(memory_max: u64, tasks_max: u32, base_hardening: BaseHardening) -> Vec<String> {
+pub fn base_props_for(
+    memory_max: u64,
+    tasks_max: u32,
+    base_hardening: BaseHardening,
+) -> Vec<String> {
     let mut v: Vec<String> = COMMON_PROPS
         .iter()
         .filter(|p| base_hardening.has_kernel_modules() || **p != KERNEL_MODULES_PROP)

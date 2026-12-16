@@ -366,7 +366,8 @@ fn the_base_probe_reports_every_token_it_can_observe_and_prints_a_transcript() {
             // itself stays refused.
             assert_eq!(e, UNVERIFIED);
             eprintln!("note: the gate refuses here; probing without ProtectKernelModules");
-            let props = unit::base_props_for(1 << 30, 4096, unit::BaseHardening::WithoutKernelModules);
+            let props =
+                unit::base_props_for(1 << 30, 4096, unit::BaseHardening::WithoutKernelModules);
             let Some(base) =
                 hardening::probe_base(&s.sys, &selftest_prefix(), &props, true, 1 << 30, 4096).ok()
             else {
@@ -1109,7 +1110,10 @@ fn a_host_that_reduced_for_the_label_does_not_probe_the_mount_tier() {
     // A data root that exists: without the label the mount tier would be probed.
     s.data_root = Some(t.path.clone());
     let mode = s.probe_tiers().expect("the list without the three starts");
-    assert_eq!(mode.base_hardening, unit::BaseHardening::WithoutMountNamespace);
+    assert_eq!(
+        mode.base_hardening,
+        unit::BaseHardening::WithoutMountNamespace
+    );
     assert_eq!(mode.tiers.mount, MountTier::Dropped);
     assert!(!mode.mount_tier);
     let log = std::fs::read_to_string(t.path.join("run.log")).unwrap();
