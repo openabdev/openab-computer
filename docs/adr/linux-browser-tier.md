@@ -105,7 +105,7 @@ only guarantee.
 The runtime unit is only selected when the daemon is the unit's main process. Otherwise `BindsTo`
 could pull in a second daemon and leave the browser running after a `SIGKILL`. CLI children
 (sign-in, health check) bind to their own CLI scope, not to the daemon, so a sign-in survives a
-daemon restart. A `kill -9` of the CLI ends the leader (`PR_SET_PDEATHSIG`), and the CLI's `systemd-run --user --pipe` relay child is likewise given `PR_SET_PDEATHSIG(SIGKILL)` (or an equivalent guaranteed scope-lifetime link) so a `SIGKILL` of the CLI immediately kills the relay child, empties its transient scope, and fires `BindsTo` on the browser service within a five-second bound rather than waiting for `RuntimeMaxSec` (300 s for the health check, 30 minutes for a sign-in) or the next child start's sweep. Stopping one child never ends another child's processes: a stop leaves alone what another live run record claims.
+daemon restart. A `kill -9` of the CLI ends the leader (`PR_SET_PDEATHSIG`, set pre-exec with a `getppid()` re-check in `spawn_child`), but the unit itself lasts until its `RuntimeMaxSec` (300 s for the health check, 30 minutes for a sign-in) or until the next child start's sweep stops it. Stopping one child never ends another child's processes: a stop leaves alone what another live run record claims.
 
 The browser unit sets `KillMode=control-group`, `SendSIGKILL=yes`, `TimeoutStopSec=10`,
 `NoNewPrivileges`, `RestrictSUIDSGID`, `LockPersonality`, `RestrictRealtime`,
@@ -293,7 +293,7 @@ Rejected:
 
 **Chosen: a small set of audited crates.** A synchronous HTTPS client on the existing rustls
 provider, `sha2`, `flate2` (pure-Rust backend) and `rustix` (`openat`, `mkdirat`, `symlinkat`,
-`prctl`; verify `rustix` `sigprocmask`/`sigwait` coverage before L2, or substitute an audited minimal `libc`/`signal-hook` call and update this list). Tar and zip validation is written in the repository, as the Swift side did. CI records
+`prctl`). Tar and zip validation is written in the repository, as the Swift side did. CI records
 the binary size and `cargo tree` and fails when the stripped release binary exceeds **6 MiB** on
 either architecture. Raising it is an explicit, reviewed edit of the CI file.
 
@@ -395,7 +395,7 @@ Rejected:
 `browser signin` over SSH, then drive the window with those tools. The docs repeat the warning that
 switchboards older than 0.2.2 log tool arguments. The docs also carry a **recipe, not installed
 by us**, for `wayvnc` bound to loopback with authentication, reached by an SSH forward and stopped
-afterwards (with a post-use check confirming the listener is gone, e.g. `ss -ltn` / `pgrep -x wayvnc` returns empty). There is no `signin --vnc`.
+afterwards (with a post-use check confirming the listener is gone: `ss -ltn 'sport = :5900'` returns empty, corroborated by `pgrep -x wayvnc`). There is no `signin --vnc`.
 
 Rationale: it uses tools that already exist and installs no listener that exposes the desktop.
 
@@ -526,7 +526,11 @@ check; and a manual full run per release on Debian 12 hosts and Raspberry Pi OS 
 > The Debian 12 container build and `check-glibc-floor.sh 2.36` stay unchanged as the low glibc build baseline
 > (keeping Ubuntu 22.04 / 24.04 compatibility). Manual M4 runs target the oldest supported host available
 > per architecture (Debian 13 / Raspberry Pi OS hardware on arm64; Ubuntu 24.04 or Debian 13 on amd64).
-> Untested OS versions outside this matrix are best effort only.
+>
+> Support classes:
+> 1. **Tested & supported**: Ubuntu 22.04 and 24.04 (automated release smoke, amd64 & arm64), Debian 13 (trixie) and Raspberry Pi OS (trixie) (manual per-release M4).
+> 2. **Best effort (untested)**: Other Debian 13+ / Ubuntu 22.04+ releases and other glibc distributions at or above the glibc 2.36 floor (generic preflight applies; supported by the floor rule only, not claimed as tested). Debian 12 is dropped from runtime support and kept solely as the build baseline.
+> 3. **Refused**: Alpine and other musl systems, and hosts below the glibc floor.
 
 Rationale: it matches the host classes in use.
 
