@@ -583,6 +583,7 @@ impl Supervisor {
                 // Not a failure of the child: a host with no verified mechanism starts nothing.
                 if let Ok(root) = self.root() {
                     let _ = run_record::latch_set(&root);
+                    let _ = run_record::refusal_set(&root, class);
                 }
                 g.health.permanent(class);
                 return Err(class);
@@ -824,14 +825,27 @@ impl Supervisor {
     /// Runs the containment self-test now if it has not run, and records a failure as the latch
     /// (`browser status --retry` clears it) so the answer is the same whether a call came first.
     pub fn verify_now(&self) {
-        if let Err(class) = self.avail.get() {
-            if let Ok(root) = self.root() {
-                let _ = run_record::latch_set(&root);
+        match self.avail.get() {
+            Ok(_) => {
+                if let Ok(root) = self.root() {
+                    if matches!(
+                        run_record::refusal_get(&root).as_deref(),
+                        Some("daemon_not_unit_main" | "containment_unverified")
+                    ) {
+                        let _ = run_record::refusal_clear(&root);
+                    }
+                }
             }
-            if let Ok(mut g) = self.inner.lock() {
-                g.health.permanent(class);
+            Err(class) => {
+                if let Ok(root) = self.root() {
+                    let _ = run_record::latch_set(&root);
+                    let _ = run_record::refusal_set(&root, class);
+                }
+                if let Ok(mut g) = self.inner.lock() {
+                    g.health.permanent(class);
+                }
+                self.set_reason(class);
             }
-            self.set_reason(class);
         }
     }
 

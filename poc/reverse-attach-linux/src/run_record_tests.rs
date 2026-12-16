@@ -212,6 +212,13 @@ fn a_refusal_is_one_of_two_classes_and_is_not_a_run_record() {
     assert_eq!(refusal_get(&root).as_deref(), Some("launch_refused"));
     refusal_set(&root, "sandbox_unavailable").unwrap();
     assert_eq!(refusal_get(&root).as_deref(), Some("sandbox_unavailable"));
+    refusal_set(&root, "daemon_not_unit_main").unwrap();
+    assert_eq!(refusal_get(&root).as_deref(), Some("daemon_not_unit_main"));
+    refusal_set(&root, "containment_unverified").unwrap();
+    assert_eq!(refusal_get(&root).as_deref(), Some("containment_unverified"));
+    assert!(refusal_clear(&root));
+    assert_eq!(refusal_get(&root), None);
+    assert!(!refusal_clear(&root));
     assert!(live(&root).is_empty());
     assert_eq!(crate::state::live_run_records(&root), 0);
     let text = std::fs::read_to_string(run_dir(&t).join(REFUSAL_NAME)).unwrap();

@@ -31,7 +31,12 @@ pub const LATCH_NAME: &str = "latch.json";
 /// The recorded refusal that D17 needs before `--use-system-chromium` may be offered (a later PR reads it; `--use-system-chromium` is not available in this build).
 pub const REFUSAL_NAME: &str = "refusal.json";
 /// The only classes a refusal record may hold.
-pub const REFUSALS: [&str; 2] = ["launch_refused", "sandbox_unavailable"];
+pub const REFUSALS: [&str; 4] = [
+    "launch_refused",
+    "sandbox_unavailable",
+    "daemon_not_unit_main",
+    "containment_unverified",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
@@ -348,7 +353,18 @@ pub fn refusal_set(root: &Root, class: &str) -> R<()> {
     state::write_record(&run, REFUSAL_NAME, body.as_bytes())
 }
 
-/// The recorded refusal class, if one exists and is one of the two fixed classes.
+/// Removes the recorded refusal if present; returns whether one was removed.
+pub fn refusal_clear(root: &Root) -> bool {
+    let Ok(run) = open_run(root) else {
+        return false;
+    };
+    let Ok((_, id)) = state::read_file_id(&run, REFUSAL_NAME, RUN_RECORD_CAP) else {
+        return false;
+    };
+    state::unlink_if_same(&run, REFUSAL_NAME, &id).is_ok()
+}
+
+/// The recorded refusal class, if one exists and is one of the fixed classes.
 pub fn refusal_get(root: &Root) -> Option<String> {
     let run = open_run(root).ok()?;
     let (bytes, _) = state::read_file_id(&run, REFUSAL_NAME, RUN_RECORD_CAP).ok()?;

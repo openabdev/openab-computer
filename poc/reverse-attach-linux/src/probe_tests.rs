@@ -95,6 +95,32 @@ fn the_recorded_refusal_is_reported_by_class() {
     crate::run_record::refusal_set(&root, "launch_refused").unwrap();
     let x = gather(&t.base(), false, None, &Tables(HashMap::new()), &nothing);
     assert_eq!(x.refusal, "launch_refused");
+
+    crate::run_record::refusal_set(&root, "daemon_not_unit_main").unwrap();
+    let x = gather(&t.base(), false, None, &Tables(HashMap::new()), &nothing);
+    assert_eq!(x.refusal, "daemon_not_unit_main");
+
+    // --retry succeeding clears a prior containment refusal, and failing records the class.
+    let x = gather(
+        &t.base(),
+        true,
+        None,
+        &Tables(HashMap::new()),
+        &|| Ok(Mode {
+            name: SYSTEMD,
+            tiers: crate::hardening::Tiers {
+                base: Val::Verified,
+                mount: MountTier::Dropped,
+                ..crate::hardening::Tiers::NONE
+            },
+        }),
+    );
+    assert_eq!(x.refusal, "none");
+
+    let x = gather(&t.base(), true, None, &Tables(HashMap::new()), &|| {
+        Err(UNVERIFIED)
+    });
+    assert_eq!(x.refusal, "containment_unverified");
 }
 
 #[cfg(target_os = "linux")]
