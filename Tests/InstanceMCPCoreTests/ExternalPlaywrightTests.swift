@@ -433,6 +433,8 @@ final class ExternalPlaywrightHealthTests: XCTestCase {
         let sid1 = await c1.sessionIDForTests
         XCTAssertNil(sid1)
         XCTAssertFalse(s.requests.contains { methodOf($0) == "tools/list" })
+        // Wait for the in-flight 0.8s stub handler on StubHTTPServer's serial queue to finish.
+        try await Task.sleep(nanoseconds: 500_000_000)
         lock.withLock { notifyDelay = 0 }
         let tools = try await c1.listTools()
         XCTAssertEqual(tools.count, 1)
@@ -448,6 +450,8 @@ final class ExternalPlaywrightHealthTests: XCTestCase {
         }
         let sid2 = await c2.sessionIDForTests
         XCTAssertNil(sid2)
+        // Wait for the in-flight 2.8s stub handler on StubHTTPServer's serial queue to finish.
+        try await Task.sleep(nanoseconds: 1_000_000_000)
         lock.withLock { notifyDelay = 0 }
         try await c2.healthCheck()
     }
