@@ -528,6 +528,7 @@ check; and a manual full run per release on Debian 12 hosts and Raspberry Pi OS 
 > per architecture (Debian 13 / Raspberry Pi OS hardware on arm64; Ubuntu 24.04 or Debian 13 on amd64).
 >
 > Support classes:
+>
 > 1. **Tested & supported**: Ubuntu 22.04 and 24.04 (automated release smoke, amd64 & arm64), Debian 13 (trixie) and Raspberry Pi OS (trixie) (manual per-release M4).
 > 2. **Best effort (untested)**: Other Debian 13+ / Ubuntu 22.04+ releases and other glibc distributions at or above the glibc 2.36 floor (generic preflight applies; supported by the floor rule only, not claimed as tested). Debian 12 is dropped from runtime support and kept solely as the build baseline.
 > 3. **Refused**: Alpine and other musl systems, and hosts below the glibc floor.
