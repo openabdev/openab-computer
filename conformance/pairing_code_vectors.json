@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "about": "Owner pairing code constants and error messages shared between macOS (AttachManager.swift / MCPHTTPEndpoint.swift) and Linux (owner_auth.rs / http.rs), issue #429.",
+  "default_code_ttl_secs": 600,
+  "code_prefix": "oabp_",
+  "code_random_bytes": 16,
+  "owner_grant_max_seconds": 31536000,
+  "messages": {
+    "owner_local_only": "owner grants without a pairing code are not created over /attach; use Create owner grant… on the machine it will control",
+    "pairing_code_invalid": "pairing code is invalid, expired, or already used",
+    "direct_tailnet_required": "pairing code redemption requires a verified direct tailnet connection",
+    "session_mismatch": "session does not match pairing code"
+  }
+}

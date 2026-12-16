@@ -218,3 +218,97 @@ fn verify_owner_runtime_rejects_non_ts_net_hostname_even_if_present_in_status() 
         None
     );
 }
+
+const PAIRING_VECTORS: &str = include_str!("../../../../conformance/pairing_code_vectors.json");
+
+#[test]
+fn pairing_code_constants_and_messages_match_shared_vectors() {
+    let v: Value =
+        serde_json::from_str(PAIRING_VECTORS).expect("pairing_code_vectors.json is JSON");
+    assert_eq!(v["default_code_ttl_secs"], DEFAULT_PAIRING_CODE_TTL_SECS);
+    assert_eq!(v["code_prefix"], PAIRING_CODE_PREFIX);
+    assert_eq!(v["code_random_bytes"], PAIRING_CODE_RANDOM_BYTES);
+    assert_eq!(v["owner_grant_max_seconds"], OWNER_GRANT_MAX_SECONDS);
+    assert_eq!(v["messages"]["owner_local_only"], OWNER_LOCAL_ONLY_MESSAGE);
+    assert_eq!(
+        v["messages"]["pairing_code_invalid"],
+        PAIRING_CODE_INVALID_MESSAGE
+    );
+    assert_eq!(
+        v["messages"]["direct_tailnet_required"],
+        PAIRING_DIRECT_REQUIRED_MESSAGE
+    );
+    assert_eq!(
+        v["messages"]["session_mismatch"],
+        PAIRING_SESSION_MISMATCH_MESSAGE
+    );
+}
+
+#[test]
+fn pairing_code_is_single_use_expires_and_redacts_debug() {
+    let table = PairingCodeTable::default();
+    let now = 1_700_000_000;
+
+    // Invalid TTLs are rejected.
+    assert!(table.create(0, None, 600, now).is_err());
+    assert!(table
+        .create(OWNER_GRANT_MAX_SECONDS + 1, None, 600, now)
+        .is_err());
+    assert!(table.create(3600, None, 0, now).is_err());
+    assert!(table.create(3600, Some("BAD!!"), 600, now).is_err());
+
+    // Expired code is refused.
+    let expiring = table.create(3600, None, 60, now).unwrap();
+    assert!(expiring.code.starts_with(PAIRING_CODE_PREFIX));
+    assert_eq!(
+        expiring.code.len(),
+        PAIRING_CODE_PREFIX.len() + PAIRING_CODE_RANDOM_BYTES * 2
+    );
+    assert!(!format!("{expiring:?}").contains(&expiring.code));
+    assert_eq!(
+        table.begin_redeem(&expiring.code, "s1", now + 60).err(),
+        Some(RedeemError::Invalid)
+    );
+
+    // Fresh code succeeds once, then replay is refused.
+    let fresh = table.create(3600, None, 600, now).unwrap();
+    let guard = table.begin_redeem(&fresh.code, "s1", now + 1).unwrap();
+    assert_eq!(guard.entry_ttl_secs(), 3600);
+    guard.consume();
+    assert_eq!(
+        table.begin_redeem(&fresh.code, "s1", now + 2).err(),
+        Some(RedeemError::Invalid)
+    );
+}
+
+#[test]
+fn pairing_code_session_mismatch_and_pre_grant_failure_allow_retry_and_block_concurrent_redeem() {
+    let table = PairingCodeTable::default();
+    let now = 1_700_000_000;
+    let entry = table.create(3600, Some("  b5-agy  "), 600, now).unwrap();
+    assert_eq!(entry.session_hint.as_deref(), Some("b5-agy"));
+
+    // Wrong session does not consume or lock the code.
+    assert_eq!(
+        table.begin_redeem(&entry.code, "other", now + 1).err(),
+        Some(RedeemError::SessionMismatch)
+    );
+
+    // Acquiring the in-flight guard blocks concurrent redemption of the same code.
+    let guard = table.begin_redeem(&entry.code, "b5-agy", now + 1).unwrap();
+    assert_eq!(
+        table.begin_redeem(&entry.code, "b5-agy", now + 1).err(),
+        Some(RedeemError::Invalid)
+    );
+
+    // Dropping the guard without consume() (e.g. pre-grant validation failure) allows retry.
+    drop(guard);
+    let guard2 = table.begin_redeem(&entry.code, "b5-agy", now + 2).unwrap();
+    guard2.consume();
+
+    // After consume(), replay is rejected.
+    assert_eq!(
+        table.begin_redeem(&entry.code, "b5-agy", now + 3).err(),
+        Some(RedeemError::Invalid)
+    );
+}

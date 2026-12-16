@@ -325,4 +325,54 @@ final class ConformanceVectorTests: XCTestCase {
             XCTAssertEqual(json["redial_in_secs"]?.intValue, 5)
         }
     }
+
+    func testPairingCodeVectors() async throws {
+        let doc = try load("pairing_code_vectors.json")
+        let defaultCodeTTL = try XCTUnwrap(doc["default_code_ttl_secs"] as? Int)
+        let prefix = try XCTUnwrap(doc["code_prefix"] as? String)
+        let randomBytes = try XCTUnwrap(doc["code_random_bytes"] as? Int)
+        let maxSeconds = try XCTUnwrap(doc["owner_grant_max_seconds"] as? Int)
+        let messages = try XCTUnwrap(doc["messages"] as? [String: String])
+
+        XCTAssertEqual(Int(AttachManager.defaultPairingCodeTTL), defaultCodeTTL)
+        XCTAssertEqual(Int(AttachManager.ownerGrantMaxSeconds), maxSeconds)
+        XCTAssertEqual(messages["owner_local_only"], AttachManager.ownerLocalOnlyMessage)
+        XCTAssertEqual(messages["pairing_code_invalid"], AttachManager.Failure.pairingCodeInvalid.description)
+
+        let mgr = AttachManager(server: fullServer(), ownerGate: FakeOwnerGate(.allowed))
+        let created = try await mgr.createOwnerPairingCode(ttl: 60, sessionHint: "sess-a")
+        XCTAssertTrue(created.code.hasPrefix(prefix))
+        let hexSuffix = String(created.code.dropFirst(prefix.count))
+        XCTAssertEqual(hexSuffix.count, randomBytes * 2)
+        XCTAssertTrue(hexSuffix.allSatisfy { $0.isHexDigit && (!$0.isLetter || $0.isLowercase) })
+
+        // Verify direct_tailnet_required message on non-direct /attach with pairing_code.
+        let ep = MCPHTTPEndpoint(server: fullServer(), auth: AuthPolicy(allowedLogins: ["a@b"]), attach: mgr)
+        let reqBody = try JSONSerialization.data(withJSONObject: [
+            "pairing_code": created.code,
+            "runtime": "wss://127.0.0.1:9",
+            "session": "sess-a",
+        ])
+        let nonDirectResp = await ep.handle(
+            HTTPRequest(method: "POST", path: "/attach", query: nil,
+                        headers: ["content-type": "application/json"], body: reqBody),
+            remoteIsLoopback: false)
+        XCTAssertEqual(nonDirectResp.status, 403)
+        XCTAssertEqual(decodeJSON(nonDirectResp.body)["error"]?.stringValue, messages["direct_tailnet_required"])
+
+        // Verify session_mismatch message on mismatched session redemption.
+        let mismatchReq = AttachManager.Request(
+            runtime: URL(string: "wss://127.0.0.1:9")!,
+            session: "sess-b",
+            profile: .owner,
+            ttl: 60,
+            secret: "s",
+            adminCredential: "fake-admin")
+        do {
+            _ = try await mgr.redeemOwnerPairingCode(created.code, request: mismatchReq, principal: "a@b")
+            XCTFail("mismatched session must be rejected")
+        } catch let f as AttachManager.Failure {
+            XCTAssertEqual(f, .badRequest(messages["session_mismatch"] ?? ""))
+        }
+    }
 }

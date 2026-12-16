@@ -272,3 +272,82 @@ fn owner_cli_refuses_a_plain_ws_runtime() {
     assert_eq!(err, RUNTIME_REFUSED);
     assert!(table_is_empty(&table), "a refused runtime created a row");
 }
+
+#[test]
+fn owner_cli_pairing_code_create_prompts_without_echo_and_creates_code() {
+    let dir = scratch("pairing-cli");
+    let pass = passphrase_in(&dir);
+    let table = Arc::new(OwnerTable::default());
+    let pairing = Arc::new(crate::attach::owner_auth::PairingCodeTable::default());
+    crate::owner_socket::serve_at_with_pairing(&socket_in(&dir), table, pairing.clone()).unwrap();
+
+    let (master, slave) = pty();
+    let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let reader_fd = master.try_clone().unwrap();
+    let sink = output.clone();
+    let reader = thread::spawn(move || {
+        let mut chunk = [0u8; 256];
+        while let Ok(n) = rustix::io::read(&reader_fd, &mut chunk) {
+            if n == 0 {
+                break;
+            }
+            sink.lock().unwrap().extend_from_slice(&chunk[..n]);
+        }
+    });
+
+    let socket = socket_in(&dir);
+    let finished = Arc::new(AtomicBool::new(false));
+    let done = finished.clone();
+    let cli = thread::spawn(move || {
+        let result =
+            owner_cli::create_pairing_code(slave.as_fd(), &socket, Some("b5-agy"), 7200, 600);
+        done.store(true, Ordering::SeqCst);
+        result
+    });
+
+    wait_for(&output, &finished, PASSPHRASE_PROMPT);
+    type_line(&master, &pass);
+    let answer = cli.join().unwrap().unwrap();
+    let _ = reader.join();
+
+    let terminal_text = String::from_utf8_lossy(&output.lock().unwrap()).to_string();
+    assert!(
+        !terminal_text.contains(&pass),
+        "passphrase echoed on terminal: {terminal_text}"
+    );
+    let code = answer["pairing_code"].as_str().unwrap();
+    assert!(code.starts_with("oabp_"), "got {code}");
+    assert_eq!(answer["ttl_secs"], 7200);
+    assert_eq!(answer["expires_in_secs"], 600);
+    assert_eq!(answer["session"], "b5-agy");
+
+    let guard = pairing
+        .begin_redeem(code, "b5-agy", now_epoch_secs())
+        .unwrap();
+    guard.consume();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn owner_cli_pairing_code_rejects_bad_flags_with_exit_2() {
+    let args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    assert_eq!(owner_cli::run(&args(&["pairing-code"])), 2);
+    assert_eq!(owner_cli::run(&args(&["pairing-code", "unknown"])), 2);
+    assert_eq!(
+        owner_cli::run(&args(&["pairing-code", "create", "--ttl-secs", "nope"])),
+        2
+    );
+    assert_eq!(
+        owner_cli::run(&args(&[
+            "pairing-code",
+            "create",
+            "--code-ttl-secs",
+            "nope"
+        ])),
+        2
+    );
+    assert_eq!(
+        owner_cli::run(&args(&["pairing-code", "create", "--bogus", "1"])),
+        2
+    );
+}
