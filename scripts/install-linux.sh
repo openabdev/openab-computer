@@ -449,12 +449,12 @@ with_token_flock "$CFG/token" /bin/bash -c '
   fi
 ' _ "$CFG" "$OLD_TOKEN"
 
-# Direct-only: the daemon binds the tailnet address itself and records first-hand WhoIs in audit mode by default.
-ACCESS_ENV="# With MCP_WHOIS_MODE=audit (installer default), MCP_REQUIRE_USER labels the audit decision only; set MCP_WHOIS_MODE=enforce to gate access.
+# Direct-only: the daemon binds the tailnet address itself and enforces first-hand WhoIs by default.
+ACCESS_ENV="# With MCP_WHOIS_MODE=enforce (installer default), callers must match MCP_REQUIRE_USER (or MCP_REQUIRE_TAG); set MCP_WHOIS_MODE=audit to log without rejecting.
 Environment=MCP_DIRECT_BIND=1
 Environment=MCP_DIRECT_BIND_PORT=$SERVE_PORT
 Environment=MCP_REQUIRE_USER=$ALLOW_LOGIN
-Environment=MCP_WHOIS_MODE=audit"
+Environment=MCP_WHOIS_MODE=enforce"
 
 # The daemon unit. It carries no MCP_UPSTREAM line and there is no browser unit: the managed browser
 # is started by the daemon as a transient unit. A unit from an older install that still has the line

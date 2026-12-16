@@ -410,6 +410,7 @@ fn direct_only_has_no_loopback_listener() {
             .env("MCP_GRANTS_FILE", "off")
             .env("MCP_AUDIT_FILE", "off")
             .env("MCP_DIRECT_AUDIT_FILE", "off")
+            .env("MCP_REQUIRE_USER", "user@example.com")
             .env("XDG_CONFIG_HOME", &scratch.0)
             .env("XDG_STATE_HOME", &scratch.0)
             .env("PATH", "")
