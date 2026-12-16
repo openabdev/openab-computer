@@ -747,7 +747,7 @@ curl -s -X POST $U/mcp -H "Authorization: Bearer $SESSION_TOKEN" -H 'Content-Typ
 Expect the local tools plus 32 `browser_*` (with the managed browser installed; the daemon must have been restarted after the install, which the installer does) (owner surface; direct `/mcp` is always owner).
 
 **OpenAB Connect Screens pane:** Add a Mac screen with Name `<host>`, URL
-`https://<host>.<tailnet>.ts.net:8444/mcp`, Display `0`, the token above, Max FPS `1`. Frames are
+`https://<host>.<tailnet>.ts.net:8444/mcp`, Display `0`, the minted `SESSION_TOKEN` above (not `BOOTSTRAP_TOKEN`, which `/mcp` rejects with `401`), Max FPS `1`. Note that `SESSION_TOKEN` expires after the `900s` (15-minute) default TTL; as a transitional breaking change until OpenAB Connect automates `POST /auth/token`, re-mint a fresh `SESSION_TOKEN` via `POST /auth/token` and update it in Connect when it expires or returns `401`. Frames are
 JPEG, encoded in the daemon because Debian's `grim` has no libjpeg: about 50 KB for a 1080p
 desktop at Connect's quality 0.6, against about 2 MB as PNG.
 

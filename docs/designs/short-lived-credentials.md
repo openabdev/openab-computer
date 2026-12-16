@@ -14,8 +14,8 @@
    - Requires (a) the configured per-node bootstrap bearer (`--token-file` / `MCP_TOKEN_FILE`) and (b) first-hand `tailscale whois` matching `--allow-login` / `MCP_REQUIRE_USER` / `MCP_REQUIRE_TAG` when configured.
    - Mints an opaque 256-bit session token with a bounded default TTL (15 minutes; configurable ceiling), returns the plaintext once to the caller, and stores **only its SHA-256 hash**, owning principal/node identity, expiry instant, and current daemon generation in memory.
 2. **Data plane rejects the raw bootstrap bearer.**
-   - Once Phase 2 is enabled, `/mcp` and `/attach` accept only minted session tokens (matched in constant time against hashed entries). Presenting the raw bootstrap bearer directly to `/mcp` or `/attach` fails with `401 Unauthorized`.
-   - Clients (OpenAB Connect / agent callers) exchange the bootstrap credential for a session token before calling `/mcp`, and re-mint transparently on `401` after expiry or daemon restart.
+   - Once Phase 2 is enabled, `/mcp`, `/attach`, and `/connect-room` accept only minted session tokens (matched in constant time against hashed entries). Presenting the raw bootstrap bearer directly to `/mcp`, `/attach`, or `/connect-room` fails with `401 Unauthorized`.
+   - Clients (OpenAB Connect / agent callers) exchange the bootstrap credential for a session token before calling `/mcp`, `/attach`, or `/connect-room`, and re-mint transparently on `401` after expiry or daemon restart.
 3. **Revocation and restart semantics.**
    - Minted tokens live solely in the daemon's memory (matching `openab-pty` attach tokens) so a restart clears every outstanding minted token with zero stale persistence on disk.
    - Session/policy generation bumps (or rotating the bootstrap file via `oab-computer rotate-token`) revoke active minted tokens or block renewal at the next mint boundary.
