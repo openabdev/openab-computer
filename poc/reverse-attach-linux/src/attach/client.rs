@@ -1596,18 +1596,19 @@ mod switchboard_cap_tests {
             let req = format!(
                 r#"{{"jsonrpc":"2.0","id":{i},"method":"tools/call","params":{{"name":"sys_info","arguments":{{}}}}}}"#
             );
-            spawn_call_on(req, &calls, move |job| {
-                let h = thread::spawn(move || {
+            let mut spawned = None;
+            spawn_call_on(req, &calls, |job| {
+                spawned = Some(thread::spawn(move || {
                     let (lock, cv) = &*g;
                     let mut go = lock.lock().unwrap();
                     while !*go {
                         go = cv.wait(go).unwrap();
                     }
                     drop(job);
-                });
-                handles.push(h);
+                }));
                 Ok(())
             });
+            handles.push(spawned.unwrap());
         }
         assert_eq!(in_flight.load(Ordering::Acquire), 16);
         assert!(busy_reply(
