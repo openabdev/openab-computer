@@ -855,17 +855,59 @@ pub(crate) enum DialError {
     Handshake(Box<Error>),
 }
 
+pub(crate) const MAX_DNS_INFLIGHT: usize = 8;
+static DNS_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn dns_inflight_count() -> usize {
+    DNS_INFLIGHT.load(Ordering::Acquire)
+}
+
+struct DnsSlotGuard;
+
+impl DnsSlotGuard {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = DNS_INFLIGHT.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_DNS_INFLIGHT {
+                return None;
+            }
+            match DNS_INFLIGHT.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for DnsSlotGuard {
+    fn drop(&mut self) {
+        DNS_INFLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub(crate) fn resolve_with_fn<F>(timeout: Duration, lookup: F) -> Result<Vec<SocketAddr>, DialError>
 where
     F: FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
 {
+    let Some(guard) = DnsSlotGuard::try_acquire() else {
+        return Err(DialError::Network("DNS lookup capacity reached"));
+    };
     let (tx, rx) = mpsc::channel();
-    thread::Builder::new()
+    let spawn = thread::Builder::new()
         .name("ws-dns-lookup".into())
         .spawn(move || {
+            let _guard = guard;
             let _ = tx.send(lookup());
-        })
-        .map_err(|_| DialError::Network("cannot start DNS lookup"))?;
+        });
+    if spawn.is_err() {
+        return Err(DialError::Network("cannot start DNS lookup"));
+    }
     match rx.recv_timeout(timeout) {
         Ok(Ok(addrs)) if !addrs.is_empty() => Ok(addrs),
         Ok(Ok(_)) | Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -1530,5 +1572,68 @@ mod redial_tests;
 #[cfg(test)]
 #[path = "owner_dial_tests.rs"]
 mod owner_dial_tests;
+
+#[cfg(test)]
+mod switchboard_cap_tests {
+    use super::*;
+    use std::sync::{Condvar, Mutex};
+
+    #[test]
+    fn spawn_call_on_tracks_in_flight_inc_dec_and_recovers_after_release() {
+        let (tx, _rx) = mpsc::channel();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let calls = Calls {
+            profile: "observe",
+            replies: tx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            in_flight: Arc::clone(&in_flight),
+        };
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut handles = Vec::new();
+        for i in 0..16 {
+            let g = Arc::clone(&gate);
+            let req = format!(
+                r#"{{"jsonrpc":"2.0","id":{i},"method":"tools/call","params":{{"name":"sys_info","arguments":{{}}}}}}"#
+            );
+            spawn_call_on(req, &calls, move |job| {
+                let h = thread::spawn(move || {
+                    let (lock, cv) = &*g;
+                    let mut go = lock.lock().unwrap();
+                    while !*go {
+                        go = cv.wait(go).unwrap();
+                    }
+                    drop(job);
+                });
+                handles.push(h);
+                Ok(())
+            });
+        }
+        assert_eq!(in_flight.load(Ordering::Acquire), 16);
+        assert!(busy_reply(r#"{"jsonrpc":"2.0","id":17,"method":"tools/call"}"#, "node busy").is_some());
+
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+
+        // After all 16 calls finish, a subsequent call increments and decrements cleanly.
+        let mut h_after = None;
+        spawn_call_on(
+            r#"{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"sys_info","arguments":{}}}"#.into(),
+            &calls,
+            |job| {
+                h_after = Some(thread::spawn(move || drop(job)));
+                Ok(())
+            },
+        );
+        h_after.unwrap().join().unwrap();
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+    }
+}
 
 // ---------------------------------------------------------------------------
