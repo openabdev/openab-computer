@@ -275,7 +275,7 @@ fn run_with_retry_policy(config: Config, retry: RetryPolicy) -> i32 {
                 reconnect_attempts = reconnect_attempts.saturating_add(1);
                 let prev_backoff = backoff;
                 let delay = next_retry_wait(&mut backoff);
-                if reconnect_attempts >= 10 && reconnect_attempts % 10 == 0 {
+                if reconnect_attempts >= 10 && reconnect_attempts.is_multiple_of(10) {
                     eprintln!(
                         "switchboard: FATAL: {reconnect_attempts} consecutive secret-read failures ({}); still retrying",
                         error.message()
@@ -372,7 +372,7 @@ fn run_with_retry_policy(config: Config, retry: RetryPolicy) -> i32 {
             },
         }
         reconnect_attempts = reconnect_attempts.saturating_add(1);
-        if reconnect_attempts >= 10 && reconnect_attempts % 10 == 0 {
+        if reconnect_attempts >= 10 && reconnect_attempts.is_multiple_of(10) {
             eprintln!(
                 "switchboard: FATAL: {reconnect_attempts} consecutive failures ({failure_reason}); still retrying"
             );
