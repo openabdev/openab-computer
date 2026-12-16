@@ -592,10 +592,10 @@ pub fn evaluate(m: &Manifest, sel: &Selection<'_>, f: &Facts, needed_disk: u64) 
             .collect();
         r.root_actions.push(RootAction {
             command: format!(
-                "sudo apt-get install -y {}",
+                "sudo apt-get install --no-upgrade -y {}",
                 pkgs.into_iter().collect::<Vec<_>>().join(" ")
             ),
-            reason: "package names for the libraries this build links against; packages already installed are skipped"
+            reason: "package names for the libraries this build links against; --no-upgrade skips upgrading already-installed packages (verify with -s before running)"
                 .into(),
         });
     } else if !r.missing.is_empty() {
