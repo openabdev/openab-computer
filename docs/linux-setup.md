@@ -831,7 +831,7 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/
 #   GET $U/attach lists, DELETE $U/attach/<id> revokes
 ```
 
-For observe grants the runtime may be `ws://` or `wss://`. With `wss://` the daemon mints over `https` and checks the
+For observe grants the runtime may be `ws://` or `wss://` (`ws://host[:port][/prefix]` or `wss://host[:port][/prefix]`, with no userinfo, query, fragment, or `%` in the host/authority—so IPv6 zone IDs are not supported, while percent-encoding is allowed in the path prefix). With `wss://` the daemon mints over `https` and checks the
 runtime's certificate against the system root store (bundled Mozilla roots if the host has none;
 the WebSocket dial itself still needs system roots); there is no switch to skip that check. The
 admin credential goes into one request header, is never written to a log, a file or an error

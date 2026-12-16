@@ -621,6 +621,16 @@ fn wss_mint_accepts_a_percent_encoded_runtime_prefix() {
 }
 
 #[test]
+fn ws_mint_accepts_a_percent_encoded_runtime_prefix() {
+    // Plain-HTTP ws:// behaviour is unchanged for valid percent-encoded path prefixes.
+    let p = pki();
+    let server = fake(None, ok_reply);
+    let runtime = format!("ws://127.0.0.1:{}/pod%20a", server.port);
+    mint_with(&trust_for(&p), &runtime, "s", CRED, 60).expect("ws mint with %20 prefix");
+    assert!(server.requests()[0].starts_with("POST /pod%20a/admin/sessions/s/tools-attach "));
+}
+
+#[test]
 fn a_percent_encoded_credential_inside_the_runtime_is_refused_before_any_request() {
     // The runtime is persisted in grants.json, so the credential must be caught in its
     // decoded form too.
