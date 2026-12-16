@@ -126,7 +126,8 @@ fn every_missing_library_is_listed_in_one_run_with_a_root_action_that_is_only_pr
     assert!(a.reason.contains("--no-upgrade"), "{}", a.reason);
     assert!(a.reason.contains("-s"), "{}", a.reason);
     assert!(
-        !a.reason.contains("skips upgrading already-installed packages"),
+        !a.reason
+            .contains("skips upgrading already-installed packages"),
         "{}",
         a.reason
     );
