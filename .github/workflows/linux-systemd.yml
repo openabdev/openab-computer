@@ -181,13 +181,15 @@ jobs:
             echo "HOME=$HOME"
             echo "XDG_DATA_HOME=$XDG_DATA_HOME"
           } >> "$GITHUB_ENV"
-          "$bin" browser preflight --root-actions > "$tmp/root-actions.tsv" || true
+          tsv="$tmp/root-actions.tsv"
+          "$bin" browser preflight --root-actions > "$tsv"
+          test -s "$tsv"
           while IFS= read -r line; do
             [ -n "$line" ] || continue
             act=${line%%$'\t'*}
             echo "root action: $act"
             sh -c "$act"
-          done < "$tmp/root-actions.tsv"
+          done < "$tsv"
           "$bin" browser install
       - name: Launch managed Chromium and assert reduced mode and unverified tokens
         if: steps.um.outputs.available == 'true'
