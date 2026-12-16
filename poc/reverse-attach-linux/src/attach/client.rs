@@ -3,7 +3,7 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{ErrorKind, Read};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
@@ -617,6 +617,8 @@ pub(crate) struct OwnerDial {
     pub(crate) table: Arc<OwnerTable>,
     /// The row id in `table`.
     pub(crate) id: String,
+    /// Verified tailnet peer IPs (`100.64.0.0/10`) pinned at grant creation time, if any.
+    pub(crate) pinned_ips: Option<Vec<IpAddr>>,
     /// Test gate, run on the dial thread between the bind and the connect.
     #[cfg(test)]
     pub(crate) after_bind: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -723,11 +725,12 @@ pub(crate) fn dial_loop(config: DialGrant) {
 
         let disconnect_reason: String;
         if let Ok(req) = build_ws_request(&url, &secret) {
-            match dial_with_timeout(
+            match dial_with_timeout_pinned(
                 req,
                 DIAL_CONNECT_TIMEOUT,
                 DIAL_HANDSHAKE_TIMEOUT,
                 16 * 1024 * 1024,
+                owner.as_ref().and_then(|o| o.pinned_ips.as_deref()),
             ) {
                 Ok(mut socket) => {
                     // A revoke or a newer bind during the handshake: close without attaching.
@@ -857,6 +860,44 @@ pub(crate) fn dial_with_timeout(
     handshake_timeout: Duration,
     max_frame_bytes: usize,
 ) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, DialError> {
+    dial_with_timeout_pinned(
+        request,
+        connect_timeout,
+        handshake_timeout,
+        max_frame_bytes,
+        None,
+    )
+}
+
+/// Dial `request`, bypassing DNS when `pinned_ips` is `Some` (verified tailnet peer).
+/// TLS SNI and certificate verification still use the request's `*.ts.net` hostname, which
+/// guards against pin staleness if a peer's CGNAT IP is reassigned during the grant lifetime.
+pub(crate) fn dial_with_timeout_pinned(
+    request: Request<()>,
+    connect_timeout: Duration,
+    handshake_timeout: Duration,
+    max_frame_bytes: usize,
+    pinned_ips: Option<&[IpAddr]>,
+) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, DialError> {
+    dial_with_timeout_pinned_connector(
+        request,
+        connect_timeout,
+        handshake_timeout,
+        max_frame_bytes,
+        pinned_ips,
+        None,
+    )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn dial_with_timeout_pinned_connector(
+    request: Request<()>,
+    connect_timeout: Duration,
+    handshake_timeout: Duration,
+    max_frame_bytes: usize,
+    pinned_ips: Option<&[IpAddr]>,
+    connector: Option<tungstenite::Connector>,
+) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, DialError> {
     let host = request
         .uri()
         .host()
@@ -868,9 +909,15 @@ pub(crate) fn dial_with_timeout(
             80
         }
     });
-    let addresses = (host.trim_matches(['[', ']']), port)
-        .to_socket_addrs()
-        .map_err(|_| DialError::Network("DNS resolution failed"))?;
+    // When pinned IPs are present (verified tailnet peer), connect directly to those IPs
+    // instead of consulting DNS so DNS spoofing or rebinding cannot redirect the peer.
+    let addresses: Vec<SocketAddr> = match pinned_ips {
+        Some(ips) => ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect(),
+        None => (host.trim_matches(['[', ']']), port)
+            .to_socket_addrs()
+            .map_err(|_| DialError::Network("DNS resolution failed"))?
+            .collect(),
+    };
     let deadline = Instant::now() + connect_timeout;
     let mut stream = None;
     let mut failure = "no usable address";
@@ -884,6 +931,16 @@ pub(crate) fn dial_with_timeout(
         // the other addresses returned by DNS.
         match TcpStream::connect_timeout(&addr, left.min(Duration::from_secs(4))) {
             Ok(connected) => {
+                if let Some(ips) = pinned_ips {
+                    let Ok(peer) = connected.peer_addr() else {
+                        failure = "peer address unavailable";
+                        continue;
+                    };
+                    if !ips.contains(&peer.ip()) {
+                        failure = "connected peer IP does not match pinned tailnet peer";
+                        continue;
+                    }
+                }
                 stream = Some(connected);
                 break;
             }
@@ -926,7 +983,7 @@ pub(crate) fn dial_with_timeout(
         max_frame_size: Some(max_frame_bytes),
         ..WebSocketConfig::default()
     };
-    let result = tungstenite::client_tls_with_config(request, stream, Some(limits), None);
+    let result = tungstenite::client_tls_with_config(request, stream, Some(limits), connector);
     let _ = done.send(());
     if watchdog.join().unwrap_or(true) {
         return Err(DialError::Network("handshake timed out"));
@@ -1360,28 +1417,44 @@ fn jitter_unit() -> f64 {
     RandomState::new().build_hasher().finish() as f64 / u64::MAX as f64
 }
 
+fn canonicalize_ws_authority(authority: &str) -> String {
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            return format!("[{}]{}", host.to_ascii_lowercase(), after);
+        }
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) => format!("{}:{port}", host.trim_end_matches('.').to_ascii_lowercase()),
+        None => authority.trim_end_matches('.').to_ascii_lowercase(),
+    }
+}
+
 pub(crate) fn build_ws_request(url: &str, secret: &str) -> Result<Request<()>, String> {
     use tungstenite::handshake::client::generate_key;
 
-    // Determine host authority for the Host header.
-    let after_scheme = url
-        .strip_prefix("wss://")
-        .or_else(|| url.strip_prefix("ws://"))
+    // Canonicalize scheme (wss/ws) and DNS host (lowercase, no trailing dot) so any URL
+    // accepted by owner verification (`WSS://HOST.TS.NET.`) dials cleanly and passes TLS SNI.
+    let (scheme, rest) = url
+        .split_once("://")
         .ok_or_else(|| "attach url missing ws scheme".to_string())?;
-    let authority = match after_scheme.find('/') {
-        Some(idx) => &after_scheme[..idx],
-        None => after_scheme,
+    let scheme = if scheme.eq_ignore_ascii_case("wss") {
+        "wss"
+    } else if scheme.eq_ignore_ascii_case("ws") {
+        "ws"
+    } else {
+        return Err("attach url missing ws scheme".to_string());
     };
-    let host = authority
-        .rsplit_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(authority);
-    let _ = host;
+    let (raw_authority, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let authority = canonicalize_ws_authority(raw_authority);
+    let canonical_url = format!("{scheme}://{authority}{path_and_query}");
 
     Request::builder()
         .method("GET")
-        .uri(url)
-        .header("Host", authority)
+        .uri(&canonical_url)
+        .header("Host", &authority)
         .header("Connection", "Upgrade")
         .header("Upgrade", "websocket")
         .header("Sec-WebSocket-Version", "13")

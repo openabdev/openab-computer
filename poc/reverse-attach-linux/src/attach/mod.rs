@@ -453,6 +453,7 @@ mod pre_epoch_clock_tests {
             session: "s1".into(),
             secret: "fake-secret".into(),
             expires_at_epoch_secs: 4_000_000_000,
+            target: super::owner_auth::OwnerRuntimeTarget::Literal,
         }));
         assert!(table.bind("r", "fake-secret", now).is_none());
         assert!(table.lookup("r", now).is_none());

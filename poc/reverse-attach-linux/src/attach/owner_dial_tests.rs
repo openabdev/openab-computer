@@ -186,6 +186,7 @@ fn table_with_row(expires_at: u64) -> Arc<OwnerTable> {
         session: "s1".to_string(),
         secret: SECRET.to_string(),
         expires_at_epoch_secs: expires_at,
+        target: crate::attach::owner_auth::OwnerRuntimeTarget::Literal,
     }));
     table
 }
@@ -217,6 +218,7 @@ fn spawn_dial(
         owner: Some(OwnerDial {
             table: table.clone(),
             id: ROW.to_string(),
+            pinned_ips: None,
             after_bind,
         }),
     };
@@ -529,6 +531,7 @@ fn dial_at(
         owner: Some(OwnerDial {
             table: table.clone(),
             id: ROW.to_string(),
+            pinned_ips: None,
             after_bind: None,
         }),
     };
@@ -739,4 +742,428 @@ fn owner_dial_attaches_only_with_the_secret_the_runtime_minted() {
     let (state, ended) = state_of(&registry, GRANT);
     assert_ne!(state, "attached", "a rejected bearer attached");
     assert_eq!(ended.as_deref(), Some("handshake_rejected_401"));
+}
+
+#[test]
+fn dial_with_timeout_pinned_bypasses_dns_and_guards_against_dns_rebinding() {
+    use std::net::{IpAddr, Ipv4Addr, TcpListener};
+    use std::sync::atomic::AtomicUsize;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_bg = accepts.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    listener.set_nonblocking(true).unwrap();
+    let bg = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            if let Ok((stream, _)) = listener.accept() {
+                accepts_bg.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    // 1. Even for an unresolvable *.ts.net host, pinned_ips connects directly to the pinned IP
+    // (proving it does not rely on DNS, and fails only at TLS/EOF rather than DNS resolution).
+    let req_ts = build_ws_request(
+        &format!("wss://unresolvable-peer.tail1234.ts.net:{port}/tools/attach/s1"),
+        "secret",
+    )
+    .unwrap();
+    let res = crate::attach::client::dial_with_timeout_pinned(
+        req_ts,
+        Duration::from_millis(500),
+        Duration::from_millis(500),
+        1024 * 1024,
+        Some(&[IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+    );
+    assert!(
+        matches!(res, Err(crate::attach::client::DialError::Handshake(_))),
+        "expected TLS/handshake failure after TCP connect to pinned IP"
+    );
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    // 2. DNS-mismatch / rebinding guard: even if the URL host resolves to 127.0.0.1 ("localhost"),
+    // pinning a different IP prevents dialing 127.0.0.1.
+    let req_localhost =
+        build_ws_request(&format!("wss://localhost:{port}/tools/attach/s1"), "secret").unwrap();
+    let res_mismatch = crate::attach::client::dial_with_timeout_pinned(
+        req_localhost,
+        Duration::from_millis(150),
+        Duration::from_millis(150),
+        1024 * 1024,
+        Some(&[IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))]),
+    );
+    assert!(matches!(
+        res_mismatch,
+        Err(crate::attach::client::DialError::Network(_))
+    ));
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "DNS-rebinding/mismatch must never connect to unpinned 127.0.0.1"
+    );
+
+    // 3. Empty pinned_ips fails closed without falling back to DNS.
+    let req_empty =
+        build_ws_request(&format!("wss://localhost:{port}/tools/attach/s1"), "secret").unwrap();
+    let res_empty = crate::attach::client::dial_with_timeout_pinned(
+        req_empty,
+        Duration::from_millis(150),
+        Duration::from_millis(150),
+        1024 * 1024,
+        Some(&[]),
+    );
+    assert!(matches!(
+        res_empty,
+        Err(crate::attach::client::DialError::Network(
+            "no usable address"
+        ))
+    ));
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    stop.store(true, Ordering::Release);
+    let _ = bg.join();
+}
+
+#[test]
+fn create_grant_to_start_owner_dial_pins_ip_and_dials_mixed_case_ts_net() {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    // 1. Verify create_grant_with_status accepts mixed-case + trailing-dot ts.net and pins CGNAT IP.
+    let table = Arc::new(OwnerTable::default());
+    let now = now_epoch_secs();
+    let body = br#"{"runtime":"WSS://PEER.tail1234.TS.NET.:8443/tools/attach","session":"mac","secret":"fake-pass","ttl_secs":3600}"#;
+    let fake_status = r#"{
+        "Self": {"DNSName": "local.tail1234.ts.net.", "TailscaleIPs": ["100.64.0.1"]},
+        "Peer": {"k1": {"DNSName": "peer.tail1234.ts.net.", "TailscaleIPs": ["100.64.0.2"]}}
+    }"#;
+    let (status, _, answer) =
+        crate::owner_socket::create_grant_with_status(&table, body, now, || {
+            Some(fake_status.to_string())
+        });
+    assert_eq!(status, 201, "got: {answer}");
+    let created_id = answer["id"].as_str().unwrap();
+    let created_row = table.lookup(created_id, now).unwrap();
+    assert_eq!(
+        created_row.target,
+        crate::attach::owner_auth::OwnerRuntimeTarget::VerifiedTailnetPeer {
+            pinned_ips: vec![IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2))]
+        }
+    );
+
+    // 2. End-to-end OwnerRow -> start_owner_dial -> dial_loop -> dial_with_timeout_pinned
+    // with a mixed-case + trailing-dot ts.net URI and a pinned 127.0.0.1 listener.
+    // Mutating http.rs or client.rs to drop pinned_ips causes DNS lookup of peer.tail1234.ts.net
+    // to fail and zero TCP accepts to reach the listener.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_bg = accepts.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let bg = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            if let Ok((stream, _)) = listener.accept() {
+                accepts_bg.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    let wire_id = "wire-mixed-case-1";
+    assert!(table.insert(OwnerRow {
+        id: wire_id.to_string(),
+        session: "mac".to_string(),
+        secret: SECRET.to_string(),
+        expires_at_epoch_secs: now + 60,
+        target: crate::attach::owner_auth::OwnerRuntimeTarget::VerifiedTailnetPeer {
+            pinned_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        },
+    }));
+    let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+    let runtime = format!("WSS://PEER.tail1234.TS.NET.:{port}/tools/attach");
+    let created = serde_json::json!({"id": wire_id, "runtime": runtime, "session": "mac"});
+    crate::http::start_owner_dial(&registry, &table, &created, now).unwrap();
+
+    let deadline = Instant::now() + WAIT;
+    while accepts.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let cancelled = registry.lock().unwrap()[wire_id].cancelled.clone();
+    cancelled.store(true, Ordering::Release);
+    stop.store(true, Ordering::Release);
+    let _ = bg.join();
+
+    assert!(
+        accepts.load(Ordering::SeqCst) >= 1,
+        "mixed-case WSS://PEER.tail1234.TS.NET. must canonicalize and dial pinned 127.0.0.1"
+    );
+}
+
+#[test]
+fn verified_target_with_empty_pin_fails_closed_without_dns_in_start_owner_dial() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_bg = accepts.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let bg = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            if let Ok((stream, _)) = listener.accept() {
+                accepts_bg.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    let table = Arc::new(OwnerTable::default());
+    let now = now_epoch_secs();
+    let wire_id = "wire-empty-pin";
+    assert!(table.insert(OwnerRow {
+        id: wire_id.to_string(),
+        session: "s1".to_string(),
+        secret: SECRET.to_string(),
+        expires_at_epoch_secs: now + 60,
+        target: crate::attach::owner_auth::OwnerRuntimeTarget::VerifiedTailnetPeer {
+            pinned_ips: Vec::new(),
+        },
+    }));
+    let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+    let runtime = format!("wss://localhost:{port}/tools/attach");
+    let created = serde_json::json!({"id": wire_id, "runtime": runtime, "session": "s1"});
+    crate::http::start_owner_dial(&registry, &table, &created, now).unwrap();
+
+    // Wait for at least one failed dial attempt to be recorded in registry.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let attempts = registry
+            .lock()
+            .unwrap()
+            .get(wire_id)
+            .map(|g| g.reconnect_attempts)
+            .unwrap_or(0);
+        if attempts >= 1 || Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let cancelled = registry.lock().unwrap()[wire_id].cancelled.clone();
+    cancelled.store(true, Ordering::Release);
+    stop.store(true, Ordering::Release);
+    let _ = bg.join();
+
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        0,
+        "VerifiedTailnetPeer with empty pinned_ips must fail closed without falling back to DNS"
+    );
+}
+
+#[test]
+#[allow(clippy::result_large_err)]
+fn dial_with_timeout_pinned_sends_ts_net_sni_and_host_while_dialing_pinned_ip() {
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose, SanType,
+    };
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "oab-owner-sni-test-ca");
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+
+    let leaf_key = KeyPair::generate().unwrap();
+    let mut leaf_params = CertificateParams::new(Vec::new()).unwrap();
+    leaf_params.subject_alt_names =
+        vec![SanType::DnsName("peer.tail1234.ts.net".try_into().unwrap())];
+    leaf_params
+        .distinguished_name
+        .push(DnType::CommonName, "peer.tail1234.ts.net");
+    let leaf = leaf_params.signed_by(&leaf_key, &ca, &ca_key).unwrap();
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = Arc::new(
+        rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(leaf.der().to_vec())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+            )
+            .unwrap(),
+    );
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(ca.der().to_vec())).unwrap();
+    let client_cfg = Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let observed_sni: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let observed_host: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let sni_bg = observed_sni.clone();
+    let host_bg = observed_host.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+
+    let bg = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            if let Ok((tcp, _)) = listener.accept() {
+                let conn = rustls::ServerConnection::new(server_cfg.clone()).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, tcp);
+                // Complete TLS handshake so SNI is populated before tungstenite reads HTTP.
+                while tls.conn.is_handshaking() {
+                    if tls.conn.complete_io(&mut tls.sock).is_err() {
+                        break;
+                    }
+                }
+                *sni_bg.lock().unwrap() = tls.conn.server_name().map(str::to_string);
+                if let Ok(ws) = tungstenite::accept_hdr(
+                    tls,
+                    |req: &ServerRequest,
+                     resp: ServerResponse|
+                     -> Result<ServerResponse, ErrorResponse> {
+                        *host_bg.lock().unwrap() = req
+                            .headers()
+                            .get("Host")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        Ok(resp)
+                    },
+                ) {
+                    drop(ws);
+                }
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    // 1. Pinned dial to 127.0.0.1 using wss://peer.tail1234.ts.net:{port} succeeds and sends SNI + Host.
+    let req = build_ws_request(
+        &format!("wss://peer.tail1234.ts.net:{port}/tools/attach/s1"),
+        "secret",
+    )
+    .unwrap();
+    let ws = crate::attach::client::dial_with_timeout_pinned_connector(
+        req,
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+        1024 * 1024,
+        Some(&[IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+        Some(tungstenite::Connector::Rustls(client_cfg.clone())),
+    );
+    assert!(ws.is_ok(), "pinned TLS + WS handshake failed");
+    assert_eq!(
+        observed_sni.lock().unwrap().as_deref(),
+        Some("peer.tail1234.ts.net")
+    );
+    assert_eq!(
+        observed_host.lock().unwrap().as_deref(),
+        Some(format!("peer.tail1234.ts.net:{port}").as_str())
+    );
+
+    // 2. Negative mutation: verifying against the literal IP 127.0.0.1 fails TLS cert verification
+    // because the certificate SAN covers only peer.tail1234.ts.net.
+    let req_ip =
+        build_ws_request(&format!("wss://127.0.0.1:{port}/tools/attach/s1"), "secret").unwrap();
+    let res_ip = crate::attach::client::dial_with_timeout_pinned_connector(
+        req_ip,
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+        1024 * 1024,
+        Some(&[IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+        Some(tungstenite::Connector::Rustls(client_cfg)),
+    );
+    assert!(
+        matches!(res_ip, Err(crate::attach::client::DialError::Handshake(_))),
+        "cert with peer.tail1234.ts.net SAN only must fail when verified against 127.0.0.1"
+    );
+
+    stop.store(true, Ordering::Release);
+    let _ = bg.join();
+}
+
+#[test]
+fn redial_reuses_pinned_ip_and_rejects_untrusted_cert_after_status_change() {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    // Simulate a grant created when the peer was verified, followed by redials where the
+    // pinned IP now hosts an untrusted listener (e.g. reassigned CGNAT IP). Redials reuse
+    // the pinned IP without re-consulting tailscale status, and TLS cert verification fails closed.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_bg = accepts.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let bg = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            if let Ok((stream, _)) = listener.accept() {
+                accepts_bg.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    let table = Arc::new(OwnerTable::default());
+    let now = now_epoch_secs();
+    let wire_id = "wire-redial-pin";
+    assert!(table.insert(OwnerRow {
+        id: wire_id.to_string(),
+        session: "mac".to_string(),
+        secret: SECRET.to_string(),
+        expires_at_epoch_secs: now + 60,
+        target: crate::attach::owner_auth::OwnerRuntimeTarget::VerifiedTailnetPeer {
+            pinned_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        },
+    }));
+    let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+    let runtime = format!("wss://peer.tail1234.ts.net:{port}/tools/attach");
+    let created = serde_json::json!({"id": wire_id, "runtime": runtime, "session": "mac"});
+    crate::http::start_owner_dial(&registry, &table, &created, now).unwrap();
+
+    let deadline = Instant::now() + WAIT;
+    while accepts.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let cancelled = registry.lock().unwrap()[wire_id].cancelled.clone();
+    cancelled.store(true, Ordering::Release);
+    stop.store(true, Ordering::Release);
+    let _ = bg.join();
+
+    assert!(
+        accepts.load(Ordering::SeqCst) >= 2,
+        "redial must reuse pinned IP across reconnect attempts"
+    );
+    let (state, _) = state_of(&registry, wire_id);
+    assert_ne!(state, "attached", "untrusted listener must never attach");
 }

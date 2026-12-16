@@ -11,6 +11,7 @@
 //! bumps the row's generation, all under one lock. A dial holds a [`Binding`]; a newer `bind` makes the
 //! older binding stale, and `is_current` is how the dialer learns it must close.
 
+use super::owner_auth::OwnerRuntimeTarget;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +24,10 @@ pub(crate) struct OwnerRow {
     /// The attach secret from the mint. Memory only; `Debug` never prints it.
     pub(crate) secret: String,
     pub(crate) expires_at_epoch_secs: u64,
+    /// Runtime target class and pinned `100.64.0.0/10` IP(s) captured at grant creation.
+    /// `Literal` allows literal/DNS dialing; `VerifiedTailnetPeer` pins the peer IPs for
+    /// the grant lifetime (redials rely on `*.ts.net` TLS cert verification if a peer IP changes).
+    pub(crate) target: OwnerRuntimeTarget,
 }
 
 impl fmt::Debug for OwnerRow {
@@ -32,6 +37,7 @@ impl fmt::Debug for OwnerRow {
             .field("session", &self.session)
             .field("secret", &"<redacted>")
             .field("expires_at_epoch_secs", &self.expires_at_epoch_secs)
+            .field("target", &self.target)
             .finish()
     }
 }

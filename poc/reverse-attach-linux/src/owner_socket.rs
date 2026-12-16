@@ -164,13 +164,26 @@ fn handle(
     write_response(&mut conn, status, reason, &body)
 }
 
-/// The owner grant the route creates. Pure apart from the table insert and the audit line, so the checks
-/// can be exercised without a socket. Refusals are checked in the same order the CLI reports them.
+/// The owner grant the route creates. Pure apart from the table insert, tailnet peer verification,
+/// and the audit line, so the checks can be exercised without a socket. Refusals are checked in the
+/// same order the CLI reports them.
 pub(crate) fn create_grant(
     table: &OwnerTable,
     body: &[u8],
     now: u64,
 ) -> (u16, &'static str, Value) {
+    create_grant_with_status(table, body, now, owner_auth::default_tailscale_status)
+}
+
+pub(crate) fn create_grant_with_status<F>(
+    table: &OwnerTable,
+    body: &[u8],
+    now: u64,
+    status_json: F,
+) -> (u16, &'static str, Value)
+where
+    F: FnOnce() -> Option<String>,
+{
     let refuse = |message: String| (400, "Bad Request", json!({ "error": message }));
     let parsed: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
@@ -186,15 +199,17 @@ pub(crate) fn create_grant(
     if secret.is_empty() {
         return refuse("attach secret must not be empty".into());
     }
-    if !owner_auth::owner_runtime_allowed(runtime) {
-        return refuse(owner_auth::RUNTIME_REFUSED.into());
-    }
     if !valid_session(session) {
         return refuse("session must match ^[a-z0-9-]{1,32}$".into());
     }
     if !owner_auth::owner_ttl_allowed(ttl_secs) {
         return refuse(format!("ttl_secs must be in 1..={OWNER_GRANT_MAX_SECONDS}"));
     }
+    // Verify tailnet peer and pin CGNAT IPs once at grant creation; redials reuse `target`
+    // and rely on `*.ts.net` TLS SNI/certificate verification if the peer IP is later reassigned.
+    let Some(target) = owner_auth::verify_owner_runtime_with(runtime, status_json) else {
+        return refuse(owner_auth::RUNTIME_REFUSED.into());
+    };
 
     let id = new_grant_id();
     let row = OwnerRow {
@@ -202,6 +217,7 @@ pub(crate) fn create_grant(
         session: session.to_string(),
         secret: secret.to_string(),
         expires_at_epoch_secs: now.saturating_add(ttl_secs),
+        target,
     };
     if !table.insert(row) {
         return (
@@ -332,5 +348,63 @@ mod peer_tests {
         assert_eq!(row.expires_at_epoch_secs, u64::MAX);
         // At u64::MAX itself the row reads as expired, which is the fail-closed outcome.
         assert!(table.lookup(id, u64::MAX).is_none());
+    }
+
+    #[test]
+    fn create_grant_accepts_verified_tailnet_peer_and_pins_ip_in_owner_row() {
+        let table = OwnerTable::default();
+        let body = br#"{"runtime":"wss://peer.tail1234.ts.net","session":"mac","secret":"fake-pass","ttl_secs":3600}"#;
+        let fake_status = r#"{
+            "Self": {"DNSName": "local.tail1234.ts.net.", "TailscaleIPs": ["100.64.0.1"]},
+            "Peer": {
+                "k1": {"DNSName": "peer.tail1234.ts.net.", "TailscaleIPs": ["100.64.0.2", "fd7a:115c:a1e0::1"]}
+            }
+        }"#;
+        let (status, _, answer) =
+            create_grant_with_status(&table, body, 1000, || Some(fake_status.to_string()));
+        assert_eq!(status, 201, "got: {answer}");
+        let id = answer["id"].as_str().unwrap();
+        let row = table.lookup(id, 1000).unwrap();
+        assert_eq!(
+            row.target,
+            owner_auth::OwnerRuntimeTarget::VerifiedTailnetPeer {
+                pinned_ips: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 2))]
+            }
+        );
+    }
+
+    #[test]
+    fn create_grant_rejects_unverified_ts_net_with_runtime_refused() {
+        let table = OwnerTable::default();
+        let body = br#"{"runtime":"wss://evil.tail1234.ts.net","session":"mac","secret":"fake-pass","ttl_secs":3600}"#;
+        let fake_status = r#"{"Self": {"DNSName": "local.tail1234.ts.net.", "TailscaleIPs": ["100.64.0.1"]}, "Peer": {}}"#;
+        let (status, _, answer) =
+            create_grant_with_status(&table, body, 1000, || Some(fake_status.to_string()));
+        assert_eq!(status, 400, "got: {answer}");
+        assert_eq!(answer["error"], owner_auth::RUNTIME_REFUSED);
+        assert!(table.sweep(u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn create_grant_rejects_bad_session_and_ttl_before_consulting_tailscale_status() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let table = OwnerTable::default();
+        for body in [
+            br#"{"runtime":"wss://peer.tail1234.ts.net","session":"BAD!!","secret":"fake-pass","ttl_secs":3600}"#.as_slice(),
+            br#"{"runtime":"wss://peer.tail1234.ts.net","session":"mac","secret":"fake-pass","ttl_secs":0}"#.as_slice(),
+        ] {
+            let calls = AtomicUsize::new(0);
+            let (status, _, _) = create_grant_with_status(&table, body, 1000, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                None
+            });
+            assert_eq!(status, 400);
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "pure validation must reject before running tailscale status"
+            );
+        }
     }
 }
