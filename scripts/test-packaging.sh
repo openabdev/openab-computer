@@ -534,7 +534,19 @@ if RB_ERR=$(ALLOW_UNSIGNED=1 INSTALL_HOME="$HOME_USR8444_LIVE" \
   exit 1
 fi
 grep -q 'bootstrapping the previous agent again' <<<"$RB_ERR"
-! grep -q 'RECOVERY FAILED' <<<"$RB_ERR"
+assert_no_recovery_failed() {
+  if grep -q 'RECOVERY FAILED' <<<"$1"; then
+    return 1
+  fi
+}
+if assert_no_recovery_failed "RECOVERY FAILED: simulated"; then
+  echo "packaging test: negative control failed to reject RECOVERY FAILED" >&2
+  exit 1
+fi
+if ! assert_no_recovery_failed "$RB_ERR"; then
+  echo "packaging test: unexpected RECOVERY FAILED during rollback: $RB_ERR" >&2
+  exit 1
+fi
 awk '/^bootout /{bo=NR} /^bootstrap /{bs=NR} END{exit !(bo && bs && bo < bs)}' "$LCTL_LOG_RB"
 TEST_LCTL_LOG="$TMP/lctl-rb-check.log" TEST_LCTL_STATE="$LCTL_STATE_RB" "$FAKE_LCTL" print "gui/$(id -u)/dev.openab.computer"
 cmp -s "$TMP/old_app.orig" "$OLD_APP_DIR/oab-computer"
