@@ -293,7 +293,7 @@ fn a_failed_verification_is_reported_as_unverified_not_not_checked() {
 #[test]
 fn verified_hardening_is_reported_as_verified_in_sys_info() {
     use crate::hardening::{MountTier, Tiers, Val, BASE_TOKENS, MOUNT_TOKENS};
-    let mut mode = SYSTEMD_MOUNT;
+    let mut mode = crate::containment::SYSTEMD_MOUNT;
     mode.tiers = Tiers {
         base: Some([Val::One; BASE_TOKENS.len()]),
         mount: MountTier::Applied([Val::One; MOUNT_TOKENS.len()]),
