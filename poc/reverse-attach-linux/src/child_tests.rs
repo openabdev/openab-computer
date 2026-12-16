@@ -940,7 +940,7 @@ fn verify_now_persists_and_clears_daemon_status_without_clobbering_concurrent_wr
     );
 
     // 4) Unreadable daemon_status.json replaced concurrently during verify_now is NOT clobbered.
-    let slot = fx.t.base().join("run").join(run_record::DAEMON_STATUS_NAME);
+    let slot = root.abs_path().join("run").join(run_record::DAEMON_STATUS_NAME);
     std::fs::write(&slot, b"{corrupt").unwrap();
     assert_eq!(
         run_record::daemon_status_get(&root),
