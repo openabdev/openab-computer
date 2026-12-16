@@ -413,6 +413,7 @@ pub fn refusal_status(root: &Root) -> SlotStatus {
 }
 
 /// The recorded refusal class, if one exists and is one of the two fixed D17 classes.
+#[cfg(test)]
 pub fn refusal_get(root: &Root) -> Option<String> {
     match refusal_status(root) {
         SlotStatus::Class(c) => Some(c),
