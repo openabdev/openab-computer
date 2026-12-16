@@ -617,18 +617,41 @@ public actor AppleEventsBackend: BrowserBackend {
     }
 
     private func validateArgumentSizes(_ arguments: JSONValue) throws {
-        if let data = try? JSONEncoder().encode(arguments), data.count > Self.maxArgumentsBytes {
+        let data: Data
+        do {
+            data = try JSONEncoder().encode(arguments)
+        } catch {
+            throw BrowserBackendError("arguments_invalid")
+        }
+        if data.count > Self.maxArgumentsBytes {
             throw BrowserBackendError("arguments_exceed_limit")
         }
         if let obj = arguments.objectValue {
             for (k, v) in obj {
-                if let s = v.stringValue {
-                    let limit = (k == "function") ? Self.maxFunctionBytes : Self.maxStringBytes
-                    if s.utf8.count > limit {
-                        throw BrowserBackendError("argument_\(k)_exceeds_limit")
-                    }
-                }
+                let limit = (k == "function") ? Self.maxFunctionBytes : Self.maxStringBytes
+                try validateValueSizes(v, key: k, limit: limit)
             }
+        } else {
+            try validateValueSizes(arguments, key: "value", limit: Self.maxStringBytes)
+        }
+    }
+
+    private func validateValueSizes(_ value: JSONValue, key: String, limit: Int) throws {
+        switch value {
+        case .string(let s):
+            if s.utf8.count > limit {
+                throw BrowserBackendError("argument_\(key)_exceeds_limit")
+            }
+        case .array(let arr):
+            for item in arr {
+                try validateValueSizes(item, key: key, limit: limit)
+            }
+        case .object(let dict):
+            for (_, v) in dict {
+                try validateValueSizes(v, key: key, limit: limit)
+            }
+        case .null, .bool, .number:
+            break
         }
     }
 
@@ -649,7 +672,7 @@ public actor AppleEventsBackend: BrowserBackend {
         switch err {
         case .notRunning: return .notRunning
         case .automationDenied: return .automationDenied
-        case .jsDisabled(let msg): return .jsDisabled(msg)
+        case .jsDisabled: return .jsDisabled(nil)
         case .noWindow: return .noWindow
         case .blockedByDialog: return .blockedByDialog
         case .outputLimitExceeded: return .probeFailed("result_exceeded_limit")

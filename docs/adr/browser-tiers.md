@@ -439,7 +439,7 @@ browser tools from this app does not turn it off. The wizard says so; `docs/tool
 
 ### 1. Consent prompt (macOS Automation TCC + browser JavaScript toggle)
 
-- **When it appears:** macOS raises the Automation consent dialog on the **first Apple Event sent to each target application** (`com.google.Chrome` or `com.apple.Safari`) while the controlling app's TCC Automation grant for that target is undetermined. Chrome and Safari are independent TCC pairs, so each prompts once.
+- **When it appears:** macOS raises the Automation consent dialog on the **first Apple Event sent to each target application** (`com.google.Chrome`, `com.apple.Safari`, or `com.apple.systemevents` when `browser_press_key` sends a `keystroke` via System Events) while the controlling app's TCC Automation grant for that target is undetermined. Chrome, Safari, and System Events are independent TCC pairs, so each prompts once.
 - **Exact macOS TCC prompt text:**
   - `“<Controlling App>” wants access to control “<Target App>”. Allowing control will provide access to documents and data in “<Target App>”, and to perform actions within that app.`
   - Accompanied by the `NSAppleEventsUsageDescription` usage string from `Info.plist`.
@@ -452,9 +452,9 @@ browser tools from this app does not turn it off. The wizard says so; `docs/tool
 
 ### 2. `NSAppleEventsUsageDescription` and entitlements
 
-- **Usage string:** `"OpenAB Computer runs scripts in Chrome and Safari when you turn on browser tools, so agents you authorise can read and operate web pages."`
+- **Usage string:** `"OpenAB Computer runs scripts in Google Chrome and Safari and sends keystrokes via System Events when you turn on browser tools, so agents you authorise can read and operate web pages."`
 - **App bundle location:** `oab-computer.app/Contents/Info.plist`, written by `scripts/assemble-app.sh` and verified by `scripts/test-packaging.sh`.
-- **Entitlement:** `com.apple.security.automation.apple-events` (`true`) in `scripts/oab-computer.entitlements`, passed via `--entitlements` in `scripts/deploy.sh` and `.github/workflows/release.yml`.
+- **Entitlement:** `com.apple.security.automation.apple-events` (`true`) in `scripts/oab-computer.entitlements`, passed via `--entitlements` in `scripts/deploy.sh` and `.github/workflows/release.yml`. Note that this hardened-runtime entitlement is **global** (macOS does not support per-target Apple Events entitlements); per-target scoping is enforced at runtime by macOS TCC Automation grants for Google Chrome, Safari, and System Events.
 
 ### 3. Installer wizard consent step design
 

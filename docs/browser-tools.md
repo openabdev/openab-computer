@@ -45,7 +45,6 @@ preference, or `auto`. In `auto` mode, Playwright (Tier P) is preferred when rea
 
 ## macOS
 
-
 ### Apple Events (Tier A, Chrome and Safari)
 
 Apple Events (Tier A) drives your already-running **Google Chrome** or **Safari** with no Node.js or
@@ -64,7 +63,9 @@ Playwright profile, treat it with the same care as owner-level shell access.
 1. **macOS Automation permission:** The app bundle declares `NSAppleEventsUsageDescription` in
    `Contents/Info.plist` and `com.apple.security.automation.apple-events` in its entitlements. On
    first use against Chrome or Safari, macOS asks whether OpenAB Computer may control that browser.
-   Chrome and Safari have separate Automation grants.
+   Calling `browser_press_key` sends keystrokes via **System Events**, which triggers a separate
+   Automation prompt for **System Events**. Chrome, Safari, and System Events each have independent
+   Automation grants.
 2. **Browser JavaScript from Apple Events:**
    - **Google Chrome:** `View > Developer > Allow JavaScript from Apple Events`. This is a
      per-profile Chrome setting. Once enabled, any app already permitted to control Chrome can run
@@ -75,7 +76,7 @@ Playwright profile, treat it with the same care as owner-level shell access.
 #### How to revoke consent
 
 - **Revoke macOS Automation access:** Open **System Settings > Privacy & Security > Automation**,
-  expand **OpenAB Computer**, and turn off **Google Chrome** and/or **Safari** (or reset via
+  expand **OpenAB Computer**, and turn off **Google Chrome**, **Safari**, and/or **System Events** (or reset via
   Terminal with `tccutil reset AppleEvents dev.openab.computer`).
 - **Turn off browser JavaScript execution:** Uncheck **Allow JavaScript from Apple Events** in
   Chrome's `View > Developer` menu or Safari's `Develop` menu. Note that revoking macOS

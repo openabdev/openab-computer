@@ -75,7 +75,7 @@ public struct AppleEventsScriptRequest: Equatable, Sendable {
 public enum AppleEventsRunnerError: Error, Equatable, Sendable {
     case notRunning
     case automationDenied
-    case jsDisabled(String)
+    case jsDisabled
     case noWindow
     case blockedByDialog
     case outputLimitExceeded
@@ -95,6 +95,7 @@ public protocol AppleEventsScriptRunner: Sendable {
 /// and runs `/usr/bin/osascript` with a minimal allow-list environment and 1 MiB stdout cap.
 public final class OSAScriptRunner: AppleEventsScriptRunner, @unchecked Sendable {
     public static let maxStdoutBytes = 1024 * 1024 // 1 MiB (R4.6)
+    public static let maxStderrBytes = 1024 * 1024 // 1 MiB
     public static let staleTempAge: TimeInterval = 10 * 60 // 10 min (R4.5)
 
     private let runDirectory: URL
@@ -216,9 +217,23 @@ public final class OSAScriptRunner: AppleEventsScriptRunner, @unchecked Sendable
     // MARK: - Process execution (R4.2, R4.6)
 
     private func executeOSAScript(_ script: String, timeout: TimeInterval) async throws -> String {
+        try await Self.executeProcess(
+            executableURL: URL(fileURLWithPath: "/usr/bin/osascript"),
+            arguments: ["-"],
+            script: script,
+            timeout: timeout
+        )
+    }
+
+    internal static func executeProcess(
+        executableURL: URL,
+        arguments: [String],
+        script: String?,
+        timeout: TimeInterval
+    ) async throws -> String {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-"]
+        process.executableURL = executableURL
+        process.arguments = arguments
 
         // Minimal allow-list environment; no bearer tokens or cloud secrets (R4.2).
         let env = ProcessInfo.processInfo.environment
@@ -241,58 +256,89 @@ public final class OSAScriptRunner: AppleEventsScriptRunner, @unchecked Sendable
             throw AppleEventsRunnerError.scriptError("osascript_launch_failed")
         }
 
-        if let scriptData = script.data(using: .utf8) {
+        if let script, let scriptData = script.data(using: .utf8) {
             stdinPipe.fileHandleForWriting.write(scriptData)
         }
         try? stdinPipe.fileHandleForWriting.close()
 
         let cappedTimeout = min(max(timeout, 0.5), 120.0)
+        final class StreamState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var finished = false
+            private var exceeded = false
+            var outData = Data()
+            var errData = Data()
+
+            func tryFinish() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if finished { return false }
+                finished = true
+                return true
+            }
+
+            func markExceeded() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                let first = !exceeded
+                exceeded = true
+                return first
+            }
+
+            var didExceed: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return exceeded
+            }
+        }
+
         return try await withCheckedThrowingContinuation { cont in
-            let lock = NSLock()
-            var finished = false
+            let state = StreamState()
 
             let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
             timer.schedule(deadline: .now() + cappedTimeout)
             timer.setEventHandler {
-                lock.lock()
-                let alreadyFinished = finished
-                if !alreadyFinished { finished = true }
-                lock.unlock()
-                if !alreadyFinished {
+                if state.tryFinish() {
                     process.terminate()
                     cont.resume(throwing: AppleEventsRunnerError.blockedByDialog)
                 }
             }
             timer.resume()
 
-            DispatchQueue.global(qos: .userInitiated).async {
-                var outData = Data()
-                let outHandle = stdoutPipe.fileHandleForReading
-                var exceeded = false
-                while true {
-                    let chunk = outHandle.readData(ofLength: 65536)
-                    if chunk.isEmpty { break }
-                    outData.append(chunk)
-                    if outData.count > Self.maxStdoutBytes {
-                        exceeded = true
-                        process.terminate()
-                        break
-                    }
+            let readQueue = DispatchQueue.global(qos: .userInitiated)
+            let group = DispatchGroup()
+
+            let onExceed: @Sendable () -> Void = {
+                if state.markExceeded() {
+                    process.terminate()
                 }
-                let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            }
+
+            group.enter()
+            readQueue.async {
+                state.outData = Self.readBounded(from: stdoutPipe.fileHandleForReading, maxBytes: Self.maxStdoutBytes, onExceed: onExceed)
+                group.leave()
+            }
+
+            group.enter()
+            readQueue.async {
+                state.errData = Self.readBounded(from: stderrPipe.fileHandleForReading, maxBytes: Self.maxStderrBytes, onExceed: onExceed)
+                group.leave()
+            }
+
+            group.notify(queue: readQueue) {
                 process.waitUntilExit()
                 timer.cancel()
 
-                lock.lock()
-                let alreadyFinished = finished
-                if !alreadyFinished { finished = true }
-                lock.unlock()
-                if alreadyFinished { return }
+                guard state.tryFinish() else { return }
 
-                if exceeded {
+                if state.didExceed {
                     cont.resume(throwing: AppleEventsRunnerError.outputLimitExceeded)
                     return
                 }
+
+                let outData = state.outData
+                let errData = state.errData
 
                 if process.terminationStatus != 0 {
                     let errStr = String(data: errData, encoding: .utf8) ?? ""
@@ -306,13 +352,31 @@ public final class OSAScriptRunner: AppleEventsScriptRunner, @unchecked Sendable
         }
     }
 
+    private static func readBounded(
+        from handle: FileHandle,
+        maxBytes: Int,
+        onExceed: @Sendable () -> Void
+    ) -> Data {
+        var data = Data()
+        while true {
+            let chunk = handle.readData(ofLength: 65536)
+            if chunk.isEmpty { break }
+            data.append(chunk)
+            if data.count > maxBytes {
+                onExceed()
+                break
+            }
+        }
+        return data
+    }
+
     static func mapOSAScriptError(_ stderr: String) -> AppleEventsRunnerError {
         let lower = stderr.lowercased()
         if stderr.contains("-1743") || lower.contains("not authorized to send apple events") || lower.contains("not permitted") {
             return .automationDenied
         }
         if lower.contains("turned off") || lower.contains("allow javascript from apple events") {
-            return .jsDisabled(stderr.trimmingCharacters(in: .whitespacesAndNewlines))
+            return .jsDisabled
         }
         if lower.contains("application isn’t running") || lower.contains("application isn't running") || lower.contains("not running") || stderr.contains("-600") {
             return .notRunning

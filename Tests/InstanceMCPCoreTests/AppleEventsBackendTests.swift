@@ -90,9 +90,9 @@ final class AppleEventsBackendTests: XCTestCase {
         let st1 = await backend.status()
         XCTAssertEqual(st1, .needsSetup("apple_events_automation_denied"))
 
-        runner.onRun { _ in throw AppleEventsRunnerError.jsDisabled("turned off") }
+        runner.onRun { _ in throw AppleEventsRunnerError.jsDisabled }
         let jsOff = await backend.probe()
-        XCTAssertEqual(jsOff, .jsDisabled("turned off"))
+        XCTAssertEqual(jsOff, .jsDisabled(nil))
         let st2 = await backend.status()
         XCTAssertEqual(st2, .needsSetup("apple_events_js_disabled"))
 
@@ -153,11 +153,12 @@ final class AppleEventsBackendTests: XCTestCase {
         XCTAssertTrue(runner.requests.isEmpty)
 
         runner.onRun { _ in "{\"ok\":true,\"v\":{\"url\":\"https://example.com\"},\"t\":false}" }
-        let okRes = try await backend.call("browser_navigate", arguments: ["url": "https://example.com/?q=a\u{2028}b</script>"])
+        let okRes = try await backend.call("browser_navigate", arguments: ["url": "https://example.com/?q=a\u{2028}b\u{2029}c</script>"])
         XCTAssertNil(okRes["isError"])
         XCTAssertEqual(runner.requests.count, 1)
         if case .executeJS(let js, _, _) = runner.requests[0].action {
             XCTAssertTrue(js.contains("\\u2028"))
+            XCTAssertTrue(js.contains("\\u2029"))
             XCTAssertFalse(js.contains("</script>"))
         } else {
             XCTFail("Expected executeJS")
@@ -284,5 +285,70 @@ final class AppleEventsBackendTests: XCTestCase {
         XCTAssertEqual(deniedRes["isError"]?.boolValue, true)
         let statusAfter = await backend.status()
         XCTAssertEqual(statusAfter, .needsSetup("apple_events_automation_denied"))
+    }
+
+    func testEncodeJSStringLiteralBoundaryCases() {
+        let cases = ["</", "foo</", "</</", "<//script>", "</script>"]
+        for input in cases {
+            let encoded = AppleEventsBackend.encodeJSStringLiteral(input)
+            XCTAssertFalse(encoded.contains("</"), "Unescaped </ in \(encoded)")
+            XCTAssertTrue(encoded.contains("<\\/"), "Missing <\\/ in \(encoded)")
+        }
+        let lineSep = AppleEventsBackend.encodeJSStringLiteral("a\u{2028}b\u{2029}c")
+        XCTAssertTrue(lineSep.contains("\\u2028"))
+        XCTAssertTrue(lineSep.contains("\\u2029"))
+    }
+
+    func testNestedArgumentSizeCapAndFailClosedEncoding() async throws {
+        let runner = FakeAppleEventsScriptRunner()
+        let backend = AppleEventsBackend(
+            runner: runner,
+            initialProbeStates: [.chrome: .ready]
+        )
+
+        // Nested 20 KiB fields[].value (total < 256 KiB) must be rejected with argument_fields_exceeds_limit (F1)
+        let nested20KiB = String(repeating: "x", count: 20 * 1024)
+        do {
+            _ = try await backend.call("browser_fill_form", arguments: [
+                "fields": .array([
+                    .object(["ref": .string("e1"), "value": .string(nested20KiB)])
+                ])
+            ])
+            XCTFail("Expected argument_fields_exceeds_limit")
+        } catch let err as BrowserBackendError {
+            XCTAssertEqual(err.errorClass, "argument_fields_exceeds_limit")
+        }
+        XCTAssertTrue(runner.requests.isEmpty)
+
+        // Non-encodable JSONValue (.number(.nan)) must fail closed rather than skipping total size check (F1)
+        do {
+            _ = try await backend.call("browser_navigate", arguments: [
+                "url": "https://example.com",
+                "bad": .number(.nan)
+            ])
+            XCTFail("Expected fail-closed rejection for non-encodable JSONValue")
+        } catch let err as BrowserBackendError {
+            XCTAssertEqual(err.errorClass, "arguments_invalid")
+        }
+        XCTAssertTrue(runner.requests.isEmpty)
+    }
+
+    func testRunnerStderrCapAndNeverStoresRawStderr() async throws {
+        // mapOSAScriptError must not retain raw stderr in .jsDisabled (F2)
+        let mapped = OSAScriptRunner.mapOSAScriptError("Executing JavaScript through AppleScript is turned off. secret-raw-stderr")
+        XCTAssertEqual(mapped, .jsDisabled)
+
+        // > 1 MiB stderr must trigger outputLimitExceeded (F2)
+        do {
+            _ = try await OSAScriptRunner.executeProcess(
+                executableURL: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", "head -c 1100000 /dev/zero >&2"],
+                script: nil,
+                timeout: 5.0
+            )
+            XCTFail("Expected outputLimitExceeded for >1 MiB stderr")
+        } catch let err as AppleEventsRunnerError {
+            XCTAssertEqual(err, .outputLimitExceeded)
+        }
     }
 }

@@ -91,7 +91,7 @@ cat >"$APP/Contents/Info.plist" <<EOF
   <key>NSAppTransportSecurity</key><dict>
     <key>NSAllowsArbitraryLoads</key><true/>
   </dict>
-  <key>NSAppleEventsUsageDescription</key><string>OpenAB Computer runs scripts in Chrome and Safari when you turn on browser tools, so agents you authorise can read and operate web pages.</string>
+  <key>NSAppleEventsUsageDescription</key><string>OpenAB Computer runs scripts in Google Chrome and Safari and sends keystrokes via System Events when you turn on browser tools, so agents you authorise can read and operate web pages.</string>
   <key>NSHumanReadableCopyright</key><string>OpenAB</string>
 </dict></plist>
 EOF
