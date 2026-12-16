@@ -101,20 +101,16 @@ fn the_recorded_refusal_is_reported_by_class() {
     assert_eq!(x.refusal, "daemon_not_unit_main");
 
     // --retry succeeding clears a prior containment refusal, and failing records the class.
-    let x = gather(
-        &t.base(),
-        true,
-        None,
-        &Tables(HashMap::new()),
-        &|| Ok(Mode {
+    let x = gather(&t.base(), true, None, &Tables(HashMap::new()), &|| {
+        Ok(Mode {
             name: SYSTEMD,
             tiers: crate::hardening::Tiers {
                 base: Val::Verified,
                 mount: MountTier::Dropped,
                 ..crate::hardening::Tiers::NONE
             },
-        }),
-    );
+        })
+    });
     assert_eq!(x.refusal, "none");
 
     let x = gather(&t.base(), true, None, &Tables(HashMap::new()), &|| {

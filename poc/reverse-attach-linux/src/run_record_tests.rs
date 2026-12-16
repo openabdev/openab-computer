@@ -215,7 +215,10 @@ fn a_refusal_is_one_of_two_classes_and_is_not_a_run_record() {
     refusal_set(&root, "daemon_not_unit_main").unwrap();
     assert_eq!(refusal_get(&root).as_deref(), Some("daemon_not_unit_main"));
     refusal_set(&root, "containment_unverified").unwrap();
-    assert_eq!(refusal_get(&root).as_deref(), Some("containment_unverified"));
+    assert_eq!(
+        refusal_get(&root).as_deref(),
+        Some("containment_unverified")
+    );
     assert!(refusal_clear(&root));
     assert_eq!(refusal_get(&root), None);
     assert!(!refusal_clear(&root));
