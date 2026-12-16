@@ -854,8 +854,12 @@ extension BrowserRouter {
             case .needsSetup(let c): (state, cls) = ("needs_setup", c)
             case .unavailable(let c): (state, cls) = ("unavailable", c)
             }
+            var engine = await b.engineSummary
+            if let cls, InstalledChromeProblem.classes.contains(cls), engine?.version != nil {
+                engine = engine.map { BrowserEngineSummary(name: $0.name, version: nil) }
+            }
             entries.append(.init(id: b.id, state: state, errorClass: cls, mode: await b.mode, ownerSummary: await b.ownerSummary,
-                                    engine: await b.engineSummary?.text, probed: await b.isProbed))
+                                    engine: engine?.text, probed: await b.isProbed))
         }
         var active: BrowserBackendID?
         switch pref {

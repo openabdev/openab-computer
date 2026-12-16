@@ -129,7 +129,7 @@ Cancel leaves the page as it was.
   (it has an idle timeout), so in a long run the next launch can be far off.
 - The choice is stored in `install.json`, so it survives a restart. The menu then shows
   **Browser: your installed Google Chrome <version> (not pinned, no digest checked)**, and `sys_info`
-  shows `chrome: system <version>` for the backend. **Use the downloaded Chromium instead…** downloads
+  shows `chrome: system <version>` for the backend (omitting the version when the Chrome check fails). **Use the downloaded Chromium instead…** downloads
   and checks the pinned Chromium and switches to it; if that fails, your Chrome choice keeps working.
 - An update keeps the chosen browser and downloads no Chromium.
 - **Remove Playwright…** removes the choice as a setting along with `install.json`. The app never
