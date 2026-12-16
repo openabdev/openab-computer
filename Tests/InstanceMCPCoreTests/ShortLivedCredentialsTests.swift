@@ -255,4 +255,100 @@ final class ShortLivedCredentialsTests: XCTestCase {
         )
         XCTAssertEqual(afterRevoke.status, 401)
     }
+
+    func testSessionTokenIsBoundToMintingPrincipal() async throws {
+        let ep = MCPHTTPEndpoint(
+            server: makeServer(),
+            auth: AuthPolicy(allowedLogins: ["alice@example.com", "bob@example.com"], bearerToken: "boot-secret")
+        )
+
+        // Mint as alice@example.com.
+        let mintReq = HTTPRequest(
+            method: "POST", path: "/auth/token", query: nil,
+            headers: ["authorization": "Bearer boot-secret", "tailscale-user-login": "alice@example.com"],
+            body: Data()
+        )
+        let rMint = await ep.handle(mintReq, remoteIsLoopback: false, direct: true, peerNode: "alice-box")
+        XCTAssertEqual(rMint.status, 200)
+        let aliceTok = try XCTUnwrap((try JSONSerialization.jsonObject(with: rMint.body) as? [String: Any])?["token"] as? String)
+
+        // Call /mcp as bob@example.com using Alice's token -> rejected (403 on direct, 401 on loopback).
+        let bobDirect = HTTPRequest(
+            method: "POST", path: "/mcp", query: nil,
+            headers: ["authorization": "Bearer \(aliceTok)",
+                      "tailscale-user-login": "bob@example.com",
+                      "content-type": "application/json"],
+            body: Data("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}".utf8)
+        )
+        let rBobDirect = await ep.handle(bobDirect, remoteIsLoopback: false, direct: true, peerNode: "bob-box")
+        XCTAssertEqual(rBobDirect.status, 403)
+        let rBobLoop = await ep.handle(bobDirect, remoteIsLoopback: true)
+        XCTAssertEqual(rBobLoop.status, 401)
+
+        // Call /mcp as alice@example.com -> succeeds (200).
+        let aliceDirect = HTTPRequest(
+            method: "POST", path: "/mcp", query: nil,
+            headers: ["authorization": "Bearer \(aliceTok)",
+                      "tailscale-user-login": "alice@example.com",
+                      "content-type": "application/json"],
+            body: Data("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}".utf8)
+        )
+        let rAlice = await ep.handle(aliceDirect, remoteIsLoopback: false, direct: true, peerNode: "alice-box")
+        XCTAssertEqual(rAlice.status, 200)
+
+        // No-allowlist header path must not rebind a token to another principal.
+        let epNoAllow = MCPHTTPEndpoint(
+            server: makeServer(),
+            auth: AuthPolicy(bearerToken: "boot-secret")
+        )
+        let rMint2 = await epNoAllow.handle(mintReq, remoteIsLoopback: true)
+        XCTAssertEqual(rMint2.status, 200)
+        let tok2 = try XCTUnwrap((try JSONSerialization.jsonObject(with: rMint2.body) as? [String: Any])?["token"] as? String)
+        let rebindReq = HTTPRequest(
+            method: "POST", path: "/mcp", query: nil,
+            headers: ["authorization": "Bearer \(tok2)",
+                      "tailscale-user-login": "bob@example.com",
+                      "content-type": "application/json"],
+            body: Data("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}".utf8)
+        )
+        let rRebind = await epNoAllow.handle(rebindReq, remoteIsLoopback: true)
+        XCTAssertEqual(rRebind.status, 401)
+    }
+
+    func testMintSessionRejectsOutOfRangeTTLFailFastAndMintCapabilityRejectsExpired() throws {
+        let clock = MutableClock()
+        let store = SessionTokenStore(defaultSessionTTL: 60, maxSessionTTL: 300, clock: { clock.current() })
+
+        // F3: fail-fast on out-of-range TTL (matches Rust SessionTokenStore::mint_session).
+        XCTAssertThrowsError(try store.mintSession(principal: "alice@example.com", ttl: 0)) { err in
+            XCTAssertEqual(err as? SessionTokenStore.MintError, .invalidTTL(max: 300))
+        }
+        XCTAssertThrowsError(try store.mintSession(principal: "alice@example.com", ttl: -5)) { err in
+            XCTAssertEqual(err as? SessionTokenStore.MintError, .invalidTTL(max: 300))
+        }
+        XCTAssertThrowsError(try store.mintSession(principal: "alice@example.com", ttl: 301)) { err in
+            XCTAssertEqual(err as? SessionTokenStore.MintError, .invalidTTL(max: 300))
+        }
+        let okMax = try store.mintSession(principal: "alice@example.com", ttl: 300)
+        XCTAssertEqual(okMax.expiresInSecs, 300)
+        let okDefault = try store.mintSession(principal: "alice@example.com", ttl: nil)
+        XCTAssertEqual(okDefault.expiresInSecs, 60)
+
+        // F5: mintAttachCapability rejects expiresAt <= now.
+        let now = clock.current()
+        XCTAssertThrowsError(try store.mintAttachCapability(
+            grantId: "g1", scope: .observe, principal: "alice@example.com", expiresAt: now.addingTimeInterval(-1)
+        )) { err in
+            XCTAssertEqual(err as? SessionTokenStore.MintError, .expiredCapability)
+        }
+        XCTAssertThrowsError(try store.mintAttachCapability(
+            grantId: "g1", scope: .observe, principal: "alice@example.com", expiresAt: now
+        )) { err in
+            XCTAssertEqual(err as? SessionTokenStore.MintError, .expiredCapability)
+        }
+        let validCap = try store.mintAttachCapability(
+            grantId: "g1", scope: .observe, principal: "alice@example.com", expiresAt: now.addingTimeInterval(60)
+        )
+        XCTAssertNotNil(store.verify(validCap.token))
+    }
 }

@@ -4,7 +4,6 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -361,7 +360,7 @@ impl AuthPolicy {
     }
 
     /// Evaluates the identity portion of the policy after a short-lived session or capability token
-    /// has already been verified.
+    /// has already been verified. Rejects if the resolved caller identity does not match `verified_principal`.
     pub(crate) fn decide_identity_only(
         &self,
         ts_login: Option<&str>,
@@ -369,25 +368,39 @@ impl AuthPolicy {
         peer_is_loopback: bool,
         verified_principal: &str,
     ) -> Result<String, String> {
+        let expected = verified_principal.to_lowercase();
         let login_auth_effective = self.serve_identity && !self.allow_logins.is_empty();
         if !login_auth_effective {
-            return Ok(ts_login
-                .map(|s| s.to_lowercase())
-                .unwrap_or_else(|| verified_principal.to_string()));
-        }
-        let login = ts_login.map(|s| s.to_lowercase());
-        let via_tailscale = login.is_some() || forwarded_for;
-        if peer_is_loopback && !via_tailscale {
-            if self.insecure_local {
-                return Ok("local".to_string());
+            if let Some(login) = ts_login.map(str::to_lowercase) {
+                if login != expected {
+                    return Err(format!(
+                        "token principal mismatch: expected {verified_principal}, got {login}"
+                    ));
+                }
             }
-            return Err("loopback request missing Tailscale-User-Login".to_string());
+            return Ok(verified_principal.to_string());
         }
-        match login {
-            Some(l) if self.allow_logins.iter().any(|allowed| allowed == &l) => Ok(l),
-            Some(l) => Err(format!("login {l} not allowed")),
-            None => Err("missing Tailscale-User-Login".to_string()),
+        let login = ts_login.map(str::to_lowercase);
+        let via_tailscale = login.is_some() || forwarded_for;
+        let resolved = if peer_is_loopback && !via_tailscale {
+            if self.insecure_local {
+                "local".to_string()
+            } else {
+                return Err("loopback request missing Tailscale-User-Login".to_string());
+            }
+        } else {
+            match login {
+                Some(l) if self.allow_logins.iter().any(|allowed| allowed == &l) => l,
+                Some(l) => return Err(format!("login {l} not allowed")),
+                None => return Err("missing Tailscale-User-Login".to_string()),
+            }
+        };
+        if resolved != expected {
+            return Err(format!(
+                "token principal mismatch: expected {verified_principal}, got {resolved}"
+            ));
         }
+        Ok(resolved)
     }
 
     /// Adapter from a parsed request to [`AuthPolicy::decide`].
@@ -582,12 +595,16 @@ struct SessionEntry {
     generation: u64,
 }
 
+struct SessionStoreState {
+    generation: u64,
+    entries: Vec<SessionEntry>,
+}
+
 pub(crate) struct SessionTokenStore {
     pub(crate) default_session_ttl_secs: u64,
     pub(crate) max_session_ttl_secs: u64,
     max_entries: usize,
-    generation: AtomicU64,
-    entries: Mutex<Vec<SessionEntry>>,
+    state: Mutex<SessionStoreState>,
 }
 
 impl Default for SessionTokenStore {
@@ -611,8 +628,10 @@ impl SessionTokenStore {
             default_session_ttl_secs: default_session_ttl_secs.max(1),
             max_session_ttl_secs: max_session_ttl_secs.max(1),
             max_entries: max_entries.max(1),
-            generation: AtomicU64::new(1),
-            entries: Mutex::new(Vec::new()),
+            state: Mutex::new(SessionStoreState {
+                generation: 1,
+                entries: Vec::new(),
+            }),
         }
     }
 
@@ -646,9 +665,12 @@ impl SessionTokenStore {
         scope: AttachCapabilityScope,
         principal: &str,
         expires_at_epoch_secs: u64,
-    ) -> MintedToken {
+    ) -> Result<MintedToken, String> {
         let now = Self::now_secs();
-        self.insert_at(
+        if expires_at_epoch_secs <= now {
+            return Err("capability token expires_at must be in the future".to_string());
+        }
+        Ok(self.insert_at(
             principal,
             TokenScope::AttachCapability {
                 grant_id: grant_id.to_string(),
@@ -656,7 +678,7 @@ impl SessionTokenStore {
             },
             expires_at_epoch_secs,
             now,
-        )
+        ))
     }
 
     pub(crate) fn insert_at(
@@ -668,21 +690,26 @@ impl SessionTokenStore {
     ) -> MintedToken {
         let token = generate_hex_token();
         let digest = sha256_bytes(token.as_bytes());
-        let gen_num = self.generation.load(Ordering::SeqCst);
 
-        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        guard.retain(|e| e.generation == gen_num && e.expires_at_epoch_secs > now_secs);
-        if guard.len() >= self.max_entries {
-            let drain = guard.len() - self.max_entries + 1;
-            guard.drain(0..drain);
-        }
-        guard.push(SessionEntry {
-            digest,
-            principal: principal.to_string(),
-            scope,
-            expires_at_epoch_secs,
-            generation: gen_num,
-        });
+        let gen_num = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let gen_num = guard.generation;
+            guard
+                .entries
+                .retain(|e| e.generation == gen_num && e.expires_at_epoch_secs > now_secs);
+            if guard.entries.len() >= self.max_entries {
+                let drain = guard.entries.len() - self.max_entries + 1;
+                guard.entries.drain(0..drain);
+            }
+            guard.entries.push(SessionEntry {
+                digest,
+                principal: principal.to_string(),
+                scope,
+                expires_at_epoch_secs,
+                generation: gen_num,
+            });
+            gen_num
+        };
 
         MintedToken {
             token,
@@ -702,11 +729,13 @@ impl SessionTokenStore {
             return None;
         }
         let candidate = sha256_bytes(token.as_bytes());
-        let gen_num = self.generation.load(Ordering::SeqCst);
-        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        guard.retain(|e| e.generation == gen_num && e.expires_at_epoch_secs > now_secs);
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let gen_num = guard.generation;
+        guard
+            .entries
+            .retain(|e| e.generation == gen_num && e.expires_at_epoch_secs > now_secs);
         let mut matched: Option<VerifiedToken> = None;
-        for entry in guard.iter() {
+        for entry in guard.entries.iter() {
             if entry.generation == gen_num
                 && entry.expires_at_epoch_secs > now_secs
                 && constant_time_eq(&candidate, &entry.digest)
@@ -727,25 +756,27 @@ impl SessionTokenStore {
             return false;
         }
         let candidate = sha256_bytes(token.as_bytes());
-        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        let before = guard.len();
-        guard.retain(|e| !constant_time_eq(&candidate, &e.digest));
-        guard.len() < before
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let before = guard.entries.len();
+        guard
+            .entries
+            .retain(|e| !constant_time_eq(&candidate, &e.digest));
+        guard.entries.len() < before
     }
 
     pub(crate) fn revoke_grant(&self, grant_id: &str) {
-        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        guard.retain(|e| match &e.scope {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.entries.retain(|e| match &e.scope {
             TokenScope::AttachCapability { grant_id: id, .. } => id != grant_id,
             TokenScope::Session => true,
         });
     }
 
     pub(crate) fn bump_generation(&self) -> u64 {
-        let gen_num = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        guard.clear();
-        gen_num
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.generation = guard.generation.saturating_add(1);
+        guard.entries.clear();
+        guard.generation
     }
 }
 
@@ -1098,5 +1129,100 @@ mod session_store_tests {
         let gen2 = store.bump_generation();
         assert_eq!(gen2, 2);
         assert!(store.verify_at(&minted2.token, 1001).is_none());
+    }
+
+    #[test]
+    fn session_store_concurrent_bump_insert_verify_no_toctou_race() {
+        use std::sync::{Arc, Barrier};
+
+        const INSERTERS: usize = 6;
+        const ROUNDS: usize = 400;
+        let now = 1_700_000_000u64;
+        let store = Arc::new(SessionTokenStore::new(60, 300, 2048));
+
+        for _round in 0..ROUNDS {
+            let start = Arc::new(Barrier::new(INSERTERS + 1));
+            let mut handles = Vec::with_capacity(INSERTERS);
+            for _ in 0..INSERTERS {
+                let st = Arc::clone(&store);
+                let b = Arc::clone(&start);
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    let minted =
+                        st.insert_at("alice@example.com", TokenScope::Session, now + 60, now);
+                    let _ = st.verify_at(&minted.token, now);
+                    minted
+                }));
+            }
+
+            start.wait();
+            let post_bump_gen = store.bump_generation();
+
+            let minted_tokens: Vec<MintedToken> =
+                handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+            for minted in minted_tokens {
+                if minted.generation < post_bump_gen {
+                    assert!(
+                        store.verify_at(&minted.token, now).is_none(),
+                        "pre-bump token (gen {}) verified after bump to gen {}",
+                        minted.generation,
+                        post_bump_gen
+                    );
+                } else {
+                    assert!(
+                        store.verify_at(&minted.token, now).is_some(),
+                        "post-bump token (gen {}) was lost after bump to gen {}",
+                        minted.generation,
+                        post_bump_gen
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mint_session_rejects_out_of_range_ttl_fail_fast() {
+        let store = SessionTokenStore::new(60, 300, 16);
+        assert!(store.mint_session("alice@example.com", Some(0)).is_err());
+        assert!(store.mint_session("alice@example.com", Some(301)).is_err());
+        let ok_max = store.mint_session("alice@example.com", Some(300)).unwrap();
+        assert_eq!(ok_max.expires_in_secs, 300);
+        let ok_default = store.mint_session("alice@example.com", None).unwrap();
+        assert_eq!(ok_default.expires_in_secs, 60);
+    }
+
+    #[test]
+    fn mint_attach_capability_rejects_expired_or_now_deadline() {
+        let store = SessionTokenStore::new(60, 300, 16);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(store
+            .mint_attach_capability(
+                "g1",
+                AttachCapabilityScope::Observe,
+                "alice@example.com",
+                now.saturating_sub(1),
+            )
+            .is_err());
+        assert!(store
+            .mint_attach_capability(
+                "g1",
+                AttachCapabilityScope::Observe,
+                "alice@example.com",
+                now
+            )
+            .is_err());
+        let minted = store
+            .mint_attach_capability(
+                "g1",
+                AttachCapabilityScope::Observe,
+                "alice@example.com",
+                now + 60,
+            )
+            .unwrap();
+        assert!(store.verify(&minted.token).is_some());
     }
 }

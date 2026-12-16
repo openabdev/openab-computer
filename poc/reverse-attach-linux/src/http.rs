@@ -2160,8 +2160,9 @@ fn handle_attach(
                 .ok_or_else(|| "grant disappeared".to_string())?,
         )
     };
-    let cap_minted =
-        session_store.mint_attach_capability(&grant_id, cap_scope, principal, deadline);
+    let cap_minted = session_store
+        .mint_attach_capability(&grant_id, cap_scope, principal, deadline)
+        .map_err(|e| format!("mint capability token: {e}"))?;
     if let Some(obj) = response.as_object_mut() {
         obj.insert(
             "capability_token".to_string(),
@@ -4953,5 +4954,85 @@ mod short_lived_credentials_tests {
         assert_eq!(code, 204);
         let (code, _) = exchange(&get_req, registry, policy, &sessions, &table);
         assert_eq!(code, 401);
+    }
+
+    #[test]
+    fn session_token_is_bound_to_minting_principal() {
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let policy = Arc::new(
+            AuthPolicy::new(
+                Some("boot-secret".to_string()),
+                vec![
+                    "alice@example.com".to_string(),
+                    "bob@example.com".to_string(),
+                ],
+                false,
+            )
+            .unwrap(),
+        );
+        let sessions = Arc::new(McpSessions::default());
+        let table = owner_table();
+
+        // Mint as alice@example.com.
+        let mint_req = "POST /auth/token HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer boot-secret\r\nTailscale-User-Login: alice@example.com\r\nContent-Length: 0\r\n\r\n";
+        let (code, body) = exchange(
+            mint_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 200);
+        let alice_tok = serde_json::from_str::<Value>(&body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let ping_body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        // Calling /mcp as bob@example.com with Alice's token must be rejected (401).
+        let bob_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {alice_tok}\r\nTailscale-User-Login: bob@example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            ping_body.len(),
+            ping_body
+        );
+        let (code, _) = exchange(
+            &bob_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 401, "token minted by alice must not verify for bob");
+
+        // Calling /mcp as alice@example.com succeeds (200).
+        let alice_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {alice_tok}\r\nTailscale-User-Login: alice@example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            ping_body.len(),
+            ping_body
+        );
+        let (code, _) = exchange(&alice_req, registry, policy, &sessions, &table);
+        assert_eq!(code, 200);
+
+        // No-allowlist header path must not rebind a token to another principal.
+        let no_allowlist =
+            Arc::new(AuthPolicy::new(Some("boot-secret".to_string()), vec![], false).unwrap());
+        let reg2: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let sess2 = Arc::new(McpSessions::default());
+        let (code, body) = exchange(mint_req, reg2.clone(), no_allowlist.clone(), &sess2, &table);
+        assert_eq!(code, 200);
+        let tok2 = serde_json::from_str::<Value>(&body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let rebind_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok2}\r\nTailscale-User-Login: bob@example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            ping_body.len(),
+            ping_body
+        );
+        let (code, _) = exchange(&rebind_req, reg2, no_allowlist, &sess2, &table);
+        assert_eq!(
+            code, 401,
+            "no-allowlist header path must not rebind token to another principal"
+        );
     }
 }

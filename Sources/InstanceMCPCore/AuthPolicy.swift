@@ -86,7 +86,7 @@ public struct AuthPolicy: Sendable, Equatable {
                 return .deny(reason: "Authorization must be Bearer")
             }
             let presented = String(auth.dropFirst(prefix.count))
-            guard constantTimeEquals(presented, expected) else {
+            guard Self.constantTimeEquals(presented, expected) else {
                 return .deny(reason: "bad token")
             }
         }
@@ -135,7 +135,8 @@ public struct AuthPolicy: Sendable, Equatable {
     }
 
     /// Evaluates the WhoIs / `--allow-login` identity portion of the policy after a short-lived
-    /// session or capability token has already been verified.
+    /// session or capability token has already been verified, ensuring the request identity matches
+    /// `verifiedPrincipal`.
     public func decideIdentityOnly(
         headers: [String: String],
         remoteIsLoopback: Bool,
@@ -143,17 +144,42 @@ public struct AuthPolicy: Sendable, Equatable {
         peerNode: String? = nil,
         verifiedPrincipal: String
     ) -> Decision {
+        let expected = verifiedPrincipal.lowercased()
         if allowedLogins.isEmpty {
-            if direct, let node = peerNode { return .allow(principal: "tailnet-node:\(node)") }
-            if let login = headers["tailscale-user-login"]?.lowercased() { return .allow(principal: login) }
+            if let login = headers["tailscale-user-login"]?.lowercased() {
+                guard login == expected else {
+                    return .forbidden(reason: "token principal mismatch")
+                }
+                return .allow(principal: verifiedPrincipal)
+            }
+            if direct {
+                if let node = peerNode?.lowercased(), !node.isEmpty {
+                    guard expected == node || expected == "tailnet-node:\(node)" else {
+                        return .forbidden(reason: "token principal mismatch")
+                    }
+                    return .allow(principal: verifiedPrincipal)
+                }
+                guard expected == "token" || expected == "local" else {
+                    return .forbidden(reason: "token principal mismatch")
+                }
+            }
             return .allow(principal: verifiedPrincipal)
         }
         var identityOnly = self
         identityOnly.bearerToken = nil
-        return identityOnly.decide(headers: headers, remoteIsLoopback: remoteIsLoopback, direct: direct, peerNode: peerNode)
+        let decision = identityOnly.decide(headers: headers, remoteIsLoopback: remoteIsLoopback, direct: direct, peerNode: peerNode)
+        switch decision {
+        case .allow(let principal):
+            guard principal.lowercased() == expected else {
+                return .forbidden(reason: "token principal mismatch")
+            }
+            return .allow(principal: principal)
+        case .deny, .forbidden:
+            return decision
+        }
     }
 
-    private func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+    public static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
         let x = Array(a.utf8), y = Array(b.utf8)
         guard x.count == y.count else { return false }
         var diff: UInt8 = 0

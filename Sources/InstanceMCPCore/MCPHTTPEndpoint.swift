@@ -97,11 +97,12 @@ public actor MCPHTTPEndpoint {
 
         let dataDecision: AuthPolicy.Decision
         let tokenScope: TokenScope
-        if effectiveAuth.bearerToken != nil && pairingRequest == nil {
-            guard let presented = AuthPolicy.extractBearerToken(from: req.headers),
+        if let expectedBootstrap = effectiveAuth.bearerToken, pairingRequest == nil {
+            let presented = AuthPolicy.extractBearerToken(from: req.headers)
+            guard let presented,
                   let verified = sessionStore.verify(presented) else {
                 auditLabel?("deny")
-                let presentedBootstrap = AuthPolicy.extractBearerToken(from: req.headers) == effectiveAuth.bearerToken
+                let presentedBootstrap = presented.map { AuthPolicy.constantTimeEquals($0, expectedBootstrap) } ?? false
                 let why = presentedBootstrap
                     ? "bootstrap credential rejected on data plane; mint a session token via POST /auth/token"
                     : "missing, expired, or invalid session token"
@@ -291,9 +292,11 @@ extension MCPHTTPEndpoint {
                                                 capabilityScope: requestedCapScope)
             do {
                 let grant = try await attach.create(request, principal: principal)
-                return .json(202, grantCreationJSON(grant, principal: principal))
+                return .json(202, try grantCreationJSON(grant, principal: principal))
             } catch let f as AttachManager.Failure {
                 return Self.attachFailure(f)
+            } catch let err as SessionTokenStore.MintError {
+                return .json(400, JSONValue.object(["error": .string(err.description)]))
             } catch {
                 return .json(500, JSONValue.object(["error": .string("\(error)")]))
             }
@@ -337,9 +340,11 @@ extension MCPHTTPEndpoint {
                                             legacySlot: body["legacy_slot"]?.boolValue ?? false)
         do {
             let grant = try await attach.redeemOwnerPairingCode(code, request: request, principal: principal)
-            return .json(202, grantCreationJSON(grant, principal: principal))
+            return .json(202, try grantCreationJSON(grant, principal: principal))
         } catch let f as AttachManager.Failure {
             return Self.attachFailure(f)
+        } catch let err as SessionTokenStore.MintError {
+            return .json(400, JSONValue.object(["error": .string(err.description)]))
         } catch {
             return .json(500, JSONValue.object(["error": .string("\(error)")]))
         }
@@ -723,16 +728,24 @@ extension MCPHTTPEndpoint {
                     requestedTTL = TimeInterval(ttlInt)
                 }
             }
-            let minted = sessionStore.mintSession(principal: who, ttl: requestedTTL)
-            auditLabel?("allow")
-            return .json(200, minted.authTokenJSON())
+            do {
+                let minted = try sessionStore.mintSession(principal: who, ttl: requestedTTL)
+                auditLabel?("allow")
+                return .json(200, minted.authTokenJSON())
+            } catch let err as SessionTokenStore.MintError {
+                auditLabel?("allow")
+                return .json(400, JSONValue.object(["error": .string(err.description)]))
+            } catch {
+                auditLabel?("allow")
+                return .json(400, JSONValue.object(["error": .string("\(error)")]))
+            }
         }
     }
 
     /// Merges a one-time `capability_token` into the `202` creation payload only.
     /// `GET /attach` and `GET /attach/{id}` never return this field.
-    private func grantCreationJSON(_ grant: AttachManager.Grant, principal: String) -> JSONValue {
-        let minted = sessionStore.mintAttachCapability(
+    private func grantCreationJSON(_ grant: AttachManager.Grant, principal: String) throws -> JSONValue {
+        let minted = try sessionStore.mintAttachCapability(
             grantId: grant.id,
             scope: grant.capabilityScope,
             principal: principal,

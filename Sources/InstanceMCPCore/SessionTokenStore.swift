@@ -48,6 +48,20 @@ public final class SessionTokenStore: @unchecked Sendable {
     public static let defaultMaxSessionTTL: TimeInterval = 3600
     public static let defaultMaxEntries: Int = 2048
 
+    public enum MintError: Error, Equatable, CustomStringConvertible, Sendable {
+        case invalidTTL(max: Int)
+        case expiredCapability
+
+        public var description: String {
+            switch self {
+            case .invalidTTL(let max):
+                return "ttl_secs must be in 1...\(max)"
+            case .expiredCapability:
+                return "capability token expiresAt must be in the future"
+            }
+        }
+    }
+
     public struct MintedToken: Sendable, Equatable {
         public let token: String
         public let expiresInSecs: Int
@@ -104,8 +118,11 @@ public final class SessionTokenStore: @unchecked Sendable {
     }
 
     /// Mints a short-lived session token for `/mcp` and `/attach`.
-    public func mintSession(principal: String, ttl: TimeInterval? = nil) -> MintedToken {
-        let effectiveTTL = max(1, min(ttl ?? defaultSessionTTL, maxSessionTTL))
+    public func mintSession(principal: String, ttl: TimeInterval? = nil) throws -> MintedToken {
+        let effectiveTTL = ttl ?? defaultSessionTTL
+        guard effectiveTTL.isFinite, effectiveTTL >= 1, effectiveTTL <= maxSessionTTL else {
+            throw MintError.invalidTTL(max: Int(maxSessionTTL))
+        }
         let now = clock()
         let expiresAt = now.addingTimeInterval(effectiveTTL)
         return insert(principal: principal, scope: .session, expiresAt: expiresAt, now: now)
@@ -117,8 +134,11 @@ public final class SessionTokenStore: @unchecked Sendable {
         scope: AttachCapabilityScope,
         principal: String,
         expiresAt: Date
-    ) -> MintedToken {
+    ) throws -> MintedToken {
         let now = clock()
+        guard expiresAt > now else {
+            throw MintError.expiredCapability
+        }
         return insert(
             principal: principal,
             scope: .attachCapability(grantId: grantId, scope: scope),
