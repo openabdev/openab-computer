@@ -26,7 +26,11 @@
 # --apply-browser-root-actions
 #                         run only the browser preflight root actions (AppArmor profile, missing
 #                         libraries) with sudo before `browser install`, without running
-#                         `tailscale serve`, `tailscale set --operator`, or `loginctl enable-linger`.
+#                         `tailscale serve`, `tailscale set --operator`, `loginctl enable-linger`,
+#                         or font installs. Passing both --apply-system-changes and
+#                         --apply-browser-root-actions runs the full set. Stale app-owned
+#                         `tailscale serve` mappings still block earlier unless
+#                         --apply-system-changes is passed.
 # --headless-seat         for a server install with no desktop (Ubuntu Server, a mini PC in a
 #                         closet): needs sway already installed (apt-get install sway; exit 78
 #                         if missing) and runs it headless (one 1920x1080 virtual output) as
@@ -81,11 +85,14 @@ need() { command -v "$1" >/dev/null || { echo "missing: $1 (apt-get install $2)"
 need tailscale tailscale; need grim grim; need wtype wtype; need python3 python3
 [ "$(id -u)" != 0 ] || { echo "run as the desktop user, not root" >&2; exit 64; }
 
-# ---- root actions: collected, printed with their reason, run only with --apply-system-changes ----
-ROOT_CMDS=(); ROOT_WHY=(); ROOT_FAILED=0
-want_root() { ROOT_CMDS+=("$1"); ROOT_WHY+=("$2"); }
-# flush_root: print the pending root actions; with --apply-system-changes run them with sudo.
-# Sets ROOT_RAN=1 when something ran. The list is empty afterwards.
+# ---- root actions: collected with a scope (system|browser), printed with their reason, run only
+#      when enabled (--apply-system-changes runs all; --apply-browser-root-actions runs browser) ----
+ROOT_CMDS=(); ROOT_WHY=(); ROOT_SCOPE=(); ROOT_FAILED=0
+want_root() { ROOT_CMDS+=("$1"); ROOT_WHY+=("$2"); ROOT_SCOPE+=("${3:-system}"); }
+# flush_root [scope]: print/run pending root actions for the given scope (`all` or `browser`).
+# With --apply-system-changes, runs everything regardless of scope. With --apply-browser-root-actions
+# only, `flush_root browser` runs only `browser`-scoped actions and retains `system`-scoped actions
+# in the queue so they are still printed as NOT run at the end. Sets ROOT_RAN=1 when something ran.
 ROOT_RAN=0
 # run_root CMD: runs one root action without handing it to a shell, or refuses it (#132). The
 # commands come from this script and from the installer's own binary, so this is not a trust
@@ -235,25 +242,51 @@ ensure_tailscale_operator() {
   fi
 }
 flush_root() {
-  local i rc should_apply="${1:-$APPLY}" label="${2:---apply-system-changes}"
+  local i rc scope="${1:-all}"
   [ "${#ROOT_CMDS[@]}" -gt 0 ] || return 0
-  if [ "$should_apply" = 1 ]; then
-    echo "root actions ($label):"
-  else
-    echo "root actions, NOT run (add --apply-system-changes to run them with sudo, or run them yourself):"
-  fi
-  for i in "${!ROOT_CMDS[@]}"; do
-    if [ "$should_apply" = 1 ]; then
+  if [ "$APPLY" = 1 ]; then
+    echo "root actions (--apply-system-changes):"
+    for i in "${!ROOT_CMDS[@]}"; do
       echo "  running: ${ROOT_CMDS[$i]}"
       echo "    why: ${ROOT_WHY[$i]}"
       rc=0; run_root "${ROOT_CMDS[$i]}" || rc=$?
       if [ "$rc" = 0 ]; then ROOT_RAN=1; else echo "  failed (exit $rc): ${ROOT_CMDS[$i]}" >&2; ROOT_FAILED=1; fi
-    else
-      echo "  ${ROOT_CMDS[$i]}"
-      echo "    why: ${ROOT_WHY[$i]}"
-    fi
+    done
+    ROOT_CMDS=(); ROOT_WHY=(); ROOT_SCOPE=()
+    return 0
+  fi
+  if [ "$scope" = browser ] && [ "$APPLY_BROWSER_ROOT" = 1 ]; then
+    local rem_cmds=() rem_why=() rem_scope=() header_printed=0
+    for i in "${!ROOT_CMDS[@]}"; do
+      if [ "${ROOT_SCOPE[$i]}" = browser ]; then
+        if [ "$header_printed" = 0 ]; then
+          echo "root actions (--apply-browser-root-actions):"
+          header_printed=1
+        fi
+        echo "  running: ${ROOT_CMDS[$i]}"
+        echo "    why: ${ROOT_WHY[$i]}"
+        rc=0; run_root "${ROOT_CMDS[$i]}" || rc=$?
+        if [ "$rc" = 0 ]; then ROOT_RAN=1; else echo "  failed (exit $rc): ${ROOT_CMDS[$i]}" >&2; ROOT_FAILED=1; fi
+      else
+        rem_cmds+=("${ROOT_CMDS[$i]}")
+        rem_why+=("${ROOT_WHY[$i]}")
+        rem_scope+=("${ROOT_SCOPE[$i]}")
+      fi
+    done
+    ROOT_CMDS=("${rem_cmds[@]+"${rem_cmds[@]}"}")
+    ROOT_WHY=("${rem_why[@]+"${rem_why[@]}"}")
+    ROOT_SCOPE=("${rem_scope[@]+"${rem_scope[@]}"}")
+    return 0
+  fi
+  if [ "$scope" = browser ]; then
+    return 0
+  fi
+  echo "root actions, NOT run (add --apply-system-changes to run them with sudo, or run them yourself):"
+  for i in "${!ROOT_CMDS[@]}"; do
+    echo "  ${ROOT_CMDS[$i]}"
+    echo "    why: ${ROOT_WHY[$i]}"
   done
-  ROOT_CMDS=(); ROOT_WHY=()
+  ROOT_CMDS=(); ROOT_WHY=(); ROOT_SCOPE=()
 }
 
 # ---- old units: read only. This script never stops, disables, edits or deletes any of them (D5, D10).
@@ -625,20 +658,17 @@ browser_step() {
   fi
   "$BASE/oab-computer" browser preflight || true
   # Root actions the preflight found (the AppArmor profile for your own data path, missing
-  # libraries). They are printed; with --apply-system-changes they run before the install, so its
-  # health check sees them. Without it the install still runs, and says what to do if it fails.
+  # libraries). They are printed; with --apply-system-changes or --apply-browser-root-actions
+  # they run before the install, so its health check sees them. Without either, the install still
+  # runs, and says what to do if it fails.
+  PRE_ACTIONS=0
   while IFS=$'\t' read -r cmd why; do
     [ -n "$cmd" ] || continue
-    want_root "$cmd" "$why"
+    want_root "$cmd" "$why" browser
+    PRE_ACTIONS=$((PRE_ACTIONS + 1))
   done < <("$BASE/oab-computer" browser preflight --root-actions 2>/dev/null || true)
-  PRE_ACTIONS=${#ROOT_CMDS[@]}
   ROOT_RAN=0
-  local apply_browser=$(( APPLY | APPLY_BROWSER_ROOT ))
-  local browser_label="--apply-system-changes"
-  if [ "$APPLY" = 0 ] && [ "$APPLY_BROWSER_ROOT" = 1 ]; then
-    browser_label="--apply-browser-root-actions"
-  fi
-  flush_root "$apply_browser" "$browser_label"
+  flush_root browser
   if [ "$ROOT_RAN" = 1 ]; then "$BASE/oab-computer" browser preflight || true; fi
   # Fonts: a server install has none, and pages render as boxes. Printed at the end with the rest.
   # grep reads to EOF (no -q): fc-list prints one line per font file, and under pipefail a -q grep
