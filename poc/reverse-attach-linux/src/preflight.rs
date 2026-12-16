@@ -595,7 +595,7 @@ pub fn evaluate(m: &Manifest, sel: &Selection<'_>, f: &Facts, needed_disk: u64) 
                 "sudo apt-get install --no-upgrade -y {}",
                 pkgs.into_iter().collect::<Vec<_>>().join(" ")
             ),
-            reason: "package names for the libraries this build links against; --no-upgrade skips upgrading already-installed packages (verify with -s before running)"
+            reason: "package names for the libraries this build links against; --no-upgrade suppresses upgrades of already-installed packages named here when their installed versions already satisfy the transaction; required dependency upgrades can still happen (verify with -s before running)"
                 .into(),
         });
     } else if !r.missing.is_empty() {

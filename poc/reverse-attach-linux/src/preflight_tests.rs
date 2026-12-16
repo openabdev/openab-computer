@@ -124,6 +124,12 @@ fn every_missing_library_is_listed_in_one_run_with_a_root_action_that_is_only_pr
         a.command
     );
     assert!(a.reason.contains("--no-upgrade"), "{}", a.reason);
+    assert!(a.reason.contains("-s"), "{}", a.reason);
+    assert!(
+        !a.reason.contains("skips upgrading already-installed packages"),
+        "{}",
+        a.reason
+    );
     let text = render(&r);
     assert!(text.contains("needs root (not run by this tool): sudo apt-get install"));
     assert!(text.contains("preflight: blocked"));
