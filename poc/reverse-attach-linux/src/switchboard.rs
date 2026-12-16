@@ -706,14 +706,15 @@ mod tests {
         let mut timeouts = 0usize;
         for _ in 0..50 {
             let g = Arc::clone(&gate);
-            let err = crate::attach::client::resolve_with_fn(Duration::from_millis(10), move || {
-                let (lock, cv) = &*g;
-                let mut done = lock.lock().unwrap();
-                while !*done {
-                    done = cv.wait(done).unwrap();
-                }
-                Ok(Vec::new())
-            });
+            let err =
+                crate::attach::client::resolve_with_fn(Duration::from_millis(10), move || {
+                    let (lock, cv) = &*g;
+                    let mut done = lock.lock().unwrap();
+                    while !*done {
+                        done = cv.wait(done).unwrap();
+                    }
+                    Ok(Vec::new())
+                });
             match err {
                 Err(DialError::Network("DNS resolution timed out")) => timeouts += 1,
                 Err(DialError::Network("DNS lookup capacity reached")) => cap_hits += 1,

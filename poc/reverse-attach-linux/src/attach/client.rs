@@ -1581,12 +1581,13 @@ mod switchboard_cap_tests {
     #[test]
     fn spawn_call_on_tracks_in_flight_inc_dec_and_recovers_after_release() {
         let (tx, _rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
         let in_flight = Arc::new(AtomicUsize::new(0));
         let calls = Calls {
             profile: "observe",
-            replies: tx,
-            cancel: Arc::new(AtomicBool::new(false)),
-            in_flight: Arc::clone(&in_flight),
+            replies: &tx,
+            cancel: &cancel,
+            in_flight: &in_flight,
         };
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let mut handles = Vec::new();
@@ -1609,7 +1610,11 @@ mod switchboard_cap_tests {
             });
         }
         assert_eq!(in_flight.load(Ordering::Acquire), 16);
-        assert!(busy_reply(r#"{"jsonrpc":"2.0","id":17,"method":"tools/call"}"#, "node busy").is_some());
+        assert!(busy_reply(
+            r#"{"jsonrpc":"2.0","id":17,"method":"tools/call"}"#,
+            "node busy"
+        )
+        .is_some());
 
         {
             let (lock, cv) = &*gate;
