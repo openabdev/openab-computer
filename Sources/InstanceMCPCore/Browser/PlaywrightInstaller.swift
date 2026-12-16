@@ -26,6 +26,7 @@ public final class PlaywrightInstaller: @unchecked Sendable {
     let healthTimeout: TimeInterval
     private let stopManaged: @Sendable () async -> Void
     private let invalidateLaunch: @Sendable () async -> Void
+    private let endRemoval: @Sendable () -> Void
     private let verifyServing: @Sendable () async -> Bool
     private let onRemoved: @Sendable () -> Void
     private let log: @Sendable (String) -> Void
@@ -39,6 +40,7 @@ public final class PlaywrightInstaller: @unchecked Sendable {
     public static func standard(root: URL,
                                 stopManaged: @escaping @Sendable () async -> Void,
                                 invalidateLaunch: @escaping @Sendable () async -> Void,
+                                endRemoval: @escaping @Sendable () -> Void = {},
                                 verifyServing: @escaping @Sendable () async -> Bool,
                                 onRemoved: @escaping @Sendable () -> Void,
                                 log: @escaping @Sendable (String) -> Void,
@@ -50,7 +52,7 @@ public final class PlaywrightInstaller: @unchecked Sendable {
                                    packageJSON: PlaywrightPins.packageJSON, lockfileJSON: PlaywrightPins.lockfileJSON,
                                    allowLoopbackHTTP: false, freeDisk: { PlaywrightInstaller.systemFreeDisk($0) }, now: { Date() },
                                    lockTries: 50, lockInterval: 100_000_000, npmTimeout: 600, healthTimeout: 60,
-                                   stopManaged: stopManaged, invalidateLaunch: invalidateLaunch,
+                                   stopManaged: stopManaged, invalidateLaunch: invalidateLaunch, endRemoval: endRemoval,
                                    verifyServing: verifyServing, onRemoved: onRemoved, log: log,
                                    chromeChecker: chromeChecker)
     }
@@ -61,6 +63,7 @@ public final class PlaywrightInstaller: @unchecked Sendable {
          lockTries: Int, lockInterval: UInt64, npmTimeout: TimeInterval, healthTimeout: TimeInterval,
          stopManaged: @escaping @Sendable () async -> Void,
          invalidateLaunch: @escaping @Sendable () async -> Void,
+         endRemoval: @escaping @Sendable () -> Void = {},
          verifyServing: @escaping @Sendable () async -> Bool,
          onRemoved: @escaping @Sendable () -> Void, log: @escaping @Sendable (String) -> Void,
          chromeChecker: any InstalledChromeChecking = InstalledChromeChecker()) {
@@ -69,7 +72,7 @@ public final class PlaywrightInstaller: @unchecked Sendable {
         self.verifier = verifier; self.packageJSON = packageJSON; self.lockfileJSON = lockfileJSON
         self.allowLoopbackHTTP = allowLoopbackHTTP; self.freeDisk = freeDisk; self.now = now
         self.lockTries = lockTries; self.lockInterval = lockInterval; self.npmTimeout = npmTimeout
-        self.healthTimeout = healthTimeout; self.stopManaged = stopManaged; self.invalidateLaunch = invalidateLaunch
+        self.healthTimeout = healthTimeout; self.stopManaged = stopManaged; self.invalidateLaunch = invalidateLaunch; self.endRemoval = endRemoval
         self.verifyServing = verifyServing
         self.onRemoved = onRemoved; self.log = log
     }
@@ -177,10 +180,21 @@ public final class PlaywrightInstaller: @unchecked Sendable {
         let ownsRoot = recordIsOurs(readRecord())
         // install.json goes first so a concurrent locate() cannot mint a post-invalidation spec against a
         // still-present manifest or respawn the child from a directory being deleted (#208).
-        if ownsRoot { try? fm.removeItem(at: root.appendingPathComponent("install.json")) }
-        // Bump the launch-gate generation (invalidating any spec that already read install.json) and drain any
+        // Abort if unlinking an owned manifest fails (other than already absent) so we never delete dirs behind a live manifest.
+        if ownsRoot {
+            do { try fm.removeItem(at: root.appendingPathComponent("install.json")) }
+            catch let err as NSError where err.domain == NSCocoaErrorDomain && err.code == NSFileNoSuchFileError {}
+            catch {
+                releaseLock(lockFD)
+                emit(.installFailed("remove_failed"))
+                return .failure(.other("remove_failed"))
+            }
+        }
+        // Mark removal in progress (so locate() fails closed even when ownsRoot == false leaves install.json on disk),
+        // bump the launch-gate generation (invalidating any spec that already read install.json), and drain any
         // in-flight `.before` -> `launcher.launch` critical sections BEFORE stopping children or deleting dirs (#208).
         await invalidateLaunch()
+        defer { endRemoval() }
         await stopManaged()
         let names = (try? fm.contentsOfDirectory(atPath: root.path)) ?? []
         for n in names where n != ".install.lock" && isOurs(n, ownsRoot: ownsRoot) {

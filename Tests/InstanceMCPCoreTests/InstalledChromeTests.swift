@@ -632,9 +632,10 @@ final class InstalledChromeStartCheckTests: XCTestCase {
         XCTAssertEqual(v.calls.value, 4, "and what it checked is not reusable by the next locate()")
     }
 
-    private func makeOwned(_ tree: InstallTree, _ chrome: FakeChromeBundle, systemChrome: Bool = true) throws {
+    private func makeOwned(_ tree: InstallTree, _ chrome: FakeChromeBundle, systemChrome: Bool = true, manifestId: Bool = true) throws {
+        let manifestField = manifestId ? ",\"manifestId\":\"1.0\"" : ""
         let chromeField = systemChrome ? ",\"systemChrome\":{\"appPath\":\"\(chrome.app.path)\",\"versionAtConsent\":\"157.0.8103.79\"}" : ""
-        try "{\"version\":\"1.0\",\"chromiumExecutable\":\"chromium/chrome\",\"manifestId\":\"1.0\"\(chromeField)}"
+        try "{\"version\":\"1.0\",\"chromiumExecutable\":\"chromium/chrome\"\(manifestField)\(chromeField)}"
             .write(to: tree.root.appendingPathComponent("install.json"), atomically: true, encoding: .utf8)
         FileManager.default.createFile(
             atPath: tree.root.appendingPathComponent("1.0/\(PlaywrightInstaller.ownershipMarker)").path,
@@ -655,6 +656,7 @@ final class InstalledChromeStartCheckTests: XCTestCase {
             root: tree.root,
             stopManaged: { await gateActor.pause() },
             invalidateLaunch: { await locator.invalidateAndDrain() },
+            endRemoval: { locator.endRemoval() },
             verifyServing: { false },
             onRemoved: {},
             log: { _ in }
@@ -765,6 +767,7 @@ final class InstalledChromeStartCheckTests: XCTestCase {
             root: tree.root,
             stopManaged: { stopEntered.value = true },
             invalidateLaunch: { await locator.invalidateAndDrain() },
+            endRemoval: { locator.endRemoval() },
             verifyServing: { false },
             onRemoved: {},
             log: { _ in }
@@ -839,6 +842,7 @@ final class InstalledChromeStartCheckTests: XCTestCase {
             root: tree.root,
             stopManaged: { stopEntered.value = true },
             invalidateLaunch: { await locator.invalidateAndDrain() },
+            endRemoval: { locator.endRemoval() },
             verifyServing: { false },
             onRemoved: {},
             log: { _ in }
@@ -880,6 +884,7 @@ final class InstalledChromeStartCheckTests: XCTestCase {
                 await locator.invalidateAndDrain()
                 await postDrainGate.pause()
             },
+            endRemoval: { locator.endRemoval() },
             verifyServing: { false },
             onRemoved: {},
             log: { _ in }
@@ -916,6 +921,80 @@ final class InstalledChromeStartCheckTests: XCTestCase {
             XCTAssertEqual(e.errorClass, "playwright_not_installed")
         }
         XCTAssertEqual(launcher.launches, 0)
+    }
+
+    func testOwnsRootFalseRemoveDuringStopManagedCannotMintOrLaunchSpec() async throws {
+        let (tree, chrome, locator) = try setup(StubChromeVerifier())
+        defer { withExtendedLifetime(tree) {} }
+        // ownsRoot == false: install.json lacks manifestId, while version dir 1.0 carries .oab-owned.
+        try makeOwned(tree, chrome, systemChrome: false, manifestId: false)
+        guard case .success(let preSpec) = locator.locate() else { return XCTFail() }
+
+        let stopGate = StopManagedGate()
+        let installer = PlaywrightInstaller.standard(
+            root: tree.root,
+            stopManaged: { await stopGate.pause() },
+            invalidateLaunch: { await locator.invalidateAndDrain() },
+            endRemoval: { locator.endRemoval() },
+            verifyServing: { false },
+            onRemoved: {},
+            log: { _ in }
+        )
+
+        let removeTask = Task { await installer.remove() }
+        await stopGate.waitUntilEntered()
+
+        // install.json is still on disk (ownsRoot == false), yet locate() must fail closed during remove().
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tree.root.appendingPathComponent("install.json").path))
+        let launcher = FakeLauncher(.healthy)
+        switch locator.locate() {
+        case .success(let midSpec):
+            let t = ManagedPlaywrightTransport(
+                spec: midSpec,
+                launcher: launcher,
+                initializeTimeout: 2,
+                launchGate: locator.launchGate(for: midSpec)
+            )
+            try? await t.healthCheck()
+            XCTFail("locate() must not mint a launchable spec during ownsRoot == false remove()")
+        case .failure(let err):
+            XCTAssertEqual(err.errorClass, "playwright_not_installed")
+        }
+
+        // A pre-removal spec is also refused by its gate.
+        let preTransport = ManagedPlaywrightTransport(
+            spec: preSpec,
+            launcher: launcher,
+            initializeTimeout: 2,
+            launchGate: locator.launchGate(for: preSpec)
+        )
+        do {
+            try await preTransport.healthCheck()
+            XCTFail("expected pre-removal spec to be refused during ownsRoot == false remove()")
+        } catch let e as PlaywrightTransportError {
+            XCTAssertEqual(e.errorClass, "playwright_not_installed")
+        }
+        XCTAssertEqual(launcher.launches, 0)
+
+        await stopGate.release()
+        let removeResult = await removeTask.value
+        if case .failure(let err) = removeResult {
+            XCTFail("expected remove() to succeed, got \(err)")
+        }
+        // Marked version dir 1.0 was deleted; install.json stayed (ownsRoot == false).
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tree.root.appendingPathComponent("1.0").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tree.root.appendingPathComponent("install.json").path))
+        if case .success = locator.locate() {
+            XCTFail("locate() must fail after marked version directory is deleted")
+        }
+        // endRemoval() cleared the removal-in-progress state so a subsequent install can be located.
+        let freshTree = try InstallTree()
+        defer { withExtendedLifetime(freshTree) {} }
+        try FileManager.default.copyItem(at: freshTree.root.appendingPathComponent("1.0"), to: tree.root.appendingPathComponent("1.0"))
+        try makeOwned(tree, chrome, systemChrome: false, manifestId: true)
+        if case .failure(let err) = locator.locate() {
+            XCTFail("expected locate() to succeed after next install, got \(err)")
+        }
     }
 
     func testBackendManagedTransportForReentrancyDuringRemoveRefusesLaunch() async throws {
@@ -991,6 +1070,7 @@ final class InstalledChromeStartCheckTests: XCTestCase {
             root: tree.root,
             stopManaged: {},
             invalidateLaunch: { await locator.invalidateAndDrain() },
+            endRemoval: { locator.endRemoval() },
             verifyServing: { false },
             onRemoved: {},
             log: { _ in }
