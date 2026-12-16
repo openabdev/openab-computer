@@ -44,6 +44,7 @@ final class FakeLauncher: ChildLauncher, @unchecked Sendable {
     }
 }
 
+private let noOpGate: ManagedLaunchGate = { _ in nil }
 private let dummySpec = ManagedLaunchSpec(executable: "/bin/false", arguments: [], environment: [:], workingDirectory: "/tmp")
 
 final class ManagedPlaywrightSupervisionTests: XCTestCase {
@@ -55,7 +56,7 @@ final class ManagedPlaywrightSupervisionTests: XCTestCase {
 
     func testColdStartAndRoundTrip() async throws {
         let l = FakeLauncher(.healthy)
-        let t = ManagedPlaywrightTransport(spec: dummySpec, launcher: l, initializeTimeout: 2)
+        let t = ManagedPlaywrightTransport(spec: dummySpec, launcher: l, initializeTimeout: 2, launchGate: noOpGate)
         try await t.healthCheck()
         try await t.healthCheck()   // a ping, not a second launch
         XCTAssertEqual(l.launches, 1)
@@ -67,7 +68,7 @@ final class ManagedPlaywrightSupervisionTests: XCTestCase {
 
     func testServerProtocolListErrorsDoNotCountAsChildFailures() async throws {
         let l = FakeLauncher(.healthy)
-        let t = ManagedPlaywrightTransport(spec: dummySpec, launcher: l, initializeTimeout: 2)
+        let t = ManagedPlaywrightTransport(spec: dummySpec, launcher: l, initializeTimeout: 2, launchGate: noOpGate)
         try await t.healthCheck()
         let child = try XCTUnwrap(l.last)
         // Endless distinct cursors (page cap), then the same cursor again (cycle), then a bad cursor, then pages of
@@ -111,7 +112,7 @@ final class ManagedPlaywrightSupervisionTests: XCTestCase {
     func testBackoffDoublesAndCaps() async throws {
         let clock = TestClock()
         let l = FakeLauncher(.dieAtStart)
-        let t = ManagedPlaywrightTransport(spec: dummySpec, launcher: l, initializeTimeout: 2, clock: { clock.date() })
+        let t = ManagedPlaywrightTransport(spec: dummySpec, launcher: l, initializeTimeout: 2, clock: { clock.date() }, launchGate: noOpGate)
         var delays: [TimeInterval] = []
         for _ in 0..<4 {
             delays.append(await t.nextBackoff)
@@ -127,7 +128,7 @@ final class ManagedPlaywrightSupervisionTests: XCTestCase {
     func testLatchesAfterFiveFailuresInTwoMinutesAndRetryClears() async throws {
         let clock = TestClock()
         let l = FakeLauncher(.dieAtStart)
-        let t = ManagedPlaywrightTransport(spec: dummySpec, launcher: l, initializeTimeout: 2, clock: { clock.date() })
+        let t = ManagedPlaywrightTransport(spec: dummySpec, launcher: l, initializeTimeout: 2, clock: { clock.date() }, launchGate: noOpGate)
         for d in [1.0, 2, 4, 8] { _ = await klass(t); clock.advance(d + 0.01) }
         _ = await klass(t)   // fifth failure
         let latched = await t.isLatched
@@ -143,7 +144,7 @@ final class ManagedPlaywrightSupervisionTests: XCTestCase {
     func testQuickCrashAfterInitDoesNotResetTheBackoff() async throws {
         let clock = TestClock()
         let l = FakeLauncher(.healthy)
-        let t = ManagedPlaywrightTransport(spec: dummySpec, launcher: l, initializeTimeout: 2, clock: { clock.date() })
+        let t = ManagedPlaywrightTransport(spec: dummySpec, launcher: l, initializeTimeout: 2, clock: { clock.date() }, launchGate: noOpGate)
         try await t.healthCheck()
         l.last?.die(1)
         let g1 = await klass(t); XCTAssertEqual(g1, "playwright_restarting")   // failure 1: gate 1 s
@@ -161,7 +162,7 @@ final class ManagedPlaywrightSupervisionTests: XCTestCase {
     func testBackoffResetsAfterAStableRun() async throws {
         let clock = TestClock()
         let l = FakeLauncher(.healthy)
-        let t = ManagedPlaywrightTransport(spec: dummySpec, launcher: l, initializeTimeout: 2, clock: { clock.date() })
+        let t = ManagedPlaywrightTransport(spec: dummySpec, launcher: l, initializeTimeout: 2, clock: { clock.date() }, launchGate: noOpGate)
         try await t.healthCheck()
         l.last?.die(1)
         _ = await klass(t)             // failure 1
@@ -176,7 +177,7 @@ final class ManagedPlaywrightSupervisionTests: XCTestCase {
 
     func testShutdownDuringStartTerminatesTheChildAndNothingRestarts() async throws {
         let l = FakeLauncher(.silent)
-        let t = ManagedPlaywrightTransport(spec: dummySpec, launcher: l, initializeTimeout: 3)
+        let t = ManagedPlaywrightTransport(spec: dummySpec, launcher: l, initializeTimeout: 3, launchGate: noOpGate)
         let call = Task { await self.klass(t) }
         for _ in 0..<100 where l.launches == 0 { try await Task.sleep(nanoseconds: 20_000_000) }
         XCTAssertEqual(l.launches, 1)
@@ -195,7 +196,7 @@ final class ManagedPlaywrightSupervisionTests: XCTestCase {
         let clock = TestClock()
         let l = FakeLauncher(.dieAtStart)
         let handle = ManagedTransportRetryHandle(launcher: l, clock: { clock.date() })
-        let t = handle.make(dummySpec, nil) { _ in }
+        let t = handle.make(dummySpec, noOpGate) { _ in }
         for d in [1.0, 2, 4, 8] { _ = await klass(t); clock.advance(d + 0.01) }
         _ = await klass(t)
         let latched = await t.isLatched
@@ -211,7 +212,7 @@ final class ManagedPlaywrightSupervisionTests: XCTestCase {
     func testFailuresOutsideTheWindowDoNotLatch() async throws {
         let clock = TestClock()
         let l = FakeLauncher(.dieAtStart)
-        let t = ManagedPlaywrightTransport(spec: dummySpec, launcher: l, initializeTimeout: 2, clock: { clock.date() })
+        let t = ManagedPlaywrightTransport(spec: dummySpec, launcher: l, initializeTimeout: 2, clock: { clock.date() }, launchGate: noOpGate)
         for _ in 0..<6 { _ = await klass(t); clock.advance(100) }
         let latched = await t.isLatched
         XCTAssertFalse(latched)
@@ -220,7 +221,7 @@ final class ManagedPlaywrightSupervisionTests: XCTestCase {
     func testCrashMidCallThenRestartAfterBackoff() async throws {
         let clock = TestClock()
         let l = FakeLauncher(.healthy)
-        let t = ManagedPlaywrightTransport(spec: dummySpec, launcher: l, initializeTimeout: 2, clock: { clock.date() })
+        let t = ManagedPlaywrightTransport(spec: dummySpec, launcher: l, initializeTimeout: 2, clock: { clock.date() }, launchGate: noOpGate)
         try await t.healthCheck()
         let child = try XCTUnwrap(l.last)
         child.script.onSend = { [child] v in if v["method"]?.stringValue == "tools/call" { child.die(9) } }
@@ -238,7 +239,7 @@ final class ManagedPlaywrightSupervisionTests: XCTestCase {
         let lock = NSLock()
         let l = FakeLauncher(.healthy)
         let t = ManagedPlaywrightTransport(spec: dummySpec, launcher: l, initializeTimeout: 2, clock: { clock.date() },
-                                           log: { s in lock.withLock { lines.append(s) } })
+                                           log: { s in lock.withLock { lines.append(s) } }, launchGate: noOpGate)
         try await t.healthCheck()
         let child = try XCTUnwrap(l.last)
         child.stderrClass = .profileLocked
@@ -252,7 +253,7 @@ final class ManagedPlaywrightSupervisionTests: XCTestCase {
         let lock = NSLock(); var lines: [String] = []
         let l = FakeLauncher(.healthy)
         let t = ManagedPlaywrightTransport(spec: dummySpec, launcher: l, initializeTimeout: 2, healthTimeout: 0.15,
-                                           clock: { clock.date() }, log: { s in lock.withLock { lines.append(s) } })
+                                           clock: { clock.date() }, log: { s in lock.withLock { lines.append(s) } }, launchGate: noOpGate)
         try await t.healthCheck()
         let hung = try XCTUnwrap(l.last)
         hung.script.onSend = nil   // alive, but answers nothing
@@ -271,7 +272,7 @@ final class ManagedPlaywrightSupervisionTests: XCTestCase {
     func testHungCallIsTerminatedOnlyWhenTheConfirmingPingAlsoTimesOut() async throws {
         let l = FakeLauncher(.healthy)
         let t = ManagedPlaywrightTransport(spec: dummySpec, launcher: l, initializeTimeout: 2, healthTimeout: 0.15,
-                                           callTimeout: 0.15)
+                                           callTimeout: 0.15, launchGate: noOpGate)
         try await t.healthCheck()
         let c = try XCTUnwrap(l.last)
         // A slow call on a child that still answers pings is not a hang.

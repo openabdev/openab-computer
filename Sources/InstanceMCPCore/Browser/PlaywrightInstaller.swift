@@ -175,11 +175,12 @@ public final class PlaywrightInstaller: @unchecked Sendable {
         // An unreadable install.json proves nothing about ownership, so it, the profile and the output
         // stay; marked version directories are still removed.
         let ownsRoot = recordIsOurs(readRecord())
-        // Bump the launch-gate generation and drain any in-flight `.before` -> `launcher.launch` critical
-        // sections BEFORE unlinking install.json so any transport holding a pre-removal spec refuses to spawn (#208).
-        await invalidateLaunch()
-        // install.json goes first so a browser_* call cannot respawn the child from a directory being deleted.
+        // install.json goes first so a concurrent locate() cannot mint a post-invalidation spec against a
+        // still-present manifest or respawn the child from a directory being deleted (#208).
         if ownsRoot { try? fm.removeItem(at: root.appendingPathComponent("install.json")) }
+        // Bump the launch-gate generation (invalidating any spec that already read install.json) and drain any
+        // in-flight `.before` -> `launcher.launch` critical sections BEFORE stopping children or deleting dirs (#208).
+        await invalidateLaunch()
         await stopManaged()
         let names = (try? fm.contentsOfDirectory(atPath: root.path)) ?? []
         for n in names where n != ".install.lock" && isOurs(n, ownsRoot: ownsRoot) {
