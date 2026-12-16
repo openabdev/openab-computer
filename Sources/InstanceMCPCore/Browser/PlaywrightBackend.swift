@@ -16,7 +16,6 @@ public actor PlaywrightBackend: BrowserBackend {
     public nonisolated let id: BrowserBackendID = .playwright
     public static let healthTTL: TimeInterval = 30
     public static let toolsTTL: TimeInterval = 30
-    public static let ownerTTL: TimeInterval = 2
 
     private struct External {
         let transport: any PlaywrightTransport
@@ -35,8 +34,8 @@ public actor PlaywrightBackend: BrowserBackend {
     private let log: @Sendable (String) -> Void
     private var health: (at: Date, status: BrowserBackendStatus)?
     private var toolCache: (at: Date, list: [JSONValue])?
-    private var ownerOK: Date?
     private var managedTransport: (spec: ManagedLaunchSpec, transport: any PlaywrightTransport)?
+    private var shuttingDown: Task<Void, Never>?
     public private(set) var lastOwner: PortOwner?
 
     /// Managed mode: the child under `locator`'s root, started on demand.
@@ -67,21 +66,27 @@ public actor PlaywrightBackend: BrowserBackend {
     /// Stops the managed child, if one was started. Call on app quit.
     public func shutdown() async {
         health = nil; toolCache = nil   // a restarted child is judged afresh, never by the old one's cached status
-        await managedTransport?.transport.shutdown(); managedTransport = nil
+        while let active = shuttingDown {
+            await active.value
+            if shuttingDown == active { shuttingDown = nil }
+        }
+        if let t = managedTransport?.transport {
+            managedTransport = nil
+            let task = Task { await t.shutdown() }
+            shuttingDown = task
+            await task.value
+            if shuttingDown == task { shuttingDown = nil }
+        }
         managed?.locator.forgetChromeCheck()   // after the transport is down, so an in-flight launch cannot record a pass behind it
     }
 
     // MARK: external
 
-    /// The owner check runs on every use, but a success is reused for `ownerTTL` so one tool call
-    /// does not walk every process several times. A failure is never cached.
+    /// The owner check runs live on every use; neither success nor failure is cached (R7.5.5).
     private func ownerCheck(_ e: External) -> BrowserBackendStatus? {
-        if let ok = ownerOK, clock().timeIntervalSince(ok) < Self.ownerTTL { return nil }
-        ownerOK = nil
         guard let o = e.probe.owner(of: e.endpoint) else { return .unavailable("listener_owner_unknown") }
         lastOwner = o
         guard o.uid == euid else { return .unavailable("listener_owner_mismatch") }
-        ownerOK = clock()
         return nil
     }
 
@@ -112,25 +117,34 @@ public actor PlaywrightBackend: BrowserBackend {
 
     private func managedTransportFor() async -> Result<any PlaywrightTransport, PlaywrightTransportError> {
         guard let m = managed else { return .failure(.init(errorClass: "playwright_not_installed")) }
-        switch m.locator.locate() {
-        case .failure(let e):
-            health = nil; toolCache = nil
-            if InstalledChromeProblem.classes.contains(e.errorClass) { log("browser: chrome_check_failed class=\(e.errorClass)") }
-            await shutdown()
-            return .failure(e)
-        case .success(let spec):
-            if let t = managedTransport, t.spec == spec { return .success(t.transport) }
-            // A changed install: the old child must be gone before the new transport exists, so
-            // two children never share one profile.
-            if let old = managedTransport {
+        while true {
+            while let active = shuttingDown {
+            await active.value
+            if shuttingDown == active { shuttingDown = nil }
+        }
+            switch m.locator.locate() {
+            case .failure(let e):
                 health = nil; toolCache = nil
-                await old.transport.shutdown()
-                if let cur = managedTransport, cur.spec == spec { return .success(cur.transport) }   // a concurrent call got there first
-                managedTransport = nil
+                if InstalledChromeProblem.classes.contains(e.errorClass) { log("browser: chrome_check_failed class=\(e.errorClass)") }
+                await shutdown()
+                return .failure(e)
+            case .success(let spec):
+                if let t = managedTransport, t.spec == spec { return .success(t.transport) }
+                // A changed install: the old child must be gone before the new transport exists, so
+                // two children never share one profile.
+                if let old = managedTransport {
+                    health = nil; toolCache = nil
+                    managedTransport = nil
+                    let task = Task { await old.transport.shutdown() }
+                    shuttingDown = task
+                    await task.value
+                    if shuttingDown == task { shuttingDown = nil }
+                    continue
+                }
+                let t = m.makeTransport(spec, m.locator.launchGate(for: spec), log)
+                managedTransport = (spec, t)
+                return .success(t)
             }
-            let t = m.makeTransport(spec, m.locator.launchGate(for: spec), log)
-            managedTransport = (spec, t)
-            return .success(t)
         }
     }
 
@@ -146,6 +160,8 @@ public actor PlaywrightBackend: BrowserBackend {
             case .failure(let e): return .needsSetup(e.errorClass)
             case .success(let t): transport = t
             }
+            if await transport.isLatched { health = nil; return .unavailable("playwright_unavailable") }
+            if await transport.isRestarting { health = nil; return .unavailable("playwright_restarting") }
         }
         if let h = health, clock().timeIntervalSince(h.at) < Self.healthTTL { return h.status }
         let s: BrowserBackendStatus
@@ -162,11 +178,15 @@ public actor PlaywrightBackend: BrowserBackend {
 
     public func peekStatus() async -> BrowserBackendStatus? {
         if external != nil { return health?.status }
-        switch await managedTransportFor() {
-        case .failure(let e): return .needsSetup(e.errorClass)
-        case .success(let t):
-            if await t.isLatched { return .unavailable("playwright_unavailable") }
-            return health?.status ?? .ready
+        guard let m = managed else { return .needsSetup("playwright_not_installed") }
+        switch m.locator.locate(createDirectories: false) {
+        case .failure(let e):
+            return .needsSetup(e.errorClass)
+        case .success(let spec):
+            guard let cur = managedTransport, cur.spec == spec else { return nil }
+            if await cur.transport.isLatched { return .unavailable("playwright_unavailable") }
+            if await cur.transport.isRestarting { return .unavailable("playwright_restarting") }
+            return health?.status
         }
     }
 
@@ -180,6 +200,12 @@ public actor PlaywrightBackend: BrowserBackend {
         } else {
             guard case .success(let t) = await managedTransportFor() else { return [] }
             transport = t
+            let latched = await transport.isLatched
+            let restarting = await transport.isRestarting
+            if latched || restarting {
+                health = nil
+                return []
+            }
         }
         if let c = toolCache, clock().timeIntervalSince(c.at) < Self.toolsTTL { return c.list }
         do {
@@ -187,8 +213,17 @@ public actor PlaywrightBackend: BrowserBackend {
             toolCache = (clock(), list)
             return list
         } catch {
+            if managed != nil { health = nil }
             if await chromeCheckFailedAtLaunch(error) { return [] }
             _ = chromeChangedAtLaunch(error)
+            if managed != nil {
+                let cls = (error as? PlaywrightTransportError)?.errorClass
+                let latched = await transport.isLatched
+                let restarting = await transport.isRestarting
+                if cls == "playwright_unavailable" || cls == "playwright_restarting" || latched || restarting {
+                    return []
+                }
+            }
         }
         return toolCache?.list ?? []   // a transient failure keeps the last known list
     }
@@ -210,10 +245,14 @@ public actor PlaywrightBackend: BrowserBackend {
         }
         do { return try await transport.callTool(name, arguments: arguments) }
         catch let err as PlaywrightTransportError {
+            if managed != nil { health = nil }
             if await chromeCheckFailedAtLaunch(err) { throw BrowserBackendError(err.errorClass, setupLost: true) }
             if chromeChangedAtLaunch(err) { throw BrowserBackendError(err.errorClass) }
             if err.errorClass == "playwright_unavailable" { health = nil; throw BrowserBackendError(err.errorClass, setupLost: true) }
             throw BrowserBackendError(err.errorClass)
-        } catch { throw BrowserBackendError("upstream_unreachable") }
+        } catch {
+            if managed != nil { health = nil }
+            throw BrowserBackendError("upstream_unreachable")
+        }
     }
 }

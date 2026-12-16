@@ -1575,6 +1575,8 @@ final class InstalledChromeFlowTests: InstallerTestCase {
         let backend = PlaywrightBackend(managed: ManagedPlaywrightLocator(root: root, chrome: chrome.checker()))
         let summary = await backend.engineSummary
         XCTAssertEqual(summary?.text, "chrome: system 157.0.8103.79")
+        let st = await backend.status()
+        XCTAssertEqual(st, .ready)
         let router = BrowserRouter(playwright: backend, store: MemoryPreferenceStore(), log: { _ in })
         let report = await router.report()
         XCTAssertEqual(report.backends.first?.engine, "chrome: system 157.0.8103.79")

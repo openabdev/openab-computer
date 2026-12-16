@@ -136,7 +136,7 @@ final class PortOwnerProbeTests: XCTestCase {
         XCTAssertEqual(probe.asked.first, BrowserUpstreamURL.Endpoint(family: .v6, port: s.port))
     }
 
-    func testOwnerSuccessIsReusedBrieflyAndFailureIsNeverCached() async throws {
+    func testOwnerCheckRunsOnEveryUseAndNeverCaches() async throws {
         let s = try fake(); defer { s.stop() }
         let clock = TestClock()
         let probe = FakePortOwnerProbe(result: PortOwner(pid: 7, uid: 501, name: "node"))
@@ -144,13 +144,20 @@ final class PortOwnerProbeTests: XCTestCase {
                                   endpoint: .init(family: .v4, port: s.port), probe: probe, trust: .operatorFlag, euid: 501,
                                   clock: { clock.date() })
         _ = await b.status(); _ = await b.tools(); _ = await b.tools()
-        XCTAssertEqual(probe.asked.count, 1)
-        clock.advance(3)
-        _ = await b.tools()
-        XCTAssertEqual(probe.asked.count, 2)
-        probe.result = nil; clock.advance(3)
+        XCTAssertEqual(probe.asked.count, 3)
+        // A listener swap to another uid must fail closed immediately without waiting for any TTL.
+        probe.result = PortOwner(pid: 8, uid: 502, name: "other")
+        do {
+            _ = try await b.call("browser_navigate", arguments: [:])
+            XCTFail("expected listener_owner_mismatch")
+        } catch let err as BrowserBackendError {
+            XCTAssertEqual(err.errorClass, "listener_owner_mismatch")
+            XCTAssertTrue(err.setupLost)
+        }
+        XCTAssertEqual(probe.asked.count, 4)
+        probe.result = nil
         _ = await b.tools(); _ = await b.tools()
-        XCTAssertEqual(probe.asked.count, 4, "a failed check must not be cached")
+        XCTAssertEqual(probe.asked.count, 6, "a failed check must not be cached")
     }
 
     func testToolListKeepsLastKnownOnATransientFailure() async throws {

@@ -131,7 +131,7 @@ final class SysInfoToolTests: XCTestCase {
         let coldBrowser = try XCTUnwrap(coldResult.structured?["capabilities"]?["browser"]?.objectValue)
         XCTAssertEqual(coldBrowser["status"]?.stringValue, "unknown")
         XCTAssertEqual(coldBrowser["probed"]?.boolValue, false)
-        XCTAssertEqual(coldBrowser["evidence"]?.stringValue, "browser_not_started")
+        XCTAssertEqual(coldBrowser["evidence"]?.stringValue, "browser_router_not_checked")
 
         // After an actual health check/call, it becomes ok / probed: true.
         _ = await backend.status()

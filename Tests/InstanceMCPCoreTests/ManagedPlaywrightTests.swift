@@ -470,4 +470,229 @@ final class ManagedInstallChangeTests: XCTestCase {
         await backend.shutdown()
         XCTAssertEqual(events.all.last, "shutdown t2")
     }
+
+    func testPeekStatusNeverReportsReadyBeforeHealthCheckAndDoesNotCreateDirectories() async throws {
+        let t = try InstallTree()
+        let fm = FileManager.default
+        let profile = t.root.appendingPathComponent("profile")
+        let output = t.root.appendingPathComponent("output")
+        try? fm.removeItem(at: profile)
+        try? fm.removeItem(at: output)
+        let backend = PlaywrightBackend(managed: t.locator)
+        let peek = await backend.peekStatus()
+        XCTAssertNil(peek, "a never-checked install must not report ready")
+        XCTAssertFalse(fm.fileExists(atPath: profile.path), "peekStatus must not create profile/")
+        XCTAssertFalse(fm.fileExists(atPath: output.path), "peekStatus must not create output/")
+        await backend.shutdown()
+    }
+
+    func testPeekStatusDoesNotBlockOnInstallChangeShutdown() async throws {
+        final class SlowShutdownTransport: PlaywrightTransport, @unchecked Sendable {
+            let events: EventLog
+            init(_ events: EventLog) { self.events = events }
+            func healthCheck() async throws {}
+            func listTools() async throws -> [JSONValue] { [] }
+            func callTool(_ name: String, arguments: JSONValue) async throws -> JSONValue { .object([:]) }
+            func shutdown() async {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                events.add("slow_shutdown_done")
+            }
+        }
+        let t = try InstallTree()
+        let events = EventLog()
+        let n = NSLock(); nonisolated(unsafe) var count = 0
+        let backend = PlaywrightBackend(managed: t.locator, makeTransport: { _, _, _ in
+            let i = n.withLock { count += 1; return count }
+            if i == 1 { return SlowShutdownTransport(events) }
+            return RecordingTransport("t\(i)", events)
+        })
+        let s1 = await backend.status()
+        XCTAssertEqual(s1, .ready)
+
+        let fm = FileManager.default
+        try fm.copyItem(at: t.root.appendingPathComponent("1.0"), to: t.root.appendingPathComponent("2.0"))
+        try "{\"version\":\"2.0\",\"chromiumExecutable\":\"chromium/chrome\"}"
+            .write(to: t.root.appendingPathComponent("install.json"), atomically: true, encoding: .utf8)
+
+        let t0 = Date()
+        let peek = await backend.peekStatus()
+        let elapsed = Date().timeIntervalSince(t0)
+        XCTAssertNil(peek)
+        XCTAssertLessThan(elapsed, 0.5, "peekStatus must not block on old-transport shutdown")
+        XCTAssertFalse(events.all.contains("slow_shutdown_done"))
+        await backend.shutdown()
+    }
+
+    func testStatusAndToolsDoNotReportReadyWhileRestartingOrLatched() async throws {
+        final class StateTransport: PlaywrightTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private var _latched = false
+            private var _restarting = false
+            var isLatched: Bool { get async { lock.withLock { _latched } } }
+            var isRestarting: Bool { get async { lock.withLock { _restarting } } }
+            func setRestarting(_ v: Bool) { lock.withLock { _restarting = v } }
+            func setLatched(_ v: Bool) { lock.withLock { _latched = v } }
+            func healthCheck() async throws {
+                if await isLatched { throw PlaywrightTransportError(errorClass: "playwright_unavailable") }
+                if await isRestarting { throw PlaywrightTransportError(errorClass: "playwright_restarting") }
+            }
+            func listTools() async throws -> [JSONValue] {
+                if await isLatched { throw PlaywrightTransportError(errorClass: "playwright_unavailable") }
+                if await isRestarting { throw PlaywrightTransportError(errorClass: "playwright_restarting") }
+                return [.object(["name": .string("browser_navigate")])]
+            }
+            func callTool(_ name: String, arguments: JSONValue) async throws -> JSONValue {
+                if await isLatched { throw PlaywrightTransportError(errorClass: "playwright_unavailable") }
+                if await isRestarting { throw PlaywrightTransportError(errorClass: "playwright_restarting") }
+                return .object([:])
+            }
+        }
+        let t = try InstallTree()
+        let st = StateTransport()
+        let backend = PlaywrightBackend(managed: t.locator, makeTransport: { _, _, _ in st })
+        let initialStatus = await backend.status()
+        XCTAssertEqual(initialStatus, .ready)
+        let initialTools = await backend.tools()
+        XCTAssertEqual(initialTools.count, 1)
+
+        // While restarting, cached health and toolCache must not report ready or cached tools.
+        st.setRestarting(true)
+        let restartingStatus = await backend.status()
+        XCTAssertEqual(restartingStatus, .unavailable("playwright_restarting"))
+        let restartingPeek = await backend.peekStatus()
+        XCTAssertEqual(restartingPeek, .unavailable("playwright_restarting"))
+        let restartingTools = await backend.tools()
+        XCTAssertTrue(restartingTools.isEmpty)
+
+        // While latched, cached health and toolCache must not report ready or cached tools.
+        st.setRestarting(false)
+        st.setLatched(true)
+        let latchedStatus = await backend.status()
+        XCTAssertEqual(latchedStatus, .unavailable("playwright_unavailable"))
+        let latchedPeek = await backend.peekStatus()
+        XCTAssertEqual(latchedPeek, .unavailable("playwright_unavailable"))
+        let latchedTools = await backend.tools()
+        XCTAssertTrue(latchedTools.isEmpty)
+        await backend.shutdown()
+    }
+
+    func testUninstallShutdownDoesNotRaceWithReinstallTransport() async throws {
+        final class SlowUninstallTransport: PlaywrightTransport, @unchecked Sendable {
+            let name: String
+            let events: EventLog
+            init(_ name: String, _ events: EventLog) { self.name = name; self.events = events; events.add("create \(name)") }
+            func healthCheck() async throws {}
+            func listTools() async throws -> [JSONValue] { [] }
+            func callTool(_ name: String, arguments: JSONValue) async throws -> JSONValue { .object([:]) }
+            func shutdown() async {
+                events.add("shutdown_start \(name)")
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                events.add("shutdown_end \(name)")
+            }
+        }
+        let t = try InstallTree()
+        let events = EventLog()
+        let n = NSLock(); nonisolated(unsafe) var count = 0
+        let backend = PlaywrightBackend(managed: t.locator, makeTransport: { _, _, _ in
+            let i = n.withLock { count += 1; return count }
+            return SlowUninstallTransport("t\(i)", events)
+        })
+        let s1 = await backend.status()
+        XCTAssertEqual(s1, .ready)
+
+        // Simulate uninstall (remove install.json) and concurrent shutdown + reinstall.
+        let manifestURL = t.root.appendingPathComponent("install.json")
+        let manifestData = try Data(contentsOf: manifestURL)
+        try FileManager.default.removeItem(at: manifestURL)
+
+        let shutTask = Task { await backend.shutdown() }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        // Reinstall while t1 is still shutting down.
+        try manifestData.write(to: manifestURL)
+        let statusTask = Task { await backend.status() }
+        await shutTask.value
+        let s2 = await statusTask.value
+        XCTAssertEqual(s2, .ready)
+        // t2 must be created only after t1 finished shutting down.
+        let endIdx = try XCTUnwrap(events.all.firstIndex(of: "shutdown_end t1"))
+        let create2Idx = try XCTUnwrap(events.all.firstIndex(of: "create t2"))
+        XCTAssertLessThan(endIdx, create2Idx, "new transport must not be created while old transport is still shutting down")
+        // Verify t2 is still the active transport (not wiped by shutTask).
+        _ = await backend.status()
+        XCTAssertEqual(events.all.filter { $0.hasPrefix("create ") }, ["create t1", "create t2"])
+        await backend.shutdown()
+    }
+
+    func testHangNoteFailureWaitsForTerminateBeforeStartingReplacement() async throws {
+        final class SlowTerminateChild: ManagedChild, @unchecked Sendable {
+            let script = ScriptedChannel()
+            var channel: any StdioChannel { script }
+            private let lock = NSLock()
+            private var _exit: ExitInfo?
+            let events: EventLog
+            let name: String
+            var stderrClass: StderrClass?
+            var hasExited: Bool { lock.withLock { _exit != nil } }
+            var exitInfo: ExitInfo? { lock.withLock { _exit } }
+            init(_ name: String, _ events: EventLog, hangOnCall: Bool) {
+                self.name = name; self.events = events
+                events.add("launch \(name)")
+                script.onSend = { [script] v in
+                    guard let id = v["id"]?.intValue else { return }
+                    let m = v["method"]?.stringValue
+                    if hangOnCall && (m == "tools/call" || m == "ping") {
+                        return   // simulate hang
+                    }
+                    let result = m == "tools/call" ? "{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}" : "{}"
+                    script.feed("{\"jsonrpc\":\"2.0\",\"id\":\(id),\"result\":\(result)}\n")
+                }
+            }
+            func terminate() async {
+                events.add("term_start \(name)")
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                lock.withLock { _exit = .exited(0) }
+                script.finish()
+                events.add("term_end \(name)")
+            }
+        }
+        final class SeqLauncher: ChildLauncher, @unchecked Sendable {
+            let events: EventLog
+            private let lock = NSLock(); private var n = 0
+            init(_ events: EventLog) { self.events = events }
+            func launch(_ spec: ManagedLaunchSpec) throws -> any ManagedChild {
+                let i = lock.withLock { n += 1; return n }
+                return SlowTerminateChild("c\(i)", events, hangOnCall: i == 1)
+            }
+        }
+
+        let events = EventLog()
+        let clock = TestClock()
+        let t = ManagedPlaywrightTransport(
+            spec: dummySpec,
+            launcher: SeqLauncher(events),
+            initializeTimeout: 1,
+            healthTimeout: 0.05,
+            callTimeout: 0.05,
+            clock: { clock.date() }
+        )
+        try await t.healthCheck()
+
+        // Trigger hang in callTool -> noteFailure clears child and awaits terminate() (250ms).
+        let call1 = Task {
+            _ = try? await t.callTool("browser_navigate", arguments: [:])
+        }
+        try await Task.sleep(nanoseconds: 120_000_000)
+        // Advance clock past the 1s backoff while c1.terminate() is still running!
+        clock.advance(2)
+        let call2 = Task {
+            try await t.healthCheck()
+        }
+        await call1.value
+        try await call2.value
+
+        let termEnd1 = try XCTUnwrap(events.all.firstIndex(of: "term_end c1"))
+        let launch2 = try XCTUnwrap(events.all.firstIndex(of: "launch c2"))
+        XCTAssertLessThan(termEnd1, launch2, "replacement child must not launch while hung child is still terminating")
+        await t.shutdown()
+    }
 }

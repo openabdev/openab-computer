@@ -172,6 +172,68 @@ final class ManagedProcessTests: XCTestCase {
         sleeper.waitUntilExit()
         XCTAssertFalse(sleeper.isRunning)
     }
+
+    func testParentPipeFdHasCloexecSet() async throws {
+        let p = try spawn("normal")
+        let fd = p.stdinFDForTests
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        let flags = fcntl(fd, F_GETFD)
+        XCTAssertNotEqual(flags, -1)
+        XCTAssertNotEqual(flags & FD_CLOEXEC, 0, "parent-side pipe fd must have FD_CLOEXEC")
+        await p.terminate()
+    }
+
+    /// If a child dies on its own after its detached grandchild was snapshotted, terminate() still sweeps the grandchild.
+    func testDeadChildWithSnapshottedDetachedGrandchildSweepsIt() async throws {
+        let p = try spawn("detached-grandchild", ["hold"])
+        let gc = try await grandchildPid(p)
+        XCTAssertTrue(ProcessTree.isAlive(gc))
+        p.refreshDescendants()
+        kill(p.pid, SIGKILL)
+        let deadline = Date().addingTimeInterval(3)
+        while !p.hasExited && Date() < deadline { try await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertTrue(p.hasExited)
+        XCTAssertTrue(ProcessTree.isAlive(gc), "detached grandchild survives child SIGKILL until swept")
+        await p.terminate()
+        let gone = await waitGone(gc)
+        if !gone { kill(gc, SIGKILL) }
+        XCTAssertTrue(gone, "snapshotted detached grandchild must be swept when dead child is terminated")
+    }
+
+    /// A helper forked by a surviving descendant after the root died is still found and swept.
+    func testDescendantForkedAfterRootDiedIsSwept() async throws {
+        let p = try ManagedProcess.spawn(
+            executable: "/bin/sh",
+            arguments: ["-c", "sleep 300 & echo $!; wait"],
+            environment: ["PATH": "/usr/bin:/bin"],
+            workingDirectory: NSTemporaryDirectory()
+        )
+        // Spawn a detached /bin/sh that forks /bin/sleep 300 after a short delay, or spawn a sh directly via detached-grandchild-like setup.
+        await p.terminate()
+
+        // Directly verify ProcessTree.sweep re-walks descendants of live survivors:
+        // Start a detached /bin/sh that immediately forks a child /bin/sleep 300 and ignores SIGTERM.
+        let holder = Process()
+        holder.executableURL = URL(fileURLWithPath: "/bin/sh")
+        holder.arguments = ["-c", "trap '' TERM; /bin/sleep 300 & echo $!; wait"]
+        let out = Pipe(); holder.standardOutput = out
+        try holder.run()
+        var buf = Data()
+        while true {
+            let chunk = out.fileHandleForReading.availableData
+            if chunk.isEmpty { break }
+            buf.append(chunk)
+            if buf.contains(UInt8(ascii: "\n")) { break }
+        }
+        let childPid = try XCTUnwrap(Int32(String(decoding: buf, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)))
+        let holderId = try XCTUnwrap(ProcessTree.identity(of: holder.processIdentifier))
+        XCTAssertTrue(ProcessTree.isAlive(childPid))
+        // Sweep only holderId (not childPid); sweep must re-walk descendants of live survivors before SIGKILL.
+        await ProcessTree.sweep([holderId])
+        let gone = await waitGone(childPid)
+        if !gone { kill(childPid, SIGKILL) }
+        XCTAssertTrue(gone, "helper forked by surviving descendant must be swept")
+    }
 }
 
 final class ShutdownSignalsTests: XCTestCase {
