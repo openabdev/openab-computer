@@ -62,10 +62,8 @@ if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "create-owner
     Task {
         defer { semaphore.signal() }
         let attach = AttachManager(
-            grantStore: nil,
-            ownerStore: nil,
-            ownerGate: LocalAuthOwnerGate(),
-            ownerMaxSeconds: AttachManager.ownerGrantMaxSeconds
+            server: MCPServer(name: "oab-computer", version: version, instructions: ""),
+            ownerGate: LocalAuthOwnerGate()
         )
         do {
             let pairing = try await OwnerPairingCodeCLI.run(parsed, attach: attach)
