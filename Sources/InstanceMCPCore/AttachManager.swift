@@ -440,8 +440,16 @@ public actor AttachManager {
                 throw Failure.badRequest("session must match [a-z0-9-]{1,32}")
             }
         }
-        let peer = expectedPrincipal?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedPeer = (peer?.isEmpty == false) ? peer : nil
+        let normalizedPeer: String?
+        if let rawPeer = expectedPrincipal {
+            let trimmed = rawPeer.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                throw Failure.badRequest("expected_principal must not be empty")
+            }
+            normalizedPeer = trimmed
+        } else {
+            normalizedPeer = nil
+        }
         let outcome = await ownerGate.authorize(
             reason: normalizedHint.map { "Create one-time owner pairing code for session \($0)" }
                 ?? "Create a one-time owner pairing code for this Mac")

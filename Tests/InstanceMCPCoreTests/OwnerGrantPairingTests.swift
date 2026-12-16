@@ -544,6 +544,19 @@ final class OwnerGrantPairingTests: XCTestCase {
             await mgr.revoke(row.id)
         }
     }
+
+    func testEmptyOrWhitespaceExpectedPrincipalIsRejected() async throws {
+        let gate = FakeOwnerGate(.allowed)
+        let mgr = AttachManager(server: testServer(), ownerGate: gate)
+        for bad in ["", "   ", "\n\t "] {
+            do {
+                _ = try await mgr.createOwnerPairingCode(ttl: 3600, expectedPrincipal: bad)
+                XCTFail("expected badRequest for empty/whitespace expectedPrincipal")
+            } catch let f as AttachManager.Failure {
+                XCTAssertEqual(f, .badRequest("expected_principal must not be empty"))
+            }
+        }
+    }
 }
 
 private final class MemoryGrantStore: GrantStore, @unchecked Sendable {
