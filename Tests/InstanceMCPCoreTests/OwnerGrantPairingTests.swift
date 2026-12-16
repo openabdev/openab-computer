@@ -564,7 +564,13 @@ final class OwnerGrantPairingTests: XCTestCase {
         let mgr = AttachManager(
             server: testServer(),
             ownerGate: gate,
+            mint: { _, _, _, ttl in ("secret-431", ttl) },
             tailnetHostVerifier: { host in await verifier.verify(host) }
+        )
+        let endpoint = MCPHTTPEndpoint(
+            server: testServer(),
+            auth: AuthPolicy(bearerToken: "tok"),
+            attach: mgr
         )
 
         // 1) Empty UI field / omitted CLI flag -> bearer default (expectedPrincipal == nil).
@@ -574,16 +580,20 @@ final class OwnerGrantPairingTests: XCTestCase {
         XCTAssertNil(cliBearer.expectedPrincipal)
         let bearerCode = try await OwnerPairingCodeCLI.run(cliBearer, attach: mgr)
         XCTAssertNil(bearerCode.expectedPrincipal)
-        let bearerRedeem = await mgr.redeemOwnerPairingCode(
-            code: bearerCode.code,
-            runtimeURL: URL(string: "wss://sb.tail1234.ts.net/ws")!,
-            session: "any-sess",
-            principal: "anyone@example.com"
-        )
-        guard case .ok(let bearerGrant) = bearerRedeem else {
-            return XCTFail("expected bearer code to redeem for any principal, got \(bearerRedeem)")
+        let bearerBody = try JSONSerialization.data(withJSONObject: [
+            "pairing_code": bearerCode.code,
+            "runtime": "wss://sb.tail1234.ts.net/ws",
+            "session": "any-sess",
+            "secret": "sec-bearer",
+            "legacy_slot": true,
+            "ttl_secs": 3600,
+        ])
+        let bearerReq = HTTPRequest(method: "POST", path: "/attach", headers: ["content-type": "application/json"], body: bearerBody)
+        let bearerRedeem = await endpoint.handle(bearerReq, remoteIsLoopback: false, direct: true, peerNode: "anyone@example.com")
+        XCTAssertEqual(bearerRedeem.status, 202)
+        if let id = (try? JSONSerialization.jsonObject(with: bearerRedeem.body) as? [String: Any])?["id"] as? String {
+            await mgr.revoke(id)
         }
-        await mgr.revoke(bearerGrant.id)
 
         // 2) Whitespace-only UI input / CLI flag must NOT silently downgrade to bearer.
         let uiWhitespace = OwnerPairingCodeInput(rawSession: "", rawExpectedPrincipal: "   \t ", duration: 3600)
@@ -614,27 +624,23 @@ final class OwnerGrantPairingTests: XCTestCase {
         let boundCode = try await OwnerPairingCodeCLI.run(cliBound, attach: mgr)
         XCTAssertEqual(boundCode.expectedPrincipal, "alice@example.com")
 
-        let mismatch = await mgr.redeemOwnerPairingCode(
-            code: boundCode.code,
-            runtimeURL: URL(string: "wss://sb.tail1234.ts.net/ws")!,
-            session: "s1",
-            principal: "bob@example.com"
-        )
-        guard case .failure(let mismatchFailure) = mismatch else {
-            return XCTFail("expected mismatch failure for bob@example.com")
-        }
-        XCTAssertEqual(mismatchFailure.status, 403)
+        let boundBody = try JSONSerialization.data(withJSONObject: [
+            "pairing_code": boundCode.code,
+            "runtime": "wss://sb.tail1234.ts.net/ws",
+            "session": "s1",
+            "secret": "sec-bound",
+            "legacy_slot": true,
+            "ttl_secs": 3600,
+        ])
+        let boundReq = HTTPRequest(method: "POST", path: "/attach", headers: ["content-type": "application/json"], body: boundBody)
+        let mismatch = await endpoint.handle(boundReq, remoteIsLoopback: false, direct: true, peerNode: "bob@example.com")
+        XCTAssertEqual(mismatch.status, 403)
 
-        let matched = await mgr.redeemOwnerPairingCode(
-            code: boundCode.code,
-            runtimeURL: URL(string: "wss://sb.tail1234.ts.net/ws")!,
-            session: "s1",
-            principal: "alice@example.com"
-        )
-        guard case .ok(let boundGrant) = matched else {
-            return XCTFail("expected bound code to redeem for alice@example.com, got \(matched)")
+        let matched = await endpoint.handle(boundReq, remoteIsLoopback: false, direct: true, peerNode: "alice@example.com")
+        XCTAssertEqual(matched.status, 202)
+        if let id = (try? JSONSerialization.jsonObject(with: matched.body) as? [String: Any])?["id"] as? String {
+            await mgr.revoke(id)
         }
-        await mgr.revoke(boundGrant.id)
     }
 }
 
