@@ -1,0 +1,23 @@
+name: Swift Retry-After 60s soak (self-hosted)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 9 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  retry-after-soak:
+    name: 60s Retry-After TIME_WAIT soak (Tart)
+    runs-on: [self-hosted, macOS, ARM64, ci-selfhosted]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Run 60s Retry-After TIME_WAIT soak
+        env:
+          OAB_SOAK_SECONDS: "60"
+        run: swift test --filter testSameIdRapidReconnectSoakNoTimeWaitStorm
