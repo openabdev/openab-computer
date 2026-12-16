@@ -582,8 +582,14 @@ impl Supervisor {
             Err(class) => {
                 // Not a failure of the child: a host with no verified mechanism starts nothing.
                 if let Ok(root) = self.root() {
-                    let _ = run_record::latch_set(&root);
-                    let _ = run_record::refusal_set(&root, class);
+                    if let Err(e) = run_record::latch_set(&root) {
+                        eprintln!("child: latch_set failed: {e:?}");
+                    }
+                    if run_record::DAEMON_STATUSES.contains(&class) {
+                        if let Err(e) = run_record::daemon_status_set(&root, class) {
+                            eprintln!("child: daemon_status_set({class}) failed: {e:?}");
+                        }
+                    }
                 }
                 g.health.permanent(class);
                 return Err(class);
@@ -825,21 +831,36 @@ impl Supervisor {
     /// Runs the containment self-test now if it has not run, and records a failure as the latch
     /// (`browser status --retry` clears it) so the answer is the same whether a call came first.
     pub fn verify_now(&self) {
+        let pre = self.root().ok().map(|root| {
+            let id = run_record::daemon_status_read_id(&root).map(|(_, id)| id);
+            let unreadable =
+                run_record::daemon_status_get(&root) == run_record::SlotStatus::Unreadable;
+            (root, id, unreadable)
+        });
         match self.avail.get() {
             Ok(_) => {
-                if let Ok(root) = self.root() {
-                    if matches!(
-                        run_record::refusal_get(&root).as_deref(),
-                        Some("daemon_not_unit_main" | "containment_unverified")
-                    ) {
-                        let _ = run_record::refusal_clear(&root);
+                if let Some((root, id, unreadable)) = pre {
+                    if let Some(id) = id {
+                        if let Err(e) = run_record::daemon_status_clear_if(&root, &id) {
+                            eprintln!("child: daemon_status_clear_if failed: {e:?}");
+                        }
+                    } else if unreadable {
+                        if let Err(e) = run_record::daemon_status_clear(&root) {
+                            eprintln!("child: daemon_status_clear failed: {e:?}");
+                        }
                     }
                 }
             }
             Err(class) => {
                 if let Ok(root) = self.root() {
-                    let _ = run_record::latch_set(&root);
-                    let _ = run_record::refusal_set(&root, class);
+                    if let Err(e) = run_record::latch_set(&root) {
+                        eprintln!("child: latch_set failed: {e:?}");
+                    }
+                    if run_record::DAEMON_STATUSES.contains(&class) {
+                        if let Err(e) = run_record::daemon_status_set(&root, class) {
+                            eprintln!("child: daemon_status_set({class}) failed: {e:?}");
+                        }
+                    }
                 }
                 if let Ok(mut g) = self.inner.lock() {
                     g.health.permanent(class);

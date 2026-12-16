@@ -11,8 +11,8 @@
 //!   or staging directory of the root, the sweep's own rule) holds. `not_running`, `none`,
 //!   `tcp=N udp=N unix=N unix_outside=N tmpdir=S result=pass|fail` (see `listeners_word`) or
 //!   `unknown` when a table cannot be read.
-//! - `refusal`: `none`, `launch_refused`, `sandbox_unavailable`, `daemon_not_unit_main`, or
-//!   `containment_unverified`.
+//! - `refusal`: `none`, `launch_refused`, `sandbox_unavailable`, `daemon_not_unit_main`,
+//!   `containment_unverified`, or `unreadable`.
 //!
 //! L4 adds four more, appended after those so existing readers keep their order:
 //!
@@ -172,13 +172,22 @@ pub fn gather(
     } else {
         "no"
     };
-    let opened_root = Root::open(base, false).ok().flatten();
-    if let Some(root) = opened_root.as_ref() {
+    if let Ok(Some(root)) = Root::open(base, false) {
         if retry {
-            run_record::latch_clear(root);
+            run_record::latch_clear(&root);
         }
-        x.refusal = run_record::refusal_get(root).unwrap_or_else(|| "none".into());
-        x.run_records = run_record::state(root).word().into();
+        x.refusal = match (
+            run_record::refusal_status(&root),
+            run_record::daemon_status_get(&root),
+        ) {
+            (run_record::SlotStatus::Class(c), _) => c,
+            (_, run_record::SlotStatus::Class(c)) => c,
+            (run_record::SlotStatus::Unreadable, _) | (_, run_record::SlotStatus::Unreadable) => {
+                "unreadable".into()
+            }
+            (run_record::SlotStatus::Absent, run_record::SlotStatus::Absent) => "none".into(),
+        };
+        x.run_records = run_record::state(&root).word().into();
         let pids = tree_pids(root.abs_path());
         let tmp = crate::child::RuntimeTmp::expected_path(root.abs_path());
         let tmp_state = procnet::tmp_state(&tmp, rustix::process::geteuid().as_raw());
@@ -202,27 +211,12 @@ pub fn gather(
                 x.hardening_base = m.tiers.base_state().into();
                 x.hardening_mount = m.tiers.mount_state().into();
                 x.hardening_unverified = m.tiers.unverified_text();
-                if let Some(root) = opened_root.as_ref() {
-                    if matches!(
-                        x.refusal.as_str(),
-                        "daemon_not_unit_main" | "containment_unverified"
-                    ) {
-                        let _ = run_record::refusal_clear(root);
-                        x.refusal = "none".into();
-                    }
-                }
             }
-            Err(class) => {
+            Err(_) => {
                 x.containment = "unverified".to_string();
                 x.hardening_base = "unverified".to_string();
                 x.hardening_mount = "unverified".to_string();
                 x.hardening_unverified = "unverified".to_string();
-                if run_record::REFUSALS.contains(&class) {
-                    if let Some(root) = opened_root.as_ref() {
-                        let _ = run_record::refusal_set(root, class);
-                    }
-                    x.refusal = class.to_string();
-                }
             }
         }
     }

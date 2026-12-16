@@ -869,3 +869,63 @@ fn a_run_directory_too_full_to_sweep_is_its_own_class_and_starts_nothing() {
     // It is not a failure of the child: nothing is latched.
     assert!(!run_record::latch_is_set(&fx.root()));
 }
+
+#[test]
+fn verify_now_persists_and_clears_daemon_status_without_clobbering_concurrent_writes() {
+    struct HookMech {
+        root: state::Root,
+    }
+    impl Mechanism for HookMech {
+        fn verify(&self) -> Result<Mode, &'static str> {
+            run_record::refusal_set(&self.root, "sandbox_unavailable").unwrap();
+            run_record::daemon_status_set(&self.root, UNVERIFIED).unwrap();
+            Ok(SYSTEMD)
+        }
+        fn spawn(&self, _: Mode, _: crate::containment::SpawnKind, _: &crate::containment::Launch) -> std::io::Result<crate::containment::Spawned> {
+            unreachable!()
+        }
+        fn stop_unit(&self, _: &str) {}
+    }
+
+    let fx = Fx::new(GOOD);
+    let probe_fn = || Ok(SYSTEMD);
+    let empty_tables = crate::procnet::Tables(std::collections::HashMap::new());
+
+    // 1) Failing verify_now records daemon_status.json and probe::gather reports it.
+    let s_fail = sup(&fx, Err(UNVERIFIED));
+    s_fail.sup.verify_now();
+    let status = crate::probe::gather(fx.t.base(), false, None, &empty_tables, &probe_fn);
+    assert_eq!(status.refusal, UNVERIFIED);
+
+    // 2) Interleaving during verify_now: seed daemon_not_unit_main, then during avail.get()
+    // write both D17 sandbox_unavailable (refusal.json) and a newer containment_unverified
+    // (daemon_status.json) before returning Ok(SYSTEMD). Neither may be clobbered.
+    let root = fx.root();
+    run_record::daemon_status_set(&root, "daemon_not_unit_main").unwrap();
+    let cfg = Config::production(fx.t.base());
+    let s_ok = Supervisor::new(
+        cfg,
+        Arc::new(Availability::new(Arc::new(HookMech { root: fx.root() }))),
+    );
+    s_ok.verify_now();
+    assert_eq!(
+        run_record::refusal_get(&root).as_deref(),
+        Some("sandbox_unavailable")
+    );
+    assert_eq!(
+        run_record::daemon_status_get(&root),
+        run_record::SlotStatus::Class(UNVERIFIED.into())
+    );
+
+    // 3) Uncontested verify_now(Ok) clears daemon_status.json while preserving refusal.json.
+    let s_clean = sup(&fx, Ok(SYSTEMD));
+    s_clean.sup.verify_now();
+    assert_eq!(
+        run_record::daemon_status_get(&root),
+        run_record::SlotStatus::Absent
+    );
+    assert_eq!(
+        run_record::refusal_get(&root).as_deref(),
+        Some("sandbox_unavailable")
+    );
+}

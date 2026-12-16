@@ -212,20 +212,49 @@ fn a_refusal_is_one_of_two_classes_and_is_not_a_run_record() {
     assert_eq!(refusal_get(&root).as_deref(), Some("launch_refused"));
     refusal_set(&root, "sandbox_unavailable").unwrap();
     assert_eq!(refusal_get(&root).as_deref(), Some("sandbox_unavailable"));
-    refusal_set(&root, "daemon_not_unit_main").unwrap();
-    assert_eq!(refusal_get(&root).as_deref(), Some("daemon_not_unit_main"));
-    refusal_set(&root, "containment_unverified").unwrap();
     assert_eq!(
-        refusal_get(&root).as_deref(),
-        Some("containment_unverified")
+        refusal_set(&root, "daemon_not_unit_main").err(),
+        Some(Fail("run_record_invalid"))
     );
-    assert!(refusal_clear(&root));
-    assert_eq!(refusal_get(&root), None);
-    assert!(!refusal_clear(&root));
+    assert_eq!(
+        refusal_set(&root, "containment_unverified").err(),
+        Some(Fail("run_record_invalid"))
+    );
     assert!(live(&root).is_empty());
     assert_eq!(crate::state::live_run_records(&root), 0);
     let text = std::fs::read_to_string(run_dir(&t).join(REFUSAL_NAME)).unwrap();
     assert!(text.len() < 100, "{text}");
+
+    // Daemon status slot is isolated from D17 refusal.json.
+    assert_eq!(daemon_status_get(&root), SlotStatus::Absent);
+    assert_eq!(
+        daemon_status_set(&root, "launch_refused").err(),
+        Some(Fail("run_record_invalid"))
+    );
+    daemon_status_set(&root, "daemon_not_unit_main").unwrap();
+    assert_eq!(
+        daemon_status_get(&root),
+        SlotStatus::Class("daemon_not_unit_main".into())
+    );
+    let (_, old_id) = daemon_status_read_id(&root).unwrap();
+    daemon_status_set(&root, "containment_unverified").unwrap();
+    // CAS clear with stale Stat preserves the newer daemon_status record.
+    assert!(!daemon_status_clear_if(&root, &old_id).unwrap());
+    assert_eq!(
+        daemon_status_get(&root),
+        SlotStatus::Class("containment_unverified".into())
+    );
+    // Corrupt/oversized/non-regular records surface as Unreadable and do not wedge set/clear.
+    std::fs::write(run_dir(&t).join(DAEMON_STATUS_NAME), b"{corrupt").unwrap();
+    assert_eq!(daemon_status_get(&root), SlotStatus::Unreadable);
+    daemon_status_set(&root, "daemon_not_unit_main").unwrap();
+    assert_eq!(
+        daemon_status_get(&root),
+        SlotStatus::Class("daemon_not_unit_main".into())
+    );
+    assert!(daemon_status_clear(&root).unwrap());
+    assert_eq!(daemon_status_get(&root), SlotStatus::Absent);
+    assert!(!daemon_status_clear(&root).unwrap());
 }
 
 fn put_junk(t: &TempDir, n: usize) {
