@@ -18,10 +18,11 @@ use std::time::Duration;
 use rustix::termios::{self, LocalModes, OptionalActions, Termios};
 use serde_json::{json, Value};
 
+use crate::attach::owner_auth::DEFAULT_PAIRING_CODE_TTL_SECS;
 use crate::owner_passphrase;
-use crate::owner_socket::{self, DEFAULT_TTL_SECS, ROUTE};
+use crate::owner_socket::{self, DEFAULT_TTL_SECS, PAIRING_CODE_ROUTE, ROUTE};
 
-const USAGE: &str = "usage: oab-computer owner create --runtime wss://HOST[:PORT] --session NAME [--ttl-secs N]\n       oab-computer owner init-passphrase";
+const USAGE: &str = "usage: oab-computer owner create --runtime wss://HOST[:PORT] --session NAME [--ttl-secs N]\n       oab-computer owner pairing-code create [--session NAME] [--ttl-secs N] [--code-ttl-secs N]\n       oab-computer owner init-passphrase";
 const PASSPHRASE_PROMPT: &str = "Owner passphrase (typed without echo): ";
 const PROMPT: &str = "Attach secret minted at the pod (typed without echo): ";
 const MAX_PASSPHRASE: usize = 1024;
@@ -33,6 +34,9 @@ const CTRL_C: u8 = 0x03;
 pub fn run(args: &[String]) -> i32 {
     if args == ["init-passphrase"] {
         return init_passphrase();
+    }
+    if args.first().map(String::as_str) == Some("pairing-code") {
+        return run_pairing_code(&args[1..]);
     }
     if args.first().map(String::as_str) != Some("create") {
         eprintln!("{USAGE}");
@@ -111,7 +115,95 @@ pub(crate) fn create(
         "passphrase": passphrase,
     })
     .to_string();
-    send(socket, &body)
+    send_to(socket, ROUTE, &body)
+}
+
+fn run_pairing_code(args: &[String]) -> i32 {
+    if args.first().map(String::as_str) != Some("create") {
+        eprintln!("{USAGE}");
+        return 2;
+    }
+    let mut session = None;
+    let mut ttl_secs = DEFAULT_TTL_SECS;
+    let mut code_ttl_secs = DEFAULT_PAIRING_CODE_TTL_SECS;
+    let mut rest = args[1..].iter();
+    while let Some(flag) = rest.next() {
+        match (flag.as_str(), rest.next()) {
+            ("--session", Some(v)) => session = Some(v.clone()),
+            ("--ttl-secs", Some(v)) => match v.parse() {
+                Ok(n) => ttl_secs = n,
+                Err(_) => {
+                    eprintln!("--ttl-secs must be a whole number of seconds");
+                    return 2;
+                }
+            },
+            ("--code-ttl-secs", Some(v)) => match v.parse() {
+                Ok(n) => code_ttl_secs = n,
+                Err(_) => {
+                    eprintln!("--code-ttl-secs must be a whole number of seconds");
+                    return 2;
+                }
+            },
+            _ => {
+                eprintln!("{USAGE}");
+                return 2;
+            }
+        }
+    }
+    let Some(socket) = owner_socket::socket_path() else {
+        eprintln!("owner: no home directory to find the owner socket in");
+        return 1;
+    };
+    let stdin = std::io::stdin();
+    match create_pairing_code(
+        stdin.as_fd(),
+        &socket,
+        session.as_deref(),
+        ttl_secs,
+        code_ttl_secs,
+    ) {
+        Ok(answer) => {
+            let code = answer["pairing_code"].as_str().unwrap_or("");
+            let expires_in = answer["expires_in_secs"].as_u64().unwrap_or(0);
+            let grant_ttl = answer["ttl_secs"].as_u64().unwrap_or(0);
+            let session_suffix = answer["session"]
+                .as_str()
+                .map(|s| format!(" session {s}"))
+                .unwrap_or_default();
+            println!(
+                "owner pairing code created (valid for {expires_in} s, grant ttl {grant_ttl} s{session_suffix}): {code}"
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("owner: {e}");
+            1
+        }
+    }
+}
+
+/// Read the owner passphrase from `tty`, then ask the daemon at `socket` to create a one-time
+/// owner pairing code. Returns the daemon's answer. Nothing is sent when the passphrase is empty.
+pub(crate) fn create_pairing_code(
+    tty: BorrowedFd<'_>,
+    socket: &Path,
+    session: Option<&str>,
+    ttl_secs: u64,
+    code_ttl_secs: u64,
+) -> Result<Value, String> {
+    let passphrase = read_secret(tty, PASSPHRASE_PROMPT)?;
+    if passphrase.is_empty() {
+        return Err("owner passphrase must not be empty".into());
+    }
+    let mut payload = json!({
+        "ttl_secs": ttl_secs,
+        "code_ttl_secs": code_ttl_secs,
+        "passphrase": passphrase,
+    });
+    if let Some(s) = session {
+        payload["session"] = Value::String(s.to_string());
+    }
+    send_to(socket, PAIRING_CODE_ROUTE, &payload.to_string())
 }
 
 /// `owner init-passphrase`: store a new owner passphrase's hash and print the passphrase once.
@@ -203,7 +295,7 @@ fn write_all(tty: BorrowedFd<'_>, mut bytes: &[u8]) -> Result<(), String> {
 
 /// POST the body to the owner socket. A 201 returns the grant. Any other answer returns the daemon's
 /// error text. The body (which holds the attach secret) is never printed.
-fn send(socket: &Path, body: &str) -> Result<Value, String> {
+fn send_to(socket: &Path, route: &str, body: &str) -> Result<Value, String> {
     let mut conn = UnixStream::connect(socket).map_err(|e| {
         format!(
             "no owner socket at {} ({e}); is the daemon running?",
@@ -213,7 +305,7 @@ fn send(socket: &Path, body: &str) -> Result<Value, String> {
     conn.set_read_timeout(Some(Duration::from_secs(10)))
         .map_err(|e| format!("socket: {e}"))?;
     let request = format!(
-        "POST {ROUTE} HTTP/1.1\r\nHost: owner-socket\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST {route} HTTP/1.1\r\nHost: owner-socket\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     conn.write_all(request.as_bytes())

@@ -7,9 +7,13 @@
 //! socket (`owner_socket.rs`), and the allow-list, tailnet peer verification, and audit helpers here
 //! are called from there.
 
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::fs::File;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,6 +31,22 @@ pub(crate) const RUNTIME_REFUSED: &str =
 /// Longest lifetime of an owner grant, in seconds. Shared with Swift `AttachManager.ownerGrantMaxSeconds`
 /// and pinned by the `owner_ttl_cap` table in `conformance/owner_runtime_vectors.json`.
 pub(crate) const OWNER_GRANT_MAX_SECONDS: u64 = 365 * 24 * 3600;
+
+/// Default lifetime of a one-time owner pairing code, in seconds.
+/// Shared with Swift `AttachManager.defaultPairingCodeTTL` (`600`).
+pub(crate) const DEFAULT_PAIRING_CODE_TTL_SECS: u64 = 600;
+
+/// Prefix and entropy size for one-time owner pairing codes (`oabp_` + 16 random bytes as hex).
+pub(crate) const PAIRING_CODE_PREFIX: &str = "oabp_";
+pub(crate) const PAIRING_CODE_RANDOM_BYTES: usize = 16;
+
+/// Error messages shared with Swift `AttachManager.Failure` / `MCPHTTPEndpoint` and pinned in
+/// `conformance/pairing_code_vectors.json`.
+pub(crate) const PAIRING_CODE_INVALID_MESSAGE: &str =
+    "pairing code is invalid, expired, or already used";
+pub(crate) const PAIRING_DIRECT_REQUIRED_MESSAGE: &str =
+    "pairing code redemption requires a verified direct tailnet connection";
+pub(crate) const PAIRING_SESSION_MISMATCH_MESSAGE: &str = "session does not match pairing code";
 
 const TAILSCALE_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -236,4 +256,163 @@ pub(crate) fn notify(kind: &str, grant_id: &str, session: &str, runtime: &str, p
         "{}",
         owner_event_line(kind, grant_id, session, runtime, principal)
     );
+}
+
+/// A memory-only, single-use pairing code for creating an owner grant over direct `/attach`.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PairingCode {
+    pub(crate) code: String,
+    pub(crate) ttl_secs: u64,
+    pub(crate) session_hint: Option<String>,
+    pub(crate) expires_at_epoch_secs: u64,
+}
+
+impl fmt::Debug for PairingCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairingCode")
+            .field("code", &"<redacted>")
+            .field("ttl_secs", &self.ttl_secs)
+            .field("session_hint", &self.session_hint)
+            .field("expires_at_epoch_secs", &self.expires_at_epoch_secs)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RedeemError {
+    /// Missing, unknown, expired, already redeemed, or currently in-flight.
+    Invalid,
+    /// The code is valid and bound to a different session; caller may retry with the matching session.
+    SessionMismatch,
+}
+
+#[derive(Default)]
+struct PairingState {
+    codes: HashMap<String, PairingCode>,
+    in_flight: HashSet<String>,
+}
+
+/// Memory-only store for single-use owner pairing codes with an in-flight redemption guard (#429).
+#[derive(Default)]
+pub(crate) struct PairingCodeTable {
+    state: Mutex<PairingState>,
+}
+
+/// RAII guard for an in-flight pairing code redemption.
+///
+/// Dropping the guard without calling [`RedeemGuard::consume`] releases the in-flight lock while
+/// keeping the pairing code available for retry (e.g. when pre-grant validation or minting fails).
+pub(crate) struct RedeemGuard<'a> {
+    table: &'a PairingCodeTable,
+    code: String,
+    entry_ttl_secs: u64,
+    consumed: bool,
+}
+
+impl RedeemGuard<'_> {
+    pub(crate) fn entry_ttl_secs(&self) -> u64 {
+        self.entry_ttl_secs
+    }
+
+    pub(crate) fn consume(mut self) {
+        let mut state = self.table.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.codes.remove(&self.code);
+        state.in_flight.remove(&self.code);
+        self.consumed = true;
+    }
+}
+
+impl Drop for RedeemGuard<'_> {
+    fn drop(&mut self) {
+        if !self.consumed {
+            let mut state = self.table.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.in_flight.remove(&self.code);
+        }
+    }
+}
+
+impl PairingCodeTable {
+    /// Create and store a memory-only, single-use pairing code.
+    pub(crate) fn create(
+        &self,
+        ttl_secs: u64,
+        session_hint: Option<&str>,
+        code_ttl_secs: u64,
+        now: u64,
+    ) -> Result<PairingCode, String> {
+        if !owner_ttl_allowed(ttl_secs) {
+            return Err(format!("ttl_secs must be in 1..={OWNER_GRANT_MAX_SECONDS}"));
+        }
+        if code_ttl_secs == 0 {
+            return Err("pairing code ttl must be positive".into());
+        }
+        let normalized_hint = session_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref hint) = normalized_hint {
+            if !crate::attach::valid_session(hint) {
+                return Err("session must match ^[a-z0-9-]{1,32}$".into());
+            }
+        }
+        let token = generate_pairing_code()?;
+        let entry = PairingCode {
+            code: token.clone(),
+            ttl_secs,
+            session_hint: normalized_hint,
+            expires_at_epoch_secs: now.saturating_add(code_ttl_secs),
+        };
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.codes.retain(|_, c| now < c.expires_at_epoch_secs);
+        state.codes.insert(token, entry.clone());
+        Ok(entry)
+    }
+
+    /// Begin redeeming `code` for `session` at `now`, acquiring an in-flight guard so concurrent
+    /// redemptions of the same code cannot both succeed.
+    pub(crate) fn begin_redeem(
+        &self,
+        code: &str,
+        session: &str,
+        now: u64,
+    ) -> Result<RedeemGuard<'_>, RedeemError> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.codes.retain(|_, c| now < c.expires_at_epoch_secs);
+        if code.is_empty() || state.in_flight.contains(code) {
+            return Err(RedeemError::Invalid);
+        }
+        let Some(entry) = state.codes.get(code) else {
+            return Err(RedeemError::Invalid);
+        };
+        if now >= entry.expires_at_epoch_secs {
+            return Err(RedeemError::Invalid);
+        }
+        if let Some(ref hint) = entry.session_hint {
+            if session != hint {
+                return Err(RedeemError::SessionMismatch);
+            }
+        }
+        let entry_ttl_secs = entry.ttl_secs;
+        state.in_flight.insert(code.to_string());
+        Ok(RedeemGuard {
+            table: self,
+            code: code.to_string(),
+            entry_ttl_secs,
+            consumed: false,
+        })
+    }
+}
+
+fn generate_pairing_code() -> Result<String, String> {
+    let mut bytes = [0u8; PAIRING_CODE_RANDOM_BYTES];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|_| "failed to generate pairing code".to_string())?;
+    let mut out = String::with_capacity(PAIRING_CODE_PREFIX.len() + PAIRING_CODE_RANDOM_BYTES * 2);
+    out.push_str(PAIRING_CODE_PREFIX);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    Ok(out)
 }

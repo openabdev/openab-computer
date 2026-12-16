@@ -87,6 +87,7 @@ pub fn serve() {
         Some(path) => match crate::owner_socket::serve_at_dialing(
             &path,
             owner_table(),
+            pairing_codes(),
             Some(registry.clone()),
         ) {
             Ok(()) => eprintln!("owner: socket at {}", path.display()),
@@ -404,6 +405,15 @@ static OWNER_TABLE: OnceLock<Arc<OwnerTable>> = OnceLock::new();
 pub(crate) fn owner_table() -> Arc<OwnerTable> {
     OWNER_TABLE
         .get_or_init(|| Arc::new(OwnerTable::default()))
+        .clone()
+}
+
+/// The one in-memory pairing code table of this daemon (#429).
+static PAIRING_CODES: OnceLock<Arc<owner_auth::PairingCodeTable>> = OnceLock::new();
+
+pub(crate) fn pairing_codes() -> Arc<owner_auth::PairingCodeTable> {
+    PAIRING_CODES
+        .get_or_init(|| Arc::new(owner_auth::PairingCodeTable::default()))
         .clone()
 }
 
@@ -949,6 +959,16 @@ pub(crate) fn start_owner_dial(
     created: &Value,
     now: u64,
 ) -> Result<(), String> {
+    start_owner_dial_with_principal(registry, table, created, now, "local owner socket").map(|_| ())
+}
+
+fn start_owner_dial_with_principal(
+    registry: &Registry,
+    table: &Arc<OwnerTable>,
+    created: &Value,
+    now: u64,
+    principal: &str,
+) -> Result<Value, String> {
     let text = |k: &str| created.get(k).and_then(Value::as_str).unwrap_or("");
     let (id, runtime, session) = (text("id"), text("runtime"), text("session"));
     let cid = created
@@ -992,7 +1012,7 @@ pub(crate) fn start_owner_dial(
                 profile: "owner".to_string(),
                 requested_profile: "owner".to_string(),
                 warning: None,
-                principal: "local owner socket".to_string(),
+                principal: principal.to_string(),
                 state: "idle".to_string(),
                 ended: None,
                 expires_at_epoch_secs: row.expires_at_epoch_secs,
@@ -1028,8 +1048,14 @@ pub(crate) fn start_owner_dial(
             after_bind: None,
         }),
     };
+    let response = {
+        let map = registry
+            .lock()
+            .map_err(|_| "registry poisoned".to_string())?;
+        grant_json(map.get(id).ok_or_else(|| "grant disappeared".to_string())?)
+    };
     thread::spawn(move || dial_loop(grant));
-    Ok(())
+    Ok(response)
 }
 
 /// Re-dial every persisted grant still inside its deadline, under its original
@@ -1137,7 +1163,7 @@ fn resume_grants_from(registry: &Registry, grants: Vec<store::Persisted>) {
 
 #[allow(clippy::too_many_arguments)]
 fn handle_conn(
-    mut stream: impl Read + Write,
+    stream: impl Read + Write,
     registry: Registry,
     policy: Arc<AuthPolicy>,
     sessions: &McpSessions,
@@ -1146,6 +1172,36 @@ fn handle_conn(
     lease: crate::lease_cap::Config,
     table: &Arc<OwnerTable>,
 ) -> Result<(), String> {
+    handle_conn_with_pairing(
+        stream,
+        registry,
+        policy,
+        sessions,
+        peer_is_loopback,
+        direct,
+        lease,
+        table,
+        &pairing_codes(),
+        owner_auth::default_tailscale_status,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_conn_with_pairing<F>(
+    mut stream: impl Read + Write,
+    registry: Registry,
+    policy: Arc<AuthPolicy>,
+    sessions: &McpSessions,
+    peer_is_loopback: bool,
+    direct: Option<Arc<DirectCtx>>,
+    lease: crate::lease_cap::Config,
+    table: &Arc<OwnerTable>,
+    pairing_codes: &Arc<owner_auth::PairingCodeTable>,
+    status_json: F,
+) -> Result<(), String>
+where
+    F: Fn() -> Option<String>,
+{
     let mut req = read_http_request(&mut stream, peer_is_loopback)?;
     if direct.is_some() {
         // A direct caller is not behind `tailscale serve`: any forwarded identity header is
@@ -1200,6 +1256,76 @@ fn handle_conn(
                 DirectAuditEvent::NotFound,
             );
             write_response(&mut stream, 404, "Not Found", "{\"error\":\"not found\"}");
+            return Ok(());
+        }
+    }
+
+    if req.method == "POST" && route == "/attach" {
+        if let Some(code) = extract_pairing_code(&req) {
+            // Pairing-code redemption is strictly direct-bind + WhoIs-verified peer only (#429).
+            let verified_principal = if let Some(ctx) = direct.as_deref() {
+                let id = ctx.whois.lookup(ctx.peer.ip());
+                let allowed = id.as_ref().is_some_and(|identity| {
+                    let (whois_allowed, _) =
+                        direct_bind::binding_decision(Some(identity), &ctx.cfg);
+                    ctx.cfg.mode != WhoIsMode::Enforce || whois_allowed
+                });
+                if allowed {
+                    id.map(|identity| {
+                        identity.user.unwrap_or_else(|| {
+                            format!(
+                                "tailnet-node:{}",
+                                identity.node_id.as_deref().unwrap_or(&identity.node)
+                            )
+                        })
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let Some(principal) = verified_principal else {
+                if let Some(ctx) = direct.as_deref() {
+                    audit_direct(
+                        ctx,
+                        DirectIdentityMode::CachedOnly,
+                        DirectAuditRateLimit::Unbounded,
+                        DirectAuditEvent::Deny,
+                    );
+                }
+                write_response(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &json!({ "error": owner_auth::PAIRING_DIRECT_REQUIRED_MESSAGE }).to_string(),
+                );
+                return Ok(());
+            };
+            let status = handle_pairing_attach(
+                &mut stream,
+                &req.body,
+                &code,
+                registry,
+                &principal,
+                table,
+                pairing_codes,
+                now_epoch_secs(),
+                &status_json,
+            )?;
+            if let Some(ctx) = direct.as_deref() {
+                let event = if status == 202 {
+                    DirectAuditEvent::Allow
+                } else {
+                    DirectAuditEvent::Deny
+                };
+                audit_direct(
+                    ctx,
+                    DirectIdentityMode::CachedOnly,
+                    DirectAuditRateLimit::Unbounded,
+                    event,
+                );
+            }
             return Ok(());
         }
     }
@@ -1324,6 +1450,231 @@ pub(crate) fn resolve_attach_profile(
 ) -> Result<crate::mcp::ProfileResolution, &'static str> {
     crate::mcp::resolve_requested_profile(requested_profile(parsed))
         .ok_or(crate::mcp::PROFILE_REJECTION)
+}
+
+fn extract_pairing_code(req: &HttpRequest) -> Option<String> {
+    let parsed: Value = serde_json::from_str(&req.body).ok()?;
+    let code = parsed.get("pairing_code")?.as_str()?;
+    if code.is_empty() {
+        None
+    } else {
+        Some(code.to_string())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_pairing_attach<F>(
+    stream: &mut impl Write,
+    body: &str,
+    code: &str,
+    registry: Registry,
+    principal: &str,
+    table: &Arc<OwnerTable>,
+    pairing_codes: &Arc<owner_auth::PairingCodeTable>,
+    now: u64,
+    status_json: F,
+) -> Result<u16, String>
+where
+    F: FnOnce() -> Option<String>,
+{
+    let parsed: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => {
+            bad_request(stream, &format!("invalid JSON: {e}"))?;
+            return Ok(400);
+        }
+    };
+    let Some(runtime) = parsed.get("runtime").and_then(Value::as_str) else {
+        bad_request(stream, "runtime (ws:// or wss:// URL) is required")?;
+        return Ok(400);
+    };
+    let Some(session) = parsed.get("session").and_then(Value::as_str) else {
+        bad_request(stream, "session is required")?;
+        return Ok(400);
+    };
+    let guard = match pairing_codes.begin_redeem(code, session, now) {
+        Ok(g) => g,
+        Err(owner_auth::RedeemError::Invalid) => {
+            write_response(
+                stream,
+                403,
+                "Forbidden",
+                &json!({ "error": owner_auth::PAIRING_CODE_INVALID_MESSAGE }).to_string(),
+            );
+            return Ok(403);
+        }
+        Err(owner_auth::RedeemError::SessionMismatch) => {
+            bad_request(stream, owner_auth::PAIRING_SESSION_MISMATCH_MESSAGE)?;
+            return Ok(400);
+        }
+    };
+
+    if !(runtime.starts_with("ws://") || runtime.starts_with("wss://")) {
+        bad_request(stream, "runtime must start with ws:// or wss://")?;
+        return Ok(400);
+    }
+    if !valid_session(session) {
+        bad_request(stream, "session must match ^[a-z0-9-]{1,32}$")?;
+        return Ok(400);
+    }
+    let ttl_secs = parsed
+        .get("ttl_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(owner_auth::OWNER_GRANT_MAX_SECONDS);
+    let effective_ttl_req = ttl_secs.min(guard.entry_ttl_secs());
+    if !owner_auth::owner_ttl_allowed(effective_ttl_req) {
+        bad_request_with(
+            stream,
+            &format!(
+                "ttl_secs must be in 1..={}",
+                owner_auth::OWNER_GRANT_MAX_SECONDS
+            ),
+            owner_auth::OWNER_GRANT_MAX_SECONDS,
+            "owner",
+        )?;
+        return Ok(400);
+    }
+    let secret = parsed.get("secret").and_then(Value::as_str).unwrap_or("");
+    let admin_credential = parsed
+        .get("admin_credential")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let has_secret = !secret.is_empty();
+    let has_admin = !admin_credential.is_empty();
+    if has_secret == has_admin {
+        bad_request(
+            stream,
+            "exactly one of secret / admin_credential must be provided",
+        )?;
+        return Ok(400);
+    }
+    let req_computer_id = match parsed.get("computer_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            bad_request(stream, "computer_id must be a string")?;
+            return Ok(400);
+        }
+    };
+    let legacy_slot = match parsed.get("legacy_slot") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            bad_request(stream, "legacy_slot must be a boolean")?;
+            return Ok(400);
+        }
+    };
+    if req_computer_id.is_some() && legacy_slot {
+        bad_request(stream, "provide at most one of computer_id or legacy_slot")?;
+        return Ok(400);
+    }
+    if let Some(ref cid) = req_computer_id {
+        if !crate::attach::computer_id::is_valid(cid) {
+            bad_request(
+                stream,
+                "computer_id must match [a-zA-Z0-9_-]{1,64} without __",
+            )?;
+            return Ok(400);
+        }
+    }
+    let Some(target) = owner_auth::verify_owner_runtime_with(runtime, status_json) else {
+        bad_request(stream, owner_auth::RUNTIME_REFUSED)?;
+        return Ok(400);
+    };
+    let (effective_secret, expires_in_secs, computer_id): (String, u64, Option<String>) =
+        if has_admin {
+            let req_cid: Option<String> = if legacy_slot {
+                None
+            } else {
+                Some(req_computer_id.unwrap_or_else(crate::attach::computer_id::current))
+            };
+            match mint_slot(
+                runtime,
+                session,
+                admin_credential,
+                effective_ttl_req,
+                req_cid.as_deref(),
+                legacy_slot,
+            ) {
+                Ok(out) => (
+                    out.secret,
+                    effective_ttl_req.min(out.expires_in),
+                    out.computer_id,
+                ),
+                Err(f) => match f.max_ttl_secs {
+                    Some(n) => {
+                        bad_request_with(
+                            stream,
+                            &format!("the runtime allows a lease of at most {n} seconds"),
+                            n,
+                            "runtime",
+                        )?;
+                        return Ok(400);
+                    }
+                    None => {
+                        bad_gateway(stream, &format!("mint failed: {}", f.message))?;
+                        return Ok(502);
+                    }
+                },
+            }
+        } else {
+            let slot = if let Some(cid) = req_computer_id {
+                Some(cid)
+            } else if legacy_slot {
+                None
+            } else {
+                bad_request(
+                    stream,
+                    "secret-only /attach requires computer_id or legacy_slot: true",
+                )?;
+                return Ok(400);
+            };
+            (secret.to_string(), effective_ttl_req, slot)
+        };
+
+    let grant_id = new_grant_id();
+    let row = crate::attach::owner_table::OwnerRow {
+        id: grant_id.clone(),
+        session: session.to_string(),
+        secret: effective_secret,
+        expires_at_epoch_secs: now.saturating_add(expires_in_secs),
+        target,
+    };
+    if !table.insert(row) {
+        write_response(
+            stream,
+            500,
+            "Internal Server Error",
+            &json!({ "error": "grant id already in use" }).to_string(),
+        );
+        return Ok(500);
+    }
+    let created = json!({
+        "id": grant_id,
+        "profile": "owner",
+        "session": session,
+        "runtime": runtime,
+        "computer_id": computer_id.unwrap_or_else(crate::attach::computer_id::current),
+        "expires_in_secs": expires_in_secs,
+    });
+    match start_owner_dial_with_principal(&registry, table, &created, now, principal) {
+        Ok(response) => {
+            guard.consume();
+            owner_auth::notify("created", &grant_id, session, runtime, principal);
+            write_response(stream, 202, "Accepted", &response.to_string());
+            Ok(202)
+        }
+        Err(e) => {
+            table.remove(&grant_id);
+            write_response(
+                stream,
+                500,
+                "Internal Server Error",
+                &json!({ "error": format!("owner grant not started: {e}") }).to_string(),
+            );
+            Ok(500)
+        }
+    }
 }
 
 fn handle_attach(
@@ -3589,5 +3940,392 @@ mod direct_only_bind_tests {
         assert!(!is_transient_bind_error(&Error::from(
             ErrorKind::PermissionDenied
         )));
+    }
+}
+
+#[cfg(test)]
+mod owner_pairing_http_tests {
+    use super::*;
+    use crate::attach::owner_auth::{
+        OwnerRuntimeTarget, PairingCodeTable, OWNER_LOCAL_ONLY_MESSAGE,
+        PAIRING_CODE_INVALID_MESSAGE, PAIRING_DIRECT_REQUIRED_MESSAGE,
+        PAIRING_SESSION_MISMATCH_MESSAGE, RUNTIME_REFUSED,
+    };
+    use crate::attach::owner_table::OwnerTable;
+    use crate::direct_bind::{self, CliFn, PreAuthAuditLimiter, WhoIs, WhoIsMode};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    fn fake_tailscale_status() -> Option<String> {
+        Some(
+            r#"{
+                "Self": {"DNSName": "local.tail1234.ts.net.", "TailscaleIPs": ["100.64.0.1"]},
+                "Peer": {
+                    "k1": {"DNSName": "peer.tail1234.ts.net.", "TailscaleIPs": ["100.64.0.2"]}
+                }
+            }"#
+            .to_string(),
+        )
+    }
+
+    fn whois_verified_ctx() -> Arc<DirectCtx> {
+        let cli: Arc<CliFn> = Arc::new(|args, _| {
+            if args.first() == Some(&"whois") {
+                Ok(r#"{
+                        "Node": {"Name": "caller.tail1234.ts.net.", "StableID": "node-1"},
+                        "UserProfile": {"LoginName": "alice@example.com"}
+                    }"#
+                .to_string())
+            } else {
+                Err("unused".into())
+            }
+        });
+        Arc::new(DirectCtx {
+            peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 50)), 41234),
+            cfg: direct_bind::Config {
+                port: direct_bind::DEFAULT_PORT,
+                mode: WhoIsMode::Audit,
+                require_users: Vec::new(),
+                require_tags: Vec::new(),
+            },
+            whois: Arc::new(WhoIs::new(cli)),
+            audit_path: None,
+            audit_limiter: Arc::new(PreAuthAuditLimiter::new()),
+            audit_max_bytes: direct_bind::DIRECT_AUDIT_MAX_BYTES,
+            allowed_hosts: Some(vec!["100.64.0.1".to_string()]),
+        })
+    }
+
+    fn whois_unverified_ctx() -> Arc<DirectCtx> {
+        let cli: Arc<CliFn> = Arc::new(|_, _| Err("no whois".into()));
+        Arc::new(DirectCtx {
+            peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 99)), 41234),
+            cfg: direct_bind::Config {
+                port: direct_bind::DEFAULT_PORT,
+                mode: WhoIsMode::Audit,
+                require_users: Vec::new(),
+                require_tags: Vec::new(),
+            },
+            whois: Arc::new(WhoIs::new(cli)),
+            audit_path: None,
+            audit_limiter: Arc::new(PreAuthAuditLimiter::new()),
+            audit_max_bytes: direct_bind::DIRECT_AUDIT_MAX_BYTES,
+            allowed_hosts: Some(vec!["100.64.0.1".to_string()]),
+        })
+    }
+
+    fn send_attach<F>(
+        body: Value,
+        direct: Option<Arc<DirectCtx>>,
+        registry: &Registry,
+        table: &Arc<OwnerTable>,
+        pairing: &Arc<PairingCodeTable>,
+        bearer: Option<&str>,
+        status_json: F,
+    ) -> (u16, Value)
+    where
+        F: Fn() -> Option<String>,
+    {
+        let raw_body = body.to_string();
+        let auth_hdr = bearer
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        let raw_req = format!(
+            "POST /attach HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n{auth_hdr}Content-Length: {}\r\n\r\n{raw_body}",
+            if direct.is_some() { "100.64.0.1:8444" } else { "127.0.0.1" },
+            raw_body.len()
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        client.write_all(raw_req.as_bytes()).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+
+        let policy =
+            Arc::new(AuthPolicy::new(Some("tok-1".to_string()), Vec::new(), false).unwrap());
+        let sessions = McpSessions::default();
+        let lease = crate::lease_cap::Config::from_env_with(|_| None).unwrap();
+        handle_conn_with_pairing(
+            server,
+            registry.clone(),
+            policy,
+            &sessions,
+            direct.is_none(),
+            direct,
+            lease,
+            table,
+            pairing,
+            status_json,
+        )
+        .unwrap();
+
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        let status: u16 = resp
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let (_, json_part) = resp.split_once("\r\n\r\n").unwrap();
+        (status, serde_json::from_str(json_part).unwrap())
+    }
+
+    #[test]
+    fn owner_attach_without_pairing_code_is_still_refused_over_direct_whois_peer() {
+        let registry: Registry = Default::default();
+        let table = Arc::new(OwnerTable::default());
+        let pairing = Arc::new(PairingCodeTable::default());
+        let (status, v) = send_attach(
+            json!({
+                "runtime": "wss://peer.tail1234.ts.net",
+                "session": "b5-agy",
+                "profile": "owner",
+                "secret": "sec-1",
+                "legacy_slot": true
+            }),
+            Some(whois_verified_ctx()),
+            &registry,
+            &table,
+            &pairing,
+            Some("tok-1"),
+            fake_tailscale_status,
+        );
+        assert_eq!(status, 403, "{v}");
+        assert_eq!(v["error"], OWNER_LOCAL_ONLY_MESSAGE);
+        assert!(registry.lock().unwrap().is_empty());
+        assert!(table.sweep(u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn pairing_code_requires_direct_whois_verified_peer_and_does_not_consume_on_refusal() {
+        let registry: Registry = Default::default();
+        let table = Arc::new(OwnerTable::default());
+        let pairing = Arc::new(PairingCodeTable::default());
+        let now = now_epoch_secs();
+        let created = pairing.create(3600, Some("b5-agy"), 600, now).unwrap();
+
+        let req_body = json!({
+            "pairing_code": created.code,
+            "runtime": "wss://peer.tail1234.ts.net",
+            "session": "b5-agy",
+            "secret": "sec-1",
+            "legacy_slot": true
+        });
+
+        // 1. Non-direct connection is refused without consuming the code.
+        let (status, v) = send_attach(
+            req_body.clone(),
+            None,
+            &registry,
+            &table,
+            &pairing,
+            None,
+            fake_tailscale_status,
+        );
+        assert_eq!(status, 403, "{v}");
+        assert_eq!(v["error"], PAIRING_DIRECT_REQUIRED_MESSAGE);
+        assert!(registry.lock().unwrap().is_empty());
+
+        // 2. Direct connection without WhoIs verification is refused without consuming the code.
+        let (status, v) = send_attach(
+            req_body.clone(),
+            Some(whois_unverified_ctx()),
+            &registry,
+            &table,
+            &pairing,
+            None,
+            fake_tailscale_status,
+        );
+        assert_eq!(status, 403, "{v}");
+        assert_eq!(v["error"], PAIRING_DIRECT_REQUIRED_MESSAGE);
+        assert!(registry.lock().unwrap().is_empty());
+
+        // 3. Verified direct tailnet peer redeems the code, creates owner grant, and pins IP.
+        let (status, v) = send_attach(
+            req_body.clone(),
+            Some(whois_verified_ctx()),
+            &registry,
+            &table,
+            &pairing,
+            None,
+            fake_tailscale_status,
+        );
+        assert_eq!(status, 202, "{v}");
+        assert_eq!(v["profile"], "owner");
+        assert_eq!(v["session"], "b5-agy");
+        assert_eq!(v["principal"], "alice@example.com");
+        let grant_id = v["id"].as_str().unwrap().to_string();
+        let row = table.lookup(&grant_id, now + 1).unwrap();
+        assert_eq!(
+            row.target,
+            OwnerRuntimeTarget::VerifiedTailnetPeer {
+                pinned_ips: vec![IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2))]
+            }
+        );
+
+        // 4. Replay of the same pairing code is rejected.
+        let (status, v) = send_attach(
+            req_body,
+            Some(whois_verified_ctx()),
+            &registry,
+            &table,
+            &pairing,
+            None,
+            fake_tailscale_status,
+        );
+        assert_eq!(status, 403, "{v}");
+        assert_eq!(v["error"], PAIRING_CODE_INVALID_MESSAGE);
+
+        // Clean up background dialer.
+        let removed = registry.lock().unwrap().remove(&grant_id);
+        if let Some(g) = removed {
+            crate::attach::owner_table::revoke_owner(&table, &grant_id, &g.cancelled);
+        }
+    }
+
+    #[test]
+    fn pairing_code_pre_grant_failures_and_session_mismatch_allow_retry() {
+        let registry: Registry = Default::default();
+        let table = Arc::new(OwnerTable::default());
+        let pairing = Arc::new(PairingCodeTable::default());
+        let now = now_epoch_secs();
+        let created = pairing.create(3600, Some("b5-agy"), 600, now).unwrap();
+
+        // Session mismatch -> 400, code stays valid.
+        let (status, v) = send_attach(
+            json!({
+                "pairing_code": created.code,
+                "runtime": "wss://peer.tail1234.ts.net",
+                "session": "wrong-session",
+                "secret": "sec-1",
+                "legacy_slot": true
+            }),
+            Some(whois_verified_ctx()),
+            &registry,
+            &table,
+            &pairing,
+            None,
+            fake_tailscale_status,
+        );
+        assert_eq!(status, 400, "{v}");
+        assert_eq!(v["error"], PAIRING_SESSION_MISMATCH_MESSAGE);
+        assert!(registry.lock().unwrap().is_empty());
+
+        // Unverified .ts.net runtime -> 400 RUNTIME_REFUSED, code stays valid.
+        let (status, v) = send_attach(
+            json!({
+                "pairing_code": created.code,
+                "runtime": "wss://evil.tail1234.ts.net",
+                "session": "b5-agy",
+                "secret": "sec-1",
+                "legacy_slot": true
+            }),
+            Some(whois_verified_ctx()),
+            &registry,
+            &table,
+            &pairing,
+            None,
+            fake_tailscale_status,
+        );
+        assert_eq!(status, 400, "{v}");
+        assert_eq!(v["error"], RUNTIME_REFUSED);
+        assert!(registry.lock().unwrap().is_empty());
+        assert!(table.sweep(u64::MAX).is_empty());
+
+        // Retry with matching session and verified runtime succeeds.
+        let (status, v) = send_attach(
+            json!({
+                "pairing_code": created.code,
+                "runtime": "wss://peer.tail1234.ts.net",
+                "session": "b5-agy",
+                "secret": "sec-1",
+                "legacy_slot": true
+            }),
+            Some(whois_verified_ctx()),
+            &registry,
+            &table,
+            &pairing,
+            None,
+            fake_tailscale_status,
+        );
+        assert_eq!(status, 202, "{v}");
+        let grant_id = v["id"].as_str().unwrap().to_string();
+        let removed = registry.lock().unwrap().remove(&grant_id);
+        if let Some(g) = removed {
+            crate::attach::owner_table::revoke_owner(&table, &grant_id, &g.cancelled);
+        }
+    }
+
+    #[test]
+    fn pairing_code_concurrent_redemption_allows_only_one_grant() {
+        let registry: Registry = Default::default();
+        let table = Arc::new(OwnerTable::default());
+        let pairing = Arc::new(PairingCodeTable::default());
+        let now = now_epoch_secs();
+        let created = pairing.create(3600, Some("b5-agy"), 600, now).unwrap();
+
+        let body = json!({
+            "pairing_code": created.code,
+            "runtime": "wss://peer.tail1234.ts.net",
+            "session": "b5-agy",
+            "secret": "sec-1",
+            "legacy_slot": true
+        });
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let first_in_flight = Arc::new(AtomicBool::new(false));
+
+        let reg1 = registry.clone();
+        let tbl1 = table.clone();
+        let pair1 = pairing.clone();
+        let b1 = body.clone();
+        let entered1 = entered.clone();
+        let release1 = release.clone();
+        let flag1 = first_in_flight.clone();
+
+        let t1 = std::thread::spawn(move || {
+            send_attach(
+                b1,
+                Some(whois_verified_ctx()),
+                &reg1,
+                &tbl1,
+                &pair1,
+                None,
+                move || {
+                    if !flag1.swap(true, Ordering::SeqCst) {
+                        entered1.wait();
+                        release1.wait();
+                    }
+                    fake_tailscale_status()
+                },
+            )
+        });
+
+        // Wait until thread 1 has acquired the in-flight RedeemGuard and is inside status_json.
+        entered.wait();
+        let (status2, v2) = send_attach(
+            body,
+            Some(whois_verified_ctx()),
+            &registry,
+            &table,
+            &pairing,
+            None,
+            fake_tailscale_status,
+        );
+        release.wait();
+        let (status1, v1) = t1.join().unwrap();
+
+        assert_eq!(status1, 202, "{v1}");
+        assert_eq!(status2, 403, "{v2}");
+        assert_eq!(v2["error"], PAIRING_CODE_INVALID_MESSAGE);
+
+        let grant_id = v1["id"].as_str().unwrap().to_string();
+        let removed = registry.lock().unwrap().remove(&grant_id);
+        if let Some(g) = removed {
+            crate::attach::owner_table::revoke_owner(&table, &grant_id, &g.cancelled);
+        }
     }
 }

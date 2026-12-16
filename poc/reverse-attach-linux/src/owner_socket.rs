@@ -21,14 +21,19 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::attach::owner_auth::{self, OWNER_GRANT_MAX_SECONDS};
+use crate::attach::owner_auth::{
+    self, PairingCodeTable, DEFAULT_PAIRING_CODE_TTL_SECS, OWNER_GRANT_MAX_SECONDS,
+};
 use crate::attach::owner_table::{OwnerRow, OwnerTable};
 use crate::attach::Registry;
 use crate::attach::{new_grant_id, now_epoch_secs, valid_session};
 use crate::owner_passphrase;
 
-/// The only route on the owner socket.
+/// The owner grant creation route on the owner socket.
 pub(crate) const ROUTE: &str = "/owner/grant";
+
+/// The one-time owner pairing code creation route on the owner socket (#429).
+pub(crate) const PAIRING_CODE_ROUTE: &str = "/owner/pairing-code";
 
 /// Lifetime when the request names none. Same default as `/attach`.
 pub(crate) const DEFAULT_TTL_SECS: u64 = 3600;
@@ -53,7 +58,16 @@ pub(crate) fn socket_path() -> Option<PathBuf> {
 /// not a socket is refused and left alone.
 #[cfg(test)]
 pub(crate) fn serve_at(path: &Path, table: Arc<OwnerTable>) -> io::Result<()> {
-    serve_at_dialing(path, table, None)
+    serve_at_dialing(path, table, Arc::new(PairingCodeTable::default()), None)
+}
+
+#[cfg(test)]
+pub(crate) fn serve_at_with_pairing(
+    path: &Path,
+    table: Arc<OwnerTable>,
+    pairing_codes: Arc<PairingCodeTable>,
+) -> io::Result<()> {
+    serve_at_dialing(path, table, pairing_codes, None)
 }
 
 /// `serve_at`, and with a registry every created owner row is also registered and dialled through the
@@ -61,6 +75,7 @@ pub(crate) fn serve_at(path: &Path, table: Arc<OwnerTable>) -> io::Result<()> {
 pub(crate) fn serve_at_dialing(
     path: &Path,
     table: Arc<OwnerTable>,
+    pairing_codes: Arc<PairingCodeTable>,
     registry: Option<Registry>,
 ) -> io::Result<()> {
     if let Some(dir) = path.parent() {
@@ -95,10 +110,11 @@ pub(crate) fn serve_at_dialing(
     thread::spawn(move || {
         for conn in listener.incoming().flatten() {
             let table = table.clone();
+            let pairing_codes = pairing_codes.clone();
             let registry = registry.clone();
             let verifier = verifier.clone();
             thread::spawn(move || {
-                let _ = handle(conn, &table, registry.as_ref(), &verifier);
+                let _ = handle(conn, &table, &pairing_codes, registry.as_ref(), &verifier);
             });
         }
     });
@@ -111,9 +127,18 @@ pub(crate) fn peer_uid_allowed(peer_uid: Option<u32>, daemon_uid: u32) -> bool {
     peer_uid == Some(daemon_uid)
 }
 
+fn verify_socket_passphrase(verifier: &Path, body: &[u8]) -> Result<(), &'static str> {
+    let typed = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| v["passphrase"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    owner_passphrase::verify(verifier, &typed)
+}
+
 fn handle(
     mut conn: UnixStream,
     table: &Arc<OwnerTable>,
+    pairing_codes: &Arc<PairingCodeTable>,
     registry: Option<&Registry>,
     verifier: &Path,
 ) -> io::Result<()> {
@@ -131,11 +156,7 @@ fn handle(
     let (status, reason, body) = match read_request(&mut conn) {
         Ok((method, path, body)) if method == "POST" && path == ROUTE => {
             // The second factor comes before anything else: a missing, unreadable or wrong passphrase creates no grant.
-            let typed = serde_json::from_slice::<Value>(&body)
-                .ok()
-                .and_then(|v| v["passphrase"].as_str().map(str::to_string))
-                .unwrap_or_default();
-            if let Err(reason) = owner_passphrase::verify(verifier, &typed) {
+            if let Err(reason) = verify_socket_passphrase(verifier, &body) {
                 let body = json!({ "error": reason }).to_string();
                 return write_response(&mut conn, 403, "Forbidden", &body);
             }
@@ -154,6 +175,15 @@ fn handle(
             }
             (status, reason, answer.to_string())
         }
+        Ok((method, path, body)) if method == "POST" && path == PAIRING_CODE_ROUTE => {
+            if let Err(reason) = verify_socket_passphrase(verifier, &body) {
+                let body = json!({ "error": reason }).to_string();
+                return write_response(&mut conn, 403, "Forbidden", &body);
+            }
+            let now = now_epoch_secs();
+            let (status, reason, answer) = create_pairing_code(pairing_codes, &body, now);
+            (status, reason, answer.to_string())
+        }
         Ok(_) => (
             404,
             "Not Found",
@@ -162,6 +192,52 @@ fn handle(
         Err(e) => (400, "Bad Request", json!({ "error": e }).to_string()),
     };
     write_response(&mut conn, status, reason, &body)
+}
+
+/// Create a memory-only, single-use pairing code after passphrase verification (#429).
+pub(crate) fn create_pairing_code(
+    pairing_codes: &PairingCodeTable,
+    body: &[u8],
+    now: u64,
+) -> (u16, &'static str, Value) {
+    let refuse = |message: String| (400, "Bad Request", json!({ "error": message }));
+    let parsed: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return refuse(format!("invalid JSON: {e}")),
+    };
+    let ttl_secs = match parsed.get("ttl_secs") {
+        None | Some(Value::Null) => DEFAULT_TTL_SECS,
+        Some(v) => match v.as_u64() {
+            Some(n) => n,
+            None => return refuse("ttl_secs must be a positive whole number".into()),
+        },
+    };
+    let code_ttl_secs = match parsed.get("code_ttl_secs") {
+        None | Some(Value::Null) => DEFAULT_PAIRING_CODE_TTL_SECS,
+        Some(v) => match v.as_u64() {
+            Some(n) => n,
+            None => return refuse("code_ttl_secs must be a positive whole number".into()),
+        },
+    };
+    let session = match parsed.get("session") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return refuse("session must be a string".into()),
+    };
+    match pairing_codes.create(ttl_secs, session, code_ttl_secs, now) {
+        Ok(entry) => {
+            let mut answer = json!({
+                "pairing_code": entry.code,
+                "ttl_secs": entry.ttl_secs,
+                "expires_in_secs": code_ttl_secs,
+            });
+            if let Some(s) = entry.session_hint {
+                answer["session"] = Value::String(s);
+            }
+            (201, "Created", answer)
+        }
+        Err(e) => refuse(e),
+    }
 }
 
 /// The owner grant the route creates. Pure apart from the table insert, tailnet peer verification,
@@ -406,5 +482,59 @@ mod peer_tests {
                 "pure validation must reject before running tailscale status"
             );
         }
+    }
+
+    #[test]
+    fn pairing_code_socket_requires_passphrase_and_creates_memory_only_code() {
+        let dir = std::env::temp_dir().join(format!("oab-pairing-sock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sock = dir.join("oab-computer/owner.sock");
+        fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        let pass = owner_passphrase::init(&dir.join("oab-computer/owner.passphrase")).unwrap();
+        let table = Arc::new(OwnerTable::default());
+        let pairing = Arc::new(PairingCodeTable::default());
+        serve_at_with_pairing(&sock, table, pairing.clone()).unwrap();
+
+        let post = |body: Value| -> (u16, Value) {
+            let mut conn = UnixStream::connect(&sock).unwrap();
+            let raw = body.to_string();
+            let req = format!(
+                "POST {PAIRING_CODE_ROUTE} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{raw}",
+                raw.len()
+            );
+            conn.write_all(req.as_bytes()).unwrap();
+            let mut answer = String::new();
+            conn.read_to_string(&mut answer).unwrap();
+            let status: u16 = answer
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let (_, b) = answer.split_once("\r\n\r\n").unwrap();
+            (status, serde_json::from_str(b).unwrap())
+        };
+
+        // Wrong passphrase is refused with 403 and creates no code.
+        let (status, v) = post(json!({"ttl_secs": 3600, "session": "s1", "passphrase": "wrong"}));
+        assert_eq!(status, 403, "{v}");
+
+        // Valid passphrase creates an oabp_... code with default 600s expiry and session hint.
+        let (status, v) = post(json!({"ttl_secs": 3600, "session": "s1", "passphrase": pass}));
+        assert_eq!(status, 201, "{v}");
+        let code = v["pairing_code"].as_str().unwrap();
+        assert!(code.starts_with("oabp_"), "got {code}");
+        assert_eq!(v["expires_in_secs"], DEFAULT_PAIRING_CODE_TTL_SECS);
+        assert_eq!(v["ttl_secs"], 3600);
+        assert_eq!(v["session"], "s1");
+
+        // Redeemable in the shared PairingCodeTable for matching session, rejected for wrong session.
+        let now = now_epoch_secs();
+        assert!(matches!(
+            pairing.begin_redeem(code, "other", now),
+            Err(owner_auth::RedeemError::SessionMismatch)
+        ));
+        let guard = pairing.begin_redeem(code, "s1", now).unwrap();
+        guard.consume();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
