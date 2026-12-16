@@ -433,6 +433,18 @@ fn answer_with(text: &str, profile: &str, cancel: Option<&AtomicBool>) -> Option
 
 /// Dispatch one parsed request (Swift `MCPServer.handle`). `None` for a
 /// notification.
+pub(crate) fn answer_request_for_capability(
+    req: &Request,
+    scope: crate::auth::AttachCapabilityScope,
+) -> Option<String> {
+    let profile = match scope {
+        crate::auth::AttachCapabilityScope::Owner => "owner",
+        crate::auth::AttachCapabilityScope::Observe
+        | crate::auth::AttachCapabilityScope::Control => "observe",
+    };
+    answer_request(req, profile, None)
+}
+
 pub(crate) fn answer_request(
     req: &Request,
     profile: &str,

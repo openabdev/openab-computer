@@ -1,6 +1,6 @@
 # Design — short-lived session and capability tokens (Phases 2–3)
 
-> Status: design note accompanying Phase 1 (`rotate-token` and per-node live reload) in [#292](https://github.com/openabdev/openab-computer/issues/292). Builds on [`authn.md`](../requirements/authn.md).
+> Status: implemented (Phase 1 in [#317](https://github.com/openabdev/openab-computer/pull/317); Phases 2–3 in [#292](https://github.com/openabdev/openab-computer/issues/292)). Builds on [`authn.md`](../requirements/authn.md).
 
 ## Goals
 

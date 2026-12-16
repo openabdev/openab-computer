@@ -87,13 +87,24 @@ final class HTTPConformanceTests: XCTestCase {
             log: { msg in logLock.lock(); logs.append(msg); logLock.unlock() }
         )
 
-        let reqWith: (String) -> HTTPRequest = { tok in
+        let mintWith: (String) -> HTTPRequest = { tok in
+            HTTPRequest(method: "POST", path: "/auth/token", query: nil,
+                        headers: ["authorization": "Bearer \(tok)"],
+                        body: Data())
+        }
+        let mcpWith: (String) -> HTTPRequest = { tok in
             HTTPRequest(method: "POST", path: "/mcp", query: nil,
                         headers: ["authorization": "Bearer \(tok)", "content-type": "application/json"],
                         body: Data("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}".utf8))
         }
 
-        let r1 = await ep.handle(reqWith(first), remoteIsLoopback: false)
+        // Raw bootstrap credential is rejected on /mcp, and exchanged at POST /auth/token.
+        let rBootstrapOnMcp = await ep.handle(mcpWith(first), remoteIsLoopback: false)
+        XCTAssertEqual(rBootstrapOnMcp.status, 401)
+        let mint1 = await ep.handle(mintWith(first), remoteIsLoopback: false)
+        XCTAssertEqual(mint1.status, 200)
+        let session1 = try XCTUnwrap((try JSONSerialization.jsonObject(with: mint1.body) as? [String: Any])?["token"] as? String)
+        let r1 = await ep.handle(mcpWith(session1), remoteIsLoopback: false)
         XCTAssertEqual(r1.status, 200)
 
         // Ensure mtime/inode advance and rotate via FirstRunSetup.rotateToken.
@@ -101,15 +112,24 @@ final class HTTPConformanceTests: XCTestCase {
         let second = try FirstRunSetup.rotateToken(at: tokenPath)
         XCTAssertNotEqual(first, second)
 
-        let rOldAfterRotate = await ep.handle(reqWith(first), remoteIsLoopback: false)
-        XCTAssertEqual(rOldAfterRotate.status, 401)
-        let rNewAfterRotate = await ep.handle(reqWith(second), remoteIsLoopback: false)
+        // Old bootstrap cannot mint; old session token is revoked by generation bump.
+        let mintOldAfterRotate = await ep.handle(mintWith(first), remoteIsLoopback: false)
+        XCTAssertEqual(mintOldAfterRotate.status, 401)
+        let rOldSessionAfterRotate = await ep.handle(mcpWith(session1), remoteIsLoopback: false)
+        XCTAssertEqual(rOldSessionAfterRotate.status, 401)
+
+        let mint2 = await ep.handle(mintWith(second), remoteIsLoopback: false)
+        XCTAssertEqual(mint2.status, 200)
+        let session2 = try XCTUnwrap((try JSONSerialization.jsonObject(with: mint2.body) as? [String: Any])?["token"] as? String)
+        let rNewAfterRotate = await ep.handle(mcpWith(session2), remoteIsLoopback: false)
         XCTAssertEqual(rNewAfterRotate.status, 200)
 
         // Empty token file retains last known good token.
         usleep(20_000)
         try "  \n".write(toFile: tokenPath, atomically: false, encoding: .utf8)
-        let rEmptyFile = await ep.handle(reqWith(second), remoteIsLoopback: false)
+        let mintEmpty = await ep.handle(mintWith(second), remoteIsLoopback: false)
+        XCTAssertEqual(mintEmpty.status, 200)
+        let rEmptyFile = await ep.handle(mcpWith(session2), remoteIsLoopback: false)
         XCTAssertEqual(rEmptyFile.status, 200)
 
         logLock.lock()

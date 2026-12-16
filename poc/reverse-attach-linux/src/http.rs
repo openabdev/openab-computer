@@ -813,12 +813,24 @@ impl McpReply {
 ///
 /// Direct callers, such as a CLI or the OpenAB Connect Screens pane, get the
 /// full `owner` tool surface; profiles apply to reverse-attached sessions.
+#[cfg(test)]
 pub(crate) fn mcp_route(
     method: &str,
     content_type: Option<&str>,
     session_id: Option<&str>,
     body: &[u8],
     sessions: &McpSessions,
+) -> McpReply {
+    mcp_route_scoped(method, content_type, session_id, body, sessions, None)
+}
+
+pub(crate) fn mcp_route_scoped(
+    method: &str,
+    content_type: Option<&str>,
+    session_id: Option<&str>,
+    body: &[u8],
+    sessions: &McpSessions,
+    capability_scope: Option<crate::auth::AttachCapabilityScope>,
 ) -> McpReply {
     match method {
         "POST" => {}
@@ -856,7 +868,11 @@ pub(crate) fn mcp_route(
             return McpReply::text(404, "unknown session\n");
         }
     }
-    match answer_request(&req, "owner", None) {
+    let answered = match capability_scope {
+        Some(scope) => crate::mcp::answer_request_for_capability(&req, scope),
+        None => answer_request(&req, "owner", None),
+    };
+    match answered {
         Some(reply) => McpReply {
             status: 200,
             content_type: "application/json",
@@ -870,13 +886,19 @@ pub(crate) fn mcp_route(
     }
 }
 
-fn handle_mcp(stream: &mut impl Write, req: &HttpRequest, sessions: &McpSessions) {
-    let reply = mcp_route(
+fn handle_mcp_scoped(
+    stream: &mut impl Write,
+    req: &HttpRequest,
+    sessions: &McpSessions,
+    capability_scope: Option<crate::auth::AttachCapabilityScope>,
+) {
+    let reply = mcp_route_scoped(
         &req.method,
         req.content_type.as_deref(),
         req.mcp_session_id.as_deref(),
         &req.body_bytes,
         sessions,
+        capability_scope,
     );
     let reason = match reply.status {
         200 => "OK",
@@ -1010,6 +1032,7 @@ fn start_owner_dial_with_principal(
                 session: session.to_string(),
                 computer_id: Some(cid.clone()),
                 profile: "owner".to_string(),
+                capability_scope: None,
                 requested_profile: "owner".to_string(),
                 warning: None,
                 principal: principal.to_string(),
@@ -1099,6 +1122,7 @@ fn resume_grants_from(registry: &Registry, grants: Vec<store::Persisted>) {
                     session: g.session.clone(),
                     computer_id: cid,
                     profile: g.profile.clone(),
+                    capability_scope: None,
                     requested_profile: g.requested_profile.clone(),
                     warning: crate::mcp::profile_warning(&g.requested_profile).map(String::from),
                     principal: g.principal.clone(),
@@ -1247,7 +1271,10 @@ where
     // Direct listener: an unknown path is a 404 before the auth check (owner decision, path-first).
     // Never spawn `tailscale whois` or append unbounded audit lines on unauthenticated paths.
     if let Some(ctx) = direct.as_deref() {
-        let known = route == "/mcp" || route == "/attach" || route.starts_with("/attach/");
+        let known = route == "/mcp"
+            || route == "/auth/token"
+            || route == "/attach"
+            || route.starts_with("/attach/");
         if !known {
             audit_direct(
                 ctx,
@@ -1330,9 +1357,123 @@ where
         }
     }
 
-    let principal = match policy.check(&req) {
-        Ok(principal) => principal,
-        Err(reason) => {
+    if route == "/auth/token" {
+        if req.method == "DELETE" {
+            let revoked =
+                crate::auth::AuthPolicy::extract_bearer_token(req.authorization.as_deref())
+                    .is_some_and(|tok| policy.session_store.revoke(tok));
+            if !revoked {
+                if let Some(ctx) = direct.as_deref() {
+                    audit_direct(
+                        ctx,
+                        DirectIdentityMode::CachedOnly,
+                        DirectAuditRateLimit::PreAuth,
+                        DirectAuditEvent::Deny,
+                    );
+                }
+                write_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    "{\"error\":\"unauthorized\"}",
+                );
+                return Ok(());
+            }
+            if let Some(ctx) = direct.as_deref() {
+                audit_direct(
+                    ctx,
+                    DirectIdentityMode::FreshLookup,
+                    DirectAuditRateLimit::Unbounded,
+                    DirectAuditEvent::Allow,
+                );
+            }
+            write_raw(&mut stream, 204, "No Content", "text/plain", b"", &[]);
+            return Ok(());
+        }
+
+        let principal = match policy.check(&req) {
+            Ok(principal) => principal,
+            Err(reason) => {
+                if let Some(ctx) = direct.as_deref() {
+                    audit_direct(
+                        ctx,
+                        DirectIdentityMode::CachedOnly,
+                        DirectAuditRateLimit::PreAuth,
+                        DirectAuditEvent::Deny,
+                    );
+                }
+                eprintln!("deny {} {} : {reason}", req.method, route);
+                write_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    "{\"error\":\"unauthorized\"}",
+                );
+                return Ok(());
+            }
+        };
+        if let Some(ctx) = direct.as_deref() {
+            if !audit_direct(
+                ctx,
+                DirectIdentityMode::FreshLookup,
+                DirectAuditRateLimit::Unbounded,
+                DirectAuditEvent::Allow,
+            ) {
+                write_response(&mut stream, 403, "Forbidden", "{\"error\":\"forbidden\"}");
+                return Ok(());
+            }
+        }
+        if req.method != "POST" {
+            write_response(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                "{\"error\":\"method not allowed\"}",
+            );
+            return Ok(());
+        }
+        let mut requested_ttl: Option<u64> = None;
+        if !req.body.trim().is_empty() {
+            let parsed: Value = match serde_json::from_str::<Value>(&req.body) {
+                Ok(v) if v.is_object() => v,
+                _ => return bad_request(&mut stream, "body must be a JSON object"),
+            };
+            if let Some(ttl_val) = parsed.get("ttl_secs") {
+                match ttl_val.as_u64() {
+                    Some(t) => requested_ttl = Some(t),
+                    None => {
+                        return bad_request(
+                            &mut stream,
+                            &format!(
+                                "ttl_secs must be in 1..={}",
+                                policy.session_store.max_session_ttl_secs
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        let minted = match policy.session_store.mint_session(&principal, requested_ttl) {
+            Ok(m) => m,
+            Err(msg) => return bad_request(&mut stream, &msg),
+        };
+        let payload = json!({
+            "token": minted.token,
+            "token_type": "Bearer",
+            "expires_in_secs": minted.expires_in_secs,
+            "expires_at": crate::attach::format_iso8601_utc(minted.expires_at_epoch_secs),
+            "principal": minted.principal,
+            "generation": minted.generation,
+        });
+        write_response(&mut stream, 200, "OK", &payload.to_string());
+        return Ok(());
+    }
+
+    let (bootstrap_opt, _) = policy.refresh_and_get_token();
+    let (principal, token_scope) = if let Some(bootstrap) = bootstrap_opt {
+        let presented = crate::auth::AuthPolicy::extract_bearer_token(req.authorization.as_deref());
+        let verified = presented.and_then(|tok| policy.session_store.verify(tok));
+        let Some(verified) = verified else {
             if let Some(ctx) = direct.as_deref() {
                 audit_direct(
                     ctx,
@@ -1341,6 +1482,13 @@ where
                     DirectAuditEvent::Deny,
                 );
             }
+            let reason = if presented
+                .is_some_and(|p| crate::auth::constant_time_eq(p.as_bytes(), bootstrap.as_bytes()))
+            {
+                "bootstrap credential rejected on data plane; mint a session token via POST /auth/token"
+            } else {
+                "missing, expired, or invalid session token"
+            };
             eprintln!("deny {} {} : {reason}", req.method, route);
             write_response(
                 &mut stream,
@@ -1349,7 +1497,57 @@ where
                 "{\"error\":\"unauthorized\"}",
             );
             return Ok(());
-        }
+        };
+        let principal = match policy.decide_identity_only(
+            req.ts_login.as_deref(),
+            req.forwarded_for.is_some(),
+            req.peer_is_loopback,
+            &verified.principal,
+        ) {
+            Ok(p) => p,
+            Err(reason) => {
+                if let Some(ctx) = direct.as_deref() {
+                    audit_direct(
+                        ctx,
+                        DirectIdentityMode::CachedOnly,
+                        DirectAuditRateLimit::PreAuth,
+                        DirectAuditEvent::Deny,
+                    );
+                }
+                eprintln!("deny {} {} : {reason}", req.method, route);
+                write_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    "{\"error\":\"unauthorized\"}",
+                );
+                return Ok(());
+            }
+        };
+        (principal, verified.scope)
+    } else {
+        let principal = match policy.check(&req) {
+            Ok(principal) => principal,
+            Err(reason) => {
+                if let Some(ctx) = direct.as_deref() {
+                    audit_direct(
+                        ctx,
+                        DirectIdentityMode::CachedOnly,
+                        DirectAuditRateLimit::PreAuth,
+                        DirectAuditEvent::Deny,
+                    );
+                }
+                eprintln!("deny {} {} : {reason}", req.method, route);
+                write_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    "{\"error\":\"unauthorized\"}",
+                );
+                return Ok(());
+            }
+        };
+        (principal, crate::auth::TokenScope::Session)
     };
 
     if let Some(ctx) = direct.as_deref() {
@@ -1364,14 +1562,43 @@ where
         }
     }
 
+    let mut mcp_cap_scope: Option<crate::auth::AttachCapabilityScope> = None;
+    if let crate::auth::TokenScope::AttachCapability {
+        ref grant_id,
+        scope,
+    } = token_scope
+    {
+        if route == "/attach" || route.starts_with("/attach/") {
+            let expected = format!("/attach/{grant_id}");
+            if !(route == expected && (req.method == "GET" || req.method == "DELETE")) {
+                write_response(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &json!({ "error": format!("capability token is scoped to grant {grant_id}") })
+                        .to_string(),
+                );
+                return Ok(());
+            }
+        } else if route == "/mcp" {
+            mcp_cap_scope = Some(scope);
+        }
+    }
+
     match (req.method.as_str(), route.as_str()) {
         (_, "/mcp") => {
-            handle_mcp(&mut stream, &req, sessions);
+            handle_mcp_scoped(&mut stream, &req, sessions, mcp_cap_scope);
             Ok(())
         }
-        ("POST", "/attach") => {
-            handle_attach(&mut stream, &req.body, registry, &principal, lease, table)
-        }
+        ("POST", "/attach") => handle_attach(
+            &mut stream,
+            &req.body,
+            registry,
+            &principal,
+            lease,
+            table,
+            &policy.session_store,
+        ),
         ("GET", "/attach") => handle_attachments(&mut stream, registry, lease),
         _ if route.starts_with("/attach/") => {
             let grant_id = route.trim_start_matches("/attach/");
@@ -1383,7 +1610,13 @@ where
             }
             match req.method.as_str() {
                 "GET" => handle_attachment(&mut stream, registry, grant_id),
-                "DELETE" => handle_delete_attachment(&mut stream, registry, table, grant_id),
+                "DELETE" => handle_delete_attachment(
+                    &mut stream,
+                    registry,
+                    table,
+                    grant_id,
+                    &policy.session_store,
+                ),
                 _ => {
                     write_response(
                         &mut stream,
@@ -1684,6 +1917,7 @@ fn handle_attach(
     principal: &str,
     lease: crate::lease_cap::Config,
     table: &Arc<OwnerTable>,
+    session_store: &crate::auth::SessionTokenStore,
 ) -> Result<(), String> {
     let parsed: Value = match serde_json::from_str(body) {
         Ok(v) => v,
@@ -1727,6 +1961,30 @@ fn handle_attach(
         );
         return Ok(());
     }
+    let cap_scope = match parsed.get("capability_scope") {
+        None => crate::auth::AttachCapabilityScope::from_profile(&profile),
+        Some(v) => match v
+            .as_str()
+            .and_then(crate::auth::AttachCapabilityScope::from_str)
+        {
+            Some(crate::auth::AttachCapabilityScope::Owner) => {
+                write_response(
+                    stream,
+                    403,
+                    "Forbidden",
+                    &json!({ "error": owner_auth::OWNER_LOCAL_ONLY_MESSAGE }).to_string(),
+                );
+                return Ok(());
+            }
+            Some(s) => s,
+            None => {
+                return bad_request(
+                    stream,
+                    "capability_scope must be one of [observe, control, owner]",
+                )
+            }
+        },
+    };
     let max_lease = crate::lease_cap::ceiling(&profile, lease.max_lease_secs);
     if !(1..=max_lease).contains(&ttl_secs) {
         return bad_request_with(
@@ -1845,6 +2103,7 @@ fn handle_attach(
                 session: session.to_string(),
                 computer_id: computer_id.clone(),
                 profile: profile.clone(),
+                capability_scope: Some(cap_scope.as_str().to_string()),
                 requested_profile: resolved.requested.clone(),
                 warning: resolved.warning.map(String::from),
                 principal: principal.to_string(),
@@ -1892,7 +2151,7 @@ fn handle_attach(
         cancelled,
     );
 
-    let response = {
+    let mut response = {
         let map = registry
             .lock()
             .map_err(|_| "registry poisoned".to_string())?;
@@ -1901,6 +2160,20 @@ fn handle_attach(
                 .ok_or_else(|| "grant disappeared".to_string())?,
         )
     };
+    let cap_minted =
+        session_store.mint_attach_capability(&grant_id, cap_scope, principal, deadline);
+    if let Some(obj) = response.as_object_mut() {
+        obj.insert(
+            "capability_token".to_string(),
+            Value::String(cap_minted.token),
+        );
+        obj.insert(
+            "capability_expires_at".to_string(),
+            Value::String(crate::attach::format_iso8601_utc(
+                cap_minted.expires_at_epoch_secs,
+            )),
+        );
+    }
     write_response(stream, 202, "Accepted", &response.to_string());
     Ok(())
 }
@@ -1950,6 +2223,7 @@ fn handle_delete_attachment(
     registry: Registry,
     table: &Arc<OwnerTable>,
     grant_id: &str,
+    session_store: &crate::auth::SessionTokenStore,
 ) -> Result<(), String> {
     let removed = registry
         .lock()
@@ -1963,6 +2237,7 @@ fn handle_delete_attachment(
             } else {
                 grant.cancelled.store(true, Ordering::Release);
             }
+            session_store.revoke_grant(grant_id);
             store::save(&registry);
             write_raw(stream, 204, "No Content", "text/plain", b"", &[]);
         }
@@ -2283,6 +2558,7 @@ mod owner_grant_socket_tests {
             session: "s1".into(),
             computer_id: Some("test-comp".into()),
             profile: "owner".into(),
+            capability_scope: None,
             requested_profile: "owner".into(),
             warning: None,
             principal: "a@b".into(),
@@ -3430,7 +3706,7 @@ mod direct_tests {
         };
         write!(
             stream,
-            "GET /attach HTTP/1.1\r\nHost: x\r\n{auth}Content-Length: 0\r\nConnection: close\r\n\r\n"
+            "POST /auth/token HTTP/1.1\r\nHost: x\r\n{auth}Content-Length: 0\r\nConnection: close\r\n\r\n"
         )
         .unwrap();
     }
@@ -4398,5 +4674,284 @@ mod owner_pairing_http_tests {
         if let Some(g) = removed {
             crate::attach::owner_table::revoke_owner(&table, &grant_id, &g.cancelled);
         }
+    }
+}
+
+#[cfg(test)]
+mod short_lived_credentials_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct VecStream {
+        read: Cursor<Vec<u8>>,
+        written: Vec<u8>,
+    }
+
+    impl VecStream {
+        fn new(raw: &str) -> Self {
+            Self {
+                read: Cursor::new(raw.as_bytes().to_vec()),
+                written: Vec::new(),
+            }
+        }
+        fn response_str(&self) -> String {
+            String::from_utf8_lossy(&self.written).to_string()
+        }
+    }
+
+    impl Read for VecStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.read.read(buf)
+        }
+    }
+
+    impl Write for VecStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn parse_status_and_body(raw: &str) -> (u16, String) {
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw, ""));
+        let status_line = head.lines().next().unwrap_or("");
+        let code = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        (code, body.to_string())
+    }
+
+    fn exchange(
+        raw_req: &str,
+        registry: Registry,
+        policy: Arc<AuthPolicy>,
+        sessions: &McpSessions,
+        table: &Arc<OwnerTable>,
+    ) -> (u16, String) {
+        let mut s = VecStream::new(raw_req);
+        handle_conn(
+            &mut s,
+            registry,
+            policy,
+            sessions,
+            true,
+            None,
+            crate::lease_cap::Config::DEFAULT,
+            table,
+        )
+        .unwrap();
+        parse_status_and_body(&s.response_str())
+    }
+
+    #[test]
+    fn bootstrap_rejected_on_data_plane_and_minted_session_accepted() {
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let policy =
+            Arc::new(AuthPolicy::new(Some("boot-secret".to_string()), vec![], false).unwrap());
+        let sessions = Arc::new(McpSessions::default());
+        let table = owner_table();
+
+        let ping_body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let mcp_boot = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer boot-secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            ping_body.len(),
+            ping_body
+        );
+        let (code, _) = exchange(
+            &mcp_boot,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 401, "raw bootstrap bearer must be rejected on /mcp");
+
+        // Mint session token via POST /auth/token.
+        let mint_req = "POST /auth/token HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer boot-secret\r\nContent-Length: 0\r\n\r\n";
+        let (code, body) = exchange(
+            mint_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let session_tok = v["token"].as_str().unwrap().to_string();
+        assert_eq!(session_tok.len(), 64);
+
+        // Session token cannot re-mint at /auth/token.
+        let remint_req = format!(
+            "POST /auth/token HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {session_tok}\r\nContent-Length: 0\r\n\r\n"
+        );
+        let (code, _) = exchange(
+            &remint_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 401);
+
+        // Session token works on /mcp.
+        let mcp_sess = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {session_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            ping_body.len(),
+            ping_body
+        );
+        let (code, _) = exchange(
+            &mcp_sess,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 200);
+
+        // DELETE /auth/token revokes the session token.
+        let del_req = format!(
+            "DELETE /auth/token HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {session_tok}\r\n\r\n"
+        );
+        let (code, _) = exchange(
+            &del_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 204);
+        let (code, _) = exchange(&mcp_sess, registry, policy, &sessions, &table);
+        assert_eq!(code, 401);
+    }
+
+    #[test]
+    fn attach_mints_scoped_capability_token_and_revokes_on_delete() {
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let policy = Arc::new(AuthPolicy::new(Some("boot".to_string()), vec![], false).unwrap());
+        let sessions = Arc::new(McpSessions::default());
+        let table = owner_table();
+
+        let mint_req = "POST /auth/token HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer boot\r\nContent-Length: 0\r\n\r\n";
+        let (code, body) = exchange(
+            mint_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 200);
+        let session_tok = serde_json::from_str::<Value>(&body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // capability_scope: "owner" over /attach is refused (403).
+        let owner_body = r#"{"runtime":"ws://127.0.0.1:9999/tools/attach","session":"s1","profile":"observe","capability_scope":"owner","secret":"sec-1","legacy_slot":true}"#;
+        let owner_req = format!(
+            "POST /attach HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {session_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            owner_body.len(),
+            owner_body
+        );
+        let (code, _) = exchange(
+            &owner_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 403);
+
+        // Create control-scoped attach grant.
+        let create_body = r#"{"runtime":"ws://127.0.0.1:9999/tools/attach","session":"s1","profile":"observe","capability_scope":"control","secret":"sec-2","legacy_slot":true}"#;
+        let create_req = format!(
+            "POST /attach HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {session_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            create_body.len(),
+            create_body
+        );
+        let (code, body) = exchange(
+            &create_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 202);
+        let created: Value = serde_json::from_str(&body).unwrap();
+        let grant_id = created["id"].as_str().unwrap().to_string();
+        let cap_tok = created["capability_token"].as_str().unwrap().to_string();
+        assert_eq!(created["capability_scope"].as_str(), Some("control"));
+
+        // GET /attach/{id} must not expose capability_token.
+        let get_req = format!(
+            "GET /attach/{grant_id} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {cap_tok}\r\n\r\n"
+        );
+        let (code, body) = exchange(
+            &get_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 200);
+        let got: Value = serde_json::from_str(&body).unwrap();
+        assert!(got.get("capability_token").is_none());
+
+        // Capability token cannot list GET /attach (403).
+        let list_req = format!(
+            "GET /attach HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {cap_tok}\r\n\r\n"
+        );
+        let (code, _) = exchange(
+            &list_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 403);
+
+        // Capability token on /mcp tools/list hides shell tools (bash).
+        let list_tools_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let mcp_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {cap_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            list_tools_body.len(),
+            list_tools_body
+        );
+        let (code, body) = exchange(
+            &mcp_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 200);
+        let tools_json: Value = serde_json::from_str(&body).unwrap();
+        let names: Vec<&str> = tools_json["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"sys_info"));
+        assert!(!names.contains(&"bash"));
+
+        // DELETE /attach/{id} revokes the grant and its capability token.
+        let del_req = format!(
+            "DELETE /attach/{grant_id} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {cap_tok}\r\n\r\n"
+        );
+        let (code, _) = exchange(
+            &del_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 204);
+        let (code, _) = exchange(&get_req, registry, policy, &sessions, &table);
+        assert_eq!(code, 401);
     }
 }

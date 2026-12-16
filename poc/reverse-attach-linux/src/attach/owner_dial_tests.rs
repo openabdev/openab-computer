@@ -153,6 +153,7 @@ fn registry_with(grant_ids: &[&str]) -> Registry {
                     session: "s1".to_string(),
                     computer_id: Some("test-comp".to_string()),
                     profile: "owner".to_string(),
+                    capability_scope: None,
                     requested_profile: "owner".to_string(),
                     warning: None,
                     principal: "owner-test".to_string(),

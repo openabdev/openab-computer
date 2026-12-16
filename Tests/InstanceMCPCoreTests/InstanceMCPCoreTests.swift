@@ -230,7 +230,7 @@ final class AuthPolicyTests: XCTestCase {
     func testLoopbackAnswers401AndDirectAnswers403ForADisallowedLogin() async {
         let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []),
                                        auth: AuthPolicy(allowedLogins: ["a@b"], bearerToken: "t"))
-        let req = HTTPRequest(method: "POST", path: "/mcp", query: nil,
+        let req = HTTPRequest(method: "POST", path: "/auth/token", query: nil,
                               headers: ["content-type": "application/json", "authorization": "Bearer t",
                                         "tailscale-user-login": "x@y"], body: Data())
         let loopback = await endpoint.handle(req, remoteIsLoopback: true)

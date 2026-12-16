@@ -14,6 +14,8 @@ public actor MCPHTTPEndpoint {
     private let server: MCPServer
     private let auth: AuthPolicy
     private let tokenFile: TokenFileMonitor?
+    public let sessionStore: SessionTokenStore
+    private var lastBootstrapToken: String?
     private var sessions: Set<String> = []
     private let log: @Sendable (String) -> Void
     /// Reverse-attach grants (`/attach`). nil ⇒ the routes answer 404.
@@ -24,16 +26,27 @@ public actor MCPHTTPEndpoint {
     public init(path: String = "/mcp", server: MCPServer, auth: AuthPolicy, attach: AttachManager? = nil,
                 connectRoom: ConnectRoomManager? = nil,
                 tokenFile: String? = nil, tokenMonitor: TokenFileMonitor? = nil,
+                sessionStore: SessionTokenStore = SessionTokenStore(),
                 log: @escaping @Sendable (String) -> Void = { _ in }) {
         self.path = path; self.server = server; self.auth = auth; self.attach = attach; self.connectRoom = connectRoom
         self.tokenFile = tokenMonitor ?? tokenFile.map { TokenFileMonitor(path: $0) }
+        self.sessionStore = sessionStore
+        self.lastBootstrapToken = auth.bearerToken
         self.log = log
     }
 
     private func currentAuth() -> AuthPolicy {
         guard let tokenFile else { return auth }
         var updated = auth
-        updated.bearerToken = tokenFile.currentToken(fallback: auth.bearerToken, log: log)
+        let current = tokenFile.currentToken(fallback: auth.bearerToken, log: log)
+        updated.bearerToken = current
+        if let current {
+            if let prev = lastBootstrapToken, prev != current {
+                let gen = sessionStore.bumpGeneration()
+                log("auth: bootstrap token rotated; bumped session generation to \(gen)")
+            }
+            lastBootstrapToken = current
+        }
         return updated
     }
 
@@ -51,10 +64,11 @@ public actor MCPHTTPEndpoint {
                        peerNode: String? = nil,
                        auditLabel: (@Sendable (String) -> Void)? = nil) async -> HTTPResponse {
         if req.path == "/healthz" { return .text(200, "ok\n") }
+        let isAuthToken = req.path == "/auth/token"
         let isAttach = attach != nil && (req.path == "/attach" || req.path.hasPrefix("/attach/"))
         let effectiveAuth = currentAuth()
         let isConnectRoom = connectRoom != nil && (req.path == "/connect-room" || req.path.hasPrefix("/connect-room/"))
-        guard req.path == path || isAttach || isConnectRoom else {
+        guard req.path == path || isAuthToken || isAttach || isConnectRoom else {
             if let auditLabel {
                 switch effectiveAuth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback,
                                             direct: direct, peerNode: peerNode) {
@@ -63,6 +77,11 @@ public actor MCPHTTPEndpoint {
                 }
             }
             return .text(404, "not found\n")
+        }
+
+        if isAuthToken {
+            return authTokenRoute(req, effectiveAuth: effectiveAuth, remoteIsLoopback: remoteIsLoopback,
+                                  direct: direct, peerNode: peerNode, auditLabel: auditLabel)
         }
 
         let pairingRequest: (attach: AttachManager, code: String, body: JSONValue)?
@@ -76,9 +95,31 @@ public actor MCPHTTPEndpoint {
             pairingRequest = nil
         }
 
-        switch effectiveAuth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback,
-                                    direct: direct, peerNode: peerNode,
-                                    isPairingRedemption: pairingRequest != nil) {
+        let dataDecision: AuthPolicy.Decision
+        let tokenScope: TokenScope
+        if effectiveAuth.bearerToken != nil && pairingRequest == nil {
+            guard let presented = AuthPolicy.extractBearerToken(from: req.headers),
+                  let verified = sessionStore.verify(presented) else {
+                auditLabel?("deny")
+                let presentedBootstrap = AuthPolicy.extractBearerToken(from: req.headers) == effectiveAuth.bearerToken
+                let why = presentedBootstrap
+                    ? "bootstrap credential rejected on data plane; mint a session token via POST /auth/token"
+                    : "missing, expired, or invalid session token"
+                log("deny \(req.method) \(req.path) from \(req.headers["x-forwarded-for"] ?? "local"): \(why)")
+                return .text(401, "unauthorized\n")
+            }
+            tokenScope = verified.scope
+            dataDecision = effectiveAuth.decideIdentityOnly(
+                headers: req.headers, remoteIsLoopback: remoteIsLoopback,
+                direct: direct, peerNode: peerNode, verifiedPrincipal: verified.principal)
+        } else {
+            tokenScope = .session
+            dataDecision = effectiveAuth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback,
+                                                direct: direct, peerNode: peerNode,
+                                                isPairingRedemption: pairingRequest != nil)
+        }
+
+        switch dataDecision {
         case .deny(let why):
             auditLabel?("deny")
             log("deny \(req.method) \(req.path) from \(req.headers["x-forwarded-for"] ?? "local"): \(why)")
@@ -91,6 +132,21 @@ public actor MCPHTTPEndpoint {
             }
             return direct ? .text(403, "forbidden\n") : .text(401, "unauthorized\n")
         case .allow(let who):
+            var capabilityScope: AttachCapabilityScope? = nil
+            if case .attachCapability(let grantId, let capScope) = tokenScope {
+                if isAttach {
+                    let expectedPath = "/attach/\(grantId)"
+                    guard req.path == expectedPath, req.method == "GET" || req.method == "DELETE" else {
+                        auditLabel?("deny")
+                        return .json(403, JSONValue.object(["error": .string("capability token is scoped to grant \(grantId)")]))
+                    }
+                } else if isConnectRoom {
+                    auditLabel?("deny")
+                    return .json(403, JSONValue.object(["error": "capability token cannot access /connect-room"]))
+                } else {
+                    capabilityScope = capScope
+                }
+            }
             if let pairing = pairingRequest {
                 let resp = await redeemPairingRoute(attach: pairing.attach, code: pairing.code,
                                                     body: pairing.body, principal: who)
@@ -106,7 +162,7 @@ public actor MCPHTTPEndpoint {
                 return await connectRoomRoute(req, manager: connectRoom, principal: who)
             }
             if req.method == "POST" {
-                let (resp, label) = await post(req, principal: who)
+                let (resp, label) = await post(req, principal: who, capabilityScope: capabilityScope)
                 auditLabel?(label)
                 return resp
             }
@@ -127,7 +183,7 @@ public actor MCPHTTPEndpoint {
 
     /// Handles a POST to `/mcp`. The label is `not-found` for an unknown session and `allow` for every other
     /// response, because the request passed auth in each case.
-    private func post(_ req: HTTPRequest, principal: String) async -> (HTTPResponse, String) {
+    private func post(_ req: HTTPRequest, principal: String, capabilityScope: AttachCapabilityScope? = nil) async -> (HTTPResponse, String) {
         guard req.header("content-type")?.lowercased().hasPrefix("application/json") == true else {
             return (.text(415, "Content-Type must be application/json\n"), "allow")
         }
@@ -157,7 +213,8 @@ public actor MCPHTTPEndpoint {
             // Be lenient: stateless clients (curl probes) still work; the daemon has no per-session state yet.
         }
 
-        guard let response = await server.withBrowserConnection(
+        let activeServer = capabilityScope.map { server.scoped(to: $0) } ?? server
+        guard let response = await activeServer.withBrowserConnection(
             key: sid ?? "http:\(principal)",
             override: req.header("oab-browser-backend").flatMap { BrowserPreference(rawValue: $0) },
             admission: admission).handle(rpc) else {
@@ -216,15 +273,25 @@ extension MCPHTTPEndpoint {
             if body["legacy_slot"] != nil && body["legacy_slot"]?.boolValue == nil {
                 return .json(400, JSONValue.object(["error": "legacy_slot must be a boolean"]))
             }
+            var requestedCapScope: AttachCapabilityScope? = nil
+            if let capRaw = body["capability_scope"]?.stringValue {
+                guard let parsedCap = AttachCapabilityScope(rawValue: capRaw) else {
+                    return .json(400, JSONValue.object(["error": "capability_scope must be one of [observe, control, owner]"]))
+                }
+                requestedCapScope = parsedCap
+            } else if body["capability_scope"] != nil {
+                return .json(400, JSONValue.object(["error": "capability_scope must be a string"]))
+            }
             let request = AttachManager.Request(runtime: runtimeStr, session: session, profile: resolved.profile, ttl: ttl,
                                                 secret: body["secret"]?.stringValue,
                                                 adminCredential: body["admin_credential"]?.stringValue,
                                                 requestedProfile: resolved.requested,
                                                 computerId: body["computer_id"]?.stringValue,
-                                                legacySlot: body["legacy_slot"]?.boolValue ?? false)
+                                                legacySlot: body["legacy_slot"]?.boolValue ?? false,
+                                                capabilityScope: requestedCapScope)
             do {
                 let grant = try await attach.create(request, principal: principal)
-                return .json(202, grant.json)
+                return .json(202, grantCreationJSON(grant, principal: principal))
             } catch let f as AttachManager.Failure {
                 return Self.attachFailure(f)
             } catch {
@@ -233,6 +300,7 @@ extension MCPHTTPEndpoint {
         case ("DELETE", false):
             let id = String(sub.dropFirst())   // strip "/"
             guard await attach.revokeIfPresent(id) else { return .json(404, JSONValue.object(["error": "no such grant"])) }
+            sessionStore.revokeGrant(id)
             return .init(status: 204)
         case ("GET", false):
             let id = String(sub.dropFirst())
@@ -269,7 +337,7 @@ extension MCPHTTPEndpoint {
                                             legacySlot: body["legacy_slot"]?.boolValue ?? false)
         do {
             let grant = try await attach.redeemOwnerPairingCode(code, request: request, principal: principal)
-            return .json(202, grant.json)
+            return .json(202, grantCreationJSON(grant, principal: principal))
         } catch let f as AttachManager.Failure {
             return Self.attachFailure(f)
         } catch {
@@ -596,5 +664,83 @@ final class IdleTimer: @unchecked Sendable {
     func disarm() {
         work?.cancel()
         work = nil
+    }
+}
+
+
+// MARK: - /auth/token (short-lived session token minter)
+
+extension MCPHTTPEndpoint {
+    private func authTokenRoute(
+        _ req: HTTPRequest,
+        effectiveAuth: AuthPolicy,
+        remoteIsLoopback: Bool,
+        direct: Bool,
+        peerNode: String?,
+        auditLabel: (@Sendable (String) -> Void)?
+    ) -> HTTPResponse {
+        if req.method == "DELETE" {
+            guard let presented = AuthPolicy.extractBearerToken(from: req.headers),
+                  sessionStore.revoke(token: presented) else {
+                auditLabel?("deny")
+                return .text(401, "unauthorized\n")
+            }
+            auditLabel?("allow")
+            return .init(status: 204)
+        }
+
+        switch effectiveAuth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback,
+                                    direct: direct, peerNode: peerNode) {
+        case .deny(let why):
+            auditLabel?("deny")
+            log("deny \(req.method) \(req.path) from \(req.headers["x-forwarded-for"] ?? "local"): \(why)")
+            return .text(401, "unauthorized\n")
+        case .forbidden(let why):
+            auditLabel?("deny")
+            log("deny \(req.method) \(req.path) from \(req.headers["x-forwarded-for"] ?? "local"): \(why)")
+            return direct ? .text(403, "forbidden\n") : .text(401, "unauthorized\n")
+        case .allow(let who):
+            guard req.method == "POST" else {
+                auditLabel?("allow")
+                return .text(405, "method not allowed\n")
+            }
+            var requestedTTL: TimeInterval? = nil
+            if !req.body.isEmpty {
+                guard let body = try? JSONCoding.decoder.decode(JSONValue.self, from: req.body),
+                      case .object(let obj) = body else {
+                    auditLabel?("allow")
+                    return .json(400, JSONValue.object(["error": "body must be a JSON object"]))
+                }
+                if let ttlVal = obj["ttl_secs"] {
+                    guard let ttlInt = ttlVal.intValue,
+                          ttlInt >= 1,
+                          TimeInterval(ttlInt) <= sessionStore.maxSessionTTL else {
+                        auditLabel?("allow")
+                        return .json(400, JSONValue.object([
+                            "error": .string("ttl_secs must be in 1...\(Int(sessionStore.maxSessionTTL))")
+                        ]))
+                    }
+                    requestedTTL = TimeInterval(ttlInt)
+                }
+            }
+            let minted = sessionStore.mintSession(principal: who, ttl: requestedTTL)
+            auditLabel?("allow")
+            return .json(200, minted.authTokenJSON())
+        }
+    }
+
+    /// Merges a one-time `capability_token` into the `202` creation payload only.
+    /// `GET /attach` and `GET /attach/{id}` never return this field.
+    private func grantCreationJSON(_ grant: AttachManager.Grant, principal: String) -> JSONValue {
+        let minted = sessionStore.mintAttachCapability(
+            grantId: grant.id,
+            scope: grant.capabilityScope,
+            principal: principal,
+            expiresAt: grant.expiresAt
+        )
+        guard case .object(var obj) = grant.json else { return grant.json }
+        obj["capability_token"] = .string(minted.token)
+        obj["capability_expires_at"] = .string(ISO8601DateFormatter().string(from: minted.expiresAt))
+        return .object(obj)
     }
 }

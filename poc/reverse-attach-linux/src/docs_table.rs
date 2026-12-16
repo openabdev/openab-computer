@@ -77,6 +77,7 @@ const FLAGS: &[Flag] = &[
 const ENV: &[(&str, &str, &str)] = &[
     ("MCP_TOKEN", "daemon", "The bearer token, inline. Mutually exclusive with `MCP_TOKEN_FILE` (refused if both are set; prefer `MCP_TOKEN_FILE` for `rotate-token` live reload)."),
     ("MCP_TOKEN_FILE", "daemon", "A file that holds the bearer token and reloads live on `oab-computer rotate-token` without restart. The installer writes a 256-bit hex token with mode 600. Mutually exclusive with `MCP_TOKEN`."),
+    ("MCP_SESSION_MAX_TTL_SECS", "daemon", "Maximum lifetime in seconds accepted by `POST /auth/token` for short-lived session tokens (default `3600`; default token TTL is `900`)."),
     ("MCP_DIRECT_BIND", "daemon", "Direct-only build: enabled by default (`1`, `true`, or unset). Setting `0`, `false`, or `off` is refused with exit 64."),
     ("MCP_DIRECT_BIND_PORT", "daemon", "Tailnet HTTPS port for direct bind. Default 8444."),
     ("MCP_WHOIS_MODE", "daemon", "`audit` (default) records the first-hand WhoIs decision without enforcing it; `enforce` requires `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG` and rejects callers that do not match with HTTP 403 after bearer authentication."),

@@ -125,6 +125,34 @@ public struct AuthPolicy: Sendable, Equatable {
         return .deny(reason: "unauthenticated")
     }
 
+
+    /// Extracts a `Bearer <token>` value from lowercased HTTP headers, or nil if absent / non-Bearer.
+    public static func extractBearerToken(from headers: [String: String]) -> String? {
+        guard let auth = headers["authorization"] else { return nil }
+        let prefix = "bearer "
+        guard auth.lowercased().hasPrefix(prefix) else { return nil }
+        return String(auth.dropFirst(prefix.count))
+    }
+
+    /// Evaluates the WhoIs / `--allow-login` identity portion of the policy after a short-lived
+    /// session or capability token has already been verified.
+    public func decideIdentityOnly(
+        headers: [String: String],
+        remoteIsLoopback: Bool,
+        direct: Bool = false,
+        peerNode: String? = nil,
+        verifiedPrincipal: String
+    ) -> Decision {
+        if allowedLogins.isEmpty {
+            if direct, let node = peerNode { return .allow(principal: "tailnet-node:\(node)") }
+            if let login = headers["tailscale-user-login"]?.lowercased() { return .allow(principal: login) }
+            return .allow(principal: verifiedPrincipal)
+        }
+        var identityOnly = self
+        identityOnly.bearerToken = nil
+        return identityOnly.decide(headers: headers, remoteIsLoopback: remoteIsLoopback, direct: direct, peerNode: peerNode)
+    }
+
     private func constantTimeEquals(_ a: String, _ b: String) -> Bool {
         let x = Array(a.utf8), y = Array(b.utf8)
         guard x.count == y.count else { return false }

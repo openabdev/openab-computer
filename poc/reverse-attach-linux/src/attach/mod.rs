@@ -30,6 +30,7 @@ pub(crate) struct GrantInfo {
     pub(crate) computer_id: Option<String>,
     /// The effective profile (`owner` | `observe`).
     pub(crate) profile: String,
+    pub(crate) capability_scope: Option<String>,
     /// The name the granter asked for; `desktop` when it was mapped (#59).
     pub(crate) requested_profile: String,
     /// Set when `requested_profile` was mapped; shown in `grant_json`.
@@ -152,6 +153,7 @@ pub(crate) fn grant_json(g: &GrantInfo) -> Value {
         "runtime": g.runtime,
         "session": g.session,
         "profile": g.profile,
+        "capability_scope": g.capability_scope.as_deref().unwrap_or(&g.profile),
         "requested_profile": g.requested_profile,
         "principal": g.principal,
         "state": g.state,
@@ -363,6 +365,7 @@ mod conformance {
                 session: "s1".into(),
                 computer_id: Some("test-comp".into()),
                 profile: "observe".into(),
+                capability_scope: None,
                 requested_profile: "observe".into(),
                 warning: None,
                 principal: "a@b".into(),
