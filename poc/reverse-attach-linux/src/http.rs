@@ -3539,14 +3539,15 @@ mod direct_tests {
             .collect();
         // Pre-auth hits 2 & 3 were dropped by the budget of 2; both Unbounded hits were kept.
         assert_eq!(recs.len(), 4, "{text}");
-        // CachedOnly on cold cache leaves node/user null and tags empty.
+        // CachedOnly on cold cache leaves node/node_id/user explicitly null and tags empty.
         assert_eq!(
             (
                 recs[0]["auth"].as_str(),
                 recs[0]["decision"].as_str(),
                 recs[0]["served"].as_str(),
-                recs[0]["node"].is_null(),
-                recs[0]["user"].is_null(),
+                recs[0].get("node") == Some(&Value::Null),
+                recs[0].get("node_id") == Some(&Value::Null),
+                recs[0].get("user") == Some(&Value::Null),
                 recs[0]["tags"].as_array().map(|a| a.is_empty()),
                 recs[0]["would"].as_str(),
                 recs[0]["reason"].as_str(),
@@ -3555,6 +3556,7 @@ mod direct_tests {
                 Some("not-found"),
                 Some("deny"),
                 Some("deny"),
+                true,
                 true,
                 true,
                 Some(true),
@@ -3567,8 +3569,9 @@ mod direct_tests {
                 recs[1]["auth"].as_str(),
                 recs[1]["decision"].as_str(),
                 recs[1]["served"].as_str(),
-                recs[1]["node"].is_null(),
-                recs[1]["user"].is_null(),
+                recs[1].get("node") == Some(&Value::Null),
+                recs[1].get("node_id") == Some(&Value::Null),
+                recs[1].get("user") == Some(&Value::Null),
                 recs[1]["tags"].as_array().map(|a| a.is_empty()),
                 recs[1]["would"].as_str(),
                 recs[1]["reason"].as_str(),
@@ -3577,6 +3580,7 @@ mod direct_tests {
                 Some("deny"),
                 Some("deny"),
                 Some("deny"),
+                true,
                 true,
                 true,
                 Some(true),
@@ -3590,6 +3594,7 @@ mod direct_tests {
                 recs[2]["auth"].as_str(),
                 recs[2]["decision"].as_str(),
                 recs[2]["served"].as_str(),
+                recs[2]["node"].as_str(),
                 recs[2]["node_id"].as_str(),
                 recs[2]["user"].as_str(),
                 recs[2]["tags"].as_array().map(|a| a.is_empty()),
@@ -3600,6 +3605,7 @@ mod direct_tests {
                 Some("allow"),
                 Some("allow"),
                 Some("allow"),
+                Some("node"),
                 Some("n1"),
                 Some("user@example.com"),
                 Some(true),
@@ -3612,20 +3618,23 @@ mod direct_tests {
                 recs[3]["auth"].as_str(),
                 recs[3]["decision"].as_str(),
                 recs[3]["served"].as_str(),
+                recs[3]["node"].as_str(),
                 recs[3]["node_id"].as_str(),
                 recs[3]["user"].as_str(),
                 recs[3]["would"].as_str(),
+                recs[3]["reason"].as_str(),
             ),
             (
                 Some("allow"),
                 Some("deny"),
                 Some("deny"),
+                Some("node"),
                 Some("n1"),
                 Some("user@example.com"),
                 Some("deny"),
+                Some("binding-not-matched"),
             )
         );
-        assert_ne!(recs[3]["reason"].as_str(), Some("no-whois"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
