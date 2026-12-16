@@ -749,13 +749,15 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let srv = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            // Drip bytes every 30ms (< 120ms per-read timeout) for > 300ms total.
-            for _ in 0..12 {
-                if stream.write_all(b"H").is_err() {
+            // Drip a valid-prefix incomplete HTTP response (< 120ms per-read timeout)
+            // for > 300ms total so httparse stays partial until the deadline fires.
+            let prefix = b"HTTP/1.1 101 Switching Protocols\r\nX-Pad: aaaaaaaaaaaaaaaaaaaa";
+            for chunk in prefix.chunks(2) {
+                if stream.write_all(chunk).is_err() {
                     break;
                 }
                 let _ = stream.flush();
-                thread::sleep(Duration::from_millis(30));
+                thread::sleep(Duration::from_millis(25));
             }
         });
         let req = build_ws_request(&format!("ws://127.0.0.1:{port}/vm/attach"), "sec").unwrap();
@@ -1048,15 +1050,16 @@ mod tests {
             let (mut s1, _) = listener.accept().unwrap();
             let mut buf = [0u8; 1024];
             let _ = s1.read(&mut buf);
-            let _ = s1.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
-            let _ = s1.flush();
-            drop(s1);
-
-            // Atomically replace truncated secret before auth_delay expires.
+            // Atomically replace truncated secret before returning 401 so the client
+            // deterministically observes the updated secret on immediate re-read.
             let tmp = p_clone.with_extension("tmp");
             fs::write(&tmp, "full-secret\n").unwrap();
             fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).unwrap();
             fs::rename(&tmp, &p_clone).unwrap();
+
+            let _ = s1.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+            let _ = s1.flush();
+            drop(s1);
 
             let (s2, _) = listener.accept().unwrap();
             let mut ws = tungstenite::accept(s2).unwrap();
