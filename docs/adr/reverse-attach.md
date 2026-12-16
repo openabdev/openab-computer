@@ -107,6 +107,29 @@ allowlist), not something this design provides.
    > (such as MagicDNS switchboard hosts). They are memory-only, are cleared by a restart, and are capped at
    > 365 days. The text above is kept as history.
 
+   > **`computer_id` routing label & threat model (2026-12, [#384](https://github.com/openabdev/openab-computer/issues/384), [#389](https://github.com/openabdev/openab-computer/issues/389)).**
+   > Each computer derives a stable `computer_id` (`{sanitized_host_label}-{sha256(machine_id)[0..12]}`,
+   > matching `[a-zA-Z0-9_-]{1,64}` without `__`) to select a `(session, computer_id)` slot.
+   > `computer_id` is a **routing label, not an identity claim** or authentication boundary:
+   > - It is derived from controllable inputs (hostname + machine id) and exposed in attach URLs,
+   >   grant JSON, mint responses, runtime audit records (`computer={computer}`), and tool-name
+   >   prefixes (`<computer>__<tool>`). Anyone who can read those surfaces learns the label, and a
+   >   caller holding the admin credential can mint a secret for another computer's slot — the
+   >   runtime verifies `(session, computer_id)` + secret hash, not cryptographic possession of the
+   >   machine that derived the label. Note that `--max-lease` up to 365 days widens any
+   >   slot-sharing window.
+   > - Allowing the hostname-derived label in audit records and tool prefixes is an intentional
+   >   usability choice for human-readable routing, not a secret.
+   > - If verifiable computer identity is ever required, it needs its own design (keypair signing
+   >   or runtime-registered certificates) — a longer hash does not provide it.
+   > - **Persisted fallback hardening & format divergence:** When hardware/OS machine IDs
+   >   (`IOPlatformUUID` on macOS, `/etc/machine-id` or `/var/lib/dbus/machine-id` on Linux) are
+   >   unavailable, both platforms fall back to a persisted `computer-id` file in a `0700`
+   >   owner-only directory with mode `0600`, `O_NOFOLLOW`/owner/mode validation, and no silent
+   >   overwrite of existing blank files. Swift generates a lowercase UUID string whereas Linux
+   >   generates 32 lowercase hex chars; both are SHA-256 hashed during derivation, so the final
+   >   `computer_id` format is identical.
+
 ### Prior art
 
 This is the OpenClaw node ↔ gateway shape: nodes (the side with hands) dial a WebSocket hub,
