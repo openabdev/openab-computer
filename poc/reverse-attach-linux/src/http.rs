@@ -1018,7 +1018,12 @@ pub(crate) fn start_owner_dial(
         owner: Some(OwnerDial {
             table: table.clone(),
             id: id.to_string(),
-            pinned_ips: (!row.pinned_ips.is_empty()).then_some(row.pinned_ips),
+            pinned_ips: match row.target {
+                crate::attach::owner_auth::OwnerRuntimeTarget::Literal => None,
+                crate::attach::owner_auth::OwnerRuntimeTarget::VerifiedTailnetPeer {
+                    pinned_ips,
+                } => Some(pinned_ips),
+            },
             #[cfg(test)]
             after_bind: None,
         }),
@@ -2085,7 +2090,7 @@ mod owner_grant_socket_tests {
                 session: "s1".to_string(),
                 secret: "fake-sweep-secret-01".to_string(),
                 expires_at_epoch_secs: expires,
-                pinned_ips: Vec::new(),
+                target: crate::attach::owner_auth::OwnerRuntimeTarget::Literal,
             }));
         }
         let dead_expiry = now.saturating_sub(1);

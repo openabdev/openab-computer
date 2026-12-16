@@ -20,7 +20,7 @@ use serde_json::Value;
 pub(crate) const OWNER_LOCAL_ONLY_MESSAGE: &str =
     "owner grants without a pairing code are not created over /attach; use Create owner grant… on the machine it will control";
 
-/// Byte-identical to Swift `OwnerRuntimePolicy.refusalMessage`.
+/// Byte-identical to Swift `OwnerRuntimePolicy.refusalMessage`, pinned by `refusal_message` in `conformance/owner_runtime_vectors.json`.
 pub(crate) const RUNTIME_REFUSED: &str =
     "owner grants need a wss:// runtime on localhost, 127.0.0.0/8, ::1, 100.64.0.0/10, or a verified tailnet peer";
 
@@ -45,8 +45,10 @@ pub(crate) struct ParsedWssRuntime<'a> {
 pub(crate) enum OwnerRuntimeTarget {
     /// Literal `localhost`, `127.0.0.0/8`, `::1`, or `100.64.0.0/10`.
     Literal,
-    /// A non-literal hostname verified against `tailscale status --json` (`Self` or `Peer[*]`),
-    /// pinned to its verified `100.64.0.0/10` IPv4 address(es).
+    /// A non-literal `*.ts.net` hostname verified against `tailscale status --json` (`Self` or `Peer[*]`),
+    /// pinned to its verified `100.64.0.0/10` IPv4 address(es) at grant creation.
+    /// Redials reuse these pinned IPs for the grant lifetime; TLS SNI/certificate verification
+    /// against the `*.ts.net` hostname prevents an IP reassignment from impersonating the peer.
     VerifiedTailnetPeer { pinned_ips: Vec<IpAddr> },
 }
 
@@ -129,7 +131,7 @@ where
         return None;
     }
     let normalized = parsed.host.trim_end_matches('.').to_ascii_lowercase();
-    if !crate::direct_bind::valid_fqdn(&normalized) {
+    if !normalized.ends_with(".ts.net") || !crate::direct_bind::valid_fqdn(&normalized) {
         return None;
     }
     let raw = status_json()?;

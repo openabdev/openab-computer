@@ -11,20 +11,20 @@ const VECTORS: &str = include_str!("../../../../conformance/owner_runtime_vector
 
 const FAKE_STATUS: &str = r#"{
   "Self": {
-    "DNSName": "self-node.tailb836bb.ts.net.",
-    "TailscaleIPs": ["100.64.0.10", "fd7a:115c:a1e0::10"]
+    "DNSName": "self-node.tail1234.ts.net.",
+    "TailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::10"]
   },
   "Peer": {
     "nodekey:1": {
-      "DNSName": "b6-agy.tailb836bb.ts.net.",
-      "TailscaleIPs": ["100.103.201.67", "fd7a:115c:a1e0::67"]
+      "DNSName": "peer.tail1234.ts.net.",
+      "TailscaleIPs": ["100.64.0.2", "fd7a:115c:a1e0::67"]
     },
     "nodekey:2": {
-      "DNSName": "no-cgnat.tailb836bb.ts.net.",
-      "TailscaleIPs": ["192.168.1.50", "100.128.0.1"]
+      "DNSName": "no-cgnat.tail1234.ts.net.",
+      "TailscaleIPs": ["192.0.2.50", "100.128.0.1"]
     },
     "nodekey:3": {
-      "DNSName": "empty-ips.tailb836bb.ts.net.",
+      "DNSName": "empty-ips.tail1234.ts.net.",
       "TailscaleIPs": []
     }
   }
@@ -79,34 +79,32 @@ fn owner_runtime_identity_cases_match_the_shared_vectors() {
 
 #[test]
 fn runtime_refused_message_matches_macos_policy() {
-    assert_eq!(
-        RUNTIME_REFUSED,
-        "owner grants need a wss:// runtime on localhost, 127.0.0.0/8, ::1, 100.64.0.0/10, or a verified tailnet peer"
-    );
+    let doc: Value = serde_json::from_str(VECTORS).unwrap();
+    assert_eq!(doc["refusal_message"].as_str(), Some(RUNTIME_REFUSED));
 }
 
 #[test]
 fn verify_owner_runtime_accepts_verified_tailnet_peer_and_pins_cgnat_ip() {
     for url in [
-        "wss://b6-agy.tailb836bb.ts.net",
-        "wss://b6-agy.tailb836bb.ts.net:8443/tools/attach",
-        "WSS://B6-AGY.TAILB836BB.TS.NET.",
+        "wss://peer.tail1234.ts.net",
+        "wss://peer.tail1234.ts.net:8443/tools/attach",
+        "WSS://PEER.tail1234.TS.NET.",
     ] {
         assert_eq!(
             verify_owner_runtime_with(url, || Some(FAKE_STATUS.to_string())),
             Some(OwnerRuntimeTarget::VerifiedTailnetPeer {
-                pinned_ips: vec![IpAddr::V4(Ipv4Addr::new(100, 103, 201, 67))],
+                pinned_ips: vec![IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2))],
             }),
             "{url}"
         );
     }
 
     assert_eq!(
-        verify_owner_runtime_with("wss://self-node.tailb836bb.ts.net", || Some(
+        verify_owner_runtime_with("wss://self-node.tail1234.ts.net", || Some(
             FAKE_STATUS.to_string()
         )),
         Some(OwnerRuntimeTarget::VerifiedTailnetPeer {
-            pinned_ips: vec![IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10))],
+            pinned_ips: vec![IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))],
         })
     );
 }
@@ -114,15 +112,15 @@ fn verify_owner_runtime_accepts_verified_tailnet_peer_and_pins_cgnat_ip() {
 #[test]
 fn verify_owner_runtime_rejects_unverified_or_non_cgnat_peers_fail_closed() {
     for url in [
-        "wss://unknown-pod.tailb836bb.ts.net",
-        "wss://no-cgnat.tailb836bb.ts.net",
-        "wss://empty-ips.tailb836bb.ts.net",
+        "wss://unknown-pod.tail1234.ts.net",
+        "wss://no-cgnat.tail1234.ts.net",
+        "wss://empty-ips.tail1234.ts.net",
         "wss://pod.example.test/tools/attach",
-        "ws://b6-agy.tailb836bb.ts.net",
-        "https://b6-agy.tailb836bb.ts.net",
-        "wss://user@b6-agy.tailb836bb.ts.net",
-        "wss://b6-agy.tailb836bb.ts.net?x=1",
-        "wss://b6-agy.tailb836bb.ts.net#frag",
+        "ws://peer.tail1234.ts.net",
+        "https://peer.tail1234.ts.net",
+        "wss://user@example.com",
+        "wss://peer.tail1234.ts.net?x=1",
+        "wss://peer.tail1234.ts.net#frag",
     ] {
         assert_eq!(
             verify_owner_runtime_with(url, || Some(FAKE_STATUS.to_string())),
@@ -133,11 +131,11 @@ fn verify_owner_runtime_rejects_unverified_or_non_cgnat_peers_fail_closed() {
 
     // Fail-closed when tailscale status is unavailable or malformed.
     assert_eq!(
-        verify_owner_runtime_with("wss://b6-agy.tailb836bb.ts.net", || None),
+        verify_owner_runtime_with("wss://peer.tail1234.ts.net", || None),
         None
     );
     assert_eq!(
-        verify_owner_runtime_with("wss://b6-agy.tailb836bb.ts.net", || Some(
+        verify_owner_runtime_with("wss://peer.tail1234.ts.net", || Some(
             "not-json".to_string()
         )),
         None
@@ -207,4 +205,16 @@ fn owner_event_line_names_the_kind_session_and_claimed_principal() {
         "{line}"
     );
     assert!(line.contains("Claimed by request header: a@b."), "{line}");
+}
+
+#[test]
+fn verify_owner_runtime_rejects_non_ts_net_hostname_even_if_present_in_status() {
+    let status = r#"{
+        "Self": {"DNSName": "host.example.com.", "TailscaleIPs": ["100.64.0.1"]},
+        "Peer": {}
+    }"#;
+    assert_eq!(
+        verify_owner_runtime_with("wss://host.example.com", || Some(status.to_string())),
+        None
+    );
 }

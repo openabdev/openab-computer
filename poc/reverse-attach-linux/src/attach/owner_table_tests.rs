@@ -13,7 +13,7 @@ fn row(id: &str, expires_at: u64) -> OwnerRow {
         session: "s1".into(),
         secret: SECRET.into(),
         expires_at_epoch_secs: expires_at,
-        pinned_ips: Vec::new(),
+        target: super::owner_auth::OwnerRuntimeTarget::Literal,
     }
 }
 

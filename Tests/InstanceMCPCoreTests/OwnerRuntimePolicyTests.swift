@@ -5,6 +5,11 @@ import XCTest
 /// The Swift oracle for `conformance/owner_runtime_vectors.json`, which the Rust
 /// `owner_auth` test reads too. The vector file is not edited to fit the code.
 final class OwnerRuntimePolicyTests: XCTestCase {
+    func testRefusalMessageMatchesConformanceVector() throws {
+        let doc = try loadConformanceVector("owner_runtime_vectors.json")
+        XCTAssertEqual(doc["refusal_message"] as? String, OwnerRuntimePolicy.refusalMessage)
+    }
+
     func testEveryVectorCaseMatchesTheAllowList() throws {
         let doc = try loadConformanceVector("owner_runtime_vectors.json")
         let cases = try XCTUnwrap(doc["cases"] as? [[String: String]])

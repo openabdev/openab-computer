@@ -199,19 +199,16 @@ where
     if secret.is_empty() {
         return refuse("attach secret must not be empty".into());
     }
-    let Some(target) = owner_auth::verify_owner_runtime_with(runtime, status_json) else {
-        return refuse(owner_auth::RUNTIME_REFUSED.into());
-    };
     if !valid_session(session) {
         return refuse("session must match ^[a-z0-9-]{1,32}$".into());
     }
     if !owner_auth::owner_ttl_allowed(ttl_secs) {
         return refuse(format!("ttl_secs must be in 1..={OWNER_GRANT_MAX_SECONDS}"));
     }
-
-    let pinned_ips = match target {
-        owner_auth::OwnerRuntimeTarget::Literal => Vec::new(),
-        owner_auth::OwnerRuntimeTarget::VerifiedTailnetPeer { pinned_ips } => pinned_ips,
+    // Verify tailnet peer and pin CGNAT IPs once at grant creation; redials reuse `target`
+    // and rely on `*.ts.net` TLS SNI/certificate verification if the peer IP is later reassigned.
+    let Some(target) = owner_auth::verify_owner_runtime_with(runtime, status_json) else {
+        return refuse(owner_auth::RUNTIME_REFUSED.into());
     };
 
     let id = new_grant_id();
@@ -220,7 +217,7 @@ where
         session: session.to_string(),
         secret: secret.to_string(),
         expires_at_epoch_secs: now.saturating_add(ttl_secs),
-        pinned_ips,
+        target,
     };
     if !table.insert(row) {
         return (
@@ -356,11 +353,11 @@ mod peer_tests {
     #[test]
     fn create_grant_accepts_verified_tailnet_peer_and_pins_ip_in_owner_row() {
         let table = OwnerTable::default();
-        let body = br#"{"runtime":"wss://b6-agy.tailb836bb.ts.net","session":"mac","secret":"fake-pass","ttl_secs":3600}"#;
+        let body = br#"{"runtime":"wss://peer.tail1234.ts.net","session":"mac","secret":"fake-pass","ttl_secs":3600}"#;
         let fake_status = r#"{
-            "Self": {"DNSName": "local.tailb836bb.ts.net.", "TailscaleIPs": ["100.64.0.1"]},
+            "Self": {"DNSName": "local.tail1234.ts.net.", "TailscaleIPs": ["100.64.0.1"]},
             "Peer": {
-                "k1": {"DNSName": "b6-agy.tailb836bb.ts.net.", "TailscaleIPs": ["100.103.201.67", "fd7a:115c:a1e0::1"]}
+                "k1": {"DNSName": "peer.tail1234.ts.net.", "TailscaleIPs": ["100.64.0.2", "fd7a:115c:a1e0::1"]}
             }
         }"#;
         let (status, _, answer) =
@@ -369,20 +366,45 @@ mod peer_tests {
         let id = answer["id"].as_str().unwrap();
         let row = table.lookup(id, 1000).unwrap();
         assert_eq!(
-            row.pinned_ips,
-            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(100, 103, 201, 67))]
+            row.target,
+            owner_auth::OwnerRuntimeTarget::VerifiedTailnetPeer {
+                pinned_ips: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 2))]
+            }
         );
     }
 
     #[test]
     fn create_grant_rejects_unverified_ts_net_with_runtime_refused() {
         let table = OwnerTable::default();
-        let body = br#"{"runtime":"wss://evil.tailb836bb.ts.net","session":"mac","secret":"fake-pass","ttl_secs":3600}"#;
-        let fake_status = r#"{"Self": {"DNSName": "local.tailb836bb.ts.net.", "TailscaleIPs": ["100.64.0.1"]}, "Peer": {}}"#;
+        let body = br#"{"runtime":"wss://evil.tail1234.ts.net","session":"mac","secret":"fake-pass","ttl_secs":3600}"#;
+        let fake_status = r#"{"Self": {"DNSName": "local.tail1234.ts.net.", "TailscaleIPs": ["100.64.0.1"]}, "Peer": {}}"#;
         let (status, _, answer) =
             create_grant_with_status(&table, body, 1000, || Some(fake_status.to_string()));
         assert_eq!(status, 400, "got: {answer}");
         assert_eq!(answer["error"], owner_auth::RUNTIME_REFUSED);
         assert!(table.sweep(u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn create_grant_rejects_bad_session_and_ttl_before_consulting_tailscale_status() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let table = OwnerTable::default();
+        for body in [
+            br#"{"runtime":"wss://peer.tail1234.ts.net","session":"BAD!!","secret":"fake-pass","ttl_secs":3600}"#.as_slice(),
+            br#"{"runtime":"wss://peer.tail1234.ts.net","session":"mac","secret":"fake-pass","ttl_secs":0}"#.as_slice(),
+        ] {
+            let calls = AtomicUsize::new(0);
+            let (status, _, _) = create_grant_with_status(&table, body, 1000, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                None
+            });
+            assert_eq!(status, 400);
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "pure validation must reject before running tailscale status"
+            );
+        }
     }
 }
