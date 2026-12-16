@@ -326,7 +326,7 @@ final class OwnerGrantPairingTests: XCTestCase {
     }
 
     func testControlledClockSweepsExpiredGrantAndEndpointClampsTTL() async throws {
-        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let start = Date()
         let clock = MutableClock(now: start)
         let gate = FakeOwnerGate(.allowed)
         let mgr = AttachManager(

@@ -548,8 +548,7 @@ public actor AttachManager {
                     throw Failure.badRequest("secret-only /attach requires computer_id or legacy_slot: true")
                 }
                 try await requireOwnerAuthorization(req, runtimeURL: runtimeURL, profile: profile,
-                                                    presenceAlreadyVerified: presenceAlreadyVerified,
-                                                    runtimeAlreadyValidated: true)
+                                                    presenceAlreadyVerified: presenceAlreadyVerified)
                 reserveOwnerRow(id, profile: profile, session: req.session, expiresAt: expiresAt)
                 secret = s
             case (nil, let cred?) where !cred.isEmpty:
