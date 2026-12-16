@@ -186,6 +186,7 @@ fn table_with_row(expires_at: u64) -> Arc<OwnerTable> {
         session: "s1".to_string(),
         secret: SECRET.to_string(),
         expires_at_epoch_secs: expires_at,
+        pinned_ips: Vec::new(),
     }));
     table
 }
@@ -217,6 +218,7 @@ fn spawn_dial(
         owner: Some(OwnerDial {
             table: table.clone(),
             id: ROW.to_string(),
+            pinned_ips: None,
             after_bind,
         }),
     };
@@ -529,6 +531,7 @@ fn dial_at(
         owner: Some(OwnerDial {
             table: table.clone(),
             id: ROW.to_string(),
+            pinned_ips: None,
             after_bind: None,
         }),
     };
@@ -739,4 +742,94 @@ fn owner_dial_attaches_only_with_the_secret_the_runtime_minted() {
     let (state, ended) = state_of(&registry, GRANT);
     assert_ne!(state, "attached", "a rejected bearer attached");
     assert_eq!(ended.as_deref(), Some("handshake_rejected_401"));
+}
+
+#[test]
+fn dial_with_timeout_pinned_bypasses_dns_and_guards_against_dns_rebinding() {
+    use std::net::{IpAddr, Ipv4Addr, TcpListener};
+    use std::sync::atomic::AtomicUsize;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_bg = accepts.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    listener.set_nonblocking(true).unwrap();
+    let bg = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            if let Ok((stream, _)) = listener.accept() {
+                accepts_bg.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    // 1. Even for an unresolvable *.ts.net host, pinned_ips connects directly to the pinned IP
+    // (proving it does not rely on DNS, and fails only at TLS/EOF rather than DNS resolution).
+    let req_ts = build_ws_request(
+        &format!("wss://unresolvable-peer.tailb836bb.ts.net:{port}/tools/attach/s1"),
+        "secret",
+    )
+    .unwrap();
+    let res = crate::attach::client::dial_with_timeout_pinned(
+        req_ts,
+        Duration::from_millis(500),
+        Duration::from_millis(500),
+        1024 * 1024,
+        Some(&[IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+    );
+    assert!(
+        matches!(res, Err(crate::attach::client::DialError::Handshake(_))),
+        "expected TLS/handshake failure after TCP connect to pinned IP"
+    );
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    // 2. DNS-mismatch / rebinding guard: even if the URL host resolves to 127.0.0.1 ("localhost"),
+    // pinning a different IP prevents dialing 127.0.0.1.
+    let req_localhost = build_ws_request(
+        &format!("wss://localhost:{port}/tools/attach/s1"),
+        "secret",
+    )
+    .unwrap();
+    let res_mismatch = crate::attach::client::dial_with_timeout_pinned(
+        req_localhost,
+        Duration::from_millis(150),
+        Duration::from_millis(150),
+        1024 * 1024,
+        Some(&[IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))]),
+    );
+    assert!(matches!(
+        res_mismatch,
+        Err(crate::attach::client::DialError::Network(_))
+    ));
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "DNS-rebinding/mismatch must never connect to unpinned 127.0.0.1"
+    );
+
+    // 3. Empty pinned_ips fails closed without falling back to DNS.
+    let req_empty = build_ws_request(
+        &format!("wss://localhost:{port}/tools/attach/s1"),
+        "secret",
+    )
+    .unwrap();
+    let res_empty = crate::attach::client::dial_with_timeout_pinned(
+        req_empty,
+        Duration::from_millis(150),
+        Duration::from_millis(150),
+        1024 * 1024,
+        Some(&[]),
+    );
+    assert!(matches!(
+        res_empty,
+        Err(crate::attach::client::DialError::Network("no usable address"))
+    ));
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    stop.store(true, Ordering::Release);
+    let _ = bg.join();
 }

@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -23,6 +24,8 @@ pub(crate) struct OwnerRow {
     /// The attach secret from the mint. Memory only; `Debug` never prints it.
     pub(crate) secret: String,
     pub(crate) expires_at_epoch_secs: u64,
+    /// Verified tailnet peer IPs (`100.64.0.0/10`) pinned at grant creation time, if any.
+    pub(crate) pinned_ips: Vec<IpAddr>,
 }
 
 impl fmt::Debug for OwnerRow {
@@ -32,6 +35,7 @@ impl fmt::Debug for OwnerRow {
             .field("session", &self.session)
             .field("secret", &"<redacted>")
             .field("expires_at_epoch_secs", &self.expires_at_epoch_secs)
+            .field("pinned_ips", &self.pinned_ips)
             .finish()
     }
 }

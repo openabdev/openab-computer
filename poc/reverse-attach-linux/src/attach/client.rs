@@ -3,7 +3,7 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{ErrorKind, Read};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
@@ -617,6 +617,8 @@ pub(crate) struct OwnerDial {
     pub(crate) table: Arc<OwnerTable>,
     /// The row id in `table`.
     pub(crate) id: String,
+    /// Verified tailnet peer IPs (`100.64.0.0/10`) pinned at grant creation time, if any.
+    pub(crate) pinned_ips: Option<Vec<IpAddr>>,
     /// Test gate, run on the dial thread between the bind and the connect.
     #[cfg(test)]
     pub(crate) after_bind: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -723,11 +725,12 @@ pub(crate) fn dial_loop(config: DialGrant) {
 
         let disconnect_reason: String;
         if let Ok(req) = build_ws_request(&url, &secret) {
-            match dial_with_timeout(
+            match dial_with_timeout_pinned(
                 req,
                 DIAL_CONNECT_TIMEOUT,
                 DIAL_HANDSHAKE_TIMEOUT,
                 16 * 1024 * 1024,
+                owner.as_ref().and_then(|o| o.pinned_ips.as_deref()),
             ) {
                 Ok(mut socket) => {
                     // A revoke or a newer bind during the handshake: close without attaching.
@@ -857,6 +860,22 @@ pub(crate) fn dial_with_timeout(
     handshake_timeout: Duration,
     max_frame_bytes: usize,
 ) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, DialError> {
+    dial_with_timeout_pinned(
+        request,
+        connect_timeout,
+        handshake_timeout,
+        max_frame_bytes,
+        None,
+    )
+}
+
+pub(crate) fn dial_with_timeout_pinned(
+    request: Request<()>,
+    connect_timeout: Duration,
+    handshake_timeout: Duration,
+    max_frame_bytes: usize,
+    pinned_ips: Option<&[IpAddr]>,
+) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, DialError> {
     let host = request
         .uri()
         .host()
@@ -868,9 +887,15 @@ pub(crate) fn dial_with_timeout(
             80
         }
     });
-    let addresses = (host.trim_matches(['[', ']']), port)
-        .to_socket_addrs()
-        .map_err(|_| DialError::Network("DNS resolution failed"))?;
+    // When pinned IPs are present (verified tailnet peer), connect directly to those IPs
+    // instead of consulting DNS so DNS spoofing or rebinding cannot redirect the peer.
+    let addresses: Vec<SocketAddr> = match pinned_ips {
+        Some(ips) => ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect(),
+        None => (host.trim_matches(['[', ']']), port)
+            .to_socket_addrs()
+            .map_err(|_| DialError::Network("DNS resolution failed"))?
+            .collect(),
+    };
     let deadline = Instant::now() + connect_timeout;
     let mut stream = None;
     let mut failure = "no usable address";
@@ -884,6 +909,16 @@ pub(crate) fn dial_with_timeout(
         // the other addresses returned by DNS.
         match TcpStream::connect_timeout(&addr, left.min(Duration::from_secs(4))) {
             Ok(connected) => {
+                if let Some(ips) = pinned_ips {
+                    let Ok(peer) = connected.peer_addr() else {
+                        failure = "peer address unavailable";
+                        continue;
+                    };
+                    if !ips.contains(&peer.ip()) {
+                        failure = "connected peer IP does not match pinned tailnet peer";
+                        continue;
+                    }
+                }
                 stream = Some(connected);
                 break;
             }
