@@ -741,17 +741,22 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         alert.alertStyle = .critical
         alert.messageText = "Create owner grant pairing code"
         alert.informativeText = "Generates a one-time pairing code (valid 10 minutes) that an agent can redeem over direct :8444 /attach for full owner control of this Mac. Touch ID or your password is asked next."
-        let sessionField = NSTextField(frame: NSRect(x: 0, y: 30, width: 300, height: 24))
-        sessionField.placeholderString = "Optional session name (e.g. b5-agy)"
-        let lifetime = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 300, height: 26), pullsDown: false)
+        let sessionField = NSTextField(frame: NSRect(x: 0, y: 66, width: 320, height: 24))
+        sessionField.placeholderString = "Optional session name (e.g. mac)"
+        let sessionHintLabel = NSTextField(wrappingLabelWithString: "Leave blank or enter the session on this Mac (e.g. mac), not the pod/connection name.")
+        sessionHintLabel.frame = NSRect(x: 0, y: 32, width: 320, height: 28)
+        sessionHintLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        sessionHintLabel.textColor = .secondaryLabelColor
+        let lifetime = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 320, height: 26), pullsDown: false)
         let options: [(String, TimeInterval)] = [("1 hour", 3600), ("24 hours", 86400),
                                                  ("365 days", AttachManager.ownerGrantMaxSeconds)]
         for (title, seconds) in options {
             lifetime.addItem(withTitle: title)
             lifetime.lastItem?.tag = Int(seconds)
         }
-        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 60))
+        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 94))
         accessory.addSubview(sessionField)
+        accessory.addSubview(sessionHintLabel)
         accessory.addSubview(lifetime)
         alert.accessoryView = accessory
         alert.addButton(withTitle: "Continue")
