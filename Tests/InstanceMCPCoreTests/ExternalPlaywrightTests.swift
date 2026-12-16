@@ -256,7 +256,7 @@ final class ExternalPlaywrightHealthTests: XCTestCase {
     private func stub() throws -> StubHTTPServer {
         try StubHTTPServer { [self] req in
             if req.method == "DELETE" { return .init(status: 200) }
-            switch methodOf(req) {
+            switch self.methodOf(req) {
             case "initialize": return sse(["jsonrpc": "2.0", "id": 0, "result": [:]], sid: "sid-\(Int.random(in: 1...1_000_000))")
             case "ping": return sse(["jsonrpc": "2.0", "id": 1, "result": [:]])
             default: return .init(status: 202)
@@ -278,7 +278,7 @@ final class ExternalPlaywrightHealthTests: XCTestCase {
         let lock = NSLock(); nonisolated(unsafe) var pings = 0; nonisolated(unsafe) var n = 0
         let s = try StubHTTPServer { [self] req in
             if req.method == "DELETE" { return .init(status: 200) }
-            switch methodOf(req) {
+            switch self.methodOf(req) {
             case "initialize": return sse(["jsonrpc": "2.0", "id": 0, "result": [:]], sid: "sid-\(lock.withLock { n += 1; return n })")
             case "ping":
                 let k = lock.withLock { pings += 1; return pings }
@@ -319,7 +319,7 @@ final class ExternalPlaywrightHealthTests: XCTestCase {
 
     func testFailedInitializedNotificationFailsWithClearClassAndClearsSession() async throws {
         let s = try StubHTTPServer { req in
-            switch methodOf(req) {
+            switch self.methodOf(req) {
             case "initialize":
                 return .init(
                     status: 200,
@@ -342,7 +342,7 @@ final class ExternalPlaywrightHealthTests: XCTestCase {
         } catch let e as ExternalPlaywrightError {
             XCTAssertEqual(e.errorClass, "upstream_http_500")
         }
-        let sid = c.sessionIDForTests
+        let sid = await c.sessionIDForTests
         XCTAssertNil(sid, "sessionID must be cleared when notifications/initialized fails")
         XCTAssertFalse(s.requests.contains { methodOf($0) == "tools/list" })
     }
