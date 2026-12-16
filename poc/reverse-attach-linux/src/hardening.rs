@@ -388,7 +388,7 @@ pub(crate) fn is_unprivileged_userns_label(raw: &str) -> bool {
     };
     let mut matched = false;
     for comp in body.split("//&") {
-        if comp.is_empty() {
+        if comp.is_empty() || comp.ends_with('/') {
             return false;
         }
         if strip_aa_namespace(comp) == "unprivileged_userns" {
@@ -412,6 +412,9 @@ pub(crate) fn split_base_output(out: &str) -> (Option<&str>, String) {
     }
     (label, rest)
 }
+
+const USERNS_EXIT: i32 = 77;
+const USERNS_TOKEN: &str = "userns=1";
 
 /// Why a probe unit gave no answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -459,6 +462,11 @@ fn run_probe_within(
         // `CAP_SETPCAP`, or an AppArmor user-namespace restriction, #215). Only when the unit is
         // also shown to be gone.
         Some((Some(CAPABILITIES_EXIT), _)) if gone => Err(ProbeFail::Capabilities),
+        Some((Some(USERNS_EXIT), text))
+            if gone && text.lines().any(|l| l.trim_end() == USERNS_TOKEN) =>
+        {
+            Err(ProbeFail::Userns)
+        }
         _ => Err(ProbeFail::Other),
     }
 }
