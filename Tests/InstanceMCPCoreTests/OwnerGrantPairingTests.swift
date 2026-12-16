@@ -319,7 +319,7 @@ final class OwnerGrantPairingTests: XCTestCase {
             adminCredential: "adm-tok",
             legacySlot: true
         )
-        let grant = try await mgr.admit(req, principal: "local")
+        let grant = try await mgr.createOwner(req, principal: "local")
         let callCount = await verifier.callCount()
         XCTAssertEqual(callCount, 1)
         await mgr.revoke(grant.id)
@@ -332,8 +332,8 @@ final class OwnerGrantPairingTests: XCTestCase {
         let mgr = AttachManager(
             server: testServer(),
             ownerGate: gate,
-            clock: { clock.now() },
-            tailnetHostVerifier: { host in host == "sb.example.ts.net" }
+            tailnetHostVerifier: { host in host == "sb.example.ts.net" },
+            clock: { clock.now() }
         )
         let pairing = try await mgr.createOwnerPairingCode(ttl: 300, sessionHint: "mac")
         let endpoint = MCPHTTPEndpoint(
@@ -380,7 +380,7 @@ final class OwnerGrantPairingTests: XCTestCase {
         let endpoint = MCPHTTPEndpoint(
             path: "/mcp",
             server: testServer(),
-            auth: AuthPolicy(bearerToken: "secret-token", allowedLogins: ["alice@example.com"]),
+            auth: AuthPolicy(allowedLogins: ["alice@example.com"], bearerToken: "secret-token"),
             attach: mgr
         )
         let payload: [String: Any] = [
