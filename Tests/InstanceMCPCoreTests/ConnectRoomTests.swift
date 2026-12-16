@@ -406,6 +406,10 @@ final class ConnectRoomTests: XCTestCase {
         // F3: blank, control-char, overlong (>64), and over-count (>32) entries fail before any network call.
         let badInputs: [[String]] = [
             ["alice", "  "],
+            ["\u{2028}"],
+            ["\u{2029}"],
+            [" \u{2028}\u{2029} "],
+            ["\u{0085}alice"],
             ["a,b"],
             ["alice\nbob"],
             ["alice\u{0000}"],
@@ -473,6 +477,97 @@ final class ConnectRoomTests: XCTestCase {
         let baseWithMultiPlusQuery = URL(string: "https://sb.example.ts.net/mcp?x=a+b&y=1+2")!
         XCTAssertEqual(ConnectRoomManager.mcpURL(base: baseWithMultiPlusQuery, from: ["alice", "b+c"]).absoluteString,
                        "https://sb.example.ts.net/mcp?x=a+b&y=1+2&from=alice,b%2Bc")
+    }
+
+    /// Mirrors `openab-sb/src/server.rs` (`parse_from_query` / `parse_list_query`) semantics:
+    /// form-decodes `+` as space and `%XX` UTF-8 bytes, splits on `,`, trims using Unicode `White_Space`
+    /// (`char::is_whitespace` / `Unicode.Scalar.Properties.isWhitespace`), and drops empty entries.
+    private static func switchboardParseFromQuery(_ url: URL) -> [String]? {
+        guard let rawQuery = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedQuery else {
+            return nil
+        }
+        func decodeQueryComponent(_ s: String) -> String {
+            var bytes: [UInt8] = []
+            let raw = Array(s.utf8)
+            var i = 0
+            while i < raw.count {
+                if raw[i] == 0x2B { // +
+                    bytes.append(0x20)
+                    i += 1
+                } else if raw[i] == 0x25, i + 2 < raw.count,
+                          let hi = Character(UnicodeScalar(raw[i + 1])).hexDigitValue,
+                          let lo = Character(UnicodeScalar(raw[i + 2])).hexDigitValue {
+                    bytes.append(UInt8(hi * 16 + lo))
+                    i += 3
+                } else {
+                    bytes.append(raw[i])
+                    i += 1
+                }
+            }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+        func rustTrim(_ s: String) -> String {
+            var scalars = s.unicodeScalars[...]
+            while let first = scalars.first, first.properties.isWhitespace { scalars = scalars.dropFirst() }
+            while let last = scalars.last, last.properties.isWhitespace { scalars = scalars.dropLast() }
+            return String(scalars)
+        }
+
+        var out: [String] = []
+        for pair in rawQuery.split(separator: "&", omittingEmptySubsequences: false) {
+            let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2, parts[0] == "from" else { continue }
+            let decoded = decodeQueryComponent(String(parts[1]))
+            for item in decoded.split(separator: ",", omittingEmptySubsequences: false) {
+                let trimmed = rustTrim(String(item))
+                if !trimmed.isEmpty, !out.contains(trimmed) {
+                    out.append(trimmed)
+                }
+            }
+        }
+        return out.isEmpty ? nil : out
+    }
+
+    func testFromTrimMatchesSwitchboardRoundTrip() throws {
+        let base = URL(string: "https://sb.example.ts.net/mcp")!
+
+        // 1. All Unicode White_Space scalars (non-control) must be trimmed identically to Rust `str::trim()`,
+        //    preventing U+2028/U+2029 (or NBSP/ideographic space) from passing producer validation and then
+        //    emptying out on the switchboard (allowlist fail-open).
+        let unicodeWhitespaceScalars: [Unicode.Scalar] = [
+            "\u{0020}", "\u{00A0}", "\u{1680}",
+            "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}", "\u{2004}", "\u{2005}",
+            "\u{2006}", "\u{2007}", "\u{2008}", "\u{2009}", "\u{200A}",
+            "\u{2028}", "\u{2029}", "\u{202F}", "\u{205F}", "\u{3000}",
+        ]
+        for scalar in unicodeWhitespaceScalars {
+            XCTAssertThrowsError(
+                try ConnectRoomManager.normalizeFrom([String(scalar)]),
+                "whitespace-only scalar U+\(String(scalar.value, radix: 16, uppercase: true)) must be rejected"
+            ) { err in
+                XCTAssertEqual((err as? ConnectRoomError)?.code, "BAD_REQUEST")
+            }
+        }
+
+        // 2. Leading/trailing U+2028/U+2029 and ASCII/Unicode spaces trim identically and deduplicate.
+        let normalized = try XCTUnwrap(ConnectRoomManager.normalizeFrom([
+            "\u{2028}alice\u{2029}",
+            "\u{00A0}bob\u{3000}",
+            " alice ",
+            "a+b",
+            "bob&co",
+            "carol 1",
+        ]))
+        XCTAssertEqual(normalized, ["alice", "bob", "a+b", "bob&co", "carol 1"])
+
+        // 3. Producer -> URL -> switchboard parser round-trip preserves exact allowlist (never nil/inert).
+        let url = ConnectRoomManager.mcpURL(base: base, from: normalized)
+        XCTAssertEqual(Self.switchboardParseFromQuery(url), normalized)
+
+        // 4. Internal U+2028/U+2029 (not leading/trailing) is preserved identically by both sides.
+        let internalSep = try XCTUnwrap(ConnectRoomManager.normalizeFrom(["alice\u{2028}bob"]))
+        XCTAssertEqual(internalSep, ["alice\u{2028}bob"])
+        XCTAssertEqual(Self.switchboardParseFromQuery(ConnectRoomManager.mcpURL(base: base, from: internalSep)), internalSep)
     }
 
     func testRouteFromAllowlistSwitchAndBacklogPreservation() async throws {
