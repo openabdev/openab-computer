@@ -162,9 +162,16 @@ screenshot, mouse and key tools are available, but the accessibility-tree tools 
 **macOS** — download `oab-computer-VERSION-universal.pkg` from
 [Releases](https://github.com/openabdev/openab-computer/releases), double-click, and follow the
 permissions wizard ([details](#download-and-install); with Tailscale 1.94, see the
-[known limit](#known-limit-tailscale-194-login)). Then point a caller at it. kiro-cli 3.6 has no
-header option, so register the URL and then add the bearer token to that server's entry in
-`~/.kiro/settings/mcp.json`:
+[known limit](#known-limit-tailscale-194-login)). Then point a caller at it. The file `~/.config/oab-computer/token` on the Mac holds the **bootstrap** bearer token: exchange it at `POST /auth/token` for a short-lived session token (900s default TTL) before calling `/mcp` or `/attach`:
+
+```sh
+BOOTSTRAP=$(ssh <host> 'cat ~/.config/oab-computer/token')
+SESSION=$(curl -fsS -X POST https://<host>.<tailnet>.ts.net:8444/auth/token \
+  -H "Authorization: Bearer $BOOTSTRAP" \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+```
+
+For clients like `kiro-cli` 3.6 that take a static header in `~/.kiro/settings/mcp.json`, register the URL and put the minted session token in `headers.Authorization` (re-minting when it expires):
 
 ```sh
 kiro-cli mcp add --name mac-mcp --url https://<host>.<tailnet>.ts.net:8444/mcp --scope global --timeout 30000
@@ -177,7 +184,7 @@ kiro-cli mcp add --name mac-mcp --url https://<host>.<tailnet>.ts.net:8444/mcp -
       "url": "https://<host>.<tailnet>.ts.net:8444/mcp",
       "timeout": 30000,
       "headers": {
-        "Authorization": "Bearer <token from ~/.config/oab-computer/token on the Mac>"
+        "Authorization": "Bearer <session token minted via POST /auth/token>"
       }
     }
   }
@@ -209,8 +216,8 @@ tar xzf oab-computer-$V-linux-$A.tar.gz && cd oab-computer-$V-linux-$A
                                             # a box with no desktop: add --headless-seat
 ```
 
-On both macOS and Linux, the direct-bind URL is `https://<host>.<tailnet>.ts.net:8444/mcp` and the bearer token is in
-`~/.config/oab-computer/token` on the node.
+On both macOS and Linux, the direct-bind base URL is `https://<host>.<tailnet>.ts.net:8444` and the bootstrap bearer token is in
+`~/.config/oab-computer/token` on the node (exchange it at `POST /auth/token` for a short-lived session token before calling `/mcp` or `/attach`).
 
 ## Platforms
 
@@ -317,7 +324,7 @@ no network listener is started.
 
 | Address:port | Protocol | Who can reach it | What it is for | How it is enabled | Auth |
 |---|---|---|---|---|---|
-| `<tailnet-ipv4>:8444` (`--direct-bind-port`; `--path` for `/mcp`) | HTTPS (TLS via `tailscale cert`), HTTP/1.1 | Your tailnet only | `/mcp` (POST, DELETE), `/attach` (reverse attach; off with `--no-attach`), `/healthz`. Anything else is 404 | Always on when a tailnet IPv4 address exists (no opt-out, no loopback fallback) | `/mcp` and `/attach`: bearer token (`--token` / `--token-file`) + `tailscale whois` when `--allow-login` is set. `/healthz`: none |
+| `<tailnet-ipv4>:8444` (`--direct-bind-port`; `--path` for `/mcp`) | HTTPS (TLS via `tailscale cert`), HTTP/1.1 | Your tailnet only | `/auth/token` (POST, DELETE), `/mcp` (POST, DELETE), `/attach` (reverse attach; off with `--no-attach`), `/healthz`. Anything else is 404 | Always on when a tailnet IPv4 address exists (no opt-out, no loopback fallback) | `POST /auth/token`: bootstrap bearer (`--token` / `--token-file`) + `tailscale whois`. `/mcp` and `/attach`: short-lived session token minted via `POST /auth/token` + `tailscale whois`. `/healthz`: none |
 | `127.0.0.1:8794` | TCP, HTTP | Processes on this Mac only. Other machines reach the browser tools only through the app's `--upstream` | Playwright MCP, a **separate process** the app only connects to (`--upstream`). It has no `:8443` or other tailnet access path | Its own LaunchAgent (`poc/pw-mcp/install.sh`), which binds `--host 127.0.0.1` and creates no `tailscale serve` mapping. The app never starts this one. The *managed* Playwright (see [Browser tools](#browser-tools)) is a different thing: a child over stdio that listens on nothing | None in Playwright. The app's [Auth](#auth) applies to callers before it relays browser tools |
 
 The macOS app opens one listening socket (when a tailnet IPv4 address exists). It uses no UDP and no Unix domain sockets. The tables here describe the macOS app; the Linux node's listeners are in
@@ -531,7 +538,10 @@ An agent in an `openab-pty` session cannot reach this Mac — the pod has no tai
 # the runtime with its admin credential (used once, not stored) and dials in. This route is
 # observe-only: "owner" returns 403. Owner grants are created on the computer itself, by the macOS
 # menu bar action or the Linux `oab-computer owner create` CLI (see docs/tool-profiles.md).
-curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+SESSION_TOKEN=$(curl -fsS -X POST -H "Authorization: Bearer $BOOTSTRAP_TOKEN" \
+  https://<host>.<tailnet>.ts.net:8444/auth/token \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+curl -s -X POST -H "Authorization: Bearer $SESSION_TOKEN" -H 'Content-Type: application/json' \
   -d '{"runtime":"ws://<pod>.<tailnet>.ts.net:8090","session":"laptop","profile":"observe",
        "ttl_secs":3600,"admin_credential":"<openab-pty admin credential>"}' \
   https://<host>.<tailnet>.ts.net:8444/attach

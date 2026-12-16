@@ -116,7 +116,10 @@ public struct AuthPolicy: Sendable, Equatable {
 
         if let login { return .allow(principal: login) }
         if bearerToken != nil {
-            if direct, let peerNode, !peerNode.isEmpty { return .allow(principal: peerNode) }
+            if direct {
+                if let peerNode, !peerNode.isEmpty { return .allow(principal: peerNode) }
+                return .forbidden(reason: DirectBindWhoIs.Reason.noWhoIs)
+            }
             return .allow(principal: "token")
         }
         if remoteIsLoopback && !viaTailscale && allowLocalUnauthenticated {
@@ -159,9 +162,7 @@ public struct AuthPolicy: Sendable, Equatable {
                     }
                     return .allow(principal: verifiedPrincipal)
                 }
-                guard expected == "token" || expected == "local" else {
-                    return .forbidden(reason: "token principal mismatch")
-                }
+                return .forbidden(reason: DirectBindWhoIs.Reason.noWhoIs)
             }
             return .allow(principal: verifiedPrincipal)
         }

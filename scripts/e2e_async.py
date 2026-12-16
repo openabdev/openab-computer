@@ -3,10 +3,16 @@
 import json, os, subprocess, sys, time, urllib.request
 
 BASE = os.environ.get("OAB_MCP_URL", "https://<host>.<tailnet>.ts.net:8444/mcp")
-TOKEN = os.environ.get("OAB_MCP_TOKEN", "")
+BOOTSTRAP_TOKEN = os.environ.get("OAB_MCP_TOKEN", "")
 HDR = ["-H", "Content-Type: application/json", "-H", "Connection: close"]
-if TOKEN:
-    HDR += ["-H", f"Authorization: Bearer {TOKEN}"]
+if BOOTSTRAP_TOKEN:
+    auth_url = BASE[:-4] + "/auth/token" if BASE.endswith("/mcp") else BASE.rstrip("/") + "/auth/token"
+    mint_out = subprocess.run(
+        ["curl", "-fsS", "-m", "15", "-X", "POST", auth_url, "-H", f"Authorization: Bearer {BOOTSTRAP_TOKEN}"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    session_token = json.loads(mint_out)["token"]
+    HDR += ["-H", f"Authorization: Bearer {session_token}"]
 
 def curl(body, sid=None, want_headers=False):
     args = ["curl", "-s", "-m", "60", "-X", "POST", BASE] + HDR

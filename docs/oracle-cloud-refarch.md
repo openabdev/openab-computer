@@ -438,8 +438,10 @@ Nothing prints it.
 
 ```sh
 U=https://<node>.<tailnet>.ts.net:8444
-TOKEN=$(ssh ubuntu@<node>.<tailnet>.ts.net 'sudo cat <token-file>')
-AUTH="Authorization: Bearer $TOKEN"
+BOOTSTRAP_TOKEN=$(ssh ubuntu@<node>.<tailnet>.ts.net 'sudo cat <token-file>')
+SESSION_TOKEN=$(curl -fsS -X POST $U/auth/token -H "Authorization: Bearer $BOOTSTRAP_TOKEN" \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+AUTH="Authorization: Bearer $SESSION_TOKEN"
 JSON='Content-Type: application/json'
 ACCEPT='Accept: application/json, text/event-stream'
 PROTO='MCP-Protocol-Version: 2025-06-18'
@@ -460,7 +462,7 @@ curl -s -X POST $U/mcp \
   -H "$AUTH" -H "$JSON" -H "$ACCEPT" -H "Mcp-Session-Id: $SID" -H "$PROTO" \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
 
-unset TOKEN AUTH SID
+unset BOOTSTRAP_TOKEN SESSION_TOKEN AUTH SID
 rm -f /tmp/mcp-headers.txt
 ```
 

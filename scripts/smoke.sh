@@ -42,10 +42,20 @@ if [ -z "$URL" ]; then
   exit 0
 fi
 
+SESSION_TOKEN=""
+if [ -n "$TOKEN" ]; then
+  BASE_URL="${URL%/mcp}"
+  MINT_RESP="$(curl -fsS -m 10 -X POST "$BASE_URL/auth/token" -H "Authorization: Bearer $TOKEN")" || {
+    echo "FAIL: POST $BASE_URL/auth/token failed" >&2
+    exit 1
+  }
+  SESSION_TOKEN="$(printf '%s' "$MINT_RESP" | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')"
+fi
+
 post() { # post <json> [extra curl args...]
   local body="$1"; shift
   curl -s -m 10 -X POST "$URL" -H 'Content-Type: application/json' -H 'Accept: application/json' \
-    ${TOKEN:+-H "Authorization: Bearer $TOKEN"} "$@" -d "$body"
+    ${SESSION_TOKEN:+-H "Authorization: Bearer $SESSION_TOKEN"} "$@" -d "$body"
 }
 field() { python3 -c 'import json,sys; r=json.load(sys.stdin); print(eval(sys.argv[1]))' "$1"; }
 

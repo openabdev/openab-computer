@@ -4,7 +4,7 @@
 
 ## Goals
 
-- Keep Phase 1's per-node static bearer as a **bootstrap credential** only; keep data-plane MCP and `/attach` requests authenticated by **expiring, hash-stored session/capability tokens**.
+- Keep Phase 1's per-node static bearer as a **bootstrap credential** only; keep data-plane MCP and `/attach` requests authenticated by **expiring, hash-stored session tokens** (with Phase 3 `/attach` capability tokens deferred to a separate follow-up).
 - Preserve fail-closed first-hand `tailscale whois` enforcement on the direct TLS listener: network identity and bearer proof remain independent gates.
 - Leave TLS termination, WhoIs binding policy, and the switchboard secret lifecycle unchanged.
 

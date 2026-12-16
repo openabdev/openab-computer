@@ -274,4 +274,35 @@ final class ShortLivedCredentialsTests: XCTestCase {
             }
         }
     }
+
+    func testDirectPathFailsClosedWhenWhoIsUnavailable() async throws {
+        let store = SessionTokenStore()
+        let ep = MCPHTTPEndpoint(
+            server: makeServer(),
+            auth: AuthPolicy(bearerToken: "boot-secret"),
+            sessionStore: store
+        )
+
+        // 1. Direct mint without WhoIs user or peerNode must fail closed (403 Forbidden).
+        let mintReq = HTTPRequest(
+            method: "POST", path: "/auth/token", query: nil,
+            headers: ["authorization": "Bearer boot-secret"],
+            body: Data()
+        )
+        let rMint = await ep.handle(mintReq, remoteIsLoopback: false, direct: true, peerNode: nil)
+        XCTAssertEqual(rMint.status, 403, "direct mint must fail closed when WhoIs is unavailable")
+
+        // 2. Even if a generic "token" or "local" principal session token exists (e.g. from loopback),
+        // an anonymous direct peer must not be able to spend it on /mcp.
+        for genericPrincipal in ["token", "local"] {
+            let minted = try store.mintSession(principal: genericPrincipal, ttl: 60)
+            let mcpReq = HTTPRequest(
+                method: "POST", path: "/mcp", query: nil,
+                headers: ["authorization": "Bearer \(minted.token)", "content-type": "application/json"],
+                body: Data("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}".utf8)
+            )
+            let rMcp = await ep.handle(mcpReq, remoteIsLoopback: false, direct: true, peerNode: nil)
+            XCTAssertEqual(rMcp.status, 403, "anonymous direct peer must not spend '\(genericPrincipal)' token")
+        }
+    }
 }

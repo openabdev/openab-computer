@@ -226,16 +226,15 @@ impl DirectAuditEvent {
     }
 }
 
-fn direct_principal(id: Option<&direct_bind::Identity>) -> String {
-    if let Some(id) = id {
-        if let Some(user) = id.user.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            return user.to_lowercase();
-        }
-        if !id.node.trim().is_empty() {
-            return format!("tailnet-node:{}", id.node.trim().to_lowercase());
-        }
+fn direct_principal(id: Option<&direct_bind::Identity>) -> Option<String> {
+    let id = id?;
+    if let Some(user) = id.user.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(user.to_lowercase());
     }
-    "token".to_string()
+    if !id.node.trim().is_empty() {
+        return Some(format!("tailnet-node:{}", id.node.trim().to_lowercase()));
+    }
+    None
 }
 
 fn emit_direct_audit(
@@ -1429,7 +1428,15 @@ where
                 write_response(&mut stream, 403, "Forbidden", "{\"error\":\"forbidden\"}");
                 return Ok(());
             }
-            principal = direct_principal(id.as_ref());
+            let Some(bound) = direct_principal(id.as_ref()) else {
+                eprintln!(
+                    "deny {} {} : whois identity unavailable for direct mint",
+                    req.method, route
+                );
+                write_response(&mut stream, 403, "Forbidden", "{\"error\":\"forbidden\"}");
+                return Ok(());
+            };
+            principal = bound;
         }
         if req.method != "POST" {
             write_response(
@@ -4968,6 +4975,96 @@ mod short_lived_credentials_tests {
             Some(tag1_ctx),
         );
         assert_eq!(code, 200);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_path_fails_closed_when_whois_unavailable() {
+        let dir = std::env::temp_dir().join(format!(
+            "oab-f2r-no-whois-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token_path = dir.join("token");
+        std::fs::write(&token_path, "boot-direct-secret\n").unwrap();
+
+        // Production-shape AuthPolicy via from_env_values (serve_identity=false, allow_logins=[]).
+        let policy = Arc::new(
+            AuthPolicy::from_env_values(None, Some(token_path.to_str().unwrap()), None).unwrap(),
+        );
+        // WhoIs fails / times out -> lookup returns None.
+        let cli: Arc<CliFn> = Arc::new(|_args: &[&str], _timeout| Err("whois timeout".into()));
+        let whois = Arc::new(WhoIs::new(cli));
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let sessions = Arc::new(McpSessions::default());
+        let table = owner_table();
+        let anon_ctx = make_direct_ctx("192.0.2.50", whois, "100.64.0.1");
+
+        // 1. Mint on direct path without WhoIs identity must be rejected (403 Forbidden).
+        let mint_req = "POST /auth/token HTTP/1.1\r\nHost: 100.64.0.1:8443\r\nAuthorization: Bearer boot-direct-secret\r\nContent-Length: 0\r\n\r\n";
+        let (code, _) = exchange_with_direct(
+            mint_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+            Some(anon_ctx.clone()),
+        );
+        assert_eq!(
+            code, 403,
+            "direct mint must fail closed when WhoIs is unavailable"
+        );
+
+        // 2. Even if a generic "token" or "local" principal session token exists (e.g. from loopback),
+        // an anonymous direct peer must not be able to spend it on /mcp or /attach.
+        let ping_body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let attach_body = r#"{"room_id":"r1"}"#;
+        for generic_principal in ["token", "local"] {
+            let tok = policy
+                .session_store
+                .mint_session(generic_principal, Some(60))
+                .unwrap()
+                .token;
+            let mcp_req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 100.64.0.1:8443\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                ping_body.len(),
+                ping_body
+            );
+            let (code, _) = exchange_with_direct(
+                &mcp_req,
+                registry.clone(),
+                policy.clone(),
+                &sessions,
+                &table,
+                Some(anon_ctx.clone()),
+            );
+            assert_eq!(
+                code, 403,
+                "anonymous direct peer must not spend '{generic_principal}' token on /mcp"
+            );
+
+            let attach_req = format!(
+                "POST /attach HTTP/1.1\r\nHost: 100.64.0.1:8443\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                attach_body.len(),
+                attach_body
+            );
+            let (code, _) = exchange_with_direct(
+                &attach_req,
+                registry.clone(),
+                policy.clone(),
+                &sessions,
+                &table,
+                Some(anon_ctx.clone()),
+            );
+            assert_eq!(
+                code, 403,
+                "anonymous direct peer must not spend '{generic_principal}' token on /attach"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1244,6 +1244,7 @@ final class DirectBindTests: XCTestCase {
         let served = LogLines()
         let server = try LoopbackHTTPServer(host: "127.0.0.1", port: 0, endpoint: endpoint,
                                             log: { lines.add($0) }, identity: identity,
+                                            identify: { _ in WhoIsIdentity(node: "test-box", user: "alice@example.com", tags: []) },
                                             whois: { _, _, _, label, _ in served.add(label); return nil })
         server.start()
         let ready = await waitUntil { lines.contains("listening") }

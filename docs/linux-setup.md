@@ -732,11 +732,14 @@ authentication.
 Direct-bind HTTPS on port 8444:
 
 ```sh
-TOKEN=$(ssh <host> 'cat ~/.config/oab-computer/token')
+BOOTSTRAP_TOKEN=$(ssh <host> 'cat ~/.config/oab-computer/token')
 U=https://<host>.<tailnet>.ts.net:8444
 curl -s $U/healthz                                                  # ok
 curl -s -o /dev/null -w '%{http_code}\n' -X POST $U/mcp -H 'Authorization: Bearer nope' -d '{}'   # 401
-curl -s -X POST $U/mcp -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $U/mcp -H "Authorization: Bearer $BOOTSTRAP_TOKEN" -d '{}'   # 401 (bootstrap rejected on data plane)
+SESSION_TOKEN=$(curl -fsS -X POST $U/auth/token -H "Authorization: Bearer $BOOTSTRAP_TOKEN" \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+curl -s -X POST $U/mcp -H "Authorization: Bearer $SESSION_TOKEN" -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
   | python3 -c 'import sys,json;print([t["name"] for t in json.load(sys.stdin)["result"]["tools"]])'
 ```
@@ -825,7 +828,7 @@ IPv4 literal; the daemon refuses `ws://` and any other host, and the CLI sends w
 `POST /attach` with `"profile":"owner"` returns 403 and creates nothing. Observe grants still use `/attach`:
 
 ```sh
-curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' $U/attach \
+curl -s -X POST -H "Authorization: Bearer $SESSION_TOKEN" -H 'Content-Type: application/json' $U/attach \
   -d '{"runtime":"ws://<pod-tailnet-ip>:8090","session":"<name>","profile":"observe",
        "ttl_secs":3600,"admin_credential":"<openab-pty admin credential>"}'
 # → 202 {"id":"grant-…","profile":"observe","requested_profile":"observe","state":"idle",…}

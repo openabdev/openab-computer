@@ -389,12 +389,9 @@ impl AuthPolicy {
             }
             return Ok(verified_principal.to_string());
         }
-        if expected != "token" && expected != "local" {
-            return Err(format!(
-                "token principal mismatch: expected {verified_principal}, got anonymous direct peer"
-            ));
-        }
-        Ok(verified_principal.to_string())
+        Err(format!(
+            "token principal mismatch: expected {verified_principal}, got anonymous direct peer"
+        ))
     }
 
     /// Evaluates the identity portion of the policy after a short-lived session or capability token
