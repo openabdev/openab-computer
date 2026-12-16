@@ -316,6 +316,36 @@ final class ExternalPlaywrightHealthTests: XCTestCase {
         let h4 = await c4.hostHeaderForTests
         XCTAssertEqual(h4, "127.0.0.1")
     }
+
+    func testFailedInitializedNotificationFailsWithClearClassAndClearsSession() async throws {
+        let s = try StubHTTPServer { req in
+            switch methodOf(req) {
+            case "initialize":
+                return .init(
+                    status: 200,
+                    headers: ["Mcp-Session-Id": "s", "Content-Type": "application/json"],
+                    body: try! JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 0, "result": [:]])
+                )
+            case "notifications/initialized":
+                return .init(status: 500)
+            case "tools/list":
+                return sse(["jsonrpc": "2.0", "id": 1, "result": ["tools": [["name": "a"]]]])
+            default:
+                return .init(status: 400)
+            }
+        }
+        defer { s.stop() }
+        let c = ExternalPlaywrightClient(url: URL(string: "http://127.0.0.1:\(s.port)/mcp")!, timeout: 5)
+        do {
+            _ = try await c.listTools()
+            XCTFail("expected upstream_http_500 from failed notifications/initialized")
+        } catch let e as ExternalPlaywrightError {
+            XCTAssertEqual(e.errorClass, "upstream_http_500")
+        }
+        let sid = await c.sessionIDForTests
+        XCTAssertNil(sid, "sessionID must be cleared when notifications/initialized fails")
+        XCTAssertFalse(s.requests.contains { methodOf($0) == "tools/list" })
+    }
 }
 
 final class BrowserUpstreamEndpointTests: XCTestCase {
