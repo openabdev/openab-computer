@@ -365,10 +365,8 @@ impl DeadlineStream {
             deadline: std::time::Instant::now() + total_deadline,
         }
     }
-}
 
-impl Read for DeadlineStream {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    fn remaining_or_timeout(&self) -> std::io::Result<Duration> {
         let remaining = self
             .deadline
             .saturating_duration_since(std::time::Instant::now());
@@ -378,18 +376,59 @@ impl Read for DeadlineStream {
                 "direct connection deadline exceeded",
             ));
         }
-        let _ = self.inner.set_read_timeout(Some(remaining));
-        self.inner.read(buf)
+        Ok(remaining)
+    }
+
+    fn normalize_timeout(res: std::io::Result<usize>) -> std::io::Result<usize> {
+        match res {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "direct connection deadline exceeded",
+                ))
+            }
+            other => other,
+        }
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.remaining_or_timeout()?;
+        self.inner.set_read_timeout(Some(remaining))?;
+        Self::normalize_timeout(self.inner.read(buf))
     }
 }
 
 impl Write for DeadlineStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.inner.write(buf)
+        let remaining = self.remaining_or_timeout()?;
+        self.inner.set_write_timeout(Some(remaining))?;
+        Self::normalize_timeout(self.inner.write(buf))
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
+        let remaining = self.remaining_or_timeout()?;
+        self.inner.set_write_timeout(Some(remaining))?;
+        match self.inner.flush() {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "direct connection deadline exceeded",
+                ))
+            }
+            other => other,
+        }
     }
 }
 
@@ -471,18 +510,17 @@ fn accept_direct(
                         eprintln!("direct-bind: refused non-tailnet peer {peer}");
                         continue;
                     }
+                    // Read the holder before acquiring a connection permit so unready TLS does not
+                    // log or count against the cap.
+                    let tls_now = holder.read().unwrap_or_else(|p| p.into_inner()).clone();
+                    let Some(tls_now) = tls_now else {
+                        eprintln!("direct-bind: connection arrived before a certificate was ready");
+                        continue;
+                    };
                     let Some(_permit) = conn_gate.try_acquire() else {
                         eprintln!(
                             "direct-bind: connection cap reached ({DIRECT_MAX_CONCURRENT_CONNS}); refusing peer {peer}"
                         );
-                        continue;
-                    };
-                    let _ = tcp.set_read_timeout(Some(DIRECT_READ_DEADLINE));
-                    // Read the holder for every new connection so a renewed certificate is used
-                    // without dropping the listening socket or any connection already open.
-                    let tls_now = holder.read().unwrap_or_else(|p| p.into_inner()).clone();
-                    let Some(tls_now) = tls_now else {
-                        eprintln!("direct-bind: connection arrived before a certificate was ready");
                         continue;
                     };
                     let conn = match ServerConnection::new(tls_now) {
@@ -492,10 +530,8 @@ fn accept_direct(
                             continue;
                         }
                     };
-                    let stream = StreamOwned::new(
-                        conn,
-                        DeadlineStream::new(tcp, DIRECT_READ_DEADLINE),
-                    );
+                    let stream =
+                        StreamOwned::new(conn, DeadlineStream::new(tcp, DIRECT_READ_DEADLINE));
                     let ctx = Arc::new(DirectCtx {
                         peer,
                         cfg: cfg.clone(),
@@ -4367,19 +4403,33 @@ mod direct_tests {
 
     #[test]
     fn direct_conn_gate_caps_concurrent_connections_and_releases_on_drop() {
-        let gate = DirectConnGate::new(2);
+        let gate = DirectConnGate::new(DIRECT_MAX_CONCURRENT_CONNS);
         assert_eq!(gate.active_count(), 0);
-        let p1 = gate.try_acquire().expect("slot 1");
-        let p2 = gate.try_acquire().expect("slot 2");
-        assert_eq!(gate.active_count(), 2);
-        assert!(gate.try_acquire().is_none(), "3rd connection must be capped");
-        drop(p1);
-        assert_eq!(gate.active_count(), 1);
-        let p3 = gate.try_acquire().expect("slot freed after drop");
-        assert_eq!(gate.active_count(), 2);
-        drop(p2);
-        drop(p3);
+        let mut permits = Vec::with_capacity(DIRECT_MAX_CONCURRENT_CONNS);
+        for i in 0..DIRECT_MAX_CONCURRENT_CONNS {
+            permits.push(gate.try_acquire().unwrap_or_else(|| panic!("slot {i}")));
+        }
+        assert_eq!(gate.active_count(), DIRECT_MAX_CONCURRENT_CONNS);
+        assert!(
+            gate.try_acquire().is_none(),
+            "65th connection must be capped"
+        );
+        let first = permits.pop().unwrap();
+        drop(first);
+        assert_eq!(gate.active_count(), DIRECT_MAX_CONCURRENT_CONNS - 1);
+        let replacement = gate.try_acquire().expect("slot freed after drop");
+        assert_eq!(gate.active_count(), DIRECT_MAX_CONCURRENT_CONNS);
+        drop(replacement);
+        drop(permits);
         assert_eq!(gate.active_count(), 0);
+
+        let small = DirectConnGate::new(2);
+        let second = small.try_acquire().expect("slot 1");
+        let third = small.try_acquire().expect("slot 2");
+        assert!(small.try_acquire().is_none());
+        drop(second);
+        drop(third);
+        assert_eq!(small.active_count(), 0);
     }
 
     #[test]
@@ -4390,17 +4440,33 @@ mod direct_tests {
         let gate_srv = Arc::clone(&gate);
         let handled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let handled_srv = Arc::clone(&handled);
+        let (tx_two, rx_two) = std::sync::mpsc::channel();
+        let (tx_zero, rx_zero) = std::sync::mpsc::channel();
 
         let srv = thread::spawn(move || {
             let mut workers = Vec::new();
-            for _ in 0..4 {
+            for idx in 0..4 {
                 let (tcp, _) = listener.accept().unwrap();
                 let Some(permit) = gate_srv.try_acquire() else {
                     drop(tcp);
                     continue;
                 };
+                if idx == 1 {
+                    let _ = tx_two.send(());
+                }
                 let handled = Arc::clone(&handled_srv);
+                let gate_worker = Arc::clone(&gate_srv);
+                let tx_zero = tx_zero.clone();
                 workers.push(thread::spawn(move || {
+                    struct NotifyOnDrop(Arc<DirectConnGate>, std::sync::mpsc::Sender<()>);
+                    impl Drop for NotifyOnDrop {
+                        fn drop(&mut self) {
+                            if self.0.active_count() == 1 {
+                                let _ = self.1.send(());
+                            }
+                        }
+                    }
+                    let _notify = NotifyOnDrop(gate_worker, tx_zero);
                     let _permit = permit;
                     handled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let mut stream = DeadlineStream::new(tcp, Duration::from_secs(5));
@@ -4414,27 +4480,33 @@ mod direct_tests {
             }
         });
 
-        // Hold 2 connections open without closing them.
+        // Hold 2 connections open without closing them; wait deterministically for permit 2.
         let c1 = TcpStream::connect(addr).unwrap();
         let c2 = TcpStream::connect(addr).unwrap();
-        for _ in 0..50 {
-            if gate.active_count() == 2 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        rx_two.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(gate.active_count(), 2);
 
-        // 3rd connection must be refused/closed immediately without spawning a handler.
+        // 3rd connection must be refused/closed immediately (Ok(0) EOF) without spawning a handler.
         let mut c3 = TcpStream::connect(addr).unwrap();
-        let _ = c3.set_read_timeout(Some(Duration::from_secs(2)));
+        c3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let c3_start = std::time::Instant::now();
         let mut buf = [0u8; 8];
-        let n = c3.read(&mut buf).unwrap_or(0);
+        let n = c3.read(&mut buf).unwrap();
         assert_eq!(n, 0, "excess connection should be closed immediately");
+        assert!(c3_start.elapsed() < Duration::from_millis(500));
 
-        // Release c1 and c2; 4th connection must succeed.
+        // Release c1 and c2; wait deterministically until active_count drops to 0 before c4.
         drop(c1);
         drop(c2);
+        let _ = rx_zero.recv_timeout(Duration::from_secs(2)).unwrap();
+        for _ in 0..100 {
+            if gate.active_count() == 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(gate.active_count(), 0);
+
         let mut c4 = TcpStream::connect(addr).unwrap();
         c4.write_all(b"hi").unwrap();
         let mut out = Vec::new();
@@ -4468,6 +4540,42 @@ mod direct_tests {
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(2));
         sender.join().unwrap();
+    }
+
+    #[test]
+    fn direct_deadline_stream_enforces_total_deadline_across_slow_writes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx_done, rx_done) = std::sync::mpsc::channel();
+        let reader = thread::spawn(move || {
+            let (_s, _) = listener.accept().unwrap();
+            let _ = rx_done.recv_timeout(Duration::from_secs(5));
+        });
+
+        let gate = DirectConnGate::new(1);
+        let permit = gate.try_acquire().unwrap();
+        let tcp = TcpStream::connect(addr).unwrap();
+        let mut ds = DeadlineStream::new(tcp, Duration::from_millis(150));
+        let start = std::time::Instant::now();
+        let chunk = vec![b'x'; 256 * 1024];
+        let mut got_err = None;
+        for _ in 0..1024 {
+            match ds.write_all(&chunk) {
+                Ok(()) => {}
+                Err(e) => {
+                    got_err = Some(e);
+                    break;
+                }
+            }
+        }
+        let err = got_err.expect("expected write deadline TimedOut");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        drop(ds);
+        drop(permit);
+        assert_eq!(gate.active_count(), 0);
+        let _ = tx_done.send(());
+        reader.join().unwrap();
     }
 }
 
