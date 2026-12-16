@@ -128,30 +128,31 @@ fn validate_url(value: &str) -> Result<String, &'static str> {
     }
     let uri: Uri = value.parse().map_err(|_| INVALID)?;
     let host = uri.host().ok_or(INVALID)?;
-    if !uri.path().ends_with("/vm/attach")
-        || uri.authority().is_some_and(|a| a.as_str().contains('@'))
-    {
+    let authority = uri.authority().ok_or(INVALID)?;
+    if authority.as_str().contains('@') || !uri.path().ends_with("/vm/attach") {
         return Err(INVALID);
     }
-    match uri.scheme_str() {
-        Some("wss") => Ok(uri.to_string()),
+    let scheme = uri.scheme_str().ok_or(INVALID)?;
+    if scheme.eq_ignore_ascii_case("wss") {
+        Ok(format!("wss://{}{}", authority.as_str(), uri.path()))
+    } else if scheme.eq_ignore_ascii_case("ws") {
         // Do not resolve a plaintext hostname: even localhost must stay loopback.
-        Some("ws") if host.eq_ignore_ascii_case("localhost") => {
+        if host.eq_ignore_ascii_case("localhost") {
             let port = uri
                 .port()
                 .map_or_else(String::new, |p| format!(":{}", p.as_u16()));
             Ok(format!("ws://127.0.0.1{port}{}", uri.path()))
-        }
-        Some("ws")
-            if host
-                .trim_matches(['[', ']'])
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback()) =>
+        } else if host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
         {
-            Ok(uri.to_string())
+            Ok(format!("ws://{}{}", authority.as_str(), uri.path()))
+        } else {
+            Err("--switchboard: ws:// is only allowed on loopback; use wss://")
         }
-        Some("ws") => Err("--switchboard: ws:// is only allowed on loopback; use wss://"),
-        _ => Err(INVALID),
+    } else {
+        Err(INVALID)
     }
 }
 
