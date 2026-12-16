@@ -213,16 +213,16 @@ label=
 if [ -r "$7" ]; then read -r label < "$7"; fi
 case "$label" in
   *' (enforce)'|*' (mixed)'|*' (kill)')
-    body=${label% \(*\)}
+    body=$label
     while :; do
-      comp=${body%%'//&'*}
-      case "$comp" in
-        :*://*) comp=${comp#*://};;
-        :*:*) comp=${comp#:*:};;
+      case "$body" in
+        :*://*) body=${body#*://};;
+        :*:*) body=${body#:*:};;
       esac
-      if [ "$comp" = unprivileged_userns ]; then
-        echo userns=1; exit 77
-      fi
+      case "$body" in
+        unprivileged_userns'//&'*|'unprivileged_userns (enforce)'|'unprivileged_userns (mixed)'|'unprivileged_userns (kill)')
+          echo userns=1; exit 77;;
+      esac
       case "$body" in
         *'//&'*) body=${body#*'//&'};;
         *) break;;
