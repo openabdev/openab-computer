@@ -25,7 +25,7 @@ public final class PlaywrightInstaller: @unchecked Sendable {
     let npmTimeout: TimeInterval
     let healthTimeout: TimeInterval
     private let stopManaged: @Sendable () async -> Void
-    private let invalidateLaunch: @Sendable () -> Void
+    private let invalidateLaunch: @Sendable () async -> Void
     private let verifyServing: @Sendable () async -> Bool
     private let onRemoved: @Sendable () -> Void
     private let log: @Sendable (String) -> Void
@@ -38,7 +38,7 @@ public final class PlaywrightInstaller: @unchecked Sendable {
     /// framework signature check.
     public static func standard(root: URL,
                                 stopManaged: @escaping @Sendable () async -> Void,
-                                invalidateLaunch: @escaping @Sendable () -> Void = {},
+                                invalidateLaunch: @escaping @Sendable () async -> Void = {},
                                 verifyServing: @escaping @Sendable () async -> Bool,
                                 onRemoved: @escaping @Sendable () -> Void,
                                 log: @escaping @Sendable (String) -> Void,
@@ -60,7 +60,7 @@ public final class PlaywrightInstaller: @unchecked Sendable {
          freeDisk: @escaping @Sendable (URL) -> Int64, now: @escaping @Sendable () -> Date,
          lockTries: Int, lockInterval: UInt64, npmTimeout: TimeInterval, healthTimeout: TimeInterval,
          stopManaged: @escaping @Sendable () async -> Void,
-         invalidateLaunch: @escaping @Sendable () -> Void = {},
+         invalidateLaunch: @escaping @Sendable () async -> Void = {},
          verifyServing: @escaping @Sendable () async -> Bool,
          onRemoved: @escaping @Sendable () -> Void, log: @escaping @Sendable (String) -> Void,
          chromeChecker: any InstalledChromeChecking = InstalledChromeChecker()) {
@@ -175,9 +175,9 @@ public final class PlaywrightInstaller: @unchecked Sendable {
         // An unreadable install.json proves nothing about ownership, so it, the profile and the output
         // stay; marked version directories are still removed.
         let ownsRoot = recordIsOurs(readRecord())
-        // Bump the launch-gate generation BEFORE unlinking install.json so any transport holding a
-        // pre-removal spec (from locate() or crash-restart) refuses to spawn a child (#208).
-        invalidateLaunch()
+        // Bump the launch-gate generation and drain any in-flight `.before` -> `launcher.launch` critical
+        // sections BEFORE unlinking install.json so any transport holding a pre-removal spec refuses to spawn (#208).
+        await invalidateLaunch()
         // install.json goes first so a browser_* call cannot respawn the child from a directory being deleted.
         if ownsRoot { try? fm.removeItem(at: root.appendingPathComponent("install.json")) }
         await stopManaged()
