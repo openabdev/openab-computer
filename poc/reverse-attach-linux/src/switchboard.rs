@@ -771,7 +771,10 @@ mod tests {
             ))
             .unwrap();
             let reply = ws.read().unwrap().into_text().unwrap();
-            assert!(reply.contains("node busy"), "expected node busy, got {reply}");
+            assert!(
+                reply.contains("node busy"),
+                "expected node busy, got {reply}"
+            );
             let _ = ws.close(Some(CloseFrame {
                 code: CloseCode::from(4002),
                 reason: "done".into(),

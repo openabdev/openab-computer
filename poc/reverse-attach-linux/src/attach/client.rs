@@ -849,6 +849,7 @@ pub(crate) fn dial_loop(config: DialGrant) {
     }
 }
 
+#[derive(Debug)]
 pub(crate) enum DialError {
     Network(&'static str),
     Handshake(Box<Error>),
@@ -870,9 +871,7 @@ where
         Ok(Ok(_)) | Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
             Err(DialError::Network("DNS resolution failed"))
         }
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            Err(DialError::Network("DNS resolution timed out"))
-        }
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(DialError::Network("DNS resolution timed out")),
     }
 }
 
