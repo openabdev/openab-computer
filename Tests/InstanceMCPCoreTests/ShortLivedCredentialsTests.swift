@@ -147,115 +147,6 @@ final class ShortLivedCredentialsTests: XCTestCase {
         XCTAssertEqual(revokedResp.status, 401)
     }
 
-    func testAttachMintsScopedCapabilityTokenAndNeverExposesItOnListOrGet() async throws {
-        let mgr = AttachManager(
-            server: makeServer(),
-            mint: { _, _, _, _ in (secret: "rt-secret", expiresIn: 300) },
-            tailnetHostVerifier: { _ in true }
-        )
-        let ep = MCPHTTPEndpoint(
-            server: makeServer(),
-            auth: AuthPolicy(bearerToken: "boot"),
-            attach: mgr
-        )
-
-        // Mint session token first.
-        let mint = await ep.handle(
-            HTTPRequest(method: "POST", path: "/auth/token", query: nil,
-                        headers: ["authorization": "Bearer boot"], body: Data()),
-            remoteIsLoopback: true
-        )
-        let session = try XCTUnwrap((try JSONSerialization.jsonObject(with: mint.body) as? [String: Any])?["token"] as? String)
-
-        // Owner capability_scope over /attach without pairing code is refused (403).
-        let ownerAttemptBody = try JSONSerialization.data(withJSONObject: [
-            "runtime": "wss://sb.example.ts.net/tools/attach",
-            "session": "s1",
-            "profile": "observe",
-            "capability_scope": "owner",
-            "secret": "sec-1",
-            "legacy_slot": true,
-        ])
-        let ownerAttempt = await ep.handle(
-            HTTPRequest(method: "POST", path: "/attach", query: nil,
-                        headers: ["authorization": "Bearer \(session)", "content-type": "application/json"],
-                        body: ownerAttemptBody),
-            remoteIsLoopback: true
-        )
-        XCTAssertEqual(ownerAttempt.status, 403)
-
-        // Create control-scoped attach grant.
-        let createBody = try JSONSerialization.data(withJSONObject: [
-            "runtime": "wss://sb.example.ts.net/tools/attach",
-            "session": "s1",
-            "profile": "observe",
-            "capability_scope": "control",
-            "secret": "sec-2",
-            "legacy_slot": true,
-        ])
-        let created = await ep.handle(
-            HTTPRequest(method: "POST", path: "/attach", query: nil,
-                        headers: ["authorization": "Bearer \(session)", "content-type": "application/json"],
-                        body: createBody),
-            remoteIsLoopback: true
-        )
-        XCTAssertEqual(created.status, 202)
-        let createdObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: created.body) as? [String: Any])
-        let grantId = try XCTUnwrap(createdObj["id"] as? String)
-        let capToken = try XCTUnwrap(createdObj["capability_token"] as? String)
-        XCTAssertEqual(createdObj["capability_scope"] as? String, "control")
-
-        // GET /attach and GET /attach/{id} must NOT expose capability_token.
-        let getSingle = await ep.handle(
-            HTTPRequest(method: "GET", path: "/attach/\(grantId)", query: nil,
-                        headers: ["authorization": "Bearer \(capToken)"], body: Data()),
-            remoteIsLoopback: true
-        )
-        XCTAssertEqual(getSingle.status, 200)
-        let getObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: getSingle.body) as? [String: Any])
-        XCTAssertNil(getObj["capability_token"])
-        XCTAssertEqual(getObj["capability_scope"] as? String, "control")
-
-        // Capability token cannot list all grants or create new grants (403).
-        let listAttempt = await ep.handle(
-            HTTPRequest(method: "GET", path: "/attach", query: nil,
-                        headers: ["authorization": "Bearer \(capToken)"], body: Data()),
-            remoteIsLoopback: true
-        )
-        XCTAssertEqual(listAttempt.status, 403)
-
-        // Control capability token on /mcp sees sys_info + ui_action, but NOT exec (shell).
-        let listTools = await ep.handle(
-            HTTPRequest(method: "POST", path: "/mcp", query: nil,
-                        headers: ["authorization": "Bearer \(capToken)", "content-type": "application/json"],
-                        body: Data("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}".utf8)),
-            remoteIsLoopback: true
-        )
-        XCTAssertEqual(listTools.status, 200)
-        let listJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: listTools.body) as? [String: Any])
-        let resultObj = try XCTUnwrap(listJSON["result"] as? [String: Any])
-        let tools = try XCTUnwrap(resultObj["tools"] as? [[String: Any]])
-        let names = Set(tools.compactMap { $0["name"] as? String })
-        XCTAssertTrue(names.contains("sys_info"))
-        XCTAssertTrue(names.contains("exec_cancel"))
-        XCTAssertFalse(names.contains("exec"))
-
-        // Revoking the grant via DELETE /attach/{id} revokes the capability token too.
-        let delResp = await ep.handle(
-            HTTPRequest(method: "DELETE", path: "/attach/\(grantId)", query: nil,
-                        headers: ["authorization": "Bearer \(capToken)"], body: Data()),
-            remoteIsLoopback: true
-        )
-        XCTAssertEqual(delResp.status, 204)
-
-        let afterRevoke = await ep.handle(
-            HTTPRequest(method: "GET", path: "/attach/\(grantId)", query: nil,
-                        headers: ["authorization": "Bearer \(capToken)"], body: Data()),
-            remoteIsLoopback: true
-        )
-        XCTAssertEqual(afterRevoke.status, 401)
-    }
-
     func testSessionTokenIsBoundToMintingPrincipal() async throws {
         let ep = MCPHTTPEndpoint(
             server: makeServer(),
@@ -315,7 +206,7 @@ final class ShortLivedCredentialsTests: XCTestCase {
         XCTAssertEqual(rRebind.status, 401)
     }
 
-    func testMintSessionRejectsOutOfRangeTTLFailFastAndMintCapabilityRejectsExpired() throws {
+    func testMintSessionRejectsOutOfRangeTTLFailFast() throws {
         let clock = MutableClock()
         let store = SessionTokenStore(defaultSessionTTL: 60, maxSessionTTL: 300, clock: { clock.current() })
 
@@ -333,22 +224,54 @@ final class ShortLivedCredentialsTests: XCTestCase {
         XCTAssertEqual(okMax.expiresInSecs, 300)
         let okDefault = try store.mintSession(principal: "alice@example.com", ttl: nil)
         XCTAssertEqual(okDefault.expiresInSecs, 60)
+    }
 
-        // F5: mintAttachCapability rejects expiresAt <= now.
-        let now = clock.current()
-        XCTAssertThrowsError(try store.mintAttachCapability(
-            grantId: "g1", scope: .observe, principal: "alice@example.com", expiresAt: now.addingTimeInterval(-1)
-        )) { err in
-            XCTAssertEqual(err as? SessionTokenStore.MintError, .expiredCapability)
+    func testFromEnvironmentSessionMaxTTL() {
+        let clamped = SessionTokenStore.fromEnvironment(["MCP_SESSION_MAX_TTL_SECS": "300"])
+        XCTAssertEqual(clamped.maxSessionTTL, 300)
+        XCTAssertEqual(clamped.defaultSessionTTL, 300)
+
+        for invalid in ["", "   ", "0", "-10", "abc", "60.5"] {
+            let fallback = SessionTokenStore.fromEnvironment(["MCP_SESSION_MAX_TTL_SECS": invalid])
+            XCTAssertEqual(fallback.maxSessionTTL, 3600, "invalid value \(invalid) should fall back")
+            XCTAssertEqual(fallback.defaultSessionTTL, 900)
         }
-        XCTAssertThrowsError(try store.mintAttachCapability(
-            grantId: "g1", scope: .observe, principal: "alice@example.com", expiresAt: now
-        )) { err in
-            XCTAssertEqual(err as? SessionTokenStore.MintError, .expiredCapability)
-        }
-        let validCap = try store.mintAttachCapability(
-            grantId: "g1", scope: .observe, principal: "alice@example.com", expiresAt: now.addingTimeInterval(60)
+    }
+
+    func testSessionTokenHTTPConformanceVectors() async throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let vectorURL = repoRoot.appendingPathComponent("conformance/session_token_http_vectors.json")
+        let data = try Data(contentsOf: vectorURL)
+        let root = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let cases = try XCTUnwrap(root["cases"] as? [[String: Any]])
+
+        let ep = MCPHTTPEndpoint(
+            server: makeServer(),
+            auth: AuthPolicy(bearerToken: "boot-secret")
         )
-        XCTAssertNotNil(store.verify(validCap.token))
+        for c in cases {
+            let name = try XCTUnwrap(c["name"] as? String)
+            let body = try XCTUnwrap(c["body"] as? String)
+            let expectedStatus = try XCTUnwrap(c["expected_status"] as? Int)
+            let resp = await ep.handle(
+                HTTPRequest(
+                    method: "POST",
+                    path: "/auth/token",
+                    query: nil,
+                    headers: ["authorization": "Bearer boot-secret"],
+                    body: Data(body.utf8)
+                ),
+                remoteIsLoopback: true
+            )
+            XCTAssertEqual(resp.status, expectedStatus, "vector \(name)")
+            if expectedStatus == 200, let expectedTTL = c["expected_expires_in_secs"] as? Int {
+                let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: resp.body) as? [String: Any], "vector \(name)")
+                XCTAssertEqual(obj["expires_in_secs"] as? Int, expectedTTL, "vector \(name)")
+                XCTAssertNotNil(obj["token"] as? String, "vector \(name)")
+            }
+        }
     }
 }

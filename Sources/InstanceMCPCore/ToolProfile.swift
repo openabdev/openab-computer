@@ -149,27 +149,6 @@ extension MCPServer {
         )
     }
 
-    /// Narrow `MCPServer` to an `AttachCapabilityScope` (`observe` | `control` | `owner`).
-    public func scoped(to capabilityScope: AttachCapabilityScope) -> MCPServer {
-        switch capabilityScope {
-        case .owner:
-            return self
-        case .observe:
-            return scoped(to: ToolProfile.observe)
-        case .control:
-            return MCPServer(
-                name: serverName,
-                version: serverVersion,
-                instructions: instructions,
-                tools: allTools.filter { capabilityScope.allowsLocalTool($0.name) },
-                upstreams: upstreams,
-                upstreamFilter: .observe,
-                browser: browser,
-                browserConnection: browserConnection
-            )
-        }
-    }
-
     /// The same server with each local tool passed through `transform` (order kept).
     public func mappingTools(_ transform: (any Tool) -> any Tool) -> MCPServer {
         MCPServer(

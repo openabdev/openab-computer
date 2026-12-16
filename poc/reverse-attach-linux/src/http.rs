@@ -226,19 +226,46 @@ impl DirectAuditEvent {
     }
 }
 
-/// Resolves peer identity, emits the stderr line, appends the JSONL audit record, and returns
-/// whether the request should be served (`false` for pre-auth `NotFound`/`Deny`; for `Allow`,
-/// `true` unless `WhoIsMode::Enforce` denies the resolved identity).
-fn audit_direct(
+fn direct_principal(id: Option<&direct_bind::Identity>) -> String {
+    if let Some(id) = id {
+        if let Some(user) = id.user.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return user.to_lowercase();
+        }
+        if !id.node.trim().is_empty() {
+            return format!("tailnet-node:{}", id.node.trim().to_lowercase());
+        }
+    }
+    "token".to_string()
+}
+
+fn emit_direct_audit(
+    ctx: &DirectCtx,
+    id: Option<&direct_bind::Identity>,
+    served: bool,
+    event: DirectAuditEvent,
+) {
+    let (line, record) = direct_bind::audit_record(
+        &ctx.peer.to_string(),
+        id,
+        &ctx.cfg,
+        served,
+        event.as_str(),
+        now_epoch_secs(),
+    );
+    eprintln!("{line}");
+    append_audit(ctx.audit_path.as_deref(), &record, ctx.audit_max_bytes);
+}
+
+fn audit_direct_with_identity(
     ctx: &DirectCtx,
     identity_mode: DirectIdentityMode,
     rate_limit: DirectAuditRateLimit,
     event: DirectAuditEvent,
-) -> bool {
+) -> (bool, Option<direct_bind::Identity>) {
     if matches!(rate_limit, DirectAuditRateLimit::PreAuth)
         && !ctx.audit_limiter.allow(ctx.peer.ip())
     {
-        return false;
+        return (false, None);
     }
     let id = match identity_mode {
         DirectIdentityMode::CachedOnly => ctx.whois.lookup_cached(ctx.peer.ip()),
@@ -251,17 +278,20 @@ fn audit_direct(
         }
         DirectAuditEvent::NotFound | DirectAuditEvent::Deny => false,
     };
-    let (line, record) = direct_bind::audit_record(
-        &ctx.peer.to_string(),
-        id.as_ref(),
-        &ctx.cfg,
-        served,
-        event.as_str(),
-        now_epoch_secs(),
-    );
-    eprintln!("{line}");
-    append_audit(ctx.audit_path.as_deref(), &record, ctx.audit_max_bytes);
-    served
+    emit_direct_audit(ctx, id.as_ref(), served, event);
+    (served, id)
+}
+
+/// Resolves peer identity, emits the stderr line, appends the JSONL audit record, and returns
+/// whether the request should be served (`false` for pre-auth `NotFound`/`Deny`; for `Allow`,
+/// `true` unless `WhoIsMode::Enforce` denies the resolved identity).
+fn audit_direct(
+    ctx: &DirectCtx,
+    identity_mode: DirectIdentityMode,
+    rate_limit: DirectAuditRateLimit,
+    event: DirectAuditEvent,
+) -> bool {
+    audit_direct_with_identity(ctx, identity_mode, rate_limit, event).0
 }
 
 /// Accept loop for the standalone listener. Binding and certificate startup are retried inside
@@ -813,24 +843,12 @@ impl McpReply {
 ///
 /// Direct callers, such as a CLI or the OpenAB Connect Screens pane, get the
 /// full `owner` tool surface; profiles apply to reverse-attached sessions.
-#[cfg(test)]
 pub(crate) fn mcp_route(
     method: &str,
     content_type: Option<&str>,
     session_id: Option<&str>,
     body: &[u8],
     sessions: &McpSessions,
-) -> McpReply {
-    mcp_route_scoped(method, content_type, session_id, body, sessions, None)
-}
-
-pub(crate) fn mcp_route_scoped(
-    method: &str,
-    content_type: Option<&str>,
-    session_id: Option<&str>,
-    body: &[u8],
-    sessions: &McpSessions,
-    capability_scope: Option<crate::auth::AttachCapabilityScope>,
 ) -> McpReply {
     match method {
         "POST" => {}
@@ -868,11 +886,7 @@ pub(crate) fn mcp_route_scoped(
             return McpReply::text(404, "unknown session\n");
         }
     }
-    let answered = match capability_scope {
-        Some(scope) => crate::mcp::answer_request_for_capability(&req, scope),
-        None => answer_request(&req, "owner", None),
-    };
-    match answered {
+    match answer_request(&req, "owner", None) {
         Some(reply) => McpReply {
             status: 200,
             content_type: "application/json",
@@ -886,19 +900,13 @@ pub(crate) fn mcp_route_scoped(
     }
 }
 
-fn handle_mcp_scoped(
-    stream: &mut impl Write,
-    req: &HttpRequest,
-    sessions: &McpSessions,
-    capability_scope: Option<crate::auth::AttachCapabilityScope>,
-) {
-    let reply = mcp_route_scoped(
+fn handle_mcp(stream: &mut impl Write, req: &HttpRequest, sessions: &McpSessions) {
+    let reply = mcp_route(
         &req.method,
         req.content_type.as_deref(),
         req.mcp_session_id.as_deref(),
         &req.body_bytes,
         sessions,
-        capability_scope,
     );
     let reason = match reply.status {
         200 => "OK",
@@ -1032,7 +1040,6 @@ fn start_owner_dial_with_principal(
                 session: session.to_string(),
                 computer_id: Some(cid.clone()),
                 profile: "owner".to_string(),
-                capability_scope: None,
                 requested_profile: "owner".to_string(),
                 warning: None,
                 principal: principal.to_string(),
@@ -1122,7 +1129,6 @@ fn resume_grants_from(registry: &Registry, grants: Vec<store::Persisted>) {
                     session: g.session.clone(),
                     computer_id: cid,
                     profile: g.profile.clone(),
-                    capability_scope: None,
                     requested_profile: g.requested_profile.clone(),
                     warning: crate::mcp::profile_warning(&g.requested_profile).map(String::from),
                     principal: g.principal.clone(),
@@ -1391,6 +1397,180 @@ where
             return Ok(());
         }
 
+        let (mut principal, auth_gen) = match policy.check_with_generation(&req) {
+            Ok(pair) => pair,
+            Err(reason) => {
+                if let Some(ctx) = direct.as_deref() {
+                    audit_direct(
+                        ctx,
+                        DirectIdentityMode::CachedOnly,
+                        DirectAuditRateLimit::PreAuth,
+                        DirectAuditEvent::Deny,
+                    );
+                }
+                eprintln!("deny {} {} : {reason}", req.method, route);
+                write_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    "{\"error\":\"unauthorized\"}",
+                );
+                return Ok(());
+            }
+        };
+        if let Some(ctx) = direct.as_deref() {
+            let (served, id) = audit_direct_with_identity(
+                ctx,
+                DirectIdentityMode::FreshLookup,
+                DirectAuditRateLimit::Unbounded,
+                DirectAuditEvent::Allow,
+            );
+            if !served {
+                write_response(&mut stream, 403, "Forbidden", "{\"error\":\"forbidden\"}");
+                return Ok(());
+            }
+            principal = direct_principal(id.as_ref());
+        }
+        if req.method != "POST" {
+            write_response(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                "{\"error\":\"method not allowed\"}",
+            );
+            return Ok(());
+        }
+        let mut requested_ttl: Option<u64> = None;
+        if !req.body.trim().is_empty() {
+            let parsed: Value = match serde_json::from_str::<Value>(&req.body) {
+                Ok(v) if v.is_object() => v,
+                _ => return bad_request(&mut stream, "body must be a JSON object"),
+            };
+            if let Some(ttl_val) = parsed.get("ttl_secs") {
+                match parse_ttl_secs(ttl_val, policy.session_store.max_session_ttl_secs) {
+                    Some(t) => requested_ttl = Some(t),
+                    None => {
+                        return bad_request(
+                            &mut stream,
+                            &format!(
+                                "ttl_secs must be in 1..={}",
+                                policy.session_store.max_session_ttl_secs
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        // Re-check token file before minting so a file rotation during WhoIs bumps generation
+        // and prevents the in-flight request from minting under the pre-rotation generation (F8).
+        let _ = policy.refresh_and_get_token();
+        let minted = match policy.session_store.mint_session_for_generation(
+            &principal,
+            requested_ttl,
+            Some(auth_gen),
+        ) {
+            Ok(m) => m,
+            Err(crate::auth::MintError::GenerationMismatch) => {
+                eprintln!(
+                    "deny {} {} : bootstrap token rotated during mint",
+                    req.method, route
+                );
+                write_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    "{\"error\":\"unauthorized\"}",
+                );
+                return Ok(());
+            }
+            Err(crate::auth::MintError::InvalidTtl(msg)) => return bad_request(&mut stream, &msg),
+        };
+        let payload = json!({
+            "token": minted.token,
+            "token_type": "Bearer",
+            "expires_in_secs": minted.expires_in_secs,
+            "expires_at": crate::attach::format_iso8601_utc(minted.expires_at_epoch_secs),
+            "principal": minted.principal,
+            "generation": minted.generation,
+        });
+        write_response(&mut stream, 200, "OK", &payload.to_string());
+        return Ok(());
+    }
+
+    let (bootstrap_opt, _) = policy.refresh_and_get_token();
+    let principal = if let Some(bootstrap) = bootstrap_opt {
+        let presented = crate::auth::AuthPolicy::extract_bearer_token(req.authorization.as_deref());
+        let verified = presented.and_then(|tok| policy.session_store.verify(tok));
+        let Some(verified) = verified else {
+            if let Some(ctx) = direct.as_deref() {
+                audit_direct(
+                    ctx,
+                    DirectIdentityMode::CachedOnly,
+                    DirectAuditRateLimit::PreAuth,
+                    DirectAuditEvent::Deny,
+                );
+            }
+            let reason = if presented
+                .is_some_and(|p| crate::auth::constant_time_eq(p.as_bytes(), bootstrap.as_bytes()))
+            {
+                "bootstrap credential rejected on data plane; mint a session token via POST /auth/token"
+            } else {
+                "missing, expired, or invalid session token"
+            };
+            eprintln!("deny {} {} : {reason}", req.method, route);
+            write_response(
+                &mut stream,
+                401,
+                "Unauthorized",
+                "{\"error\":\"unauthorized\"}",
+            );
+            return Ok(());
+        };
+        if let Some(ctx) = direct.as_deref() {
+            let id = ctx.whois.lookup(ctx.peer.ip());
+            let (whois_allowed, _) = direct_bind::binding_decision(id.as_ref(), &ctx.cfg);
+            if ctx.cfg.mode == WhoIsMode::Enforce && !whois_allowed {
+                emit_direct_audit(ctx, id.as_ref(), false, DirectAuditEvent::Allow);
+                write_response(&mut stream, 403, "Forbidden", "{\"error\":\"forbidden\"}");
+                return Ok(());
+            }
+            match policy.decide_identity_only_direct(
+                id.as_ref().and_then(|i| i.user.as_deref()),
+                id.as_ref().map(|i| i.node.as_str()),
+                &verified.principal,
+            ) {
+                Ok(p) => {
+                    emit_direct_audit(ctx, id.as_ref(), true, DirectAuditEvent::Allow);
+                    p
+                }
+                Err(reason) => {
+                    emit_direct_audit(ctx, id.as_ref(), false, DirectAuditEvent::Deny);
+                    eprintln!("deny {} {} : {reason}", req.method, route);
+                    write_response(&mut stream, 403, "Forbidden", "{\"error\":\"forbidden\"}");
+                    return Ok(());
+                }
+            }
+        } else {
+            match policy.decide_identity_only(
+                req.ts_login.as_deref(),
+                req.forwarded_for.is_some(),
+                req.peer_is_loopback,
+                &verified.principal,
+            ) {
+                Ok(p) => p,
+                Err(reason) => {
+                    eprintln!("deny {} {} : {reason}", req.method, route);
+                    write_response(
+                        &mut stream,
+                        401,
+                        "Unauthorized",
+                        "{\"error\":\"unauthorized\"}",
+                    );
+                    return Ok(());
+                }
+            }
+        }
+    } else {
         let principal = match policy.check(&req) {
             Ok(principal) => principal,
             Err(reason) => {
@@ -1423,182 +1603,17 @@ where
                 return Ok(());
             }
         }
-        if req.method != "POST" {
-            write_response(
-                &mut stream,
-                405,
-                "Method Not Allowed",
-                "{\"error\":\"method not allowed\"}",
-            );
-            return Ok(());
-        }
-        let mut requested_ttl: Option<u64> = None;
-        if !req.body.trim().is_empty() {
-            let parsed: Value = match serde_json::from_str::<Value>(&req.body) {
-                Ok(v) if v.is_object() => v,
-                _ => return bad_request(&mut stream, "body must be a JSON object"),
-            };
-            if let Some(ttl_val) = parsed.get("ttl_secs") {
-                match ttl_val.as_u64() {
-                    Some(t) => requested_ttl = Some(t),
-                    None => {
-                        return bad_request(
-                            &mut stream,
-                            &format!(
-                                "ttl_secs must be in 1..={}",
-                                policy.session_store.max_session_ttl_secs
-                            ),
-                        )
-                    }
-                }
-            }
-        }
-        let minted = match policy.session_store.mint_session(&principal, requested_ttl) {
-            Ok(m) => m,
-            Err(msg) => return bad_request(&mut stream, &msg),
-        };
-        let payload = json!({
-            "token": minted.token,
-            "token_type": "Bearer",
-            "expires_in_secs": minted.expires_in_secs,
-            "expires_at": crate::attach::format_iso8601_utc(minted.expires_at_epoch_secs),
-            "principal": minted.principal,
-            "generation": minted.generation,
-        });
-        write_response(&mut stream, 200, "OK", &payload.to_string());
-        return Ok(());
-    }
-
-    let (bootstrap_opt, _) = policy.refresh_and_get_token();
-    let (principal, token_scope) = if let Some(bootstrap) = bootstrap_opt {
-        let presented = crate::auth::AuthPolicy::extract_bearer_token(req.authorization.as_deref());
-        let verified = presented.and_then(|tok| policy.session_store.verify(tok));
-        let Some(verified) = verified else {
-            if let Some(ctx) = direct.as_deref() {
-                audit_direct(
-                    ctx,
-                    DirectIdentityMode::CachedOnly,
-                    DirectAuditRateLimit::PreAuth,
-                    DirectAuditEvent::Deny,
-                );
-            }
-            let reason = if presented
-                .is_some_and(|p| crate::auth::constant_time_eq(p.as_bytes(), bootstrap.as_bytes()))
-            {
-                "bootstrap credential rejected on data plane; mint a session token via POST /auth/token"
-            } else {
-                "missing, expired, or invalid session token"
-            };
-            eprintln!("deny {} {} : {reason}", req.method, route);
-            write_response(
-                &mut stream,
-                401,
-                "Unauthorized",
-                "{\"error\":\"unauthorized\"}",
-            );
-            return Ok(());
-        };
-        let principal = match policy.decide_identity_only(
-            req.ts_login.as_deref(),
-            req.forwarded_for.is_some(),
-            req.peer_is_loopback,
-            &verified.principal,
-        ) {
-            Ok(p) => p,
-            Err(reason) => {
-                if let Some(ctx) = direct.as_deref() {
-                    audit_direct(
-                        ctx,
-                        DirectIdentityMode::CachedOnly,
-                        DirectAuditRateLimit::PreAuth,
-                        DirectAuditEvent::Deny,
-                    );
-                }
-                eprintln!("deny {} {} : {reason}", req.method, route);
-                write_response(
-                    &mut stream,
-                    401,
-                    "Unauthorized",
-                    "{\"error\":\"unauthorized\"}",
-                );
-                return Ok(());
-            }
-        };
-        (principal, verified.scope)
-    } else {
-        let principal = match policy.check(&req) {
-            Ok(principal) => principal,
-            Err(reason) => {
-                if let Some(ctx) = direct.as_deref() {
-                    audit_direct(
-                        ctx,
-                        DirectIdentityMode::CachedOnly,
-                        DirectAuditRateLimit::PreAuth,
-                        DirectAuditEvent::Deny,
-                    );
-                }
-                eprintln!("deny {} {} : {reason}", req.method, route);
-                write_response(
-                    &mut stream,
-                    401,
-                    "Unauthorized",
-                    "{\"error\":\"unauthorized\"}",
-                );
-                return Ok(());
-            }
-        };
-        (principal, crate::auth::TokenScope::Session)
+        principal
     };
-
-    if let Some(ctx) = direct.as_deref() {
-        if !audit_direct(
-            ctx,
-            DirectIdentityMode::FreshLookup,
-            DirectAuditRateLimit::Unbounded,
-            DirectAuditEvent::Allow,
-        ) {
-            write_response(&mut stream, 403, "Forbidden", "{\"error\":\"forbidden\"}");
-            return Ok(());
-        }
-    }
-
-    let mut mcp_cap_scope: Option<crate::auth::AttachCapabilityScope> = None;
-    if let crate::auth::TokenScope::AttachCapability {
-        ref grant_id,
-        scope,
-    } = token_scope
-    {
-        if route == "/attach" || route.starts_with("/attach/") {
-            let expected = format!("/attach/{grant_id}");
-            if !(route == expected && (req.method == "GET" || req.method == "DELETE")) {
-                write_response(
-                    &mut stream,
-                    403,
-                    "Forbidden",
-                    &json!({ "error": format!("capability token is scoped to grant {grant_id}") })
-                        .to_string(),
-                );
-                return Ok(());
-            }
-        } else if route == "/mcp" {
-            mcp_cap_scope = Some(scope);
-        }
-    }
 
     match (req.method.as_str(), route.as_str()) {
         (_, "/mcp") => {
-            handle_mcp_scoped(&mut stream, &req, sessions, mcp_cap_scope);
+            handle_mcp(&mut stream, &req, sessions);
             Ok(())
         }
-        ("POST", "/attach") => handle_attach(
-            &mut stream,
-            &req.body,
-            registry,
-            &principal,
-            lease,
-            table,
-            &policy.session_store,
-        ),
+        ("POST", "/attach") => {
+            handle_attach(&mut stream, &req.body, registry, &principal, lease, table)
+        }
         ("GET", "/attach") => handle_attachments(&mut stream, registry, lease),
         _ if route.starts_with("/attach/") => {
             let grant_id = route.trim_start_matches("/attach/");
@@ -1610,13 +1625,7 @@ where
             }
             match req.method.as_str() {
                 "GET" => handle_attachment(&mut stream, registry, grant_id),
-                "DELETE" => handle_delete_attachment(
-                    &mut stream,
-                    registry,
-                    table,
-                    grant_id,
-                    &policy.session_store,
-                ),
+                "DELETE" => handle_delete_attachment(&mut stream, registry, table, grant_id),
                 _ => {
                     write_response(
                         &mut stream,
@@ -1910,6 +1919,18 @@ where
     }
 }
 
+fn parse_ttl_secs(val: &Value, max_ttl_secs: u64) -> Option<u64> {
+    if let Some(u) = val.as_u64() {
+        return (1..=max_ttl_secs).contains(&u).then_some(u);
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() && f.fract() == 0.0 && f >= 1.0 && f <= max_ttl_secs as f64 {
+            return Some(f as u64);
+        }
+    }
+    None
+}
+
 fn handle_attach(
     stream: &mut impl Write,
     body: &str,
@@ -1917,7 +1938,6 @@ fn handle_attach(
     principal: &str,
     lease: crate::lease_cap::Config,
     table: &Arc<OwnerTable>,
-    session_store: &crate::auth::SessionTokenStore,
 ) -> Result<(), String> {
     let parsed: Value = match serde_json::from_str(body) {
         Ok(v) => v,
@@ -1961,30 +1981,6 @@ fn handle_attach(
         );
         return Ok(());
     }
-    let cap_scope = match parsed.get("capability_scope") {
-        None => crate::auth::AttachCapabilityScope::from_profile(&profile),
-        Some(v) => match v
-            .as_str()
-            .and_then(crate::auth::AttachCapabilityScope::from_str)
-        {
-            Some(crate::auth::AttachCapabilityScope::Owner) => {
-                write_response(
-                    stream,
-                    403,
-                    "Forbidden",
-                    &json!({ "error": owner_auth::OWNER_LOCAL_ONLY_MESSAGE }).to_string(),
-                );
-                return Ok(());
-            }
-            Some(s) => s,
-            None => {
-                return bad_request(
-                    stream,
-                    "capability_scope must be one of [observe, control, owner]",
-                )
-            }
-        },
-    };
     let max_lease = crate::lease_cap::ceiling(&profile, lease.max_lease_secs);
     if !(1..=max_lease).contains(&ttl_secs) {
         return bad_request_with(
@@ -2103,7 +2099,6 @@ fn handle_attach(
                 session: session.to_string(),
                 computer_id: computer_id.clone(),
                 profile: profile.clone(),
-                capability_scope: Some(cap_scope.as_str().to_string()),
                 requested_profile: resolved.requested.clone(),
                 warning: resolved.warning.map(String::from),
                 principal: principal.to_string(),
@@ -2151,7 +2146,7 @@ fn handle_attach(
         cancelled,
     );
 
-    let mut response = {
+    let response = {
         let map = registry
             .lock()
             .map_err(|_| "registry poisoned".to_string())?;
@@ -2160,21 +2155,6 @@ fn handle_attach(
                 .ok_or_else(|| "grant disappeared".to_string())?,
         )
     };
-    let cap_minted = session_store
-        .mint_attach_capability(&grant_id, cap_scope, principal, deadline)
-        .map_err(|e| format!("mint capability token: {e}"))?;
-    if let Some(obj) = response.as_object_mut() {
-        obj.insert(
-            "capability_token".to_string(),
-            Value::String(cap_minted.token),
-        );
-        obj.insert(
-            "capability_expires_at".to_string(),
-            Value::String(crate::attach::format_iso8601_utc(
-                cap_minted.expires_at_epoch_secs,
-            )),
-        );
-    }
     write_response(stream, 202, "Accepted", &response.to_string());
     Ok(())
 }
@@ -2224,7 +2204,6 @@ fn handle_delete_attachment(
     registry: Registry,
     table: &Arc<OwnerTable>,
     grant_id: &str,
-    session_store: &crate::auth::SessionTokenStore,
 ) -> Result<(), String> {
     let removed = registry
         .lock()
@@ -2238,7 +2217,6 @@ fn handle_delete_attachment(
             } else {
                 grant.cancelled.store(true, Ordering::Release);
             }
-            session_store.revoke_grant(grant_id);
             store::save(&registry);
             write_raw(stream, 204, "No Content", "text/plain", b"", &[]);
         }
@@ -2559,7 +2537,6 @@ mod owner_grant_socket_tests {
             session: "s1".into(),
             computer_id: Some("test-comp".into()),
             profile: "owner".into(),
-            capability_scope: None,
             requested_profile: "owner".into(),
             warning: None,
             principal: "a@b".into(),
@@ -4682,6 +4659,7 @@ mod owner_pairing_http_tests {
 mod short_lived_credentials_tests {
     use super::*;
     use std::io::Cursor;
+    use std::time::UNIX_EPOCH;
 
     struct VecStream {
         read: Cursor<Vec<u8>>,
@@ -4830,130 +4808,278 @@ mod short_lived_credentials_tests {
         assert_eq!(code, 401);
     }
 
+    fn exchange_with_direct(
+        raw_req: &str,
+        registry: Registry,
+        policy: Arc<AuthPolicy>,
+        sessions: &McpSessions,
+        table: &Arc<OwnerTable>,
+        direct: Option<Arc<DirectCtx>>,
+    ) -> (u16, String) {
+        let mut s = VecStream::new(raw_req);
+        handle_conn(
+            &mut s,
+            registry,
+            policy,
+            sessions,
+            direct.is_none(),
+            direct,
+            crate::lease_cap::Config::DEFAULT,
+            table,
+        )
+        .unwrap();
+        parse_status_and_body(&s.response_str())
+    }
+
+    fn make_direct_ctx(peer_ip: &str, whois: Arc<WhoIs>, allowed_host: &str) -> Arc<DirectCtx> {
+        Arc::new(DirectCtx {
+            peer: format!("{peer_ip}:51234").parse().unwrap(),
+            cfg: direct_bind::Config {
+                port: 8443,
+                mode: WhoIsMode::Audit,
+                require_users: Vec::new(),
+                require_tags: Vec::new(),
+            },
+            whois,
+            audit_path: None,
+            audit_limiter: Arc::new(direct_bind::PreAuthAuditLimiter::new()),
+            audit_max_bytes: 1024 * 1024,
+            allowed_hosts: Some(vec![allowed_host.to_string()]),
+        })
+    }
+
     #[test]
-    fn attach_mints_scoped_capability_token_and_revokes_on_delete() {
+    fn direct_path_binds_session_token_to_whois_user_and_tagged_node() {
+        let dir = std::env::temp_dir().join(format!(
+            "oab-f2-direct-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token_path = dir.join("token");
+        std::fs::write(&token_path, "boot-direct-secret\n").unwrap();
+
+        // Production-shape AuthPolicy via from_env_values (serve_identity=false, allow_logins=[]).
+        let policy = Arc::new(
+            AuthPolicy::from_env_values(None, Some(token_path.to_str().unwrap()), None).unwrap(),
+        );
+        let cli: Arc<CliFn> = Arc::new(|args: &[&str], _timeout| {
+            if args.iter().any(|a| a.contains("192.0.2.10")) {
+                Ok(r#"{"UserProfile":{"LoginName":"alice@example.com"},"Node":{"Name":"alice-laptop.","StableID":"n-alice","Tags":[]}}"#.to_string())
+            } else if args.iter().any(|a| a.contains("192.0.2.11")) {
+                Ok(r#"{"UserProfile":{"LoginName":"bob@example.com"},"Node":{"Name":"bob-laptop.","StableID":"n-bob","Tags":[]}}"#.to_string())
+            } else if args.iter().any(|a| a.contains("192.0.2.12")) {
+                Ok(r#"{"UserProfile":{"LoginName":"ignored@example.com"},"Node":{"Name":"tag-node-1.","StableID":"n-tag1","Tags":["tag:ci"]}}"#.to_string())
+            } else {
+                Ok(r#"{"UserProfile":{"LoginName":"ignored@example.com"},"Node":{"Name":"tag-node-2.","StableID":"n-tag2","Tags":["tag:ci"]}}"#.to_string())
+            }
+        });
+        let whois = Arc::new(WhoIs::new(cli));
         let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
-        let policy = Arc::new(AuthPolicy::new(Some("boot".to_string()), vec![], false).unwrap());
         let sessions = Arc::new(McpSessions::default());
         let table = owner_table();
 
-        let mint_req = "POST /auth/token HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer boot\r\nContent-Length: 0\r\n\r\n";
-        let (code, body) = exchange(
+        let alice_ctx = make_direct_ctx("192.0.2.10", whois.clone(), "100.64.0.1");
+        let bob_ctx = make_direct_ctx("192.0.2.11", whois.clone(), "100.64.0.1");
+        let tag1_ctx = make_direct_ctx("192.0.2.12", whois.clone(), "100.64.0.1");
+        let tag2_ctx = make_direct_ctx("192.0.2.13", whois, "100.64.0.1");
+
+        // Alice mints on the production direct path; principal must be alice@example.com (not "token").
+        let mint_req = "POST /auth/token HTTP/1.1\r\nHost: 100.64.0.1:8443\r\nAuthorization: Bearer boot-direct-secret\r\nContent-Length: 0\r\n\r\n";
+        let (code, body) = exchange_with_direct(
             mint_req,
             registry.clone(),
             policy.clone(),
             &sessions,
             &table,
+            Some(alice_ctx.clone()),
         );
         assert_eq!(code, 200);
-        let session_tok = serde_json::from_str::<Value>(&body).unwrap()["token"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let minted: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(minted["principal"].as_str(), Some("alice@example.com"));
+        let alice_tok = minted["token"].as_str().unwrap().to_string();
 
-        // capability_scope: "owner" over /attach is refused (403).
-        let owner_body = r#"{"runtime":"ws://127.0.0.1:9999/tools/attach","session":"s1","profile":"observe","capability_scope":"owner","secret":"sec-1","legacy_slot":true}"#;
-        let owner_req = format!(
-            "POST /attach HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {session_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-            owner_body.len(),
-            owner_body
+        let ping_body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let mcp_with_alice_tok = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 100.64.0.1:8443\r\nAuthorization: Bearer {alice_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            ping_body.len(),
+            ping_body
         );
-        let (code, _) = exchange(
-            &owner_req,
+        // Bob's WhoIs + Alice's token -> 403 Forbidden.
+        let (code, _) = exchange_with_direct(
+            &mcp_with_alice_tok,
             registry.clone(),
             policy.clone(),
             &sessions,
             &table,
+            Some(bob_ctx),
         );
-        assert_eq!(code, 403);
+        assert_eq!(code, 403, "Bob must not spend Alice's direct session token");
 
-        // Create control-scoped attach grant.
-        let create_body = r#"{"runtime":"ws://127.0.0.1:9999/tools/attach","session":"s1","profile":"observe","capability_scope":"control","secret":"sec-2","legacy_slot":true}"#;
-        let create_req = format!(
-            "POST /attach HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {session_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-            create_body.len(),
-            create_body
-        );
-        let (code, body) = exchange(
-            &create_req,
+        // Alice's WhoIs + Alice's token -> 200 OK.
+        let (code, _) = exchange_with_direct(
+            &mcp_with_alice_tok,
             registry.clone(),
             policy.clone(),
             &sessions,
             &table,
-        );
-        assert_eq!(code, 202);
-        let created: Value = serde_json::from_str(&body).unwrap();
-        let grant_id = created["id"].as_str().unwrap().to_string();
-        let cap_tok = created["capability_token"].as_str().unwrap().to_string();
-        assert_eq!(created["capability_scope"].as_str(), Some("control"));
-
-        // GET /attach/{id} must not expose capability_token.
-        let get_req = format!(
-            "GET /attach/{grant_id} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {cap_tok}\r\n\r\n"
-        );
-        let (code, body) = exchange(
-            &get_req,
-            registry.clone(),
-            policy.clone(),
-            &sessions,
-            &table,
+            Some(alice_ctx),
         );
         assert_eq!(code, 200);
-        let got: Value = serde_json::from_str(&body).unwrap();
-        assert!(got.get("capability_token").is_none());
 
-        // Capability token cannot list GET /attach (403).
-        let list_req = format!(
-            "GET /attach HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {cap_tok}\r\n\r\n"
-        );
-        let (code, _) = exchange(
-            &list_req,
+        // Tagged node (no user login) mints under tailnet-node:<node> and rejects other nodes.
+        let (code, body) = exchange_with_direct(
+            mint_req,
             registry.clone(),
             policy.clone(),
             &sessions,
             &table,
-        );
-        assert_eq!(code, 403);
-
-        // Capability token on /mcp tools/list hides shell tools (bash).
-        let list_tools_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
-        let mcp_req = format!(
-            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {cap_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-            list_tools_body.len(),
-            list_tools_body
-        );
-        let (code, body) = exchange(
-            &mcp_req,
-            registry.clone(),
-            policy.clone(),
-            &sessions,
-            &table,
+            Some(tag1_ctx.clone()),
         );
         assert_eq!(code, 200);
-        let tools_json: Value = serde_json::from_str(&body).unwrap();
-        let names: Vec<&str> = tools_json["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|t| t["name"].as_str())
-            .collect();
-        assert!(names.contains(&"sys_info"));
-        assert!(!names.contains(&"bash"));
-
-        // DELETE /attach/{id} revokes the grant and its capability token.
-        let del_req = format!(
-            "DELETE /attach/{grant_id} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {cap_tok}\r\n\r\n"
+        let tag_minted: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            tag_minted["principal"].as_str(),
+            Some("tailnet-node:tag-node-1")
         );
-        let (code, _) = exchange(
-            &del_req,
+        let tag_tok = tag_minted["token"].as_str().unwrap().to_string();
+        let mcp_with_tag_tok = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 100.64.0.1:8443\r\nAuthorization: Bearer {tag_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            ping_body.len(),
+            ping_body
+        );
+        let (code, _) = exchange_with_direct(
+            &mcp_with_tag_tok,
             registry.clone(),
             policy.clone(),
             &sessions,
             &table,
+            Some(tag2_ctx),
         );
-        assert_eq!(code, 204);
-        let (code, _) = exchange(&get_req, registry, policy, &sessions, &table);
-        assert_eq!(code, 401);
+        assert_eq!(code, 403, "tag-node-2 must not spend tag-node-1's token");
+        let (code, _) = exchange_with_direct(
+            &mcp_with_tag_tok,
+            registry,
+            policy,
+            &sessions,
+            &table,
+            Some(tag1_ctx),
+        );
+        assert_eq!(code, 200);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_flight_mint_across_bootstrap_rotation_is_rejected() {
+        use std::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "oab-f8-race-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token_path = dir.join("token");
+        std::fs::write(&token_path, "old-bootstrap\n").unwrap();
+
+        let policy = Arc::new(
+            AuthPolicy::from_env_values(None, Some(token_path.to_str().unwrap()), None).unwrap(),
+        );
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(release_rx);
+
+        let cli: Arc<CliFn> = Arc::new(move |_args: &[&str], _timeout| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = release_rx.lock().unwrap().recv();
+            Ok(r#"{"UserProfile":{"LoginName":"alice@example.com"},"Node":{"Name":"alice-laptop.","StableID":"n-alice","Tags":[]}}"#.to_string())
+        });
+        let whois = Arc::new(WhoIs::new(cli));
+        let ctx = make_direct_ctx("192.0.2.20", whois, "100.64.0.1");
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let sessions = Arc::new(McpSessions::default());
+        let table = owner_table();
+
+        let policy_t = policy.clone();
+        let reg_t = registry.clone();
+        let sess_t = sessions.clone();
+        let table_t = table.clone();
+        let ctx_t = ctx.clone();
+
+        let handle = std::thread::spawn(move || {
+            let mint_req = "POST /auth/token HTTP/1.1\r\nHost: 100.64.0.1:8443\r\nAuthorization: Bearer old-bootstrap\r\nContent-Length: 0\r\n\r\n";
+            exchange_with_direct(mint_req, reg_t, policy_t, &sess_t, &table_t, Some(ctx_t))
+        });
+
+        // Wait until Thread 1 has passed policy.check_with_generation and is blocked in WhoIs.
+        entered_rx.recv().unwrap();
+
+        // Rotate the bootstrap token file and trigger reload (bumps generation).
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&token_path, "new-bootstrap\n").unwrap();
+        let (tok_after, rotated) = policy.refresh_and_get_token();
+        assert_eq!(tok_after.as_deref(), Some("new-bootstrap"));
+        assert!(rotated);
+
+        // Unblock Thread 1's WhoIs lookup.
+        release_tx.send(()).unwrap();
+        let (code, _) = handle.join().unwrap();
+        assert_eq!(
+            code, 401,
+            "in-flight mint authenticated before rotation must not mint under post-rotation generation"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_token_http_conformance_vectors() {
+        const VECTORS: &str = include_str!("../../../conformance/session_token_http_vectors.json");
+        let root: Value = serde_json::from_str(VECTORS).unwrap();
+        let cases = root["cases"].as_array().unwrap();
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let policy =
+            Arc::new(AuthPolicy::new(Some("boot-secret".to_string()), vec![], false).unwrap());
+        let sessions = Arc::new(McpSessions::default());
+        let table = owner_table();
+
+        for c in cases {
+            let name = c["name"].as_str().unwrap();
+            let body = c["body"].as_str().unwrap();
+            let expected_status = c["expected_status"].as_u64().unwrap() as u16;
+            let raw_req = format!(
+                "POST /auth/token HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer boot-secret\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let (code, resp_body) = exchange(
+                &raw_req,
+                registry.clone(),
+                policy.clone(),
+                &sessions,
+                &table,
+            );
+            assert_eq!(code, expected_status, "vector {name}: body={resp_body}");
+            if expected_status == 200 {
+                if let Some(expected_ttl) = c["expected_expires_in_secs"].as_u64() {
+                    let v: Value = serde_json::from_str(&resp_body).unwrap();
+                    assert_eq!(
+                        v["expires_in_secs"].as_u64(),
+                        Some(expected_ttl),
+                        "vector {name}"
+                    );
+                    assert!(v["token"].as_str().is_some(), "vector {name}");
+                }
+            }
+        }
     }
 
     #[test]

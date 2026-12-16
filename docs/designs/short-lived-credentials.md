@@ -1,6 +1,6 @@
 # Design — short-lived session and capability tokens (Phases 2–3)
 
-> Status: implemented (Phase 1 in [#317](https://github.com/openabdev/openab-computer/pull/317); Phases 2–3 in [#292](https://github.com/openabdev/openab-computer/issues/292)). Builds on [`authn.md`](../requirements/authn.md).
+> Status: Phase 1 implemented in [#317](https://github.com/openabdev/openab-computer/pull/317); Phase 2 (bootstrap-only static bearer and short-lived session tokens) implemented for [#292](https://github.com/openabdev/openab-computer/issues/292); Phase 3 (scoped `/attach` capability tokens) tracked as a separate follow-up. Builds on [`authn.md`](../requirements/authn.md).
 
 ## Goals
 

@@ -16,7 +16,6 @@ fn grant_json_never_carries_the_attach_secret() {
             session: "s1".to_string(),
             computer_id: Some("test-comp".to_string()),
             profile: "owner".to_string(),
-            capability_scope: None,
             requested_profile: "owner".to_string(),
             warning: None,
             principal: "a@b".to_string(),

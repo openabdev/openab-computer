@@ -2,44 +2,14 @@ import CryptoKit
 import Foundation
 import Security
 
-/// Scoped capability profiles for minted `/attach` tokens (openabdev/openab-computer#292 Phase 3).
-public enum AttachCapabilityScope: String, Codable, Sendable, CaseIterable {
-    case observe
-    case control
-    case owner
-
-    public static func from(profile: ToolProfile) -> AttachCapabilityScope {
-        switch profile {
-        case .observe: return .observe
-        case .owner: return .owner
-        }
-    }
-
-    /// Whether a local tool name is permitted under this capability scope.
-    /// `control` allows `.observe` and `.act` tools, never `.shell`.
-    public func allowsLocalTool(_ name: String) -> Bool {
-        switch self {
-        case .owner:
-            return true
-        case .observe:
-            return ToolProfile.observeTools.contains(name)
-        case .control:
-            guard let cls = ToolProfile.localToolClass[name] else { return false }
-            return cls != .shell
-        }
-    }
-}
-
 /// Scope carried by a short-lived minted token.
 public enum TokenScope: Equatable, Sendable {
     /// Full data-plane session token minted via `POST /auth/token`.
     case session
-    /// Capability token minted for a specific `/attach` grant.
-    case attachCapability(grantId: String, scope: AttachCapabilityScope)
 }
 
-/// In-memory, hash-only, generation-scoped store for short-lived session and capability tokens
-/// (openabdev/openab-computer#292 Phases 2-3).
+/// In-memory, hash-only, generation-scoped store for short-lived session tokens
+/// (openabdev/openab-computer#292 Phase 2).
 ///
 /// Plaintext tokens are returned once at mint time and never retained in memory or written to disk;
 /// only their SHA-256 digests are stored and matched in constant time.
@@ -50,14 +20,11 @@ public final class SessionTokenStore: @unchecked Sendable {
 
     public enum MintError: Error, Equatable, CustomStringConvertible, Sendable {
         case invalidTTL(max: Int)
-        case expiredCapability
 
         public var description: String {
             switch self {
             case .invalidTTL(let max):
-                return "ttl_secs must be in 1...\(max)"
-            case .expiredCapability:
-                return "capability token expiresAt must be in the future"
+                return "ttl_secs must be in 1..=\(max)"
             }
         }
     }
@@ -111,10 +78,29 @@ public final class SessionTokenStore: @unchecked Sendable {
         maxEntries: Int = SessionTokenStore.defaultMaxEntries,
         clock: @escaping @Sendable () -> Date = { Date() }
     ) {
-        self.defaultSessionTTL = defaultSessionTTL
-        self.maxSessionTTL = maxSessionTTL
+        self.defaultSessionTTL = max(1, defaultSessionTTL)
+        self.maxSessionTTL = max(1, maxSessionTTL)
         self.maxEntries = max(1, maxEntries)
         self.clock = clock
+    }
+
+    /// Builds a store honoring `MCP_SESSION_MAX_TTL_SECS` (positive integer >= 1; invalid or
+    /// non-positive values are ignored and fall back to `defaultMaxSessionTTL`).
+    public static func fromEnvironment(
+        _ env: [String: String] = ProcessInfo.processInfo.environment
+    ) -> SessionTokenStore {
+        let maxTTL: TimeInterval
+        if let raw = env["MCP_SESSION_MAX_TTL_SECS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let parsed = UInt64(raw),
+           parsed >= 1 {
+            maxTTL = TimeInterval(parsed)
+        } else {
+            maxTTL = defaultMaxSessionTTL
+        }
+        return SessionTokenStore(
+            defaultSessionTTL: min(defaultSessionTTL, maxTTL),
+            maxSessionTTL: maxTTL
+        )
     }
 
     /// Mints a short-lived session token for `/mcp` and `/attach`.
@@ -126,25 +112,6 @@ public final class SessionTokenStore: @unchecked Sendable {
         let now = clock()
         let expiresAt = now.addingTimeInterval(effectiveTTL)
         return insert(principal: principal, scope: .session, expiresAt: expiresAt, now: now)
-    }
-
-    /// Mints a scoped capability token bound to a single `/attach` grant.
-    public func mintAttachCapability(
-        grantId: String,
-        scope: AttachCapabilityScope,
-        principal: String,
-        expiresAt: Date
-    ) throws -> MintedToken {
-        let now = clock()
-        guard expiresAt > now else {
-            throw MintError.expiredCapability
-        }
-        return insert(
-            principal: principal,
-            scope: .attachCapability(grantId: grantId, scope: scope),
-            expiresAt: expiresAt,
-            now: now
-        )
     }
 
     private func insert(
@@ -219,18 +186,6 @@ public final class SessionTokenStore: @unchecked Sendable {
         let removed = entries.count < before
         lock.unlock()
         return removed
-    }
-
-    /// Revokes any capability token bound to `grantId`.
-    public func revokeGrant(_ grantId: String) {
-        lock.lock()
-        entries.removeAll {
-            if case .attachCapability(let id, _) = $0.scope {
-                return id == grantId
-            }
-            return false
-        }
-        lock.unlock()
     }
 
     /// Bumps the daemon token generation and clears all prior-generation tokens.
