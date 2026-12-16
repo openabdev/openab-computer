@@ -3,7 +3,8 @@
 - **Status:** Accepted. Partly implemented in 0.12.0.
   - **Shipped in 0.12.0:** the macOS router (`BrowserRouter`, `OAB-Browser-Backend` header) and the managed Playwright (on-demand install, supervision, removal, wizard page, menu items; #121, #123, #126, #127).
   - **After 0.12.0:** the "use my installed Chrome" fallback ([#128](https://github.com/openabdev/openab-computer/issues/128)): offered only after macOS refuses the downloaded Chromium, with a consent step, a check of Google LLC's signature when it starts the browser, and no version pin or digest (Q3, Q5). It applies from the next release.
-  - **Not implemented:** the Apple Events tier (Tier A), the CDP tier (Tier C) and the menu preference pin. The router has only the Playwright slot, so `appleEvents` answers "not set up".
+  - **Tier A (Apple Events) spike and backend ([#138](https://github.com/openabdev/openab-computer/issues/138)):** `AppleEventsBackend` and `OSAScriptRunner` implement `BrowserBackend` for Chrome and Safari and are wired into `BrowserRouter`; `NSAppleEventsUsageDescription` and `com.apple.security.automation.apple-events` are added to bundle assembly/signing. The wizard Apple Events UI rows and menu preference pin remain for the UI follow-up.
+  - **Not implemented:** the CDP tier (Tier C), the wizard Apple Events rows, and the menu preference pin.
 - **Issue:** [#118](https://github.com/openabdev/openab-computer/issues/118)
 - **Requirement:** [`docs/requirements/browser-tiers.md`](../requirements/browser-tiers.md) (tool-to-tier table, wizard states, install flows, test plan)
 - **Related:** [`reverse-attach.md`](reverse-attach.md) (profiles and the shell-equivalence of `owner`), [`docs/tool-profiles.md`](../tool-profiles.md), [#119](https://github.com/openabdev/openab-computer/issues/119) (Linux installer; designed in [`linux-browser-tier.md`](linux-browser-tier.md))
@@ -433,3 +434,33 @@ browser tools from this app does not turn it off. The wizard says so; `docs/tool
 - `observe`-profile browser tools, and any new tool name.
 - The Linux installer, tracked in [#119](https://github.com/openabdev/openab-computer/issues/119)
   and designed later. The Linux hands node keeps today's browser path.
+
+## Apple Events spike findings (#138)
+
+### 1. Consent prompt (macOS Automation TCC + browser JavaScript toggle)
+
+- **When it appears:** macOS raises the Automation consent dialog on the **first Apple Event sent to each target application** (`com.google.Chrome` or `com.apple.Safari`) while the controlling app's TCC Automation grant for that target is undetermined. Chrome and Safari are independent TCC pairs, so each prompts once.
+- **Exact macOS TCC prompt text:**
+  - `“<Controlling App>” wants access to control “<Target App>”. Allowing control will provide access to documents and data in “<Target App>”, and to perform actions within that app.`
+  - Accompanied by the `NSAppleEventsUsageDescription` usage string from `Info.plist`.
+  - Buttons: **Don't Allow** / **OK** (or **Allow**).
+  - If denied (or later revoked), Apple Events fails with `errAEEventNotPermitted` (`-1743`).
+- **Per-browser JavaScript from Apple Events toggle:**
+  - **Google Chrome (`com.google.Chrome`):** `View > Developer > Allow JavaScript from Apple Events` (per-profile setting). When off, Chrome rejects JS execution with: `Executing JavaScript through AppleScript is turned off. To turn it on, from the menu bar, go to View > Developer > Allow JavaScript from Apple Events.`
+  - **Safari (`com.apple.Safari`):** `Develop > Allow JavaScript from Apple Events` (after enabling `Safari > Settings > Advanced > Show features for web developers`). When off, Safari rejects JS execution (exact Safari error string remains a console verification item V6 on a signed `.app` build).
+- **Console verification items:** V1 (confirming which app identity the TCC prompt names when `/usr/bin/osascript` is spawned as a child of the signed hardened-runtime `.app`) and V6 (exact Safari JS-disabled error text) require an interactive GUI console on a signed `.app` build (`docs/requirements/browser-tiers.md#verification-checks`).
+
+### 2. `NSAppleEventsUsageDescription` and entitlements
+
+- **Usage string:** `"OpenAB Computer runs scripts in Chrome and Safari when you turn on browser tools, so agents you authorise can read and operate web pages."`
+- **App bundle location:** `oab-computer.app/Contents/Info.plist`, written by `scripts/assemble-app.sh` and verified by `scripts/test-packaging.sh`.
+- **Entitlement:** `com.apple.security.automation.apple-events` (`true`) in `scripts/oab-computer.entitlements`, passed via `--entitlements` in `scripts/deploy.sh` and `.github/workflows/release.yml`.
+
+### 3. Installer wizard consent step design
+
+Detailed in [`docs/requirements/browser-tiers.md`](../requirements/browser-tiers.md#r5-wizard-page-browser-tools) (R5.1–R5.7):
+
+- `WizardPage.browser` lists one Apple Events row per installed supported browser (`com.google.Chrome`, `com.apple.Safari`) alongside the Playwright row.
+- **Per-browser state machine:** `notInstalled` (hidden) -> `notRunning` (**Open Chrome/Safari**) -> `needsAutomation` (**Allow**) -> `probing` (120 s timeout + **Cancel**) -> `ready` (`✓ Ready`), or `automationDenied` (`-1743`, **Open Settings** + **Retry**), `noWindow`, `jsDisabled` (manual menu instructions + optional per-press **Turn it on for me** for Chrome when Accessibility is granted), `blockedByDialog`, `probeFailed`.
+- **Probe budget:** Probes run only on explicit user click (or once on app reactivation after System Settings), rate-limited to 1 per browser per 2 s, never at launch or on a timer, so TCC dialogs never appear unattended.
+- **Non-blocking completion:** A Tier A probe is never required to leave the wizard page; **Continue** / **Continue without** always lets the user finish setup.

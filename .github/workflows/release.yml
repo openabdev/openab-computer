@@ -138,6 +138,7 @@ jobs:
           set -euo pipefail
           APP="$DIST/oab-computer.app"
           /usr/bin/codesign --force --deep --options runtime --timestamp \
+            --entitlements scripts/oab-computer.entitlements \
             --keychain "$KEYCHAIN" --sign "$APP_SIGN_IDENTITY" "$APP"
           /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP"
           TEAM=$(/usr/bin/codesign -dvv "$APP" 2>&1 | /usr/bin/sed -n 's/^TeamIdentifier=//p')
