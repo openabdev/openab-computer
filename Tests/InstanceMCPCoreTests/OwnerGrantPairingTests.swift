@@ -405,7 +405,7 @@ final class OwnerGrantPairingTests: XCTestCase {
     }
 
     func testControlledClockPersistIncludesHistoricalAnchorAndDropsExpired() async throws {
-        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let start = Date(timeIntervalSince1970: 2_000_000_000)
         let clock = MutableClock(now: start)
         let store = MemoryGrantStore()
         let mgr = AttachManager(
