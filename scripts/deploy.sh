@@ -37,6 +37,7 @@ if [ -n "${KEYCHAIN:-}" ]; then
   KC_ARGS=(--keychain "$KEYCHAIN")
 fi
 codesign --force --options runtime --timestamp=none \
+  --entitlements "$ROOT/scripts/oab-computer.entitlements" \
   ${KC_ARGS[@]+"${KC_ARGS[@]}"} --sign "$IDENTITY" --identifier dev.openab.computer "$APP"
 codesign --verify --deep --strict "$APP"
 

@@ -19,6 +19,9 @@ mkdir -p "$HOME1"
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")" = dev.openab.computer ]
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")" = "$VERSION" ]
 [ "$(/usr/libexec/PlistBuddy -c 'Print :NSAppTransportSecurity:NSAllowsArbitraryLoads' "$APP/Contents/Info.plist")" = true ]
+USAGE_DESC="$(/usr/libexec/PlistBuddy -c 'Print :NSAppleEventsUsageDescription' "$APP/Contents/Info.plist")"
+[ -n "$USAGE_DESC" ]
+case "$USAGE_DESC" in *"System Events"*) ;; *) exit 1 ;; esac
 # Display name only: identity, executable and file name must not move (#63).
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")" = oab-computer ]
 [ "$(basename "$APP")" = oab-computer.app ]

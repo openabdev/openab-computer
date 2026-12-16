@@ -356,7 +356,8 @@ let playwrightInstaller = PlaywrightInstaller.standard(
     verifyServing: { await BrowserWizardWiring.verifyServing(upstreams: opts.upstreams, managedIsReady: { await playwrightBackend.status().isReady }) },
     onRemoved: { UserDefaultsBrowserPreferenceStore(log: log).resetIfPlaywright() },
     log: log)
-let browserRouter = BrowserRouter(playwright: playwrightBackend,
+let appleEventsBackend = AppleEventsBackend(log: log)
+let browserRouter = BrowserRouter(appleEvents: appleEventsBackend, playwright: playwrightBackend,
                                   store: UserDefaultsBrowserPreferenceStore(log: log), log: log)
 let browserServedExternally: Bool = opts.upstreams.contains(where: { $0.0 == "browser" })
 let browserServed: Bool = opts.upstreams.contains(where: { $0.0 == "browser" })

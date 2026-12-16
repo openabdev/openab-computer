@@ -35,15 +35,53 @@ only the first slot exists.
 | Tier | What it is | Status in 0.12.0 |
 |---|---|---|
 | Playwright (Tier P) | `@playwright/mcp` driving Chromium. Managed or external. | Built on macOS. Linux has both forms after 0.12.0, and the external form only before |
-| Apple Events (Tier A) | Drive Safari or Chrome through Apple Events, no download | Not built. A call that asks for `appleEvents` answers "not set up" |
+| Apple Events (Tier A) | Drive Safari or Chrome through Apple Events, no download | Backend implemented on macOS (`AppleEventsBackend`); requires Automation + browser JS toggle |
 | CDP (Tier C) | Attach to a browser over the DevTools protocol | Not built |
 | Installed-Chrome fallback | Use your own Chrome when macOS refuses the downloaded Chromium | Not in 0.12.0. Applies from the next release ([#128](https://github.com/openabdev/openab-computer/issues/128)) |
 
 A caller can send an `OAB-Browser-Backend` request header with `auto`, `playwright` or `appleEvents`.
 Only direct `/mcp` requests are read for it; switchboard and reverse-attach callers use the stored
-preference, or `auto`. With only the Playwright slot filled, `auto` and `playwright` both use it.
+preference, or `auto`. In `auto` mode, Playwright (Tier P) is preferred when ready and Apple Events (Tier A) serves as the fallback.
 
 ## macOS
+
+### Apple Events (Tier A, Chrome and Safari)
+
+Apple Events (Tier A) drives your already-running **Google Chrome** or **Safari** with no Node.js or
+Chromium download. Because it operates on your real, signed-in browser rather than an isolated
+Playwright profile, treat it with the same care as owner-level shell access.
+
+- **Supported tools:** 16 of the 32 `browser_*` tools (6 full parity: `browser_navigate`,
+  `browser_navigate_back`, `browser_fill_form`, `browser_select_option`, `browser_wait_for`,
+  `browser_close`; 10 limited with documented differences: `browser_snapshot`, `browser_find`,
+  `browser_click`, `browser_type`, `browser_press_key`, `browser_hover`, `browser_tabs`,
+  `browser_resize`, `browser_evaluate`, `browser_mouse_wheel`). The remaining 16 Playwright/CDP-only
+  tools return an error pointing at Playwright or native `screenshot`/`ui_snapshot`/`mouse`.
+
+#### Required permissions
+
+1. **macOS Automation permission:** The app bundle declares `NSAppleEventsUsageDescription` in
+   `Contents/Info.plist` and `com.apple.security.automation.apple-events` in its entitlements. On
+   first use against Chrome or Safari, macOS asks whether OpenAB Computer may control that browser.
+   Calling `browser_press_key` sends keystrokes via **System Events**, which triggers a separate
+   Automation prompt for **System Events**. Chrome, Safari, and System Events each have independent
+   Automation grants.
+2. **Browser JavaScript from Apple Events:**
+   - **Google Chrome:** `View > Developer > Allow JavaScript from Apple Events`. This is a
+     per-profile Chrome setting. Once enabled, any app already permitted to control Chrome can run
+     JavaScript in signed-in pages of that profile.
+   - **Safari:** Enable `Safari > Settings > Advanced > Show features for web developers`, then turn
+     on `Develop > Allow JavaScript from Apple Events`.
+
+#### How to revoke consent
+
+- **Revoke macOS Automation access:** Open **System Settings > Privacy & Security > Automation**,
+  expand **OpenAB Computer**, and turn off **Google Chrome**, **Safari**, and/or **System Events** (or reset via
+  Terminal with `tccutil reset AppleEvents dev.openab.computer`).
+- **Turn off browser JavaScript execution:** Uncheck **Allow JavaScript from Apple Events** in
+  Chrome's `View > Developer` menu or Safari's `Develop` menu. Note that revoking macOS
+  Automation or removing Playwright from OpenAB Computer does **not** turn off Chrome's
+  per-profile setting.
 
 ### What is downloaded, where, and how big
 
