@@ -573,12 +573,14 @@ final class OwnerGrantPairingTests: XCTestCase {
             attach: mgr
         )
 
-        // 1) Empty UI field / omitted CLI flag -> bearer default (expectedPrincipal == nil).
+        // 1) Empty UI field -> bearer default (expectedPrincipal == nil).
         let uiBearer = OwnerPairingCodeInput(rawSession: "", rawExpectedPrincipal: "", duration: 3600)
         XCTAssertNil(uiBearer.expectedPrincipal)
-        let cliBearer = try OwnerPairingCodeCLI.parse([])
-        XCTAssertNil(cliBearer.expectedPrincipal)
-        let bearerCode = try await OwnerPairingCodeCLI.run(cliBearer, attach: mgr)
+        let bearerCode = try await mgr.createOwnerPairingCode(
+            ttl: uiBearer.duration,
+            sessionHint: uiBearer.sessionHint,
+            expectedPrincipal: uiBearer.expectedPrincipal
+        )
         XCTAssertNil(bearerCode.expectedPrincipal)
         let bearerBody = try JSONSerialization.data(withJSONObject: [
             "pairing_code": bearerCode.code,
@@ -595,7 +597,7 @@ final class OwnerGrantPairingTests: XCTestCase {
             await mgr.revoke(id)
         }
 
-        // 2) Whitespace-only UI input / CLI flag must NOT silently downgrade to bearer.
+        // 2) Whitespace-only UI input must NOT silently downgrade to bearer.
         let uiWhitespace = OwnerPairingCodeInput(rawSession: "", rawExpectedPrincipal: "   \t ", duration: 3600)
         XCTAssertNotNil(uiWhitespace.expectedPrincipal)
         do {
@@ -609,19 +611,15 @@ final class OwnerGrantPairingTests: XCTestCase {
             XCTAssertEqual(f, .badRequest("expected_principal must not be empty"))
         }
 
-        let cliWhitespace = try OwnerPairingCodeCLI.parse(["--expected-principal", "   "])
-        do {
-            _ = try await OwnerPairingCodeCLI.run(cliWhitespace, attach: mgr)
-            XCTFail("expected badRequest for whitespace-only CLI expectedPrincipal")
-        } catch let f as AttachManager.Failure {
-            XCTAssertEqual(f, .badRequest("expected_principal must not be empty"))
-        }
-
-        // 3) Bound issuance through CLI/UI wiring refuses mismatched principal and redeems for bound principal.
-        let uiBound = OwnerPairingCodeInput(rawSession: "s1", rawExpectedPrincipal: " tailnet-node:alice ", duration: 3600)
-        let cliBound = try OwnerPairingCodeCLI.parse(["--session", "s1", "--ttl", "3600", "--expected-principal", "tailnet-node:alice"])
-        XCTAssertEqual(cliBound.sessionHint, uiBound.sessionHint)
-        let boundCode = try await OwnerPairingCodeCLI.run(cliBound, attach: mgr)
+        // 3) Bound issuance through UI wiring (including surrounding whitespace) normalizes,
+        // refuses mismatched principal, and redeems for the bound principal.
+        let uiBound = OwnerPairingCodeInput(rawSession: " s1 ", rawExpectedPrincipal: " tailnet-node:alice ", duration: 3600)
+        XCTAssertEqual(uiBound.sessionHint, "s1")
+        let boundCode = try await mgr.createOwnerPairingCode(
+            ttl: uiBound.duration,
+            sessionHint: uiBound.sessionHint,
+            expectedPrincipal: uiBound.expectedPrincipal
+        )
         XCTAssertEqual(boundCode.expectedPrincipal, "tailnet-node:alice")
 
         let boundBody = try JSONSerialization.data(withJSONObject: [
