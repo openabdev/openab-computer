@@ -539,7 +539,7 @@ if ! { [ -n "$ab" ] && [ -n "$ib" ] && [ "$ab" -lt "$ib" ]; }; then fail "applyb
 nb=$(grep -c '^oab-computer browser preflight$' "$T/applybrowser/calls" || true)
 [ "$nb" = 2 ] || fail "applybrowser: wanted preflight twice, saw $nb"
 # Stale app-owned tailscale serve mapping still blocks even with --apply-browser-root-actions (requires --apply-system-changes).
-STUB_SERVE='{"TCP":{"8444":{"HTTPS":true}},"Web":{"example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}}}}' \
+STUB_SERVE_JSON='{"TCP":{"8444":{"HTTPS":true}},"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}}}}' \
   STUB_ROOT_ACTIONS="$ACT" run_rc applybrowser_serve 1 --browser managed --apply-browser-root-actions
 lacks applybrowser_serve "sudo tailscale serve" calls
 # Passing both --apply-system-changes and --apply-browser-root-actions runs the full set; repeating --apply-browser-root-actions is idempotent.
