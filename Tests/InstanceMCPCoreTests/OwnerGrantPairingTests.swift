@@ -564,7 +564,7 @@ final class OwnerGrantPairingTests: XCTestCase {
         let mgr = AttachManager(
             server: testServer(),
             ownerGate: gate,
-            verifyTailnetHost: { host in await verifier.verify(host) }
+            tailnetHostVerifier: { host in await verifier.verify(host) }
         )
 
         // 1) Empty UI field / omitted CLI flag -> bearer default (expectedPrincipal == nil).
@@ -623,7 +623,7 @@ final class OwnerGrantPairingTests: XCTestCase {
         guard case .failure(let mismatchFailure) = mismatch else {
             return XCTFail("expected mismatch failure for bob@example.com")
         }
-        XCTAssertEqual(mismatchFailure.status, .forbidden)
+        XCTAssertEqual(mismatchFailure.status, 403)
 
         let matched = await mgr.redeemOwnerPairingCode(
             code: boundCode.code,
