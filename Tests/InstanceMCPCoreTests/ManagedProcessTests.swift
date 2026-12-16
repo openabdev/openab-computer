@@ -270,7 +270,8 @@ final class ManagedProcessTests: XCTestCase {
 
     func testSendToChildThatNeverReadsStdinIsBoundedAndDoesNotBlockTerminate() async throws {
         // Child sleeps and never reads stdin; flooding past the pipe buffer must time out / trip
-        // the queued-bytes cap without wedging writeQueue or terminate().
+        // the queued-bytes cap and drain writeQueue + closeStdin() within a tight bound.
+        // On the pre-fix blocking write(2) loop, drainWriteQueue() hangs indefinitely.
         let p = try ManagedProcess.spawn(
             executable: "/bin/sleep",
             arguments: ["60"],
@@ -284,10 +285,41 @@ final class ManagedProcessTests: XCTestCase {
             p.send(chunk)
         }
         let start = Date()
+        p.closeStdin()
+        await p.drainWriteQueue()
+        let writeElapsed = Date().timeIntervalSince(start)
+        XCTAssertTrue(p.isStdinClosed)
+        XCTAssertEqual(p.queuedWriteBytes, 0)
+        XCTAssertLessThan(writeElapsed, 2.0, "writeQueue / closeStdin() wedged behind a full stdin pipe")
+
         await p.terminate()
-        let elapsed = Date().timeIntervalSince(start)
         XCTAssertTrue(p.hasExited)
-        XCTAssertLessThan(elapsed, 4.0, "terminate() should not wedge behind a full stdin pipe")
+    }
+
+    func testSendQueueCapDropsExcessAndCompletesCloseStdinWithinBound() async throws {
+        let p = try ManagedProcess.spawn(
+            executable: "/bin/sleep",
+            arguments: ["60"],
+            environment: [:],
+            workingDirectory: NSTemporaryDirectory(),
+            writeTimeoutSeconds: 0.2,
+            maxQueuedWriteBytes: 128 * 1024
+        )
+        let chunk = Data(repeating: 0x42, count: 64 * 1024)
+        for _ in 0..<16 {
+            p.send(chunk)
+            XCTAssertLessThanOrEqual(p.queuedWriteBytes, 128 * 1024)
+        }
+        let start = Date()
+        p.closeStdin()
+        await p.drainWriteQueue()
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertTrue(p.isStdinClosed)
+        XCTAssertEqual(p.queuedWriteBytes, 0)
+        XCTAssertLessThan(elapsed, 2.0)
+
+        await p.terminate()
+        XCTAssertTrue(p.hasExited)
     }
 }
 

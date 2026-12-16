@@ -200,6 +200,7 @@ public final class ManagedProcess: StdioChannel, @unchecked Sendable {
     private let continuation: AsyncStream<Data>.Continuation
     private let lock = NSLock()
     private var stdinFD: Int32
+    private var stdinAcceptingWrites = true
     private var pendingWriteBytes = 0
     private let writeTimeoutSeconds: TimeInterval
     private let maxQueuedWriteBytes: Int
@@ -338,19 +339,26 @@ public final class ManagedProcess: StdioChannel, @unchecked Sendable {
 
     public func send(_ data: Data) {
         guard !data.isEmpty else { return }
-        let accepted = lock.withLock { () -> Bool in
-            guard stdinFD >= 0 else { return false }
+        enum EnqueueAction { case write, close, ignore }
+        let action = lock.withLock { () -> EnqueueAction in
+            guard stdinAcceptingWrites, stdinFD >= 0 else { return .ignore }
             if pendingWriteBytes + data.count > maxQueuedWriteBytes {
-                let fd = stdinFD
-                stdinFD = -1
-                pendingWriteBytes = 0
-                if fd >= 0 { Darwin.close(fd) }
-                return false
+                stdinAcceptingWrites = false
+                return .close
             }
             pendingWriteBytes += data.count
-            return true
+            return .write
         }
-        guard accepted else { return }
+        switch action {
+        case .ignore:
+            return
+        case .close:
+            // Close only on writeQueue so Darwin.close(fd) is strictly serialized with active write/poll.
+            writeQueue.async { [self] in closeStdinOnWriteQueue() }
+            return
+        case .write:
+            break
+        }
         writeQueue.async { [self] in
             defer {
                 lock.withLock { pendingWriteBytes = max(0, pendingWriteBytes - data.count) }
@@ -369,7 +377,7 @@ public final class ManagedProcess: StdioChannel, @unchecked Sendable {
                     } else if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
                         let remainingMs = Int32(max(0, deadline.timeIntervalSinceNow * 1000.0))
                         if remainingMs <= 0 {
-                            closeStdinLockedIfSame(fd)
+                            closeStdinOnWriteQueue()
                             return
                         }
                         var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
@@ -377,7 +385,7 @@ public final class ManagedProcess: StdioChannel, @unchecked Sendable {
                         if pr > 0 {
                             if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0,
                                (pfd.revents & Int16(POLLOUT)) == 0 {
-                                closeStdinLockedIfSame(fd)
+                                closeStdinOnWriteQueue()
                                 return
                             }
                             continue
@@ -385,11 +393,11 @@ public final class ManagedProcess: StdioChannel, @unchecked Sendable {
                             continue
                         } else {
                             // Timed out or poll failed: close stdin so later sends/closeStdin never wedge.
-                            closeStdinLockedIfSame(fd)
+                            closeStdinOnWriteQueue()
                             return
                         }
                     } else {
-                        closeStdinLockedIfSame(fd)
+                        closeStdinOnWriteQueue()
                         return
                     }
                 }
@@ -397,9 +405,9 @@ public final class ManagedProcess: StdioChannel, @unchecked Sendable {
         }
     }
 
-    private func closeStdinLockedIfSame(_ expectedFD: Int32) {
+    private func closeStdinOnWriteQueue() {
         let fd = lock.withLock { () -> Int32 in
-            guard stdinFD == expectedFD else { return -1 }
+            stdinAcceptingWrites = false
             let f = stdinFD
             stdinFD = -1
             return f
@@ -408,9 +416,16 @@ public final class ManagedProcess: StdioChannel, @unchecked Sendable {
     }
 
     public func closeStdin() {
-        writeQueue.async { [self] in
-            let fd = lock.withLock { () -> Int32 in let f = stdinFD; stdinFD = -1; return f }
-            if fd >= 0 { Darwin.close(fd) }
+        lock.withLock { stdinAcceptingWrites = false }
+        writeQueue.async { [self] in closeStdinOnWriteQueue() }
+    }
+
+    var isStdinClosed: Bool { lock.withLock { stdinFD < 0 || !stdinAcceptingWrites } }
+    var queuedWriteBytes: Int { lock.withLock { pendingWriteBytes } }
+
+    func drainWriteQueue() async {
+        await withCheckedContinuation { cont in
+            writeQueue.async { cont.resume() }
         }
     }
 
