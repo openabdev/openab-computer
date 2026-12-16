@@ -113,7 +113,17 @@ public actor ExternalPlaywrightClient: PlaywrightTransport {
         try Self.check(status)
         _ = try Self.result(body)
         sessionID = headers.first { $0.key.lowercased() == "mcp-session-id" }?.value
-        _ = try? await post(["jsonrpc": "2.0", "method": "notifications/initialized"], timeout: timeout, deadline: deadline)
+        do {
+            let (notifyStatus, _, _) = try await post(
+                ["jsonrpc": "2.0", "method": "notifications/initialized"],
+                timeout: timeout,
+                deadline: deadline
+            )
+            try Self.check(notifyStatus)
+        } catch {
+            sessionID = nil
+            throw error
+        }
     }
 
     /// Best-effort `DELETE` of the current session; errors are ignored and the id is cleared.
@@ -135,6 +145,7 @@ public actor ExternalPlaywrightClient: PlaywrightTransport {
     }
 
     var hostHeaderForTests: String { hostHeader }
+    var sessionIDForTests: String? { sessionID }
 
     /// No port, the same as the IPv4 form has always sent; the allowed-hosts list compares verbatim.
     private var hostHeader: String {

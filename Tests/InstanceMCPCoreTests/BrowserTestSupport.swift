@@ -113,6 +113,7 @@ final class StubHTTPServer: @unchecked Sendable {
     private let lock = NSLock()
     private var _requests: [HTTPRequest] = []
     private let handler: @Sendable (HTTPRequest) -> HTTPResponse
+    var dropIf: (@Sendable (HTTPRequest) -> Bool)?
 
     var requests: [HTTPRequest] { lock.withLock { _requests } }
 
@@ -145,6 +146,10 @@ final class StubHTTPServer: @unchecked Sendable {
             case .invalid: conn.cancel()
             case .request(let req, _):
                 self.lock.withLock { self._requests.append(req) }
+                if self.dropIf?(req) == true {
+                    conn.cancel()
+                    return
+                }
                 conn.send(content: self.handler(req).serialize(keepAlive: false), completion: .contentProcessed { _ in conn.cancel() })
             }
         }
