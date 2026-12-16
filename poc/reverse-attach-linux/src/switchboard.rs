@@ -102,8 +102,11 @@ impl Config {
         }
         let url = url.ok_or("--switchboard is required with switchboard options")?;
         let secret_file = secret_file.ok_or("--switchboard requires --switchboard-secret-file")?;
-        // Validate before warming up the desktop; re-read for every dial.
-        read_secret(&secret_file)?;
+        // Validate before warming up the desktop when present; if missing at startup
+        // (e.g. a late secret mount), run_with_retry_policy retries with backoff.
+        if secret_file.symlink_metadata().is_ok() {
+            read_secret(&secret_file)?;
+        }
         let profile = profile.map_or(DEFAULT_PROFILE, |resolved| {
             if let Some(warning) = resolved.warning {
                 eprintln!("switchboard: {warning}");
@@ -406,8 +409,13 @@ mod tests {
     #[test]
     fn urls_require_tls_except_on_literal_loopback() {
         assert!(validate_url("wss://sb.example/vm/attach").is_ok());
+        assert!(validate_url("WSS://sb.example/vm/attach").is_ok());
         assert!(validate_url("wss://sb.example:8443/prefix/vm/attach").is_ok());
         assert!(validate_url("ws://[::1]:1234/vm/attach").is_ok());
+        assert_eq!(
+            validate_url("WS://localhost:1234/vm/attach"),
+            Ok("ws://127.0.0.1:1234/vm/attach".into())
+        );
         assert_eq!(
             validate_url("ws://localhost:1234/vm/attach"),
             Ok("ws://127.0.0.1:1234/vm/attach".into())
@@ -636,6 +644,195 @@ mod tests {
         assert_eq!(accepted.load(Ordering::Acquire), before);
 
         stop_server.store(true, Ordering::Release);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn dns_lookup_timeout_is_bounded() {
+        let start = Instant::now();
+        let err = crate::attach::client::resolve_with_fn(Duration::from_millis(80), || {
+            thread::sleep(Duration::from_millis(500));
+            Ok(Vec::new())
+        });
+        assert!(matches!(
+            err,
+            Err(DialError::Network("DNS resolution timed out"))
+        ));
+        assert!(start.elapsed() < Duration::from_millis(400));
+    }
+
+    #[test]
+    fn dial_with_timeout_aborts_trickle_handshake() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(800));
+        });
+        let req = build_ws_request(&format!("ws://127.0.0.1:{port}/vm/attach"), "sec").unwrap();
+        let start = Instant::now();
+        let res = dial_with_timeout(
+            req,
+            Duration::from_secs(2),
+            Duration::from_millis(120),
+            2 * 1024 * 1024,
+        );
+        assert!(matches!(
+            res,
+            Err(DialError::Network("handshake timed out"))
+        ));
+        assert!(start.elapsed() < Duration::from_millis(600));
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn run_with_retry_policy_retries_401_and_missing_secret() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::atomic::Ordering;
+        use tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+
+        let scratch = TempDir::new();
+        let path = scratch.path.join("secret");
+        // Missing secret file at startup is accepted by Config::parse and retried at runtime.
+        let args = [
+            OsString::from("--switchboard"),
+            OsString::from("ws://127.0.0.1:1/vm/attach"),
+            OsString::from("--switchboard-secret-file"),
+            path.clone().into_os_string(),
+        ];
+        assert!(Config::parse(&args).unwrap().is_some());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let srv_attempt = attempt.clone();
+        let srv = thread::spawn(move || {
+            // Attempt 1: reject with HTTP 401.
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s1.read(&mut buf);
+            let _ = s1.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+            let _ = s1.flush();
+            drop(s1);
+            srv_attempt.fetch_add(1, Ordering::AcqRel);
+
+            // Attempt 2: accept WebSocket and close with 4002.
+            let (s2, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(s2).unwrap();
+            srv_attempt.fetch_add(1, Ordering::AcqRel);
+            let _ = ws.close(Some(CloseFrame {
+                code: CloseCode::from(4002),
+                reason: "replaced".into(),
+            }));
+            let _ = ws.flush();
+            let _ = ws.read();
+        });
+
+        let secret_writer_path = path.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            let tmp = secret_writer_path.with_extension("tmp");
+            fs::write(&tmp, "synthetic-test\n").unwrap();
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::rename(&tmp, &secret_writer_path).unwrap();
+        });
+
+        let config = Config {
+            url: format!("ws://127.0.0.1:{port}/vm/attach"),
+            secret_file: path,
+            profile: "observe",
+        };
+        let policy = RetryPolicy {
+            auth_delay: Duration::from_millis(50),
+            stable_after: Duration::from_secs(60),
+        };
+        assert_eq!(run_with_retry_policy(config, policy), TERMINAL_EXIT);
+        assert_eq!(attempt.load(Ordering::Acquire), 2);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn sixteen_call_cap_and_two_mib_limit_are_enforced() {
+        use std::net::TcpListener;
+        use tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+        use tungstenite::Message;
+
+        // 1) 16-call cap: when in_flight == 16, a 17th call receives "node busy".
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            ws.send(Message::Text(
+                r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"sys_info","arguments":{}}}"#
+                    .into(),
+            ))
+            .unwrap();
+            let reply = ws.read().unwrap().into_text().unwrap();
+            assert!(reply.contains("node busy"), "expected node busy, got {reply}");
+            let _ = ws.close(Some(CloseFrame {
+                code: CloseCode::from(4002),
+                reason: "done".into(),
+            }));
+            let _ = ws.flush();
+        });
+
+        let req = build_ws_request(&format!("ws://127.0.0.1:{port}/vm/attach"), "sec").unwrap();
+        let mut socket = dial_with_timeout(
+            req,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            2 * 1024 * 1024,
+        )
+        .unwrap();
+        let cancelled = AtomicBool::new(false);
+        let tuning = DialTuning {
+            max_calls: Some(16),
+            ..DialTuning::default()
+        };
+        let full = Arc::new(AtomicUsize::new(16));
+        let end = serve_socket(
+            &mut socket,
+            "observe",
+            &cancelled,
+            &tuning,
+            switchboard_close,
+            None,
+            Some(&full),
+        );
+        assert!(matches!(end, SocketEnd::Stop(_)));
+        srv.join().unwrap();
+
+        // 2) 2 MiB message limit: a frame > 2 MiB causes Redial.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let oversized = "x".repeat(2 * 1024 * 1024 + 1);
+            let _ = ws.send(Message::Text(oversized.into()));
+            let _ = ws.flush();
+        });
+        let req = build_ws_request(&format!("ws://127.0.0.1:{port}/vm/attach"), "sec").unwrap();
+        let mut socket = dial_with_timeout(
+            req,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            2 * 1024 * 1024,
+        )
+        .unwrap();
+        let end = serve_socket(
+            &mut socket,
+            "observe",
+            &cancelled,
+            &tuning,
+            switchboard_close,
+            None,
+            None,
+        );
+        assert!(matches!(end, SocketEnd::Redial));
         srv.join().unwrap();
     }
 }

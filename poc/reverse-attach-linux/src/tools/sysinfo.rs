@@ -108,6 +108,22 @@ fn display_capabilities(probe: DisplayProbe) -> (Value, Value, bool) {
     }
 }
 
+fn wayland_displays(display_ok: bool) -> Value {
+    if display_ok {
+        json!([{
+            "id": 0,
+            "index": 0,
+            "kind": "wayland",
+            "main": true,
+            "origin": { "x": 0, "y": 0 },
+            "points": { "width": 0, "height": 0 },
+            "pixels": { "width": 0, "height": 0 },
+        }])
+    } else {
+        json!([])
+    }
+}
+
 pub fn tool_sys_info() -> Value {
     let pretty_name = std::fs::read_to_string("/etc/os-release")
         .ok()
@@ -176,7 +192,7 @@ pub fn tool_sys_info() -> Value {
         "arch": std::env::consts::ARCH,
         "load": load_value,
         "capabilities": capabilities,
-        "displays": if display_ok { json!([{ "index": 0, "kind": "wayland" }]) } else { json!([]) },
+        "displays": wayland_displays(display_ok),
         "permissions": { "screen_recording": display_ok, "accessibility": false },
         "agent": { "name": AGENT_NAME, "version": AGENT_VERSION, "platform": "linux" },
         // Which Playwright serves `browser_*` and whether it may start: fixed fields only (R4.1).
@@ -459,5 +475,19 @@ mod tests {
             resolve_bash_in_path(Some(dir.path().as_os_str())),
             Some(bash_path)
         );
+    }
+
+    #[test]
+    fn displays_match_switchboard_shape() {
+        assert_eq!(wayland_displays(false), json!([]));
+        let list = wayland_displays(true);
+        let arr = list.as_array().expect("displays array");
+        assert_eq!(arr.len(), 1);
+        let d = &arr[0];
+        assert!(d.get("id").and_then(Value::as_u64).is_some());
+        assert_eq!(d.get("main").and_then(Value::as_bool), Some(true));
+        let pts = d.get("points").expect("points");
+        assert!(pts.get("width").and_then(Value::as_u64).is_some());
+        assert!(pts.get("height").and_then(Value::as_u64).is_some());
     }
 }

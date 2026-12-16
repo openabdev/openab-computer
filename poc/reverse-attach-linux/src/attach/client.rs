@@ -854,6 +854,45 @@ pub(crate) enum DialError {
     Handshake(Box<Error>),
 }
 
+pub(crate) fn resolve_with_fn<F>(timeout: Duration, lookup: F) -> Result<Vec<SocketAddr>, DialError>
+where
+    F: FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("ws-dns-lookup".into())
+        .spawn(move || {
+            let _ = tx.send(lookup());
+        })
+        .map_err(|_| DialError::Network("cannot start DNS lookup"))?;
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(addrs)) if !addrs.is_empty() => Ok(addrs),
+        Ok(Ok(_)) | Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(DialError::Network("DNS resolution failed"))
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err(DialError::Network("DNS resolution timed out"))
+        }
+    }
+}
+
+fn resolve_with_timeout(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<Vec<SocketAddr>, DialError> {
+    let bare = host.trim_matches(['[', ']']);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let host_owned = bare.to_string();
+    resolve_with_fn(timeout, move || {
+        (host_owned.as_str(), port)
+            .to_socket_addrs()
+            .map(Iterator::collect)
+    })
+}
+
 pub(crate) fn dial_with_timeout(
     request: Request<()>,
     connect_timeout: Duration,
@@ -909,16 +948,13 @@ pub(crate) fn dial_with_timeout_pinned_connector(
             80
         }
     });
+    let deadline = Instant::now() + connect_timeout;
     // When pinned IPs are present (verified tailnet peer), connect directly to those IPs
     // instead of consulting DNS so DNS spoofing or rebinding cannot redirect the peer.
     let addresses: Vec<SocketAddr> = match pinned_ips {
         Some(ips) => ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect(),
-        None => (host.trim_matches(['[', ']']), port)
-            .to_socket_addrs()
-            .map_err(|_| DialError::Network("DNS resolution failed"))?
-            .collect(),
+        None => resolve_with_timeout(host, port, connect_timeout)?,
     };
-    let deadline = Instant::now() + connect_timeout;
     let mut stream = None;
     let mut failure = "no usable address";
     for addr in addresses {
