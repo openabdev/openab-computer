@@ -9,8 +9,9 @@
 //!
 //! - **base tier**: every property the ADR always sets, except that a
 //!   user manager that refused `ProtectKernelModules=yes` (exit 218) gets the list without it
-//!   (`Mode.kernel_modules`), and a unit that lands in AppArmor's `unprivileged_userns` profile
-//!   gets the list without the three mount-namespace properties (`Mode.tunables_cgroups`, #222).
+//!   (`BaseHardening::WithoutKernelModules`), and a unit that lands in AppArmor's
+//!   `unprivileged_userns` profile gets the list without the three mount-namespace properties
+//!   (`BaseHardening::WithoutMountNamespace`, #222).
 //!   Individual results never stop a start; they are reported.
 //! - **mount tier**: `PrivateTmp`, `ProtectHome=read-only`, `ProtectSystem=full` and
 //!   `ReadWritePaths` (the data root and the child's `TMPDIR`), applied where the probe shows the

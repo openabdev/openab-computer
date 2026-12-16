@@ -355,8 +355,8 @@ fn the_base_probe_reports_every_token_it_can_observe_and_prints_a_transcript() {
     let mode = match s.probe_tiers() {
         Ok(mode) => {
             assert_eq!(
-                s.verify().map(|m| m.kernel_modules),
-                Ok(mode.kernel_modules)
+                s.verify().map(|m| m.base_hardening),
+                Ok(mode.base_hardening)
             );
             mode
         }
@@ -366,7 +366,7 @@ fn the_base_probe_reports_every_token_it_can_observe_and_prints_a_transcript() {
             // itself stays refused.
             assert_eq!(e, UNVERIFIED);
             eprintln!("note: the gate refuses here; probing without ProtectKernelModules");
-            let props = unit::base_props_for(1 << 30, 4096, false, true);
+            let props = unit::base_props_for(1 << 30, 4096, unit::BaseHardening::WithoutKernelModules);
             let Some(base) =
                 hardening::probe_base(&s.sys, &selftest_prefix(), &props, true, 1 << 30, 4096).ok()
             else {
@@ -912,7 +912,11 @@ fn a_refused_least_list_or_another_failure_after_the_label_stays_unverified() {
 
 #[test]
 fn spawn_forwards_the_modes_kernel_modules_into_the_unit_properties() {
-    for (kernel_modules, tunables_cgroups) in [(true, true), (false, true), (false, false)] {
+    for base_hardening in [
+        unit::BaseHardening::Full,
+        unit::BaseHardening::WithoutKernelModules,
+        unit::BaseHardening::WithoutMountNamespace,
+    ] {
         let t = TempDir::new();
         let bin = t.path.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -943,8 +947,7 @@ fn spawn_forwards_the_modes_kernel_modules_into_the_unit_properties() {
             tasks_max: 100,
         };
         let mode = Mode {
-            kernel_modules,
-            tunables_cgroups,
+            base_hardening,
             ..SYSTEMD
         };
         let spawned = s
@@ -968,12 +971,20 @@ fn spawn_forwards_the_modes_kernel_modules_into_the_unit_properties() {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(text.ends_with('\n'), "systemd-run was not run: {text:?}");
-        assert_eq!(text.contains(NO_KM), kernel_modules, "{text}");
+        assert_eq!(
+            text.contains(NO_KM),
+            base_hardening.has_kernel_modules(),
+            "{text}"
+        );
         for p in unit::TUNABLES_CGROUPS_PROPS {
-            assert_eq!(text.contains(p), tunables_cgroups, "{p}: {text}");
+            assert_eq!(
+                text.contains(p),
+                base_hardening.has_tunables_cgroups(),
+                "{p}: {text}"
+            );
         }
         // The spawned list is the probed list: the same function builds both.
-        for p in unit::base_props_for(1 << 30, 100, kernel_modules, tunables_cgroups) {
+        for p in unit::base_props_for(1 << 30, 100, base_hardening) {
             assert!(text.contains(&p), "{p}: {text}");
         }
         drop(spawned);
@@ -992,13 +1003,12 @@ fn the_mode_records_the_probed_list_and_status_names_the_unverified_token() {
             base: Some(base),
             mount: MountTier::NotApplicable,
         },
-        false,
-        false,
+        unit::BaseHardening::WithoutMountNamespace,
     );
-    assert!(!m.kernel_modules && !m.tunables_cgroups);
+    assert_eq!(m.base_hardening, unit::BaseHardening::WithoutMountNamespace);
     assert!(m.tiers.log_line().contains("kernel_modules"));
-    let m = mode_for(Tiers::NONE, true, true);
-    assert!(m.kernel_modules && m.tunables_cgroups);
+    let m = mode_for(Tiers::NONE, unit::BaseHardening::Full);
+    assert_eq!(m.base_hardening, unit::BaseHardening::Full);
 }
 
 // ---- Sys::run_code: the deadline kills the child and returns at once ---------------------------
@@ -1099,7 +1109,7 @@ fn a_host_that_reduced_for_the_label_does_not_probe_the_mount_tier() {
     // A data root that exists: without the label the mount tier would be probed.
     s.data_root = Some(t.path.clone());
     let mode = s.probe_tiers().expect("the list without the three starts");
-    assert!(!mode.kernel_modules && !mode.tunables_cgroups);
+    assert_eq!(mode.base_hardening, unit::BaseHardening::WithoutMountNamespace);
     assert_eq!(mode.tiers.mount, MountTier::Dropped);
     assert!(!mode.mount_tier);
     let log = std::fs::read_to_string(t.path.join("run.log")).unwrap();

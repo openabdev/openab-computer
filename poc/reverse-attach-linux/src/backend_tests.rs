@@ -268,8 +268,7 @@ fn status_names_the_hardening_the_probes_did_not_confirm() {
         base: Some(base),
         mount: MountTier::Dropped,
     };
-    mode.kernel_modules = false;
-    mode.tunables_cgroups = false;
+    mode.base_hardening = crate::unit::BaseHardening::WithoutMountNamespace;
     let fx = Fx::new(GOOD);
     let (m, _s) = managed(&fx, Ok(mode));
     assert_eq!(m.status().hardening, "not_checked");
@@ -288,6 +287,21 @@ fn a_failed_verification_is_reported_as_unverified_not_not_checked() {
     assert_eq!(m.status().hardening, "not_checked");
     m.supervisor().verify_now();
     assert_eq!(m.status().hardening, "unverified");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn verified_hardening_is_reported_as_verified_in_sys_info() {
+    use crate::hardening::{BaseVals, MountTier, Tiers, Val, BASE_TOKENS, MOUNT_TOKENS};
+    let mut mode = SYSTEMD_MOUNT;
+    mode.tiers = Tiers {
+        base: Some([Val::One; BASE_TOKENS.len()]),
+        mount: MountTier::Applied([Val::One; MOUNT_TOKENS.len()]),
+    };
+    let fx = Fx::new(GOOD);
+    let (m, _s) = managed(&fx, Ok(mode));
+    m.supervisor().verify_now();
+    assert_eq!(m.status().hardening, "verified");
 }
 
 #[cfg(target_os = "linux")]
