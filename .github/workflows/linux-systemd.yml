@@ -348,6 +348,7 @@ jobs:
         if: steps.um.outputs.available == 'true'
         run: |
           set -euo pipefail
+          bash scripts/test-smoke-wayland-headed.sh
           bash scripts/smoke-wayland-headed.sh \
             --bin "$PWD/poc/reverse-attach-linux/target/release/oab-computer" \
             --harness "$(cat "$RUNNER_TEMP/harness-path")"

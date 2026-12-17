@@ -13,6 +13,87 @@
 
 set -euo pipefail
 
+# Verify no Xwayland process is attached to this sway seat (by sway ancestor PID or seat XDG_RUNTIME_DIR).
+# Intentionally does NOT match standalone WAYLAND_DISPLAY, which can collide across independent seats (e.g. wayland-1).
+assert_no_seat_xwayland() {
+  local sway_pid="$1"
+  local sway_rt="$2"
+  python3 - "$sway_pid" "$sway_rt" <<'PY'
+import glob, os, sys
+
+sway_pid = int(sys.argv[1])
+sway_rt = sys.argv[2]
+
+def ppid_of(pid):
+    try:
+        stat = open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace").read()
+    except OSError:
+        return None
+    rp = stat.rfind(")")
+    if rp == -1:
+        return None
+    fields = stat[rp + 2:].split()
+    return int(fields[1]) if len(fields) > 1 else None
+
+def is_descendant(pid, ancestor):
+    seen = set()
+    cur = pid
+    while cur and cur > 1 and cur not in seen:
+        if cur == ancestor:
+            return True
+        seen.add(cur)
+        cur = ppid_of(cur)
+    return False
+
+matches = []
+for pdir in glob.glob("/proc/[0-9]*"):
+    pid_s = pdir.rsplit("/", 1)[1]
+    if not pid_s.isdigit():
+        continue
+    pid = int(pid_s)
+    is_xwayland = False
+    try:
+        if os.path.basename(os.readlink(f"{pdir}/exe")) == "Xwayland":
+            is_xwayland = True
+    except OSError:
+        pass
+    if not is_xwayland:
+        try:
+            if open(f"{pdir}/comm", "r", encoding="utf-8", errors="replace").read().strip() == "Xwayland":
+                is_xwayland = True
+        except OSError:
+            pass
+    if not is_xwayland:
+        continue
+
+    reasons = []
+    if is_descendant(pid, sway_pid):
+        reasons.append(f"descendant_of_sway={sway_pid}")
+    try:
+        raw_env = open(f"{pdir}/environ", "rb").read()
+        env = {}
+        for entry in raw_env.split(b"\x00"):
+            if b"=" in entry:
+                k, v = entry.split(b"=", 1)
+                env[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
+        if env.get("XDG_RUNTIME_DIR") == sway_rt:
+            reasons.append(f"XDG_RUNTIME_DIR={sway_rt}")
+    except OSError:
+        pass
+
+    if reasons:
+        matches.append((pid, reasons))
+
+if matches:
+    for pid, reasons in matches:
+        print(f"unexpected Xwayland pid={pid} ({', '.join(reasons)})", file=sys.stderr)
+    sys.exit(1)
+
+print(f"verified no Xwayland process for seat (sway_pid={sway_pid}, runtime_dir={sway_rt})")
+PY
+}
+
+main() {
 BIN=""
 HARNESS=""
 while [ "$#" -gt 0 ]; do
@@ -175,83 +256,7 @@ done
 export WAYLAND_DISPLAY="$WAYLAND_SOCK"
 echo "seat=sway-headless arch=$ARCH wayland_display=$WAYLAND_DISPLAY display=${DISPLAY:-unset}"
 
-# Verify no Xwayland process is attached to this sway seat (by sway ancestor PID or seat env).
-python3 - "$SWAY_PID" "$SWAY_RT" "$WAYLAND_DISPLAY" <<'PY'
-import glob, os, sys
-
-sway_pid = int(sys.argv[1])
-sway_rt, expected_wl = sys.argv[2], sys.argv[3]
-
-def ppid_of(pid):
-    try:
-        stat = open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace").read()
-    except OSError:
-        return None
-    rp = stat.rfind(")")
-    if rp == -1:
-        return None
-    fields = stat[rp + 2:].split()
-    return int(fields[1]) if len(fields) > 1 else None
-
-def is_descendant(pid, ancestor):
-    seen = set()
-    cur = pid
-    while cur and cur > 1 and cur not in seen:
-        if cur == ancestor:
-            return True
-        seen.add(cur)
-        cur = ppid_of(cur)
-    return False
-
-matches = []
-for pdir in glob.glob("/proc/[0-9]*"):
-    pid_s = pdir.rsplit("/", 1)[1]
-    if not pid_s.isdigit():
-        continue
-    pid = int(pid_s)
-    is_xwayland = False
-    try:
-        if os.path.basename(os.readlink(f"{pdir}/exe")) == "Xwayland":
-            is_xwayland = True
-    except OSError:
-        pass
-    if not is_xwayland:
-        try:
-            if open(f"{pdir}/comm", "r", encoding="utf-8", errors="replace").read().strip() == "Xwayland":
-                is_xwayland = True
-        except OSError:
-            pass
-    if not is_xwayland:
-        continue
-
-    reasons = []
-    if is_descendant(pid, sway_pid):
-        reasons.append(f"descendant_of_sway={sway_pid}")
-    try:
-        raw_env = open(f"{pdir}/environ", "rb").read()
-        env = {}
-        for entry in raw_env.split(b"\x00"):
-            if b"=" in entry:
-                k, v = entry.split(b"=", 1)
-                env[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
-        if env.get("XDG_RUNTIME_DIR") == sway_rt:
-            reasons.append(f"XDG_RUNTIME_DIR={sway_rt}")
-        if env.get("WAYLAND_DISPLAY") == expected_wl:
-            reasons.append(f"WAYLAND_DISPLAY={expected_wl}")
-    except OSError:
-        pass
-
-    if reasons:
-        matches.append((pid, reasons))
-
-if matches:
-    for pid, reasons in matches:
-        print(f"unexpected Xwayland pid={pid} ({', '.join(reasons)})", file=sys.stderr)
-    sys.exit(1)
-
-print(f"verified no Xwayland process for seat (sway_pid={sway_pid}, runtime_dir={sway_rt}, wayland_display={expected_wl})")
-PY
-
+assert_no_seat_xwayland "$SWAY_PID" "$SWAY_RT"
 echo "== 2. Preflight (AppArmor profile if restricted userns) and browser install"
 tsv="$TMP/root-actions.tsv"
 "$BIN" browser preflight --root-actions >"$tsv"
@@ -505,3 +510,8 @@ grep -q '^/$' "$HTTP_HITS_FILE" || {
 verify_pw_config
 wait_no_survivors
 echo "GATE browser_signin_wayland pass arch=$ARCH"
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi
