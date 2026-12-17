@@ -420,6 +420,18 @@ final class OwnerGrantPairingTests: XCTestCase {
             auth: AuthPolicy(bearerToken: "secret-token"),
             attach: mgr
         )
+        let mintResp = await endpoint.handle(
+            HTTPRequest(
+                method: "POST",
+                path: "/auth/token",
+                headers: ["authorization": "Bearer secret-token"],
+                body: Data()
+            ),
+            remoteIsLoopback: true
+        )
+        XCTAssertEqual(mintResp.status, 200)
+        let mintObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: mintResp.body) as? [String: Any])
+        let sessionToken = try XCTUnwrap(mintObj["token"] as? String)
         func attachObserve(session: String, ttl: Int) async throws -> String {
             let body = try JSONSerialization.data(withJSONObject: [
                 "runtime": "wss://127.0.0.1:9/tools/attach",
@@ -433,7 +445,7 @@ final class OwnerGrantPairingTests: XCTestCase {
                 HTTPRequest(
                     method: "POST",
                     path: "/attach",
-                    headers: ["content-type": "application/json", "authorization": "Bearer secret-token"],
+                    headers: ["content-type": "application/json", "authorization": "Bearer \(sessionToken)"],
                     body: body
                 ),
                 remoteIsLoopback: true

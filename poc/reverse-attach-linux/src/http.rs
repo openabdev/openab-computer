@@ -4359,8 +4359,22 @@ mod owner_pairing_http_tests {
     where
         F: Fn() -> Option<String>,
     {
+        let policy =
+            Arc::new(AuthPolicy::new(Some("tok-1".to_string()), Vec::new(), false).unwrap());
+        let effective_bearer = bearer.map(|t| {
+            if t == "tok-1" {
+                policy
+                    .session_store
+                    .mint_session("alice@example.com", None)
+                    .unwrap()
+                    .token
+            } else {
+                t.to_string()
+            }
+        });
         let raw_body = body.to_string();
-        let auth_hdr = bearer
+        let auth_hdr = effective_bearer
+            .as_deref()
             .map(|t| format!("Authorization: Bearer {t}\r\n"))
             .unwrap_or_default();
         let raw_req = format!(
@@ -4375,8 +4389,6 @@ mod owner_pairing_http_tests {
         client.write_all(raw_req.as_bytes()).unwrap();
         client.shutdown(std::net::Shutdown::Write).unwrap();
 
-        let policy =
-            Arc::new(AuthPolicy::new(Some("tok-1".to_string()), Vec::new(), false).unwrap());
         let sessions = McpSessions::default();
         let lease = crate::lease_cap::Config::from_env_with(|_| None).unwrap();
         handle_conn_with_pairing(
