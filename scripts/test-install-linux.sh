@@ -529,6 +529,38 @@ has printed "sudo apt-get install -y fonts-dejavu-core" out
 has printed "NOT run" out
 no_root_ran printed
 [ -n "$(line_of printed "oab-computer browser install")" ] || fail "printed: the install did not run"
+# --apply-browser-root-actions: runs only the browser preflight root actions (AppArmor / libraries)
+# even when tailscale operator, fonts, and linger are queued, printing the unrun system actions (#218).
+STUB_OPERATOR="" STUB_ROOT_ACTIONS="$ACT" STUB_NOFONTS=1 STUB_LINGER=no run applybrowser --browser managed --apply-browser-root-actions
+has applybrowser "root actions (--apply-browser-root-actions):" out
+has applybrowser "sudo tee /etc/apparmor.d/$AA" calls
+has applybrowser "sudo apparmor_parser -r /etc/apparmor.d/$AA" calls
+lacks applybrowser "sudo tailscale set --operator" calls
+lacks applybrowser "sudo tailscale serve" calls
+lacks applybrowser "sudo loginctl enable-linger" calls
+lacks applybrowser "sudo apt-get install -y fonts-dejavu-core" calls
+has applybrowser "NOT run" out
+has applybrowser "sudo tailscale set --operator" out
+ab=$(line_of applybrowser "sudo apparmor_parser -r /etc/apparmor.d/$AA"); ib=$(line_of applybrowser "oab-computer browser install")
+if ! { [ -n "$ab" ] && [ -n "$ib" ] && [ "$ab" -lt "$ib" ]; }; then fail "applybrowser: apparmor did not run before install ($ab $ib)"; fi
+nb=$(grep -c '^oab-computer browser preflight$' "$T/applybrowser/calls" || true)
+[ "$nb" = 2 ] || fail "applybrowser: wanted preflight twice, saw $nb"
+# Stale app-owned tailscale serve mapping still blocks even with --apply-browser-root-actions (requires --apply-system-changes).
+STUB_SERVE_JSON='{"TCP":{"8444":{"HTTPS":true}},"Web":{"node.example.ts.net:8444":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8795"}}}}}' \
+  STUB_ROOT_ACTIONS="$ACT" run_rc applybrowser_serve 1 --browser managed --apply-browser-root-actions
+lacks applybrowser_serve "sudo tailscale serve" calls
+# Passing both --apply-system-changes and --apply-browser-root-actions runs the full set; repeating --apply-browser-root-actions is idempotent.
+STUB_OPERATOR="" STUB_ROOT_ACTIONS="$ACT" STUB_NOFONTS=1 STUB_LINGER=no run applyboth --browser managed --apply-system-changes --apply-browser-root-actions
+has applyboth "sudo tailscale set --operator" calls
+has applyboth "sudo apparmor_parser -r /etc/apparmor.d/$AA" calls
+has applyboth "sudo apt-get install -y fonts-dejavu-core" calls
+has applyboth "sudo loginctl enable-linger" calls
+STUB_OPERATOR="" STUB_ROOT_ACTIONS="$ACT" STUB_NOFONTS=1 STUB_LINGER=no run applybrowser_repeat --browser managed --apply-browser-root-actions --apply-browser-root-actions
+has applybrowser_repeat "sudo apparmor_parser -r /etc/apparmor.d/$AA" calls
+lacks applybrowser_repeat "sudo tailscale set --operator" calls
+# Under --apply-browser-root-actions, browser install failure exits 1 without the misleading rerun-with-flag hint.
+STUB_ROOT_ACTIONS="$ACT" STUB_INSTALL_RC=1 run_rc applybrowser_fail 1 --browser managed --apply-browser-root-actions
+lacks applybrowser_fail "or re-run with --apply-system-changes or --apply-browser-root-actions" out
 # No root action is handed to a shell (#132): a plain command runs as argv, the AppArmor pipeline runs
 # only in its exact shape, and anything else is printed as refused, not run, and fails the install.
 # Each command below would, run by `sh -c`, create a file, expand a glob or run a substitution.

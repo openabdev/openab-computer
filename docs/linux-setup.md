@@ -103,7 +103,7 @@ the glibc floor, user namespaces, disk and missing libraries on the host in fron
   `tailscaled` gives every pod tailnet egress as the node (measured, see
   [`docs/adr/reverse-attach.md`](adr/reverse-attach.md)).
 - `sudo` for the root actions the installer prints (see [Root actions](#root-actions)). The
-  installer runs `sudo` only for those actions, and only when you pass `--apply-system-changes`. Rust ≥ 1.85 (`rustup`) is needed only to build from source.
+  installer runs `sudo` only when you pass `--apply-system-changes` (full set) or `--apply-browser-root-actions` (browser preflight subset only). Rust ≥ 1.85 (`rustup`) is needed only to build from source.
 
 ```sh
 sudo apt-get install -y grim wtype python3       # + sway for --headless-seat
@@ -176,12 +176,12 @@ steps 3 to 5 describe what it did. After a successful browser install it restart
 
 ### Root actions
 
-The installer does not run `sudo` unless you pass `--apply-system-changes`. It collects each action that needs root, prints the
-exact command and why, and runs them only with `--apply-system-changes`, in this order: the
-AppArmor profile and missing libraries (before the browser install, so its health check sees them),
-then fonts, and linger at the end (Tailscale operator and any stale `tailscale serve` removal run before starting the unit). `scripts/install-linux.sh` is the only entry
-point for `--apply-system-changes`; `oab-computer browser ...` never runs a root action and refuses
-the flag.
+The installer does not run `sudo` unless you pass `--apply-system-changes` (full set) or `--apply-browser-root-actions` (browser subset ⊂ full set; passing both runs the full set). It collects each action that needs root, prints the
+exact command and why, and runs them in this order: the
+AppArmor profile and missing libraries (before the browser install, so its health check sees them; this is the subset run by `--apply-browser-root-actions`),
+then fonts, and linger at the end (Tailscale operator and any stale `tailscale serve` removal run before starting the unit, and require `--apply-system-changes` — a stale app-owned `tailscale serve` mapping still blocks even when `--apply-browser-root-actions` is passed). `scripts/install-linux.sh` is the only entry
+point for `--apply-system-changes` and `--apply-browser-root-actions`; `oab-computer browser ...` never runs a root action and refuses
+the flags.
 
 | Action | Command | Why |
 | --- | --- | --- |
@@ -585,7 +585,8 @@ To change it, edit that file and run `OAB_UPDATE_DOCS=1 cargo test --release doc
 | `scripts/install-linux.sh` | `--browser MODE` | `managed` shows what is downloaded and then downloads and installs the pinned browser without asking (the flag is the consent); `none` skips it. Without either, a terminal gets the question and no terminal means nothing is downloaded: the installer prints the command to run later. |
 | `scripts/install-linux.sh` | `--no-browser` | Same as `--browser none`. Cannot be combined with `--browser managed` or `--yes`. |
 | `scripts/install-linux.sh` | `--yes` | Agrees to the browser download without asking. It runs no root action. |
-| `scripts/install-linux.sh` | `--apply-system-changes` | Runs the root actions the installer prints (linger, `tailscale set --operator`, removing any stale `tailscale serve` mapping, the AppArmor profile, missing libraries, fonts), each with `sudo`. Without it they are only printed. |
+| `scripts/install-linux.sh` | `--apply-system-changes` | Runs the root actions the installer prints (linger, `tailscale set --operator`, removing any stale `tailscale serve` mapping, the AppArmor profile, missing libraries, fonts), each with `sudo`. Without either apply flag (`--apply-system-changes` or `--apply-browser-root-actions`) they are only printed. |
+| `scripts/install-linux.sh` | `--apply-browser-root-actions` | Runs only the browser preflight root actions (the AppArmor profile and missing libraries) with `sudo` before `browser install`, without running `tailscale serve`, `tailscale set --operator`, `loginctl enable-linger`, or font installs. Passing both flags runs the full set; stale app-owned `tailscale serve` mappings still block unless `--apply-system-changes` is passed. |
 | `scripts/install-linux.sh` | `--headless-seat` | No desktop on this node: run sway headless as the user unit `oab-seat.service`. sway must already be installed (`apt-get install sway`); the installer exits 78 if it is missing. |
 | `scripts/install-linux.sh` | `--serve-port N` | The tailnet HTTPS port for direct-bind. Default 8444. |
 | `oab-computer` | `--switchboard URL` | Dial outward to a Switchboard `/vm/attach` endpoint instead of starting the HTTP listener. TLS is required except on loopback. |

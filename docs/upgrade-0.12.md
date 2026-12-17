@@ -48,7 +48,7 @@ Things that are new in 0.12.0 and are worth knowing before you install:
   `127.0.0.1:8795`. After a package install the computer is reachable on your tailnet at `:8444`
   before the wizard asks anything. A caller still needs the bearer token and an allowed Tailscale
   login. Without passwordless `sudo`, the 0.12.0 `install-linux.sh` prints the command instead of
-  running it; later versions always print it and run it only with `--apply-system-changes`.
+  running it; later versions (historical pre-split note; superseded by the dual-scope `--apply-system-changes` / `--apply-browser-root-actions` flags) always print it and run it only with `--apply-system-changes`.
   A plain app launch without the installer creates no mapping until you turn tailnet access on,
   but it leaves an existing `:8444` mapping in place (for example one from an earlier install) and
   never overwrites one it does not own. Remove it with **Turn Off Tailnet Access** or
