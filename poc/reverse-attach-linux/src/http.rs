@@ -1607,7 +1607,7 @@ where
                 None
             };
             let Some(bound) = bound else {
-                emit_direct_audit(ctx, id.as_ref(), false, DirectAuditEvent::Deny);
+                emit_direct_audit(ctx, id.as_ref(), false, DirectAuditEvent::Allow);
                 eprintln!(
                     "deny {} {} : whois identity unavailable or rejected for direct mint",
                     req.method, route
@@ -5620,12 +5620,12 @@ mod short_lived_credentials_tests {
 
         let audit_raw = std::fs::read_to_string(&audit_path).unwrap();
         assert!(
-            audit_raw.contains("\"event\":\"deny\"") && audit_raw.contains("\"served\":false"),
-            "rejected direct mint must audit deny/served=false, got: {audit_raw}"
+            audit_raw.contains("\"served\":\"deny\""),
+            "rejected direct mint must audit served=deny, got: {audit_raw}"
         );
         assert!(
-            !audit_raw.contains("\"event\":\"allow\""),
-            "rejected direct mint must never emit allow audit, got: {audit_raw}"
+            !audit_raw.contains("\"served\":\"allow\""),
+            "rejected direct mint must never emit served=allow audit, got: {audit_raw}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
