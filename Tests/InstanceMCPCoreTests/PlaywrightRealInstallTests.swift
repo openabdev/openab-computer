@@ -29,7 +29,7 @@ final class PlaywrightRealInstallTests: XCTestCase {
         let m = PlaywrightManifest.embedded
         let arch = Arch.current
         XCTAssertEqual(m.validate(), [])
-        let installer = PlaywrightInstaller.standard(root: root, stopManaged: {}, verifyServing: { true }, onRemoved: {}, log: { print($0) })
+        let installer = PlaywrightInstaller.standard(root: root, stopManaged: {}, invalidateLaunch: {}, endRemoval: {}, verifyServing: { true }, onRemoved: {}, log: { print($0) })
         let t0 = Date()
         let r = await installer.install { p in if p.fraction == nil || p.fraction == 0 { print("step \(p.step.rawValue)") } }
         print("install: \(r) in \(Int(Date().timeIntervalSince(t0))) s on \(arch.rawValue)")

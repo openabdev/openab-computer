@@ -11,18 +11,23 @@ public struct ManagedLaunchSpec: Equatable, Sendable {
     /// The user's Chrome this spec launches (`Google Chrome.app`), or nil for the downloaded Chromium. The launch
     /// gate checks exactly this bundle, never the one `install.json` names at launch time.
     public let chromeAppPath: String?
+    /// The locator generation captured when `locate()` obtained this spec (#208); nil for directly constructed specs.
+    public let locatorGeneration: UInt64?
 
     public init(executable: String, arguments: [String], environment: [String: String], workingDirectory: String,
-                chromeAppPath: String? = nil) {
+                chromeAppPath: String? = nil, locatorGeneration: UInt64? = nil) {
         self.executable = executable; self.arguments = arguments; self.environment = environment
         self.workingDirectory = workingDirectory; self.chromeAppPath = chromeAppPath
+        self.locatorGeneration = locatorGeneration
     }
 }
 
-/// The three moments of one child launch, as the transport reports them to its gate.
+/// The moments of one child launch, as the transport reports them to its gate.
 public enum ManagedLaunchPhase: Sendable {
     /// Right before `launcher.launch`; a non-nil result stops the launch.
     case before
+    /// Right after `launcher.launch` succeeded and `launching` was recorded; releases pre-spawn accounting (#208).
+    case spawned
     /// The child was launched and its initialize succeeded.
     case succeeded
     /// The spawn or the initialize failed.
@@ -56,6 +61,26 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
     /// A launch-time pass waiting for the child's initialize to succeed. One slot for all transports: a stale
     /// `.succeeded` may promote another transport's pass, which is harmless because `last` only serves `locate()`.
     private var staged: (appPath: String, identity: ChromeIdentity, executable: String)?
+    /// Once `invalidateAndDrain()` performs its locked state transition, `locate()` cannot mint a
+    /// new spec until `endRemoval()`; every spec stamped before that transition is refused if it
+    /// has not spawned; a launch already inside `launcher.launch` is drained and then terminated
+    /// through `stopManaged()` before directory deletion (#208).
+    private var generation: UInt64 = 0
+    /// True while `PlaywrightInstaller.remove()` is in progress; causes `locate()` to fail closed
+    /// even when `ownsRoot == false` leaves `install.json` on disk (#208).
+    private var removing = false
+    /// Number of launches currently inside the `.before` -> `launcher.launch` critical section (#208).
+    private var inFlightLaunches = 0
+    private var drainWaiters: [CheckedContinuation<Void, Never>] = []
+    /// Test-only hooks for deterministic interleaving regression tests (#208).
+    var onDrainWait: (@Sendable () -> Void)?
+    var onNilChromeBeforeRevalidate: (@Sendable () -> Void)?
+
+    /// One token per `launchGate(for:)` call; assumes a 1:1 pairing with a single `ManagedPlaywrightTransport`
+    /// whose `ensureRunning()` serializes `start()`. Sharing one gate across concurrent transports would under-count `inFlightLaunches`.
+    private final class LaunchGateToken: @unchecked Sendable {
+        var inFlight = false // guarded by ManagedPlaywrightLocator.lock
+    }
 
     public init(root: URL, chrome: any InstalledChromeChecking = InstalledChromeChecker(),
                 clock: @escaping @Sendable () -> Date = { Date() }) {
@@ -86,6 +111,62 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
     /// Drops every remembered check, so the next `locate()` runs the full check.
     public func forgetChromeCheck() { lock.withLock { last = nil; pending = nil; staged = nil } }
 
+    /// Invalidates every previously issued `launchGate(for:)` and pre-removal `locate()` spec,
+    /// and clears remembered Chrome checks (#208).
+    public func invalidate() {
+        lock.withLock {
+            generation &+= 1
+            last = nil
+            pending = nil
+            staged = nil
+        }
+    }
+
+    /// Marks removal in progress, invalidates every previously issued `launchGate(for:)` and `locate()`
+    /// spec, then waits until any in-flight `.before` -> `launcher.launch` critical sections have finished (#208).
+    /// Called by `PlaywrightInstaller.remove()` after unlinking an owned `install.json` and before `stopManaged()`.
+    public func invalidateAndDrain() async {
+        let drained: Bool = lock.withLock {
+            removing = true
+            generation &+= 1
+            last = nil
+            pending = nil
+            staged = nil
+            return inFlightLaunches == 0
+        }
+        if drained { return }
+        onDrainWait?()
+        await withCheckedContinuation { cont in
+            let resumeNow: Bool = lock.withLock {
+                if inFlightLaunches == 0 { return true }
+                drainWaiters.append(cont)
+                return false
+            }
+            if resumeNow { cont.resume() }
+        }
+    }
+
+    /// Clears the removal-in-progress flag once `PlaywrightInstaller.remove()` completes (#208).
+    public func endRemoval() {
+        lock.withLock { removing = false }
+    }
+
+    private func releaseGateToken(_ token: LaunchGateToken?) {
+        guard let token else { return }
+        let waiters: [CheckedContinuation<Void, Never>] = lock.withLock {
+            guard token.inFlight else { return [] }
+            token.inFlight = false
+            inFlightLaunches = max(0, inFlightLaunches - 1)
+            if inFlightLaunches == 0 {
+                let w = drainWaiters
+                drainWaiters.removeAll()
+                return w
+            }
+            return []
+        }
+        for w in waiters { w.resume() }
+    }
+
     /// The gate a transport runs around every child launch (first start, a changed install, a restart after a crash).
     /// `.before` is the full signature check of `chromeAppPath`, the Chrome the spec launches (nil: the downloaded
     /// Chromium, nothing to check). `install.json` is not read again, so a record changed after `locate()` can
@@ -95,18 +176,50 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
     /// if it still differs the launch is refused with the retryable class `chrome_changed_during_check`. A passing
     /// check is only staged: it becomes the pass `locate()` reuses when the child's initialize succeeds (`.succeeded`),
     /// and is dropped with the old pass when the spawn or initialize fails (`.failed`).
-    public func checkAtLaunch(_ phase: ManagedLaunchPhase = .before, chromeAppPath: String?) -> PlaywrightTransportError? {
+    /// Internal helper for unit tests that exercise Chrome identity/signature checks directly without `launchGate(for:)`.
+    /// Production callers must use `launchGate(for:)` so `expectedGeneration` is always enforced.
+    func checkAtLaunch(_ phase: ManagedLaunchPhase = .before, chromeAppPath: String?) -> PlaywrightTransportError? {
+        checkAtLaunch(phase, chromeAppPath: chromeAppPath, expectedGeneration: nil, token: nil)
+    }
+
+    private func checkAtLaunch(_ phase: ManagedLaunchPhase, chromeAppPath: String?,
+                               expectedGeneration: UInt64?, token: LaunchGateToken?) -> PlaywrightTransportError? {
         switch phase {
+        case .spawned:
+            releaseGateToken(token)
+            return nil
         case .succeeded:
             lock.withLock { if let st = staged { last = st }; staged = nil }
+            releaseGateToken(token)
             return nil
         case .failed:
             forgetChromeCheck()
+            releaseGateToken(token)
             return nil
         case .before:
-            break
+            let mismatch: Bool = lock.withLock {
+                if let expectedGeneration, generation != expectedGeneration { return true }
+                if let token, !token.inFlight {
+                    token.inFlight = true
+                    inFlightLaunches += 1
+                }
+                return false
+            }
+            if mismatch { return .init(errorClass: "playwright_not_installed") }
         }
-        guard let raw = chromeAppPath else { forgetChromeCheck(); return nil }
+        guard let raw = chromeAppPath else {
+            onNilChromeBeforeRevalidate?()
+            let invalidated: Bool = lock.withLock {
+                last = nil; pending = nil; staged = nil
+                if let expectedGeneration, generation != expectedGeneration { return true }
+                return false
+            }
+            if invalidated {
+                releaseGateToken(token)
+                return .init(errorClass: "playwright_not_installed")
+            }
+            return nil
+        }
         let appPath = Self.standardized(raw)
         lock.withLock { staged = nil }
         for attempt in 0..<2 {
@@ -119,15 +232,28 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
                 case .success(let c): executable = c.executablePath
                 case .failure(let problem):
                     forgetChromeCheck()
+                    releaseGateToken(token)
                     return .init(errorClass: problem.errorClass)
                 }
             }
             if let before, ChromeIdentity.read(appPath: appPath) == before {
-                lock.withLock { last = nil; pending = nil; staged = (appPath, before, executable) }
+                let invalidated: Bool = lock.withLock {
+                    if let expectedGeneration, generation != expectedGeneration {
+                        staged = nil
+                        return true
+                    }
+                    last = nil; pending = nil; staged = (appPath, before, executable)
+                    return false
+                }
+                if invalidated {
+                    releaseGateToken(token)
+                    return .init(errorClass: "playwright_not_installed")
+                }
                 return nil
             }
         }
         forgetChromeCheck()
+        releaseGateToken(token)
         return .init(errorClass: Self.chromeChangedDuringCheck)
     }
 
@@ -145,10 +271,17 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
         lock.withLock { last.flatMap { $0.appPath == appPath && $0.identity == identity ? $0.executable : nil } }
     }
 
-    /// The launch gate for a transport built from `spec`: it checks the Chrome that spec launches.
+    /// The launch gate for a transport built from `spec`: it checks the Chrome that spec launches
+    /// and refuses to launch if `spec` has no `locatorGeneration` or if `invalidate()` ran after
+    /// `locate()` obtained `spec` (#208).
+    /// Invariant: each returned gate is paired 1:1 with a single `ManagedPlaywrightTransport`.
     public func launchGate(for spec: ManagedLaunchSpec) -> ManagedLaunchGate {
+        guard let expectedGeneration = spec.locatorGeneration else {
+            return { phase in phase == .before ? PlaywrightTransportError(errorClass: "playwright_not_installed") : nil }
+        }
         let appPath = spec.chromeAppPath
-        return { self.checkAtLaunch($0, chromeAppPath: appPath) }
+        let token = LaunchGateToken()
+        return { self.checkAtLaunch($0, chromeAppPath: appPath, expectedGeneration: expectedGeneration, token: token) }
     }
 
     /// Reads the install and returns the launch vector. It starts no child. For the user's Chrome it runs the full
@@ -165,6 +298,10 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
     }
 
     private func locateInstall() -> Result<ManagedLaunchSpec, PlaywrightTransportError> {
+        let (capturedGeneration, isRemoving) = lock.withLock { (generation, removing) }
+        if isRemoving {
+            return .failure(.init(errorClass: "playwright_not_installed"))
+        }
         let fm = FileManager.default
         let manifestURL = root.appendingPathComponent("install.json")
         guard fm.fileExists(atPath: manifestURL.path) else {
@@ -223,7 +360,8 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
             catch { return .failure(.init(errorClass: "playwright_install_invalid")) }
         }
         return .success(Self.launchSpec(node: node, cli: cli, chromium: chromium, profile: profile, output: output,
-                                        workingDirectory: root.path, chromeAppPath: chromePath))
+                                        workingDirectory: root.path, chromeAppPath: chromePath,
+                                        locatorGeneration: capturedGeneration))
     }
 
     /// The one place the launch vector is built (R7.4): no `--port`, `--host` or `--allowed-hosts`,
@@ -231,7 +369,8 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
     /// `headless` so no window opens.
     public static func launchSpec(node: String, cli: String, chromium: String, profile: String, output: String,
                                   workingDirectory: String, headless: Bool = false,
-                                  chromeAppPath: String? = nil) -> ManagedLaunchSpec {
+                                  chromeAppPath: String? = nil,
+                                  locatorGeneration: UInt64? = nil) -> ManagedLaunchSpec {
         let nodeDir = (node as NSString).deletingLastPathComponent
         let env: [String: String] = [
             "HOME": NSHomeDirectory(), "TMPDIR": NSTemporaryDirectory(),
@@ -243,7 +382,7 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
                     "--caps", "vision,pdf"]
         if headless { args.append("--headless") }
         return ManagedLaunchSpec(executable: node, arguments: args, environment: env, workingDirectory: workingDirectory,
-                                 chromeAppPath: chromeAppPath)
+                                 chromeAppPath: chromeAppPath, locatorGeneration: locatorGeneration)
     }
 }
 
@@ -449,19 +588,20 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
     private func start() async throws {
         if closed { throw PlaywrightTransportError(errorClass: "playwright_closed") }
         // Every child launch (first start, a changed install, a restart after a crash) passes the gate first.
-        // Fail closed: a spec for the user's Chrome is never launched without the check.
-        if spec.chromeAppPath != nil && launchGate == nil { throw PlaywrightTransportError(errorClass: "chrome_gate_missing") }
-        if let stop = launchGate?(.before) { throw stop }
+        // Fail closed: no spec (user's Chrome or downloaded Chromium) is ever launched without a gate (#208).
+        guard let launchGate else { throw PlaywrightTransportError(errorClass: "chrome_gate_missing") }
+        if let stop = launchGate(.before) { throw stop }
         let c: any ManagedChild
         do { c = try launcher.launch(spec) }
-        catch { _ = launchGate?(.failed); recordFailure(); throw PlaywrightTransportError(errorClass: "playwright_spawn_failed") }
+        catch { _ = launchGate(.failed); recordFailure(); throw PlaywrightTransportError(errorClass: "playwright_spawn_failed") }
         launching = c
+        _ = launchGate(.spawned)
         defer { launching = nil }
         let cl = StdioMCPClient(channel: c.channel)
         do {
             try await cl.initialize(timeout: initTimeout)
         } catch {
-            _ = launchGate?(.failed)
+            _ = launchGate(.failed)
             if closed { await cl.close(); await c.terminate(); throw PlaywrightTransportError(errorClass: "playwright_closed") }
             let cls = c.stderrClass
             log("browser: playwright_start_failed class=\(cls?.rawValue ?? "none") \(c.exitInfo?.summary ?? "status=running")")
@@ -472,11 +612,11 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
             throw (error as? PlaywrightTransportError) ?? PlaywrightTransportError(errorClass: "playwright_exited")
         }
         if closed {
-            _ = launchGate?(.failed)
+            _ = launchGate(.failed)
             await cl.close(); await c.terminate(); throw PlaywrightTransportError(errorClass: "playwright_closed")
         }
         child = c; client = cl
         startedAt = clock()
-        _ = launchGate?(.succeeded)
+        _ = launchGate(.succeeded)
     }
 }

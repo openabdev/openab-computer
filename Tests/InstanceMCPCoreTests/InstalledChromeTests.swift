@@ -416,7 +416,7 @@ final class InstalledChromeStartCheckTests: XCTestCase {
         defer { withExtendedLifetime(tree) {} }
         let launcher = FakeLauncher(.healthy)
         let spec = ManagedLaunchSpec(executable: "/bin/false", arguments: [], environment: [:], workingDirectory: "/tmp",
-                                     chromeAppPath: appPath)
+                                     chromeAppPath: appPath, locatorGeneration: 0)
         let t = ManagedPlaywrightTransport(spec: spec, launcher: launcher, initializeTimeout: 2, launchGate: locator.launchGate(for: spec))
         do { try await t.healthCheck(); XCTFail("must throw") }
         catch let e as PlaywrightTransportError { XCTAssertEqual(e.errorClass, "chrome_invalid_signature") }
@@ -435,7 +435,7 @@ final class InstalledChromeStartCheckTests: XCTestCase {
         _ = locator.locate()
         XCTAssertEqual(v.calls.value, 1)
         let spec = ManagedLaunchSpec(executable: "/bin/false", arguments: [], environment: [:], workingDirectory: "/tmp",
-                                     chromeAppPath: appPath)
+                                     chromeAppPath: appPath, locatorGeneration: 0)
         let t = ManagedPlaywrightTransport(spec: spec, launcher: ThrowingLauncher(), initializeTimeout: 2, launchGate: locator.launchGate(for: spec))
         do { try await t.healthCheck(); XCTFail("must throw") }
         catch let e as PlaywrightTransportError { XCTAssertEqual(e.errorClass, "playwright_spawn_failed") }
@@ -452,7 +452,7 @@ final class InstalledChromeStartCheckTests: XCTestCase {
         defer { withExtendedLifetime(tree) {} }
         XCTAssertNil(launch(locator))
         let spec = ManagedLaunchSpec(executable: "/bin/false", arguments: [], environment: [:], workingDirectory: "/tmp",
-                                     chromeAppPath: appPath)
+                                     chromeAppPath: appPath, locatorGeneration: 0)
         let t = ManagedPlaywrightTransport(spec: spec, launcher: FakeLauncher(.dieAtStart), initializeTimeout: 2,
                                            launchGate: locator.launchGate(for: spec))
         do { try await t.healthCheck(); XCTFail("must throw") } catch {}
@@ -539,9 +539,14 @@ final class InstalledChromeStartCheckTests: XCTestCase {
         do { try await t.healthCheck(); XCTFail("must refuse") }
         catch let e as PlaywrightTransportError { XCTAssertEqual(e.errorClass, "chrome_gate_missing") }
         XCTAssertEqual(launcher.launches, 0, "nothing was launched")
-        // The downloaded Chromium has nothing to check and needs no gate.
+        // F3: a nil-Chrome (downloaded Chromium) spec without a gate also fails closed (#208).
         let plain = ManagedLaunchSpec(executable: "/bin/false", arguments: [], environment: [:], workingDirectory: "/tmp")
-        try await ManagedPlaywrightTransport(spec: plain, launcher: launcher, initializeTimeout: 2).healthCheck()
+        let plainNoGate = ManagedPlaywrightTransport(spec: plain, launcher: launcher, initializeTimeout: 2)
+        do { try await plainNoGate.healthCheck(); XCTFail("must refuse") }
+        catch let e as PlaywrightTransportError { XCTAssertEqual(e.errorClass, "chrome_gate_missing") }
+        XCTAssertEqual(launcher.launches, 0, "nothing was launched without a gate")
+        try await ManagedPlaywrightTransport(spec: plain, launcher: launcher, initializeTimeout: 2,
+                                             launchGate: { _ in nil }).healthCheck()
         XCTAssertEqual(launcher.launches, 1)
     }
 
@@ -625,6 +630,533 @@ final class InstalledChromeStartCheckTests: XCTestCase {
         XCTAssertEqual(v.calls.value, 3, "without a standing launch locate() checks in full")
         _ = locator.locate()
         XCTAssertEqual(v.calls.value, 4, "and what it checked is not reusable by the next locate()")
+    }
+
+    private func makeOwned(_ tree: InstallTree, _ chrome: FakeChromeBundle, systemChrome: Bool = true, manifestId: Bool = true) throws {
+        let manifestField = manifestId ? ",\"manifestId\":\"1.0\"" : ""
+        let chromeField = systemChrome ? ",\"systemChrome\":{\"appPath\":\"\(chrome.app.path)\",\"versionAtConsent\":\"157.0.8103.79\"}" : ""
+        try "{\"version\":\"1.0\",\"chromiumExecutable\":\"chromium/chrome\"\(manifestField)\(chromeField)}"
+            .write(to: tree.root.appendingPathComponent("install.json"), atomically: true, encoding: .utf8)
+        FileManager.default.createFile(
+            atPath: tree.root.appendingPathComponent("1.0/\(PlaywrightInstaller.ownershipMarker)").path,
+            contents: Data()
+        )
+    }
+
+    func testRemoveInvalidatesPreRemovalLaunchGateBeforeStopManaged() async throws {
+        let v = StubChromeVerifier()
+        let (tree, chrome, locator) = try setup(v)
+        defer { withExtendedLifetime(tree) {} }
+        try makeOwned(tree, chrome)
+        guard case .success(let spec) = locator.locate() else { return XCTFail() }
+        let gate = locator.launchGate(for: spec)
+
+        let gateActor = StopManagedGate()
+        let installer = PlaywrightInstaller.standard(
+            root: tree.root,
+            stopManaged: { await gateActor.pause() },
+            invalidateLaunch: { await locator.invalidateAndDrain() },
+            endRemoval: { locator.endRemoval() },
+            verifyServing: { false },
+            onRemoved: {},
+            log: { _ in }
+        )
+
+        let removeTask = Task { await installer.remove() }
+        await gateActor.waitUntilEntered()
+
+        // F3: owned record means remove() actually unlinks install.json before stopManaged().
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tree.root.appendingPathComponent("install.json").path))
+
+        // While remove() is paused inside stopManaged(), an in-flight transport holding a
+        // pre-removal spec + launchGate must be refused before spawning a child (#208).
+        let launcher = FakeLauncher(.healthy)
+        let t = ManagedPlaywrightTransport(
+            spec: spec,
+            launcher: launcher,
+            initializeTimeout: 2,
+            launchGate: gate
+        )
+        do {
+            try await t.healthCheck()
+            XCTFail("expected launchGate to refuse pre-removal spec")
+        } catch let e as PlaywrightTransportError {
+            XCTAssertEqual(e.errorClass, "playwright_not_installed")
+        }
+        XCTAssertEqual(launcher.launches, 0)
+
+        await gateActor.release()
+        let result = await removeTask.value
+        if case .failure(let err) = result {
+            XCTFail("expected remove() to succeed, got \(err)")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tree.root.appendingPathComponent("1.0").path))
+    }
+
+    func testRemoveInvalidatesSpecBeforeLaunchGateIsBuilt() async throws {
+        let v = StubChromeVerifier()
+        let (tree, chrome, locator) = try setup(v)
+        defer { withExtendedLifetime(tree) {} }
+        try makeOwned(tree, chrome)
+        guard case .success(let spec) = locator.locate() else { return XCTFail() }
+
+        // F1: invalidate() runs after locate() obtained spec, BEFORE launchGate(for: spec) is built.
+        locator.invalidate()
+        let gate = locator.launchGate(for: spec)
+
+        let launcher = FakeLauncher(.healthy)
+        let t = ManagedPlaywrightTransport(
+            spec: spec,
+            launcher: launcher,
+            initializeTimeout: 2,
+            launchGate: gate
+        )
+        do {
+            try await t.healthCheck()
+            XCTFail("expected launchGate built from stale spec to refuse launch")
+        } catch let e as PlaywrightTransportError {
+            XCTAssertEqual(e.errorClass, "playwright_not_installed")
+        }
+        XCTAssertEqual(launcher.launches, 0)
+    }
+
+    func testRemoveDuringBeforeCheckDrainsAndRefusesLaunch() async throws {
+        let v = HookChromeVerifier()
+        let (tree, chrome, locator) = try setup(v)
+        defer { withExtendedLifetime(tree) {} }
+        try makeOwned(tree, chrome)
+        guard case .success(let spec) = locator.locate() else { return XCTFail() }
+        // Clear pending so .before runs the full chrome.check() rather than taking over locate()'s pending pass.
+        locator.forgetChromeCheck()
+
+        let enteredCheck = DispatchSemaphore(value: 0)
+        let releaseCheck = DispatchSemaphore(value: 0)
+        let signaledOnce = MutableBox(false)
+        v.onVerify.value = {
+            if !signaledOnce.value {
+                signaledOnce.value = true
+                enteredCheck.signal()
+                releaseCheck.wait()
+            }
+        }
+
+        let launcher = FakeLauncher(.healthy)
+        let t = ManagedPlaywrightTransport(
+            spec: spec,
+            launcher: launcher,
+            initializeTimeout: 2,
+            launchGate: locator.launchGate(for: spec)
+        )
+
+        let launchTask = Task {
+            try await t.healthCheck()
+        }
+
+        // Wait until .before is mid-check inside chrome.check().
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global().async {
+                enteredCheck.wait()
+                cont.resume()
+            }
+        }
+
+        let drainWaitGate = StopManagedGate()
+        locator.onDrainWait = { Task { await drainWaitGate.markEntered() } }
+        let stopEntered = MutableBox(false)
+        let installer = PlaywrightInstaller.standard(
+            root: tree.root,
+            stopManaged: { stopEntered.value = true },
+            invalidateLaunch: { await locator.invalidateAndDrain() },
+            endRemoval: { locator.endRemoval() },
+            verifyServing: { false },
+            onRemoved: {},
+            log: { _ in }
+        )
+
+        let removeTask = Task { await installer.remove() }
+        await drainWaitGate.waitUntilEntered()
+        // install.json is unlinked before drain so locate() cannot mint a post-invalidation spec, while
+        // stopManaged() and the version directory remain blocked until the in-flight .before drains.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tree.root.appendingPathComponent("install.json").path))
+        XCTAssertFalse(stopEntered.value)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tree.root.appendingPathComponent("1.0").path))
+
+        // Let .before finish chrome.check(); it must observe the bumped generation and refuse without spawning.
+        releaseCheck.signal()
+        do {
+            try await launchTask.value
+            XCTFail("expected mid-.before invalidation to refuse launch")
+        } catch let e as PlaywrightTransportError {
+            XCTAssertEqual(e.errorClass, "playwright_not_installed")
+        }
+        XCTAssertEqual(launcher.launches, 0)
+
+        let removeResult = await removeTask.value
+        if case .failure(let err) = removeResult {
+            XCTFail("expected remove() to succeed, got \(err)")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tree.root.appendingPathComponent("install.json").path))
+    }
+
+    func testNilChromeRemoveAfterBeforeCheckDrainsAndRefusesLaunch() async throws {
+        let (tree, chrome, locator) = try setup(StubChromeVerifier())
+        defer { withExtendedLifetime(tree) {} }
+        try makeOwned(tree, chrome, systemChrome: false)
+        guard case .success(let spec) = locator.locate() else { return XCTFail() }
+        XCTAssertNil(spec.chromeAppPath)
+
+        let enteredNilChrome = DispatchSemaphore(value: 0)
+        let releaseNilChrome = DispatchSemaphore(value: 0)
+        let pausedOnce = MutableBox(false)
+        locator.onNilChromeBeforeRevalidate = {
+            if !pausedOnce.value {
+                pausedOnce.value = true
+                enteredNilChrome.signal()
+                releaseNilChrome.wait()
+            }
+        }
+        let drainWaitGate = StopManagedGate()
+        locator.onDrainWait = { Task { await drainWaitGate.markEntered() } }
+
+        let launcher = FakeLauncher(.healthy)
+        let t = ManagedPlaywrightTransport(
+            spec: spec,
+            launcher: launcher,
+            initializeTimeout: 2,
+            launchGate: locator.launchGate(for: spec)
+        )
+        let launchTask = Task {
+            try await t.healthCheck()
+        }
+
+        // Wait until .before has entered the nil-Chrome branch (before revalidation).
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global().async {
+                enteredNilChrome.wait()
+                cont.resume()
+            }
+        }
+
+        let stopEntered = MutableBox(false)
+        let installer = PlaywrightInstaller.standard(
+            root: tree.root,
+            stopManaged: { stopEntered.value = true },
+            invalidateLaunch: { await locator.invalidateAndDrain() },
+            endRemoval: { locator.endRemoval() },
+            verifyServing: { false },
+            onRemoved: {},
+            log: { _ in }
+        )
+
+        let removeTask = Task { await installer.remove() }
+        await drainWaitGate.waitUntilEntered()
+        XCTAssertFalse(stopEntered.value, "remove() must wait for in-flight nil-Chrome .before to drain")
+
+        // Resume nil-Chrome .before; it must observe the bumped generation and refuse without spawning.
+        releaseNilChrome.signal()
+        do {
+            try await launchTask.value
+            XCTFail("expected mid-.before invalidation on nil-Chrome path to refuse launch")
+        } catch let e as PlaywrightTransportError {
+            XCTAssertEqual(e.errorClass, "playwright_not_installed")
+        }
+        XCTAssertEqual(launcher.launches, 0)
+
+        let removeResult = await removeTask.value
+        if case .failure(let err) = removeResult {
+            XCTFail("expected remove() to succeed, got \(err)")
+        }
+        XCTAssertTrue(stopEntered.value)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tree.root.appendingPathComponent("install.json").path))
+    }
+
+    func testLocateDuringRemoveInvalidateCannotMintLaunchableSpec() async throws {
+        let (tree, chrome, locator) = try setup(StubChromeVerifier())
+        defer { withExtendedLifetime(tree) {} }
+        try makeOwned(tree, chrome)
+        guard case .success(let preSpec) = locator.locate() else { return XCTFail() }
+
+        let postDrainGate = StopManagedGate()
+        let installer = PlaywrightInstaller.standard(
+            root: tree.root,
+            stopManaged: {},
+            invalidateLaunch: {
+                await locator.invalidateAndDrain()
+                await postDrainGate.pause()
+            },
+            endRemoval: { locator.endRemoval() },
+            verifyServing: { false },
+            onRemoved: {},
+            log: { _ in }
+        )
+
+        let removeTask = Task { await installer.remove() }
+        await postDrainGate.waitUntilEntered()
+
+        // On the owned path, install.json is unlinked before invalidateAndDrain() runs.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tree.root.appendingPathComponent("install.json").path))
+        // F1: during remove() after invalidateAndDrain() returns, locate() must fail closed.
+        switch locator.locate() {
+        case .success:
+            XCTFail("locate() must not mint a new spec once removal has begun")
+        case .failure(let err):
+            XCTAssertEqual(err.errorClass, "playwright_not_installed")
+        }
+
+        await postDrainGate.release()
+        let removeResult = await removeTask.value
+        if case .failure(let err) = removeResult {
+            XCTFail("expected remove() to succeed, got \(err)")
+        }
+
+        let launcher = FakeLauncher(.healthy)
+        let t = ManagedPlaywrightTransport(
+            spec: preSpec,
+            launcher: launcher,
+            initializeTimeout: 2,
+            launchGate: locator.launchGate(for: preSpec)
+        )
+        do {
+            try await t.healthCheck()
+            XCTFail("expected pre-removal spec to be refused after remove()")
+        } catch let e as PlaywrightTransportError {
+            XCTAssertEqual(e.errorClass, "playwright_not_installed")
+        }
+        XCTAssertEqual(launcher.launches, 0)
+    }
+
+    func testOwnsRootFalseRemoveDuringStopManagedCannotMintOrLaunchSpec() async throws {
+        let (tree, chrome, locator) = try setup(StubChromeVerifier())
+        defer { withExtendedLifetime(tree) {} }
+        // ownsRoot == false: install.json lacks manifestId, while version dir 1.0 carries .oab-owned.
+        try makeOwned(tree, chrome, systemChrome: false, manifestId: false)
+        guard case .success(let preSpec) = locator.locate() else { return XCTFail() }
+
+        let stopGate = StopManagedGate()
+        let installer = PlaywrightInstaller.standard(
+            root: tree.root,
+            stopManaged: { await stopGate.pause() },
+            invalidateLaunch: { await locator.invalidateAndDrain() },
+            endRemoval: { locator.endRemoval() },
+            verifyServing: { false },
+            onRemoved: {},
+            log: { _ in }
+        )
+
+        let removeTask = Task { await installer.remove() }
+        await stopGate.waitUntilEntered()
+
+        // install.json is still on disk (ownsRoot == false), yet locate() must fail closed during remove().
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tree.root.appendingPathComponent("install.json").path))
+        let launcher = FakeLauncher(.healthy)
+        switch locator.locate() {
+        case .success(let midSpec):
+            let t = ManagedPlaywrightTransport(
+                spec: midSpec,
+                launcher: launcher,
+                initializeTimeout: 2,
+                launchGate: locator.launchGate(for: midSpec)
+            )
+            try? await t.healthCheck()
+            XCTFail("locate() must not mint a launchable spec during ownsRoot == false remove()")
+        case .failure(let err):
+            XCTAssertEqual(err.errorClass, "playwright_not_installed")
+        }
+
+        // A pre-removal spec is also refused by its gate.
+        let preTransport = ManagedPlaywrightTransport(
+            spec: preSpec,
+            launcher: launcher,
+            initializeTimeout: 2,
+            launchGate: locator.launchGate(for: preSpec)
+        )
+        do {
+            try await preTransport.healthCheck()
+            XCTFail("expected pre-removal spec to be refused during ownsRoot == false remove()")
+        } catch let e as PlaywrightTransportError {
+            XCTAssertEqual(e.errorClass, "playwright_not_installed")
+        }
+        XCTAssertEqual(launcher.launches, 0)
+
+        await stopGate.release()
+        let removeResult = await removeTask.value
+        if case .failure(let err) = removeResult {
+            XCTFail("expected remove() to succeed, got \(err)")
+        }
+        // Marked version dir 1.0 was deleted; install.json stayed (ownsRoot == false).
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tree.root.appendingPathComponent("1.0").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tree.root.appendingPathComponent("install.json").path))
+        if case .success = locator.locate() {
+            XCTFail("locate() must fail after marked version directory is deleted")
+        }
+        // endRemoval() cleared the removal-in-progress state so a subsequent install can be located.
+        let freshTree = try InstallTree()
+        defer { withExtendedLifetime(freshTree) {} }
+        try FileManager.default.copyItem(at: freshTree.root.appendingPathComponent("1.0"), to: tree.root.appendingPathComponent("1.0"))
+        try makeOwned(tree, chrome, systemChrome: false, manifestId: true)
+        if case .failure(let err) = locator.locate() {
+            XCTFail("expected locate() to succeed after next install, got \(err)")
+        }
+    }
+
+    func testBackendManagedTransportForReentrancyDuringRemoveRefusesLaunch() async throws {
+        let (tree, chrome, locator) = try setup(StubChromeVerifier())
+        defer { withExtendedLifetime(tree) {} }
+        try makeOwned(tree, chrome, systemChrome: false)
+
+        let oldShutdownGate = StopManagedGate()
+        let oldTransport = PausingShutdownTransport(shutdownGate: oldShutdownGate)
+        let launcher = FakeLauncher(.healthy)
+        let transportIndex = MutableBox(0)
+
+        let backend = PlaywrightBackend(
+            managed: locator,
+            makeTransport: { spec, gate, _ in
+                let idx = transportIndex.value
+                transportIndex.value = idx + 1
+                if idx == 0 { return oldTransport }
+                return ManagedPlaywrightTransport(spec: spec, launcher: launcher, initializeTimeout: 2, launchGate: gate)
+            },
+            log: { _ in }
+        )
+
+        // First status() caches oldTransport for the nil-Chrome spec.
+        let initialStatus = await backend.status()
+        XCTAssertEqual(initialStatus, .ready)
+
+        // Change install.json to systemChrome so the next managedTransportFor() sees spec != old.spec and
+        // suspends at `await old.transport.shutdown()`.
+        try makeOwned(tree, chrome, systemChrome: true)
+        let statusTask = Task { await backend.status() }
+        await oldShutdownGate.waitUntilEntered()
+
+        // While managedTransportFor() is suspended across await old.transport.shutdown(), run remove().
+        let drainedGate = StopManagedGate()
+        let installer = PlaywrightInstaller.standard(
+            root: tree.root,
+            stopManaged: { await backend.shutdown() },
+            invalidateLaunch: {
+                await locator.invalidateAndDrain()
+                await drainedGate.markEntered()
+            },
+            endRemoval: { locator.endRemoval() },
+            verifyServing: { false },
+            onRemoved: {},
+            log: { _ in }
+        )
+        let removeTask = Task { await installer.remove() }
+        await drainedGate.waitUntilEntered()
+
+        // Resume oldTransport.shutdown(); both backend.status() and backend.shutdown() proceed.
+        await oldShutdownGate.release()
+        let statusAfterRemove = await statusTask.value
+        XCTAssertEqual(statusAfterRemove, .unavailable("playwright_not_installed"))
+        XCTAssertEqual(launcher.launches, 0)
+        let laterStatus = await backend.status()
+        XCTAssertEqual(laterStatus, .needsSetup("playwright_not_installed"))
+        XCTAssertEqual(launcher.launches, 0)
+
+        let removeResult = await removeTask.value
+        if case .failure(let err) = removeResult {
+            XCTFail("expected remove() to succeed, got \(err)")
+        }
+    }
+
+    func testNilChromeSpecWithoutLaunchGateRefusesAfterRemove() async throws {
+        let (tree, chrome, locator) = try setup(StubChromeVerifier())
+        defer { withExtendedLifetime(tree) {} }
+        try makeOwned(tree, chrome, systemChrome: false)
+        guard case .success(let spec) = locator.locate() else { return XCTFail() }
+        XCTAssertNil(spec.chromeAppPath)
+
+        let installer = PlaywrightInstaller.standard(
+            root: tree.root,
+            stopManaged: {},
+            invalidateLaunch: { await locator.invalidateAndDrain() },
+            endRemoval: { locator.endRemoval() },
+            verifyServing: { false },
+            onRemoved: {},
+            log: { _ in }
+        )
+        let removeResult = await installer.remove()
+        if case .failure(let err) = removeResult {
+            XCTFail("expected remove() to succeed, got \(err)")
+        }
+
+        let launcher = FakeLauncher(.healthy)
+        let t = ManagedPlaywrightTransport(spec: spec, launcher: launcher, initializeTimeout: 2, launchGate: nil)
+        do {
+            try await t.healthCheck()
+            XCTFail("expected nil-Chrome spec without launchGate to fail closed")
+        } catch let e as PlaywrightTransportError {
+            XCTAssertEqual(e.errorClass, "chrome_gate_missing")
+        }
+        XCTAssertEqual(launcher.launches, 0)
+    }
+
+    func testLaunchGateRefusesNilGenerationSpec() async throws {
+        let (tree, _, locator) = try setup(StubChromeVerifier())
+        defer { withExtendedLifetime(tree) {} }
+        let spec = ManagedLaunchSpec(executable: "/bin/false", arguments: [], environment: [:], workingDirectory: "/tmp",
+                                     chromeAppPath: nil, locatorGeneration: nil)
+        locator.invalidate()
+        let gate = locator.launchGate(for: spec)
+        XCTAssertEqual(gate(.before)?.errorClass, "playwright_not_installed")
+
+        let launcher = FakeLauncher(.healthy)
+        let t = ManagedPlaywrightTransport(spec: spec, launcher: launcher, initializeTimeout: 2, launchGate: gate)
+        do {
+            try await t.healthCheck()
+            XCTFail("expected nil-generation spec to be refused by launchGate(for:)")
+        } catch let e as PlaywrightTransportError {
+            XCTAssertEqual(e.errorClass, "playwright_not_installed")
+        }
+        XCTAssertEqual(launcher.launches, 0)
+    }
+}
+
+private final class PausingShutdownTransport: PlaywrightTransport, @unchecked Sendable {
+    private let shutdownGate: StopManagedGate
+    init(shutdownGate: StopManagedGate) { self.shutdownGate = shutdownGate }
+    func healthCheck() async throws {}
+    func listTools() async throws -> [JSONValue] { [] }
+    func callTool(_ name: String, arguments: JSONValue) async throws -> JSONValue { .object([:]) }
+    func shutdown() async { await shutdownGate.pause() }
+}
+
+private actor StopManagedGate {
+    private var entered = false
+    private var released = false
+    private var enteredConts: [CheckedContinuation<Void, Never>] = []
+    private var releaseConts: [CheckedContinuation<Void, Never>] = []
+
+    func markEntered() {
+        entered = true
+        let conts = enteredConts
+        enteredConts.removeAll()
+        for c in conts { c.resume() }
+    }
+
+    func pause() async {
+        markEntered()
+        if released { return }
+        await withCheckedContinuation { cont in
+            if released { cont.resume() } else { releaseConts.append(cont) }
+        }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { cont in
+            enteredConts.append(cont)
+        }
+    }
+
+    func release() {
+        released = true
+        let conts = releaseConts
+        releaseConts.removeAll()
+        for c in conts { c.resume() }
     }
 }
 
