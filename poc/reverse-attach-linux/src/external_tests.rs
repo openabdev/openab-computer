@@ -776,6 +776,95 @@ mod paging {
     }
 
     #[test]
+    fn small_deadline_reserves_quarter_budget_for_initialized_notification() {
+        // With an 800 ms walk deadline, min(200ms, l/4) reserves 200 ms for
+        // notifications/initialized, capping initialize at 600 ms.
+        // - Negative case: a 700 ms initialize fits inside the unreserved 800 ms deadline
+        //   with a >=100 ms margin on both sides (600 ms < 700 ms < 800 ms), so the
+        //   reservation is the deciding factor that cuts it off before starving the
+        //   follow-up notification.
+        // - Positive control: a 500 ms initialize is >=100 ms below the 600 ms cap,
+        //   proving the cap is ~600 ms rather than over-reserved.
+        use std::sync::{Condvar, Mutex};
+
+        let run = |init_delay: Duration| {
+            let initialize_seen = Arc::new((Mutex::new(0usize), Condvar::new()));
+            let notified = Arc::new(AtomicBool::new(false));
+            let listed = Arc::new(AtomicBool::new(false));
+            let (i_seen, n_flag, l_flag) = (
+                Arc::clone(&initialize_seen),
+                Arc::clone(&notified),
+                Arc::clone(&listed),
+            );
+            let f = fake(Box::new(move |req| {
+                let id = req["id"].clone();
+                match req["method"].as_str().unwrap_or("") {
+                    "initialize" => {
+                        {
+                            let (lock, cvar) = &*i_seen;
+                            let mut count = lock.lock().unwrap();
+                            *count += 1;
+                            cvar.notify_all();
+                        }
+                        std::thread::sleep(init_delay);
+                        http(
+                            "200 OK",
+                            "Mcp-Session-Id: s\r\nContent-Type: application/json\r\n",
+                            &json!({"jsonrpc":"2.0","id":id,"result":{}}).to_string(),
+                        )
+                    }
+                    "notifications/initialized" => {
+                        n_flag.store(true, Ordering::SeqCst);
+                        http("202 Accepted", "", "")
+                    }
+                    "tools/list" => {
+                        l_flag.store(true, Ordering::SeqCst);
+                        json_ok(&id, json!({"tools": [{"name": "a"}]}))
+                    }
+                    _ => http("400 Bad Request", "", ""),
+                }
+            }));
+            let e = External::for_test("browser", &f.url).with_deadline(Duration::from_millis(800));
+            let tools = e.tools();
+            let last_class = e.last_class();
+            // Bounded wait avoids a fake-server scheduling race if e.tools() timed out
+            // before the server thread entered the initialize arm.
+            let (lock, cvar) = &*initialize_seen;
+            let (guard, _) = cvar
+                .wait_timeout_while(lock.lock().unwrap(), Duration::from_millis(500), |&mut c| {
+                    c == 0
+                })
+                .unwrap();
+            (
+                tools,
+                last_class,
+                *guard,
+                notified.load(Ordering::SeqCst),
+                listed.load(Ordering::SeqCst),
+            )
+        };
+
+        let (tools, last_class, init_count, notified, listed) = run(Duration::from_millis(700));
+        assert!(tools.is_empty());
+        assert_eq!(last_class, "upstream_timeout");
+        assert_eq!(init_count, 1, "initialize should be sent exactly once");
+        assert!(
+            !notified,
+            "initialize should time out at the reserved budget before notifications/initialized is sent"
+        );
+        assert!(!listed);
+
+        let (tools, _last_class, init_count, notified, listed) = run(Duration::from_millis(500));
+        assert_eq!(tools.len(), 1);
+        assert_eq!(init_count, 1, "initialize should be sent exactly once");
+        assert!(
+            notified,
+            "initialize within the reserved budget should proceed to notifications/initialized"
+        );
+        assert!(listed, "positive control should complete tools/list");
+    }
+
+    #[test]
     fn a_server_that_stops_reading_ends_the_request_by_the_deadline() {
         // Accepts and never reads: a request larger than the socket buffers cannot be written.
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
