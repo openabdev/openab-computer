@@ -296,6 +296,165 @@ fn audit_direct(
 /// Accept loop for the standalone listener. Binding and certificate startup are retried inside
 /// the process: Tailscale may not be up when the user service starts, but later readiness must not
 /// require a daemon restart.
+// 64 concurrent conns * ~5 MiB max buffered request (~1 MiB headers + 4 MiB body) ≈ 320 MiB worst-case memory;
+// 30 s inbound deadline enforces >= ~1.12 Mbps for a max-size body without bounding synchronous handler time,
+// and 30 s response write deadline bounds slow-reading clients independently once the response starts.
+const DIRECT_MAX_CONCURRENT_CONNS: usize = 64;
+const DIRECT_READ_DEADLINE: Duration = Duration::from_secs(30);
+const DIRECT_WRITE_DEADLINE: Duration = Duration::from_secs(30);
+
+struct DirectConnGate {
+    active: std::sync::atomic::AtomicUsize,
+    limit: usize,
+}
+
+impl DirectConnGate {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            active: std::sync::atomic::AtomicUsize::new(0),
+            limit,
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>) -> Option<DirectConnPermit> {
+        use std::sync::atomic::Ordering;
+        let mut cur = self.active.load(Ordering::Acquire);
+        loop {
+            if cur >= self.limit {
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(DirectConnPermit {
+                        gate: Arc::clone(self),
+                    })
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn active_count(&self) -> usize {
+        self.active.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+struct DirectConnPermit {
+    gate: Arc<DirectConnGate>,
+}
+
+impl Drop for DirectConnPermit {
+    fn drop(&mut self) {
+        self.gate
+            .active
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+trait ResponseDeadline {
+    fn begin_response(&mut self) {}
+}
+
+impl ResponseDeadline for std::net::TcpStream {}
+
+impl<T: ResponseDeadline + ?Sized> ResponseDeadline for &mut T {
+    fn begin_response(&mut self) {
+        (**self).begin_response();
+    }
+}
+
+impl<S: ResponseDeadline + Read + Write> ResponseDeadline for StreamOwned<ServerConnection, S> {
+    fn begin_response(&mut self) {
+        self.get_mut().begin_response();
+    }
+}
+
+struct DeadlineStream {
+    inner: std::net::TcpStream,
+    read_deadline: std::time::Instant,
+    write_budget: Duration,
+    write_deadline: Option<std::time::Instant>,
+}
+
+impl DeadlineStream {
+    fn new(inner: std::net::TcpStream, read_budget: Duration, write_budget: Duration) -> Self {
+        Self {
+            inner,
+            read_deadline: std::time::Instant::now() + read_budget,
+            write_budget,
+            write_deadline: None,
+        }
+    }
+
+    fn remaining_for(deadline: std::time::Instant) -> std::io::Result<Duration> {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "direct connection deadline exceeded",
+            ));
+        }
+        Ok(remaining)
+    }
+
+    fn write_deadline(&self) -> std::time::Instant {
+        // Before begin_response() is called (e.g., TLS handshake writes during inbound read),
+        // writes belong to the inbound phase and share read_deadline.
+        self.write_deadline.unwrap_or(self.read_deadline)
+    }
+
+    fn normalize_timeout<T>(res: std::io::Result<T>) -> std::io::Result<T> {
+        match res {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "direct connection deadline exceeded",
+                ))
+            }
+            other => other,
+        }
+    }
+}
+
+impl ResponseDeadline for DeadlineStream {
+    fn begin_response(&mut self) {
+        self.write_deadline = Some(std::time::Instant::now() + self.write_budget);
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = Self::remaining_for(self.read_deadline)?;
+        self.inner.set_read_timeout(Some(remaining))?;
+        Self::normalize_timeout(self.inner.read(buf))
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let remaining = Self::remaining_for(self.write_deadline())?;
+        self.inner.set_write_timeout(Some(remaining))?;
+        Self::normalize_timeout(self.inner.write(buf))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let remaining = Self::remaining_for(self.write_deadline())?;
+        self.inner.set_write_timeout(Some(remaining))?;
+        Self::normalize_timeout(self.inner.flush())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn accept_direct(
     cfg: direct_bind::Config,
@@ -310,6 +469,7 @@ fn accept_direct(
 ) {
     let cli: Arc<CliFn> = Arc::new(direct_bind::tailscale_cli);
     let audit_limiter = Arc::new(direct_bind::PreAuthAuditLimiter::new());
+    let conn_gate = DirectConnGate::new(DIRECT_MAX_CONCURRENT_CONNS);
     loop {
         let tls_ready = holder.read().unwrap_or_else(|p| p.into_inner()).is_some();
         if !tls_ready {
@@ -373,12 +533,17 @@ fn accept_direct(
                         eprintln!("direct-bind: refused non-tailnet peer {peer}");
                         continue;
                     }
-                    let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
-                    // Read the holder for every new connection so a renewed certificate is used
-                    // without dropping the listening socket or any connection already open.
+                    // Read the holder before acquiring a connection permit so unready TLS does not
+                    // log or count against the cap.
                     let tls_now = holder.read().unwrap_or_else(|p| p.into_inner()).clone();
                     let Some(tls_now) = tls_now else {
                         eprintln!("direct-bind: connection arrived before a certificate was ready");
+                        continue;
+                    };
+                    let Some(_permit) = conn_gate.try_acquire() else {
+                        eprintln!(
+                            "direct-bind: connection cap reached ({DIRECT_MAX_CONCURRENT_CONNS}); refusing peer {peer}"
+                        );
                         continue;
                     };
                     let conn = match ServerConnection::new(tls_now) {
@@ -388,7 +553,10 @@ fn accept_direct(
                             continue;
                         }
                     };
-                    let stream = StreamOwned::new(conn, tcp);
+                    let stream = StreamOwned::new(
+                        conn,
+                        DeadlineStream::new(tcp, DIRECT_READ_DEADLINE, DIRECT_WRITE_DEADLINE),
+                    );
                     let ctx = Arc::new(DirectCtx {
                         peer,
                         cfg: cfg.clone(),
@@ -403,6 +571,7 @@ fn accept_direct(
                     let ses = sessions.clone();
                     let tbl = table.clone();
                     thread::spawn(move || {
+                        let _permit = _permit;
                         if let Err(e) =
                             handle_conn(stream, reg, pol, &ses, false, Some(ctx), lease, &tbl)
                         {
@@ -720,7 +889,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn write_raw(
-    stream: &mut impl Write,
+    stream: &mut (impl Write + ResponseDeadline),
     status: u16,
     reason: &str,
     content_type: &str,
@@ -735,6 +904,7 @@ fn write_raw(
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");
+    stream.begin_response();
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
     let _ = stream.flush();
@@ -899,7 +1069,11 @@ pub(crate) fn mcp_route(
     }
 }
 
-fn handle_mcp(stream: &mut impl Write, req: &HttpRequest, sessions: &McpSessions) {
+fn handle_mcp(
+    stream: &mut (impl Write + ResponseDeadline),
+    req: &HttpRequest,
+    sessions: &McpSessions,
+) {
     let reply = mcp_route(
         &req.method,
         req.content_type.as_deref(),
@@ -931,7 +1105,13 @@ fn handle_mcp(stream: &mut impl Write, req: &HttpRequest, sessions: &McpSessions
     );
 }
 
-fn write_response(stream: &mut impl Write, status: u16, reason: &str, body: &str) {
+fn write_response(
+    stream: &mut (impl Write + ResponseDeadline),
+    status: u16,
+    reason: &str,
+    body: &str,
+) {
+    stream.begin_response();
     let response = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: application/json\r\n\
@@ -1192,7 +1372,7 @@ fn resume_grants_from(registry: &Registry, grants: Vec<store::Persisted>) {
 
 #[allow(clippy::too_many_arguments)]
 fn handle_conn(
-    stream: impl Read + Write,
+    stream: impl Read + Write + ResponseDeadline,
     registry: Registry,
     policy: Arc<AuthPolicy>,
     sessions: &McpSessions,
@@ -1217,7 +1397,7 @@ fn handle_conn(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_conn_with_pairing<F>(
-    mut stream: impl Read + Write,
+    mut stream: impl Read + Write + ResponseDeadline,
     registry: Registry,
     policy: Arc<AuthPolicy>,
     sessions: &McpSessions,
@@ -1652,13 +1832,13 @@ where
     }
 }
 
-fn bad_request(stream: &mut impl Write, message: &str) -> Result<(), String> {
+fn bad_request(stream: &mut (impl Write + ResponseDeadline), message: &str) -> Result<(), String> {
     let body = json!({ "error": message }).to_string();
     write_response(stream, 400, "Bad Request", &body);
     Ok(())
 }
 
-fn bad_gateway(stream: &mut impl Write, message: &str) -> Result<(), String> {
+fn bad_gateway(stream: &mut (impl Write + ResponseDeadline), message: &str) -> Result<(), String> {
     let body = json!({ "error": message }).to_string();
     write_response(stream, 502, "Bad Gateway", &body);
     Ok(())
@@ -1667,7 +1847,7 @@ fn bad_gateway(stream: &mut impl Write, message: &str) -> Result<(), String> {
 /// A lease rejection: the message, `max_ttl_secs` and `max_ttl_profile`. The limit names the profile
 /// whose ceiling it is, or `runtime` for the runtime's own cap, so a client can show it correctly.
 fn bad_request_with(
-    stream: &mut impl Write,
+    stream: &mut (impl Write + ResponseDeadline),
     message: &str,
     max_ttl_secs: u64,
     max_ttl_profile: &str,
@@ -1713,7 +1893,7 @@ fn extract_pairing_code(req: &HttpRequest) -> Option<String> {
 
 #[allow(clippy::too_many_arguments)]
 fn handle_pairing_attach<F>(
-    stream: &mut impl Write,
+    stream: &mut (impl Write + ResponseDeadline),
     body: &str,
     code: &str,
     registry: Registry,
@@ -1939,7 +2119,7 @@ fn parse_ttl_secs(val: &Value, max_ttl_secs: u64) -> Option<u64> {
 }
 
 fn handle_attach(
-    stream: &mut impl Write,
+    stream: &mut (impl Write + ResponseDeadline),
     body: &str,
     registry: Registry,
     principal: &str,
@@ -2167,7 +2347,7 @@ fn handle_attach(
 }
 
 fn handle_attachments(
-    stream: &mut impl Write,
+    stream: &mut (impl Write + ResponseDeadline),
     registry: Registry,
     lease: crate::lease_cap::Config,
 ) -> Result<(), String> {
@@ -2189,7 +2369,7 @@ fn handle_attachments(
 }
 
 fn handle_attachment(
-    stream: &mut impl Write,
+    stream: &mut (impl Write + ResponseDeadline),
     registry: Registry,
     grant_id: &str,
 ) -> Result<(), String> {
@@ -2207,7 +2387,7 @@ fn handle_attachment(
 }
 
 fn handle_delete_attachment(
-    stream: &mut impl Write,
+    stream: &mut (impl Write + ResponseDeadline),
     registry: Registry,
     table: &Arc<OwnerTable>,
     grant_id: &str,
@@ -3573,7 +3753,7 @@ mod direct_tests {
     }
 
     fn serve_one(
-        stream: impl Read + Write + Send + 'static,
+        stream: impl Read + Write + super::ResponseDeadline + Send + 'static,
         ctx: Arc<DirectCtx>,
     ) -> thread::JoinHandle<()> {
         let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
@@ -4256,6 +4436,253 @@ mod direct_tests {
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn direct_conn_gate_caps_concurrent_connections_and_releases_on_drop() {
+        let gate = DirectConnGate::new(DIRECT_MAX_CONCURRENT_CONNS);
+        assert_eq!(gate.active_count(), 0);
+        let mut permits = Vec::with_capacity(DIRECT_MAX_CONCURRENT_CONNS);
+        for i in 0..DIRECT_MAX_CONCURRENT_CONNS {
+            permits.push(gate.try_acquire().unwrap_or_else(|| panic!("slot {i}")));
+        }
+        assert_eq!(gate.active_count(), DIRECT_MAX_CONCURRENT_CONNS);
+        assert!(
+            gate.try_acquire().is_none(),
+            "65th connection must be capped"
+        );
+        let first = permits.pop().unwrap();
+        drop(first);
+        assert_eq!(gate.active_count(), DIRECT_MAX_CONCURRENT_CONNS - 1);
+        let replacement = gate.try_acquire().expect("slot freed after drop");
+        assert_eq!(gate.active_count(), DIRECT_MAX_CONCURRENT_CONNS);
+        drop(replacement);
+        drop(permits);
+        assert_eq!(gate.active_count(), 0);
+
+        let small = DirectConnGate::new(2);
+        let second = small.try_acquire().expect("slot 1");
+        let third = small.try_acquire().expect("slot 2");
+        assert!(small.try_acquire().is_none());
+        drop(second);
+        drop(third);
+        assert_eq!(small.active_count(), 0);
+    }
+
+    #[test]
+    fn direct_conn_gate_refuses_excess_concurrent_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gate = DirectConnGate::new(2);
+        let gate_srv = Arc::clone(&gate);
+        let handled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handled_srv = Arc::clone(&handled);
+        let (tx_two, rx_two) = std::sync::mpsc::channel();
+        let (tx_zero, rx_zero) = std::sync::mpsc::channel();
+
+        let srv = thread::spawn(move || {
+            let mut workers = Vec::new();
+            for idx in 0..4 {
+                let (tcp, _) = listener.accept().unwrap();
+                let Some(permit) = gate_srv.try_acquire() else {
+                    drop(tcp);
+                    continue;
+                };
+                if idx == 1 {
+                    let _ = tx_two.send(());
+                }
+                let handled = Arc::clone(&handled_srv);
+                let tx_zero = tx_zero.clone();
+                workers.push(thread::spawn(move || {
+                    struct NotifyOnDrop(std::sync::mpsc::Sender<()>);
+                    impl Drop for NotifyOnDrop {
+                        fn drop(&mut self) {
+                            let _ = self.0.send(());
+                        }
+                    }
+                    let _notify = NotifyOnDrop(tx_zero);
+                    let _permit = permit;
+                    handled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut stream =
+                        DeadlineStream::new(tcp, Duration::from_secs(5), Duration::from_secs(5));
+                    let mut buf = [0u8; 16];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(b"ok");
+                }));
+            }
+            for w in workers {
+                w.join().unwrap();
+            }
+        });
+
+        // Hold 2 connections open without closing them; wait deterministically for permit 2.
+        let c1 = TcpStream::connect(addr).unwrap();
+        let c2 = TcpStream::connect(addr).unwrap();
+        rx_two.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(gate.active_count(), 2);
+
+        // 3rd connection must be refused/closed immediately (Ok(0) EOF) without spawning a handler.
+        let mut c3 = TcpStream::connect(addr).unwrap();
+        c3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let c3_start = std::time::Instant::now();
+        let mut buf = [0u8; 8];
+        let n = c3.read(&mut buf).unwrap();
+        assert_eq!(n, 0, "excess connection should be closed immediately");
+        assert!(c3_start.elapsed() < Duration::from_millis(500));
+
+        // Release c1 and c2; wait deterministically until active_count drops to 0 before c4.
+        drop(c1);
+        drop(c2);
+        rx_zero.recv_timeout(Duration::from_secs(2)).unwrap();
+        rx_zero.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(gate.active_count(), 0);
+
+        let mut c4 = TcpStream::connect(addr).unwrap();
+        c4.write_all(b"hi").unwrap();
+        let mut out = Vec::new();
+        c4.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"ok");
+
+        srv.join().unwrap();
+        assert_eq!(handled.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(gate.active_count(), 0);
+    }
+
+    #[test]
+    fn direct_deadline_stream_enforces_total_deadline_across_slow_reads() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sender = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            for _ in 0..20 {
+                if s.write_all(b"x").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+        });
+
+        let tcp = TcpStream::connect(addr).unwrap();
+        let mut ds =
+            DeadlineStream::new(tcp, Duration::from_millis(150), Duration::from_millis(150));
+        let start = std::time::Instant::now();
+        let mut out = Vec::new();
+        let err = ds.read_to_end(&mut out).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        sender.join().unwrap();
+    }
+
+    #[test]
+    fn direct_deadline_stream_enforces_total_deadline_across_slow_writes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reader = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut drain = [0u8; 4096];
+            while let Ok(n) = s.read(&mut drain) {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+
+        let tcp = TcpStream::connect(addr).unwrap();
+        let mut ds = DeadlineStream::new(tcp, Duration::from_secs(5), Duration::from_millis(150));
+        ds.begin_response();
+        let start = std::time::Instant::now();
+        let mut succeeded = 0usize;
+        let mut got_err = None;
+        for _ in 0..20 {
+            match ds.write_all(b"chunk").and_then(|()| ds.flush()) {
+                Ok(()) => succeeded += 1,
+                Err(e) => {
+                    got_err = Some(e);
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        assert!(
+            succeeded >= 2,
+            "expected multiple small writes to succeed before cumulative deadline, got {succeeded}"
+        );
+        let err = got_err.expect("expected cumulative write deadline TimedOut");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        drop(ds);
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn direct_deadline_stream_allows_response_after_processing_overruns_read_deadline() {
+        // 1) Fast request + handler overrunning read_deadline -> fast-reading client receives response.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            s.write_all(b"ping").unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        });
+
+        let (server_tcp, _) = listener.accept().unwrap();
+        let mut ds = DeadlineStream::new(
+            server_tcp,
+            Duration::from_millis(80),
+            Duration::from_millis(300),
+        );
+        let mut req_buf = [0u8; 4];
+        ds.read_exact(&mut req_buf).unwrap();
+        assert_eq!(&req_buf, b"ping");
+
+        // Simulate synchronous tool execution exceeding the inbound read_deadline.
+        thread::sleep(Duration::from_millis(120));
+        write_raw(&mut ds, 200, "OK", "text/plain", b"done", &[]);
+        drop(ds);
+
+        let resp = client.join().unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp.ends_with("\r\n\r\ndone"));
+
+        // 2) Same overrun, but non-reading client still times out inside the response write budget.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let (tx_done, rx_done) = std::sync::mpsc::channel();
+        let slow_client = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr2).unwrap();
+            s.write_all(b"ping").unwrap();
+            let _ = rx_done.recv_timeout(Duration::from_secs(5));
+        });
+
+        let (server_tcp2, _) = listener2.accept().unwrap();
+        let mut ds2 = DeadlineStream::new(
+            server_tcp2,
+            Duration::from_millis(80),
+            Duration::from_millis(120),
+        );
+        let mut req_buf2 = [0u8; 4];
+        ds2.read_exact(&mut req_buf2).unwrap();
+        thread::sleep(Duration::from_millis(120));
+        ds2.begin_response();
+
+        let write_start = std::time::Instant::now();
+        let chunk = vec![b'x'; 256 * 1024];
+        let mut got_err = None;
+        for _ in 0..1024 {
+            if let Err(e) = ds2.write_all(&chunk) {
+                got_err = Some(e);
+                break;
+            }
+        }
+        let err = got_err.expect("expected non-reading client write to hit write_budget TimedOut");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(write_start.elapsed() < Duration::from_secs(2));
+        drop(ds2);
+        let _ = tx_done.send(());
+        slow_client.join().unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -4684,6 +5111,8 @@ mod short_lived_credentials_tests {
         read: Cursor<Vec<u8>>,
         written: Vec<u8>,
     }
+
+    impl super::ResponseDeadline for VecStream {}
 
     impl VecStream {
         fn new(raw: &str) -> Self {
