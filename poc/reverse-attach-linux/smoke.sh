@@ -64,18 +64,27 @@ wait_direct() {
   done
   return 1
 }
+SESSION_TOKEN=""
+mint_smoke_session() {
+  local resp
+  resp=$(curl -fsS -m 5 --cacert "$GRANTS_DIR/smoke.crt" \
+    -H "Authorization: Bearer smoke-token" \
+    -X POST https://100.64.0.1:18443/auth/token)
+  SESSION_TOKEN=$(printf '%s' "$resp" | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+}
 start_smoke_ra() {
   local extra="${1:-}"
   env PATH="$GRANTS_DIR/bin:$PATH" XDG_CONFIG_HOME="$GRANTS_DIR/cfg" XDG_STATE_HOME="$GRANTS_DIR" \
     MCP_DIRECT_BIND_PORT=18443 MCP_TOKEN=smoke-token MCP_DIRECT_AUDIT_FILE=off ${extra:+$extra} \
     $BIN >> "$RA_LOG" 2>&1 &
   RA=$!
-  wait_direct
+  wait_direct && mint_smoke_session
 }
 start_smoke_ra "MCP_UPSTREAM=browser=http://127.0.0.1:1/mcp"
 trap 'kill $MOCK $RA 2>/dev/null; [ "$ADDED_LO" = 1 ] && sudo -n ip addr del 100.64.0.1/32 dev lo 2>/dev/null || true; rm -rf "$GRANTS_DIR"' EXIT
 
-c() { curl -s -m 5 --cacert "$GRANTS_DIR/smoke.crt" -H "Authorization: Bearer smoke-token" "$@"; }
+c() { curl -s -m 5 --cacert "$GRANTS_DIR/smoke.crt" -H "Authorization: Bearer $SESSION_TOKEN" "$@"; }
+check "bootstrap token rejected on data plane (/attach)" "[[ \$(curl -s -m 5 --cacert \"$GRANTS_DIR/smoke.crt\" -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer smoke-token' https://100.64.0.1:18443/attach) == 401 ]]"
 state_of() { python3 -c 'import sys,json;print([g["state"] for g in json.load(sys.stdin)["grants"] if g["session"]==sys.argv[1]][0])' "$1"; }
 ended_of() { python3 -c 'import sys,json;print([g.get("ended","") for g in json.load(sys.stdin)["grants"] if g["session"]==sys.argv[1]][0])' "$1"; }
 

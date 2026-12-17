@@ -5,7 +5,9 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use sha2::{Digest, Sha256};
 
 use crate::http::HttpRequest;
 
@@ -147,6 +149,7 @@ pub(crate) fn rotate_token_file(path: &Path) -> Result<(), String> {
 pub(crate) struct AuthPolicy {
     token: RwLock<Option<String>>,
     token_file: Option<TokenFileWatcher>,
+    pub(crate) session_store: SessionTokenStore,
     // Retained for #[cfg(test)] conformance/auth_vectors.json (shared with Swift); always empty/false in from_env().
     allow_logins: Vec<String>,
     insecure_local: bool,
@@ -166,7 +169,7 @@ impl AuthPolicy {
         )
     }
 
-    fn from_env_values(
+    pub(crate) fn from_env_values(
         env_token: Option<&str>,
         env_token_file: Option<&str>,
         env_insecure: Option<&str>,
@@ -242,13 +245,15 @@ impl AuthPolicy {
         Ok(AuthPolicy {
             token: RwLock::new(token),
             token_file,
+            session_store: SessionTokenStore::default(),
             allow_logins,
             insecure_local,
             serve_identity,
         })
     }
 
-    fn current_token(&self) -> Option<String> {
+    pub(crate) fn refresh_and_get_token(&self) -> (Option<String>, bool) {
+        let mut rotated = false;
         if let Some(watcher) = &self.token_file {
             match fs::metadata(&watcher.path) {
                 Ok(meta) => {
@@ -277,6 +282,11 @@ impl AuthPolicy {
                                         let mut guard =
                                             self.token.write().unwrap_or_else(|p| p.into_inner());
                                         if guard.as_deref() != Some(trimmed.as_str()) {
+                                            if guard.is_some() {
+                                                rotated = true;
+                                                let gen_num = self.session_store.bump_generation();
+                                                eprintln!("auth: bootstrap token rotated; bumped session generation to {gen_num}");
+                                            }
                                             eprintln!(
                                                 "auth: reloaded rotated token from {}",
                                                 watcher.path.display()
@@ -314,7 +324,14 @@ impl AuthPolicy {
                 }
             }
         }
-        self.token.read().unwrap_or_else(|p| p.into_inner()).clone()
+        (
+            self.token.read().unwrap_or_else(|p| p.into_inner()).clone(),
+            rotated,
+        )
+    }
+
+    fn current_token(&self) -> Option<String> {
+        self.refresh_and_get_token().0
     }
 
     pub(crate) fn describe(&self) -> String {
@@ -331,6 +348,113 @@ impl AuthPolicy {
             out.push_str(" serve_identity=off");
         }
         out
+    }
+
+    pub(crate) fn extract_bearer_token(authorization: Option<&str>) -> Option<&str> {
+        let auth = authorization?;
+        const PREFIX: &str = "bearer ";
+        let head = auth.get(..PREFIX.len())?;
+        if !head.eq_ignore_ascii_case(PREFIX) {
+            return None;
+        }
+        auth.get(PREFIX.len()..)
+    }
+
+    /// Evaluates the identity portion of the policy on the direct tailnet listener using first-hand
+    /// WhoIs identity (user login or tagged-node identity), rejecting if it does not match
+    /// `verified_principal`.
+    pub(crate) fn decide_identity_only_direct(
+        &self,
+        whois_user: Option<&str>,
+        whois_node: Option<&str>,
+        verified_principal: &str,
+    ) -> Result<String, String> {
+        let expected = verified_principal.to_lowercase();
+        if let Some(user) = whois_user.map(str::trim).filter(|s| !s.is_empty()) {
+            let actual = user.to_lowercase();
+            if actual != expected {
+                return Err(format!(
+                    "token principal mismatch: expected {verified_principal}, got {actual}"
+                ));
+            }
+            return Ok(actual);
+        }
+        if let Some(node) = whois_node.map(str::trim).filter(|s| !s.is_empty()) {
+            let node_lc = node.to_lowercase();
+            let node_principal = format!("tailnet-node:{node_lc}");
+            if expected != node_lc && expected != node_principal {
+                return Err(format!(
+                    "token principal mismatch: expected {verified_principal}, got {node_principal}"
+                ));
+            }
+            return Ok(verified_principal.to_string());
+        }
+        Err(format!(
+            "token principal mismatch: expected {verified_principal}, got anonymous direct peer"
+        ))
+    }
+
+    /// Evaluates the identity portion of the policy after a short-lived session or capability token
+    /// has already been verified. Rejects if the resolved caller identity does not match `verified_principal`.
+    pub(crate) fn decide_identity_only(
+        &self,
+        ts_login: Option<&str>,
+        forwarded_for: bool,
+        peer_is_loopback: bool,
+        verified_principal: &str,
+    ) -> Result<String, String> {
+        let expected = verified_principal.to_lowercase();
+        let login_auth_effective = self.serve_identity && !self.allow_logins.is_empty();
+        if !login_auth_effective {
+            if let Some(login) = ts_login.map(str::to_lowercase) {
+                if login != expected {
+                    return Err(format!(
+                        "token principal mismatch: expected {verified_principal}, got {login}"
+                    ));
+                }
+            }
+            return Ok(verified_principal.to_string());
+        }
+        let login = ts_login.map(str::to_lowercase);
+        let via_tailscale = login.is_some() || forwarded_for;
+        let resolved = if peer_is_loopback && !via_tailscale {
+            if self.insecure_local {
+                "local".to_string()
+            } else {
+                return Err("loopback request missing Tailscale-User-Login".to_string());
+            }
+        } else {
+            match login {
+                Some(l) if self.allow_logins.iter().any(|allowed| allowed == &l) => l,
+                Some(l) => return Err(format!("login {l} not allowed")),
+                None => return Err("missing Tailscale-User-Login".to_string()),
+            }
+        };
+        if resolved != expected {
+            return Err(format!(
+                "token principal mismatch: expected {verified_principal}, got {resolved}"
+            ));
+        }
+        Ok(resolved)
+    }
+
+    /// Adapter from a parsed request to [`AuthPolicy::decide`], also capturing the current
+    /// `SessionTokenStore` generation under the bootstrap token read lock so an in-flight
+    /// `POST /auth/token` cannot mint under a post-rotation generation (F8).
+    pub(crate) fn check_with_generation(&self, req: &HttpRequest) -> Result<(String, u64), String> {
+        let _ = self.refresh_and_get_token();
+        let guard = self.token.read().unwrap_or_else(|p| p.into_inner());
+        let gen_num = self.session_store.current_generation();
+        match self.decide_with_token(
+            guard.as_deref(),
+            req.authorization.as_deref(),
+            req.ts_login.as_deref(),
+            req.forwarded_for.is_some(),
+            req.peer_is_loopback,
+        ) {
+            Decision::Allow(principal) => Ok((principal, gen_num)),
+            Decision::Deny(reason) => Err(reason),
+        }
     }
 
     /// Adapter from a parsed request to [`AuthPolicy::decide`].
@@ -361,6 +485,24 @@ impl AuthPolicy {
         forwarded: bool,
         remote_is_loopback: bool,
     ) -> Decision {
+        let token = self.current_token();
+        self.decide_with_token(
+            token.as_deref(),
+            authorization,
+            ts_login,
+            forwarded,
+            remote_is_loopback,
+        )
+    }
+
+    fn decide_with_token(
+        &self,
+        token: Option<&str>,
+        authorization: Option<&str>,
+        ts_login: Option<&str>,
+        forwarded: bool,
+        remote_is_loopback: bool,
+    ) -> Decision {
         let forwarded_login = ts_login.map(str::to_lowercase);
         let via_tailscale = forwarded_login.is_some() || forwarded;
         let login = if self.serve_identity {
@@ -368,11 +510,10 @@ impl AuthPolicy {
         } else {
             None
         };
-        let token = self.current_token();
         let local_ok = remote_is_loopback && !via_tailscale && self.insecure_local;
 
         if !self.serve_identity {
-            if let Some(expected) = token.as_deref() {
+            if let Some(expected) = token {
                 return Self::check_token_value(expected, authorization);
             }
             return if local_ok {
@@ -382,7 +523,7 @@ impl AuthPolicy {
             };
         }
 
-        if let Some(expected) = token.as_deref() {
+        if let Some(expected) = token {
             let Some(auth) = authorization else {
                 return Decision::Deny("missing Authorization header".into());
             };
@@ -452,6 +593,264 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+// ---------------------------------------------------------------------------
+// Short-lived session & capability tokens (openabdev/openab-computer#292 Phases 2-3)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TokenScope {
+    Session,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MintError {
+    InvalidTtl(String),
+    GenerationMismatch,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MintedToken {
+    pub(crate) token: String,
+    pub(crate) expires_in_secs: u64,
+    pub(crate) expires_at_epoch_secs: u64,
+    pub(crate) principal: String,
+    pub(crate) generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VerifiedToken {
+    pub(crate) principal: String,
+    pub(crate) scope: TokenScope,
+    pub(crate) generation: u64,
+    pub(crate) expires_at_epoch_secs: u64,
+}
+
+struct SessionEntry {
+    digest: [u8; 32],
+    principal: String,
+    scope: TokenScope,
+    expires_at_epoch_secs: u64,
+    generation: u64,
+}
+
+struct SessionStoreState {
+    generation: u64,
+    entries: Vec<SessionEntry>,
+}
+
+pub(crate) struct SessionTokenStore {
+    pub(crate) default_session_ttl_secs: u64,
+    pub(crate) max_session_ttl_secs: u64,
+    max_entries: usize,
+    state: Mutex<SessionStoreState>,
+}
+
+impl Default for SessionTokenStore {
+    fn default() -> Self {
+        let max_ttl = std::env::var("MCP_SESSION_MAX_TTL_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v >= 1)
+            .unwrap_or(3600);
+        Self::new(900.min(max_ttl), max_ttl, 2048)
+    }
+}
+
+impl SessionTokenStore {
+    pub(crate) fn new(
+        default_session_ttl_secs: u64,
+        max_session_ttl_secs: u64,
+        max_entries: usize,
+    ) -> Self {
+        Self {
+            default_session_ttl_secs: default_session_ttl_secs.max(1),
+            max_session_ttl_secs: max_session_ttl_secs.max(1),
+            max_entries: max_entries.max(1),
+            state: Mutex::new(SessionStoreState {
+                generation: 1,
+                entries: Vec::new(),
+            }),
+        }
+    }
+
+    fn now_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(u64::MAX)
+    }
+
+    pub(crate) fn current_generation(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .generation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mint_session(
+        &self,
+        principal: &str,
+        ttl_secs: Option<u64>,
+    ) -> Result<MintedToken, String> {
+        self.mint_session_for_generation(principal, ttl_secs, None)
+            .map_err(|e| match e {
+                MintError::InvalidTtl(msg) => msg,
+                MintError::GenerationMismatch => "bootstrap token rotated during mint".to_string(),
+            })
+    }
+
+    pub(crate) fn mint_session_for_generation(
+        &self,
+        principal: &str,
+        ttl_secs: Option<u64>,
+        expected_generation: Option<u64>,
+    ) -> Result<MintedToken, MintError> {
+        let now = Self::now_secs();
+        let ttl = ttl_secs.unwrap_or(self.default_session_ttl_secs);
+        if ttl == 0 || ttl > self.max_session_ttl_secs {
+            return Err(MintError::InvalidTtl(format!(
+                "ttl_secs must be in 1..={}",
+                self.max_session_ttl_secs
+            )));
+        }
+        let expires_at = now.saturating_add(ttl);
+        self.insert_at_expected_generation(
+            principal,
+            TokenScope::Session,
+            expires_at,
+            now,
+            expected_generation,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_at(
+        &self,
+        principal: &str,
+        scope: TokenScope,
+        expires_at_epoch_secs: u64,
+        now_secs: u64,
+    ) -> MintedToken {
+        self.insert_at_expected_generation(principal, scope, expires_at_epoch_secs, now_secs, None)
+            .expect("unconditional insert_at cannot fail generation check")
+    }
+
+    fn insert_at_expected_generation(
+        &self,
+        principal: &str,
+        scope: TokenScope,
+        expires_at_epoch_secs: u64,
+        now_secs: u64,
+        expected_generation: Option<u64>,
+    ) -> Result<MintedToken, MintError> {
+        let token = generate_hex_token();
+        let digest = sha256_bytes(token.as_bytes());
+
+        let gen_num = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let gen_num = guard.generation;
+            if let Some(expected) = expected_generation {
+                if gen_num != expected {
+                    return Err(MintError::GenerationMismatch);
+                }
+            }
+            guard
+                .entries
+                .retain(|e| e.generation == gen_num && e.expires_at_epoch_secs > now_secs);
+            if guard.entries.len() >= self.max_entries {
+                let drain = guard.entries.len() - self.max_entries + 1;
+                guard.entries.drain(0..drain);
+            }
+            guard.entries.push(SessionEntry {
+                digest,
+                principal: principal.to_string(),
+                scope,
+                expires_at_epoch_secs,
+                generation: gen_num,
+            });
+            gen_num
+        };
+
+        Ok(MintedToken {
+            token,
+            expires_in_secs: expires_at_epoch_secs.saturating_sub(now_secs),
+            expires_at_epoch_secs,
+            principal: principal.to_string(),
+            generation: gen_num,
+        })
+    }
+
+    pub(crate) fn verify(&self, token: &str) -> Option<VerifiedToken> {
+        self.verify_at(token, Self::now_secs())
+    }
+
+    pub(crate) fn verify_at(&self, token: &str, now_secs: u64) -> Option<VerifiedToken> {
+        if token.is_empty() {
+            return None;
+        }
+        let candidate = sha256_bytes(token.as_bytes());
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let gen_num = guard.generation;
+        guard
+            .entries
+            .retain(|e| e.generation == gen_num && e.expires_at_epoch_secs > now_secs);
+        let mut matched: Option<VerifiedToken> = None;
+        for entry in guard.entries.iter() {
+            if entry.generation == gen_num
+                && entry.expires_at_epoch_secs > now_secs
+                && constant_time_eq(&candidate, &entry.digest)
+            {
+                matched = Some(VerifiedToken {
+                    principal: entry.principal.clone(),
+                    scope: entry.scope.clone(),
+                    generation: entry.generation,
+                    expires_at_epoch_secs: entry.expires_at_epoch_secs,
+                });
+            }
+        }
+        matched
+    }
+
+    pub(crate) fn revoke(&self, token: &str) -> bool {
+        if token.is_empty() {
+            return false;
+        }
+        let candidate = sha256_bytes(token.as_bytes());
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let before = guard.entries.len();
+        guard
+            .entries
+            .retain(|e| !constant_time_eq(&candidate, &e.digest));
+        guard.entries.len() < before
+    }
+
+    pub(crate) fn bump_generation(&self) -> u64 {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.generation = guard.generation.saturating_add(1);
+        guard.entries.clear();
+        guard.generation
+    }
+}
+
+fn generate_hex_token() -> String {
+    let mut raw = [0u8; 32];
+    let mut f = fs::File::open("/dev/urandom").expect("open /dev/urandom");
+    f.read_exact(&mut raw).expect("read /dev/urandom");
+    let mut out = String::with_capacity(64);
+    for b in raw {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize().into()
 }
 
 #[cfg(test)]
@@ -758,5 +1157,107 @@ mod direct_only_auth_tests {
             0o644
         );
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod session_store_tests {
+    use super::*;
+
+    #[test]
+    fn session_store_verifies_expires_and_bumps_generation() {
+        let store = SessionTokenStore::new(60, 300, 16);
+        let minted = store.insert_at("alice@example.com", TokenScope::Session, 1060, 1000);
+        assert_eq!(minted.token.len(), 64);
+        assert_eq!(minted.expires_in_secs, 60);
+
+        let verified = store.verify_at(&minted.token, 1059).unwrap();
+        assert_eq!(verified.principal, "alice@example.com");
+        assert_eq!(verified.scope, TokenScope::Session);
+
+        // Expired at 1060.
+        assert!(store.verify_at(&minted.token, 1060).is_none());
+
+        // Generation bump revokes active tokens.
+        let minted2 = store.insert_at("alice@example.com", TokenScope::Session, 2000, 1000);
+        assert!(store.verify_at(&minted2.token, 1001).is_some());
+        let gen2 = store.bump_generation();
+        assert_eq!(gen2, 2);
+        assert!(store.verify_at(&minted2.token, 1001).is_none());
+    }
+
+    #[test]
+    fn session_store_concurrent_bump_insert_verify_no_toctou_race() {
+        use std::sync::{Arc, Barrier};
+
+        const INSERTERS: usize = 6;
+        const ROUNDS: usize = 400;
+        let now = 1_700_000_000u64;
+        let store = Arc::new(SessionTokenStore::new(60, 300, 2048));
+
+        for _round in 0..ROUNDS {
+            let start = Arc::new(Barrier::new(INSERTERS + 1));
+            let mut handles = Vec::with_capacity(INSERTERS);
+            for _ in 0..INSERTERS {
+                let st = Arc::clone(&store);
+                let b = Arc::clone(&start);
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    let minted =
+                        st.insert_at("alice@example.com", TokenScope::Session, now + 60, now);
+                    let _ = st.verify_at(&minted.token, now);
+                    minted
+                }));
+            }
+
+            start.wait();
+            let post_bump_gen = store.bump_generation();
+
+            let minted_tokens: Vec<MintedToken> =
+                handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+            for minted in minted_tokens {
+                if minted.generation < post_bump_gen {
+                    assert!(
+                        store.verify_at(&minted.token, now).is_none(),
+                        "pre-bump token (gen {}) verified after bump to gen {}",
+                        minted.generation,
+                        post_bump_gen
+                    );
+                } else {
+                    assert!(
+                        store.verify_at(&minted.token, now).is_some(),
+                        "post-bump token (gen {}) was lost after bump to gen {}",
+                        minted.generation,
+                        post_bump_gen
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mint_session_rejects_out_of_range_ttl_fail_fast() {
+        let store = SessionTokenStore::new(60, 300, 16);
+        assert!(store.mint_session("alice@example.com", Some(0)).is_err());
+        assert!(store.mint_session("alice@example.com", Some(301)).is_err());
+        let ok_max = store.mint_session("alice@example.com", Some(300)).unwrap();
+        assert_eq!(ok_max.expires_in_secs, 300);
+        let ok_default = store.mint_session("alice@example.com", None).unwrap();
+        assert_eq!(ok_default.expires_in_secs, 60);
+    }
+
+    #[test]
+    fn extract_bearer_token_handles_non_ascii_without_panicking() {
+        assert_eq!(AuthPolicy::extract_bearer_token(Some("éééé")), None);
+        assert_eq!(AuthPolicy::extract_bearer_token(Some("Bearerééé")), None);
+        assert_eq!(
+            AuthPolicy::extract_bearer_token(Some("Bearer ééé")),
+            Some("ééé")
+        );
+        assert_eq!(
+            AuthPolicy::extract_bearer_token(Some("bEaReR tok123")),
+            Some("tok123")
+        );
     }
 }

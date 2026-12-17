@@ -1,0 +1,94 @@
+{
+  "description": "Shared POST /auth/token HTTP TTL parsing and validation vectors (F10 parity across Swift and Rust).",
+  "max_session_ttl_secs": 3600,
+  "default_session_ttl_secs": 900,
+  "cases": [
+    {
+      "name": "empty_body",
+      "body": "",
+      "expected_status": 200,
+      "expected_expires_in_secs": 900
+    },
+    {
+      "name": "whitespace_body",
+      "body": "  \n\t ",
+      "expected_status": 200,
+      "expected_expires_in_secs": 900
+    },
+    {
+      "name": "missing_ttl",
+      "body": "{}",
+      "expected_status": 200,
+      "expected_expires_in_secs": 900
+    },
+    {
+      "name": "null_ttl",
+      "body": "{\"ttl_secs\":null}",
+      "expected_status": 400
+    },
+    {
+      "name": "zero_ttl",
+      "body": "{\"ttl_secs\":0}",
+      "expected_status": 400
+    },
+    {
+      "name": "negative_ttl",
+      "body": "{\"ttl_secs\":-1}",
+      "expected_status": 400
+    },
+    {
+      "name": "min_ttl",
+      "body": "{\"ttl_secs\":1}",
+      "expected_status": 200,
+      "expected_expires_in_secs": 1
+    },
+    {
+      "name": "integral_float_1",
+      "body": "{\"ttl_secs\":1.0}",
+      "expected_status": 200,
+      "expected_expires_in_secs": 1
+    },
+    {
+      "name": "integral_float_600",
+      "body": "{\"ttl_secs\":600.0}",
+      "expected_status": 200,
+      "expected_expires_in_secs": 600
+    },
+    {
+      "name": "fractional_ttl",
+      "body": "{\"ttl_secs\":1.5}",
+      "expected_status": 400
+    },
+    {
+      "name": "max_ttl",
+      "body": "{\"ttl_secs\":3600}",
+      "expected_status": 200,
+      "expected_expires_in_secs": 3600
+    },
+    {
+      "name": "over_max_ttl",
+      "body": "{\"ttl_secs\":3601}",
+      "expected_status": 400
+    },
+    {
+      "name": "string_ttl",
+      "body": "{\"ttl_secs\":\"60\"}",
+      "expected_status": 400
+    },
+    {
+      "name": "oversized_ttl",
+      "body": "{\"ttl_secs\":999999999999999999999999}",
+      "expected_status": 400
+    },
+    {
+      "name": "non_object_body",
+      "body": "[]",
+      "expected_status": 400
+    },
+    {
+      "name": "invalid_json_body",
+      "body": "{",
+      "expected_status": 400
+    }
+  ]
+}

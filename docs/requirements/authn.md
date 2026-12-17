@@ -77,7 +77,52 @@ oab-computer rotate-token --token-file ~/.config/oab-computer/token
 # Daemon args: … --allow-login <email> --token-file ~/.config/oab-computer/token
 ```
 
-See also the Phases 2–3 design note for demoting this per-node bearer to a bootstrap credential that mints short-lived session and scoped capability tokens: [`short-lived-credentials.md`](../designs/short-lived-credentials.md).
+See also the Phases 2–3 design note: [`short-lived-credentials.md`](../designs/short-lived-credentials.md).
+
+1. **Short-lived session tokens (`POST /auth/token`, Phase 2):** When a static bearer is configured (`--token` / `--token-file` or `MCP_TOKEN` / `MCP_TOKEN_FILE`), it acts strictly as a **bootstrap credential** for `POST /auth/token`. Both checks (bootstrap bearer + first-hand `tailscale whois` / `--allow-login`) must pass before `SessionTokenStore` (`SessionTokenStore.swift`, `auth.rs`) mints a 256-bit opaque session token (64 lowercase hex chars, default `900` s TTL, max `3600` s or `MCP_SESSION_MAX_TTL_SECS`, clamping the default to `min(900, max)` and ignoring invalid/`< 1` values). Only the SHA-256 digest, owning principal, scope, expiry, and daemon generation are kept in memory; plaintext is returned once and never stored.
+2. **Data-plane separation & revocation:** Data-plane endpoints (`/mcp`, `/attach`, `/connect-room`) accept only active minted tokens matched by principal and constant-time digest, and reject the raw bootstrap credential with `401 Unauthorized`. `DELETE /auth/token` revokes the caller's current session token. Rotating the bootstrap file via `oab-computer rotate-token` bumps the daemon's token generation on the next live-reload check (and rejects any in-flight mint authenticated under the prior generation), immediately revoking all prior-generation minted tokens. Restarting the daemon clears the in-memory store, and legitimate clients transparently re-mint at `POST /auth/token`.
+3. **Scoped `/attach` capability tokens (Phase 3):** Planned separately from Phase 2; see [`short-lived-credentials.md`](../designs/short-lived-credentials.md).
+
+### Minting flow (bootstrap → WhoIs → short-lived token)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client (Connect / Caller)
+    participant D as oab-computer (Swift / Rust)
+    participant W as tailscaled WhoIs
+    participant S as SessionTokenStore (In-Memory SHA-256)
+
+    C->>D: POST /auth/token (Authorization: Bearer <bootstrap>)
+    D->>D: Verify bootstrap credential & snapshot generation
+    D->>W: First-hand WhoIs lookup by peer IP
+    W-->>D: Verified login / node identity
+    D->>S: Store sha256(token), principal, TTL (reject if generation bumped)
+    D-->>C: 200 OK { token, expires_in_secs, expires_at, principal, generation }
+
+    C->>D: POST /mcp or POST /attach (Authorization: Bearer <short-lived>)
+    D->>S: Constant-time sha256 match && !expired && gen == current
+    S-->>D: Verified principal
+    D->>D: Verify caller WhoIs / login matches token principal
+    D-->>C: 200 OK / 202 Accepted (served)
+
+    C->>D: POST /mcp or POST /attach (Authorization: Bearer <bootstrap>)
+    D-->>C: 401 Unauthorized (bootstrap rejected on data plane)
+```
+
+### Minted token lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> minted: POST /auth/token succeeds
+    minted --> active: SHA-256 digest stored with TTL, principal & generation
+    active --> expired: TTL elapses (900s default, 3600s max)
+    active --> revoked: Generation bump (rotate-token live reload)
+    active --> revoked: Explicit revoke (DELETE /auth/token)
+    active --> revoked: Daemon restart (in-memory store cleared)
+    expired --> [*]
+    revoked --> [*]
+```
 
 **Distribution.** The menu bar gains a "Copy Token" action (and shows a masked form) so a human
 at the Mac can copy the token and paste it into Connect. The token is never logged or shown in

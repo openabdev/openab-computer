@@ -404,19 +404,21 @@ If a `browser signin` window is still open, `browser status` shows `unix_outside
 alarm that fails closed; close the sign-in window and run `status` again.
 
 ```sh
-TOKEN=$(ssh <host> 'cat ~/.config/oab-computer/token')
+BOOTSTRAP_TOKEN=$(ssh <host> 'cat ~/.config/oab-computer/token')
 U=https://<host>.<tailnet>.ts.net:8444
+SESSION_TOKEN=$(curl -fsS -X POST $U/auth/token -H "Authorization: Bearer $BOOTSTRAP_TOKEN" \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
 H='Content-Type: application/json'
 # 1. the tool list: prints 32 (the browser_* names)
-curl -s -X POST $U/mcp -H "Authorization: Bearer $TOKEN" -H "$H" \
+curl -s -X POST $U/mcp -H "Authorization: Bearer $SESSION_TOKEN" -H "$H" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
   | python3 -c 'import sys,json;n=[t["name"] for t in json.load(sys.stdin)["result"]["tools"]];print(sum(x.startswith("browser_") for x in n))'
 # 2. a navigation: prints (False, False)
-curl -s -X POST $U/mcp -H "Authorization: Bearer $TOKEN" -H "$H" \
+curl -s -X POST $U/mcp -H "Authorization: Bearer $SESSION_TOKEN" -H "$H" \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"browser_navigate","arguments":{"url":"about:blank"}}}' \
   | python3 -c 'import sys,json;d=json.load(sys.stdin);print(("error" in d, d.get("result",{}).get("isError", False)))'
 # 3. which backend serves: prints the browser object
-curl -s -X POST $U/mcp -H "Authorization: Bearer $TOKEN" -H "$H" \
+curl -s -X POST $U/mcp -H "Authorization: Bearer $SESSION_TOKEN" -H "$H" \
   -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sys_info","arguments":{}}}' \
   | python3 -c 'import sys,json;d=json.load(sys.stdin);print(json.loads(d["result"]["content"][0]["text"])["browser"])'
 ```

@@ -226,19 +226,45 @@ impl DirectAuditEvent {
     }
 }
 
-/// Resolves peer identity, emits the stderr line, appends the JSONL audit record, and returns
-/// whether the request should be served (`false` for pre-auth `NotFound`/`Deny`; for `Allow`,
-/// `true` unless `WhoIsMode::Enforce` denies the resolved identity).
-fn audit_direct(
+fn direct_principal(id: Option<&direct_bind::Identity>) -> Option<String> {
+    let id = id?;
+    if let Some(user) = id.user.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(user.to_lowercase());
+    }
+    if !id.node.trim().is_empty() {
+        return Some(format!("tailnet-node:{}", id.node.trim().to_lowercase()));
+    }
+    None
+}
+
+fn emit_direct_audit(
+    ctx: &DirectCtx,
+    id: Option<&direct_bind::Identity>,
+    served: bool,
+    event: DirectAuditEvent,
+) {
+    let (line, record) = direct_bind::audit_record(
+        &ctx.peer.to_string(),
+        id,
+        &ctx.cfg,
+        served,
+        event.as_str(),
+        now_epoch_secs(),
+    );
+    eprintln!("{line}");
+    append_audit(ctx.audit_path.as_deref(), &record, ctx.audit_max_bytes);
+}
+
+fn audit_direct_with_identity(
     ctx: &DirectCtx,
     identity_mode: DirectIdentityMode,
     rate_limit: DirectAuditRateLimit,
     event: DirectAuditEvent,
-) -> bool {
+) -> (bool, Option<direct_bind::Identity>) {
     if matches!(rate_limit, DirectAuditRateLimit::PreAuth)
         && !ctx.audit_limiter.allow(ctx.peer.ip())
     {
-        return false;
+        return (false, None);
     }
     let id = match identity_mode {
         DirectIdentityMode::CachedOnly => ctx.whois.lookup_cached(ctx.peer.ip()),
@@ -251,17 +277,20 @@ fn audit_direct(
         }
         DirectAuditEvent::NotFound | DirectAuditEvent::Deny => false,
     };
-    let (line, record) = direct_bind::audit_record(
-        &ctx.peer.to_string(),
-        id.as_ref(),
-        &ctx.cfg,
-        served,
-        event.as_str(),
-        now_epoch_secs(),
-    );
-    eprintln!("{line}");
-    append_audit(ctx.audit_path.as_deref(), &record, ctx.audit_max_bytes);
-    served
+    emit_direct_audit(ctx, id.as_ref(), served, event);
+    (served, id)
+}
+
+/// Resolves peer identity, emits the stderr line, appends the JSONL audit record, and returns
+/// whether the request should be served (`false` for pre-auth `NotFound`/`Deny`; for `Allow`,
+/// `true` unless `WhoIsMode::Enforce` denies the resolved identity).
+fn audit_direct(
+    ctx: &DirectCtx,
+    identity_mode: DirectIdentityMode,
+    rate_limit: DirectAuditRateLimit,
+    event: DirectAuditEvent,
+) -> bool {
+    audit_direct_with_identity(ctx, identity_mode, rate_limit, event).0
 }
 
 /// Accept loop for the standalone listener. Binding and certificate startup are retried inside
@@ -1247,7 +1276,10 @@ where
     // Direct listener: an unknown path is a 404 before the auth check (owner decision, path-first).
     // Never spawn `tailscale whois` or append unbounded audit lines on unauthenticated paths.
     if let Some(ctx) = direct.as_deref() {
-        let known = route == "/mcp" || route == "/attach" || route.starts_with("/attach/");
+        let known = route == "/mcp"
+            || route == "/auth/token"
+            || route == "/attach"
+            || route.starts_with("/attach/");
         if !known {
             audit_direct(
                 ctx,
@@ -1330,9 +1362,153 @@ where
         }
     }
 
-    let principal = match policy.check(&req) {
-        Ok(principal) => principal,
-        Err(reason) => {
+    if route == "/auth/token" {
+        if req.method == "DELETE" {
+            let revoked =
+                crate::auth::AuthPolicy::extract_bearer_token(req.authorization.as_deref())
+                    .is_some_and(|tok| policy.session_store.revoke(tok));
+            if !revoked {
+                if let Some(ctx) = direct.as_deref() {
+                    audit_direct(
+                        ctx,
+                        DirectIdentityMode::CachedOnly,
+                        DirectAuditRateLimit::PreAuth,
+                        DirectAuditEvent::Deny,
+                    );
+                }
+                write_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    "{\"error\":\"unauthorized\"}",
+                );
+                return Ok(());
+            }
+            if let Some(ctx) = direct.as_deref() {
+                audit_direct(
+                    ctx,
+                    DirectIdentityMode::FreshLookup,
+                    DirectAuditRateLimit::Unbounded,
+                    DirectAuditEvent::Allow,
+                );
+            }
+            write_raw(&mut stream, 204, "No Content", "text/plain", b"", &[]);
+            return Ok(());
+        }
+
+        let (mut principal, auth_gen) = match policy.check_with_generation(&req) {
+            Ok(pair) => pair,
+            Err(reason) => {
+                if let Some(ctx) = direct.as_deref() {
+                    audit_direct(
+                        ctx,
+                        DirectIdentityMode::CachedOnly,
+                        DirectAuditRateLimit::PreAuth,
+                        DirectAuditEvent::Deny,
+                    );
+                }
+                eprintln!("deny {} {} : {reason}", req.method, route);
+                write_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    "{\"error\":\"unauthorized\"}",
+                );
+                return Ok(());
+            }
+        };
+        if let Some(ctx) = direct.as_deref() {
+            let (served, id) = audit_direct_with_identity(
+                ctx,
+                DirectIdentityMode::FreshLookup,
+                DirectAuditRateLimit::Unbounded,
+                DirectAuditEvent::Allow,
+            );
+            if !served {
+                write_response(&mut stream, 403, "Forbidden", "{\"error\":\"forbidden\"}");
+                return Ok(());
+            }
+            let Some(bound) = direct_principal(id.as_ref()) else {
+                eprintln!(
+                    "deny {} {} : whois identity unavailable for direct mint",
+                    req.method, route
+                );
+                write_response(&mut stream, 403, "Forbidden", "{\"error\":\"forbidden\"}");
+                return Ok(());
+            };
+            principal = bound;
+        }
+        if req.method != "POST" {
+            write_response(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                "{\"error\":\"method not allowed\"}",
+            );
+            return Ok(());
+        }
+        let mut requested_ttl: Option<u64> = None;
+        if !req.body.trim().is_empty() {
+            let parsed: Value = match serde_json::from_str::<Value>(&req.body) {
+                Ok(v) if v.is_object() => v,
+                _ => return bad_request(&mut stream, "body must be a JSON object"),
+            };
+            if let Some(ttl_val) = parsed.get("ttl_secs") {
+                match parse_ttl_secs(ttl_val, policy.session_store.max_session_ttl_secs) {
+                    Some(t) => requested_ttl = Some(t),
+                    None => {
+                        return bad_request(
+                            &mut stream,
+                            &format!(
+                                "ttl_secs must be in 1..={}",
+                                policy.session_store.max_session_ttl_secs
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        // Re-check token file before minting so a file rotation during WhoIs bumps generation
+        // and prevents the in-flight request from minting under the pre-rotation generation (F8).
+        let _ = policy.refresh_and_get_token();
+        let minted = match policy.session_store.mint_session_for_generation(
+            &principal,
+            requested_ttl,
+            Some(auth_gen),
+        ) {
+            Ok(m) => m,
+            Err(crate::auth::MintError::GenerationMismatch) => {
+                eprintln!(
+                    "deny {} {} : bootstrap token rotated during mint",
+                    req.method, route
+                );
+                write_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    "{\"error\":\"unauthorized\"}",
+                );
+                return Ok(());
+            }
+            Err(crate::auth::MintError::InvalidTtl(msg)) => return bad_request(&mut stream, &msg),
+        };
+        let payload = json!({
+            "token": minted.token,
+            "token_type": "Bearer",
+            "expires_in_secs": minted.expires_in_secs,
+            "expires_at": crate::attach::format_iso8601_utc(minted.expires_at_epoch_secs),
+            "principal": minted.principal,
+            "generation": minted.generation,
+        });
+        write_response(&mut stream, 200, "OK", &payload.to_string());
+        return Ok(());
+    }
+
+    let (bootstrap_opt, _) = policy.refresh_and_get_token();
+    let principal = if let Some(bootstrap) = bootstrap_opt {
+        let presented = crate::auth::AuthPolicy::extract_bearer_token(req.authorization.as_deref());
+        let verified = presented.and_then(|tok| policy.session_store.verify(tok));
+        let Some(verified) = verified else {
             if let Some(ctx) = direct.as_deref() {
                 audit_direct(
                     ctx,
@@ -1341,6 +1517,13 @@ where
                     DirectAuditEvent::Deny,
                 );
             }
+            let reason = if presented
+                .is_some_and(|p| crate::auth::constant_time_eq(p.as_bytes(), bootstrap.as_bytes()))
+            {
+                "bootstrap credential rejected on data plane; mint a session token via POST /auth/token"
+            } else {
+                "missing, expired, or invalid session token"
+            };
             eprintln!("deny {} {} : {reason}", req.method, route);
             write_response(
                 &mut stream,
@@ -1349,20 +1532,86 @@ where
                 "{\"error\":\"unauthorized\"}",
             );
             return Ok(());
+        };
+        if let Some(ctx) = direct.as_deref() {
+            let id = ctx.whois.lookup(ctx.peer.ip());
+            let (whois_allowed, _) = direct_bind::binding_decision(id.as_ref(), &ctx.cfg);
+            if ctx.cfg.mode == WhoIsMode::Enforce && !whois_allowed {
+                emit_direct_audit(ctx, id.as_ref(), false, DirectAuditEvent::Allow);
+                write_response(&mut stream, 403, "Forbidden", "{\"error\":\"forbidden\"}");
+                return Ok(());
+            }
+            match policy.decide_identity_only_direct(
+                id.as_ref().and_then(|i| i.user.as_deref()),
+                id.as_ref().map(|i| i.node.as_str()),
+                &verified.principal,
+            ) {
+                Ok(p) => {
+                    emit_direct_audit(ctx, id.as_ref(), true, DirectAuditEvent::Allow);
+                    p
+                }
+                Err(reason) => {
+                    emit_direct_audit(ctx, id.as_ref(), false, DirectAuditEvent::Deny);
+                    eprintln!("deny {} {} : {reason}", req.method, route);
+                    write_response(&mut stream, 403, "Forbidden", "{\"error\":\"forbidden\"}");
+                    return Ok(());
+                }
+            }
+        } else {
+            match policy.decide_identity_only(
+                req.ts_login.as_deref(),
+                req.forwarded_for.is_some(),
+                req.peer_is_loopback,
+                &verified.principal,
+            ) {
+                Ok(p) => p,
+                Err(reason) => {
+                    eprintln!("deny {} {} : {reason}", req.method, route);
+                    write_response(
+                        &mut stream,
+                        401,
+                        "Unauthorized",
+                        "{\"error\":\"unauthorized\"}",
+                    );
+                    return Ok(());
+                }
+            }
         }
+    } else {
+        let principal = match policy.check(&req) {
+            Ok(principal) => principal,
+            Err(reason) => {
+                if let Some(ctx) = direct.as_deref() {
+                    audit_direct(
+                        ctx,
+                        DirectIdentityMode::CachedOnly,
+                        DirectAuditRateLimit::PreAuth,
+                        DirectAuditEvent::Deny,
+                    );
+                }
+                eprintln!("deny {} {} : {reason}", req.method, route);
+                write_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    "{\"error\":\"unauthorized\"}",
+                );
+                return Ok(());
+            }
+        };
+        if let Some(ctx) = direct.as_deref() {
+            if !audit_direct(
+                ctx,
+                DirectIdentityMode::FreshLookup,
+                DirectAuditRateLimit::Unbounded,
+                DirectAuditEvent::Allow,
+            ) {
+                write_response(&mut stream, 403, "Forbidden", "{\"error\":\"forbidden\"}");
+                return Ok(());
+            }
+        }
+        principal
     };
-
-    if let Some(ctx) = direct.as_deref() {
-        if !audit_direct(
-            ctx,
-            DirectIdentityMode::FreshLookup,
-            DirectAuditRateLimit::Unbounded,
-            DirectAuditEvent::Allow,
-        ) {
-            write_response(&mut stream, 403, "Forbidden", "{\"error\":\"forbidden\"}");
-            return Ok(());
-        }
-    }
 
     match (req.method.as_str(), route.as_str()) {
         (_, "/mcp") => {
@@ -1675,6 +1924,18 @@ where
             Ok(500)
         }
     }
+}
+
+fn parse_ttl_secs(val: &Value, max_ttl_secs: u64) -> Option<u64> {
+    if let Some(u) = val.as_u64() {
+        return (1..=max_ttl_secs).contains(&u).then_some(u);
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() && f.fract() == 0.0 && f >= 1.0 && f <= max_ttl_secs as f64 {
+            return Some(f as u64);
+        }
+    }
+    None
 }
 
 fn handle_attach(
@@ -3430,7 +3691,7 @@ mod direct_tests {
         };
         write!(
             stream,
-            "GET /attach HTTP/1.1\r\nHost: x\r\n{auth}Content-Length: 0\r\nConnection: close\r\n\r\n"
+            "POST /auth/token HTTP/1.1\r\nHost: x\r\n{auth}Content-Length: 0\r\nConnection: close\r\n\r\n"
         )
         .unwrap();
     }
@@ -4098,8 +4359,22 @@ mod owner_pairing_http_tests {
     where
         F: Fn() -> Option<String>,
     {
+        let policy =
+            Arc::new(AuthPolicy::new(Some("tok-1".to_string()), Vec::new(), false).unwrap());
+        let effective_bearer = bearer.map(|t| {
+            if t == "tok-1" {
+                policy
+                    .session_store
+                    .mint_session("alice@example.com", None)
+                    .unwrap()
+                    .token
+            } else {
+                t.to_string()
+            }
+        });
         let raw_body = body.to_string();
-        let auth_hdr = bearer
+        let auth_hdr = effective_bearer
+            .as_deref()
             .map(|t| format!("Authorization: Bearer {t}\r\n"))
             .unwrap_or_default();
         let raw_req = format!(
@@ -4114,8 +4389,6 @@ mod owner_pairing_http_tests {
         client.write_all(raw_req.as_bytes()).unwrap();
         client.shutdown(std::net::Shutdown::Write).unwrap();
 
-        let policy =
-            Arc::new(AuthPolicy::new(Some("tok-1".to_string()), Vec::new(), false).unwrap());
         let sessions = McpSessions::default();
         let lease = crate::lease_cap::Config::from_env_with(|_| None).unwrap();
         handle_conn_with_pairing(
@@ -4398,5 +4671,603 @@ mod owner_pairing_http_tests {
         if let Some(g) = removed {
             crate::attach::owner_table::revoke_owner(&table, &grant_id, &g.cancelled);
         }
+    }
+}
+
+#[cfg(test)]
+mod short_lived_credentials_tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::time::UNIX_EPOCH;
+
+    struct VecStream {
+        read: Cursor<Vec<u8>>,
+        written: Vec<u8>,
+    }
+
+    impl VecStream {
+        fn new(raw: &str) -> Self {
+            Self {
+                read: Cursor::new(raw.as_bytes().to_vec()),
+                written: Vec::new(),
+            }
+        }
+        fn response_str(&self) -> String {
+            String::from_utf8_lossy(&self.written).to_string()
+        }
+    }
+
+    impl Read for VecStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.read.read(buf)
+        }
+    }
+
+    impl Write for VecStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn parse_status_and_body(raw: &str) -> (u16, String) {
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw, ""));
+        let status_line = head.lines().next().unwrap_or("");
+        let code = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        (code, body.to_string())
+    }
+
+    fn exchange(
+        raw_req: &str,
+        registry: Registry,
+        policy: Arc<AuthPolicy>,
+        sessions: &McpSessions,
+        table: &Arc<OwnerTable>,
+    ) -> (u16, String) {
+        let mut s = VecStream::new(raw_req);
+        handle_conn(
+            &mut s,
+            registry,
+            policy,
+            sessions,
+            true,
+            None,
+            crate::lease_cap::Config::DEFAULT,
+            table,
+        )
+        .unwrap();
+        parse_status_and_body(&s.response_str())
+    }
+
+    #[test]
+    fn bootstrap_rejected_on_data_plane_and_minted_session_accepted() {
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let policy =
+            Arc::new(AuthPolicy::new(Some("boot-secret".to_string()), vec![], false).unwrap());
+        let sessions = Arc::new(McpSessions::default());
+        let table = owner_table();
+
+        let ping_body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let mcp_boot = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer boot-secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            ping_body.len(),
+            ping_body
+        );
+        let (code, _) = exchange(
+            &mcp_boot,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 401, "raw bootstrap bearer must be rejected on /mcp");
+
+        // Mint session token via POST /auth/token.
+        let mint_req = "POST /auth/token HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer boot-secret\r\nContent-Length: 0\r\n\r\n";
+        let (code, body) = exchange(
+            mint_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let session_tok = v["token"].as_str().unwrap().to_string();
+        assert_eq!(session_tok.len(), 64);
+
+        // Session token cannot re-mint at /auth/token.
+        let remint_req = format!(
+            "POST /auth/token HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {session_tok}\r\nContent-Length: 0\r\n\r\n"
+        );
+        let (code, _) = exchange(
+            &remint_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 401);
+
+        // Session token works on /mcp.
+        let mcp_sess = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {session_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            ping_body.len(),
+            ping_body
+        );
+        let (code, _) = exchange(
+            &mcp_sess,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 200);
+
+        // DELETE /auth/token revokes the session token.
+        let del_req = format!(
+            "DELETE /auth/token HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {session_tok}\r\n\r\n"
+        );
+        let (code, _) = exchange(
+            &del_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 204);
+        let (code, _) = exchange(&mcp_sess, registry, policy, &sessions, &table);
+        assert_eq!(code, 401);
+    }
+
+    fn exchange_with_direct(
+        raw_req: &str,
+        registry: Registry,
+        policy: Arc<AuthPolicy>,
+        sessions: &McpSessions,
+        table: &Arc<OwnerTable>,
+        direct: Option<Arc<DirectCtx>>,
+    ) -> (u16, String) {
+        let mut s = VecStream::new(raw_req);
+        handle_conn(
+            &mut s,
+            registry,
+            policy,
+            sessions,
+            direct.is_none(),
+            direct,
+            crate::lease_cap::Config::DEFAULT,
+            table,
+        )
+        .unwrap();
+        parse_status_and_body(&s.response_str())
+    }
+
+    fn make_direct_ctx(peer_ip: &str, whois: Arc<WhoIs>, allowed_host: &str) -> Arc<DirectCtx> {
+        Arc::new(DirectCtx {
+            peer: format!("{peer_ip}:51234").parse().unwrap(),
+            cfg: direct_bind::Config {
+                port: 8443,
+                mode: WhoIsMode::Audit,
+                require_users: Vec::new(),
+                require_tags: Vec::new(),
+            },
+            whois,
+            audit_path: None,
+            audit_limiter: Arc::new(direct_bind::PreAuthAuditLimiter::new()),
+            audit_max_bytes: 1024 * 1024,
+            allowed_hosts: Some(vec![allowed_host.to_string()]),
+        })
+    }
+
+    #[test]
+    fn direct_path_binds_session_token_to_whois_user_and_tagged_node() {
+        let dir = std::env::temp_dir().join(format!(
+            "oab-f2-direct-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token_path = dir.join("token");
+        std::fs::write(&token_path, "boot-direct-secret\n").unwrap();
+
+        // Production-shape AuthPolicy via from_env_values (serve_identity=false, allow_logins=[]).
+        let policy = Arc::new(
+            AuthPolicy::from_env_values(None, Some(token_path.to_str().unwrap()), None).unwrap(),
+        );
+        let cli: Arc<CliFn> = Arc::new(|args: &[&str], _timeout| {
+            if args.iter().any(|a| a.contains("192.0.2.10")) {
+                Ok(r#"{"UserProfile":{"LoginName":"alice@example.com"},"Node":{"Name":"alice-laptop.","StableID":"n-alice","Tags":[]}}"#.to_string())
+            } else if args.iter().any(|a| a.contains("192.0.2.11")) {
+                Ok(r#"{"UserProfile":{"LoginName":"bob@example.com"},"Node":{"Name":"bob-laptop.","StableID":"n-bob","Tags":[]}}"#.to_string())
+            } else if args.iter().any(|a| a.contains("192.0.2.12")) {
+                Ok(r#"{"UserProfile":{"LoginName":"ignored@example.com"},"Node":{"Name":"tag-node-1.","StableID":"n-tag1","Tags":["tag:ci"]}}"#.to_string())
+            } else {
+                Ok(r#"{"UserProfile":{"LoginName":"ignored@example.com"},"Node":{"Name":"tag-node-2.","StableID":"n-tag2","Tags":["tag:ci"]}}"#.to_string())
+            }
+        });
+        let whois = Arc::new(WhoIs::new(cli));
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let sessions = Arc::new(McpSessions::default());
+        let table = owner_table();
+
+        let alice_ctx = make_direct_ctx("192.0.2.10", whois.clone(), "100.64.0.1");
+        let bob_ctx = make_direct_ctx("192.0.2.11", whois.clone(), "100.64.0.1");
+        let tag1_ctx = make_direct_ctx("192.0.2.12", whois.clone(), "100.64.0.1");
+        let tag2_ctx = make_direct_ctx("192.0.2.13", whois, "100.64.0.1");
+
+        // Alice mints on the production direct path; principal must be alice@example.com (not "token").
+        let mint_req = "POST /auth/token HTTP/1.1\r\nHost: 100.64.0.1:8443\r\nAuthorization: Bearer boot-direct-secret\r\nContent-Length: 0\r\n\r\n";
+        let (code, body) = exchange_with_direct(
+            mint_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+            Some(alice_ctx.clone()),
+        );
+        assert_eq!(code, 200);
+        let minted: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(minted["principal"].as_str(), Some("alice@example.com"));
+        let alice_tok = minted["token"].as_str().unwrap().to_string();
+
+        let ping_body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let mcp_with_alice_tok = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 100.64.0.1:8443\r\nAuthorization: Bearer {alice_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            ping_body.len(),
+            ping_body
+        );
+        // Bob's WhoIs + Alice's token -> 403 Forbidden.
+        let (code, _) = exchange_with_direct(
+            &mcp_with_alice_tok,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+            Some(bob_ctx),
+        );
+        assert_eq!(code, 403, "Bob must not spend Alice's direct session token");
+
+        // Alice's WhoIs + Alice's token -> 200 OK.
+        let (code, _) = exchange_with_direct(
+            &mcp_with_alice_tok,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+            Some(alice_ctx),
+        );
+        assert_eq!(code, 200);
+
+        // Tagged node (no user login) mints under tailnet-node:<node> and rejects other nodes.
+        let (code, body) = exchange_with_direct(
+            mint_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+            Some(tag1_ctx.clone()),
+        );
+        assert_eq!(code, 200);
+        let tag_minted: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            tag_minted["principal"].as_str(),
+            Some("tailnet-node:tag-node-1")
+        );
+        let tag_tok = tag_minted["token"].as_str().unwrap().to_string();
+        let mcp_with_tag_tok = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 100.64.0.1:8443\r\nAuthorization: Bearer {tag_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            ping_body.len(),
+            ping_body
+        );
+        let (code, _) = exchange_with_direct(
+            &mcp_with_tag_tok,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+            Some(tag2_ctx),
+        );
+        assert_eq!(code, 403, "tag-node-2 must not spend tag-node-1's token");
+        let (code, _) = exchange_with_direct(
+            &mcp_with_tag_tok,
+            registry,
+            policy,
+            &sessions,
+            &table,
+            Some(tag1_ctx),
+        );
+        assert_eq!(code, 200);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_path_fails_closed_when_whois_unavailable() {
+        let dir = std::env::temp_dir().join(format!(
+            "oab-f2r-no-whois-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token_path = dir.join("token");
+        std::fs::write(&token_path, "boot-direct-secret\n").unwrap();
+
+        // Production-shape AuthPolicy via from_env_values (serve_identity=false, allow_logins=[]).
+        let policy = Arc::new(
+            AuthPolicy::from_env_values(None, Some(token_path.to_str().unwrap()), None).unwrap(),
+        );
+        // WhoIs fails / times out -> lookup returns None.
+        let cli: Arc<CliFn> = Arc::new(|_args: &[&str], _timeout| Err("whois timeout".into()));
+        let whois = Arc::new(WhoIs::new(cli));
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let sessions = Arc::new(McpSessions::default());
+        let table = owner_table();
+        let anon_ctx = make_direct_ctx("192.0.2.50", whois, "100.64.0.1");
+
+        // 1. Mint on direct path without WhoIs identity must be rejected (403 Forbidden).
+        let mint_req = "POST /auth/token HTTP/1.1\r\nHost: 100.64.0.1:8443\r\nAuthorization: Bearer boot-direct-secret\r\nContent-Length: 0\r\n\r\n";
+        let (code, _) = exchange_with_direct(
+            mint_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+            Some(anon_ctx.clone()),
+        );
+        assert_eq!(
+            code, 403,
+            "direct mint must fail closed when WhoIs is unavailable"
+        );
+
+        // 2. Even if a generic "token" or "local" principal session token exists (e.g. from loopback),
+        // an anonymous direct peer must not be able to spend it on /mcp or /attach.
+        let ping_body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let attach_body = r#"{"room_id":"r1"}"#;
+        for generic_principal in ["token", "local"] {
+            let tok = policy
+                .session_store
+                .mint_session(generic_principal, Some(60))
+                .unwrap()
+                .token;
+            let mcp_req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 100.64.0.1:8443\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                ping_body.len(),
+                ping_body
+            );
+            let (code, _) = exchange_with_direct(
+                &mcp_req,
+                registry.clone(),
+                policy.clone(),
+                &sessions,
+                &table,
+                Some(anon_ctx.clone()),
+            );
+            assert_eq!(
+                code, 403,
+                "anonymous direct peer must not spend '{generic_principal}' token on /mcp"
+            );
+
+            let attach_req = format!(
+                "POST /attach HTTP/1.1\r\nHost: 100.64.0.1:8443\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                attach_body.len(),
+                attach_body
+            );
+            let (code, _) = exchange_with_direct(
+                &attach_req,
+                registry.clone(),
+                policy.clone(),
+                &sessions,
+                &table,
+                Some(anon_ctx.clone()),
+            );
+            assert_eq!(
+                code, 403,
+                "anonymous direct peer must not spend '{generic_principal}' token on /attach"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_flight_mint_across_bootstrap_rotation_is_rejected() {
+        use std::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "oab-f8-race-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token_path = dir.join("token");
+        std::fs::write(&token_path, "old-bootstrap\n").unwrap();
+
+        let policy = Arc::new(
+            AuthPolicy::from_env_values(None, Some(token_path.to_str().unwrap()), None).unwrap(),
+        );
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(release_rx);
+
+        let cli: Arc<CliFn> = Arc::new(move |_args: &[&str], _timeout| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = release_rx.lock().unwrap().recv();
+            Ok(r#"{"UserProfile":{"LoginName":"alice@example.com"},"Node":{"Name":"alice-laptop.","StableID":"n-alice","Tags":[]}}"#.to_string())
+        });
+        let whois = Arc::new(WhoIs::new(cli));
+        let ctx = make_direct_ctx("192.0.2.20", whois, "100.64.0.1");
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let sessions = Arc::new(McpSessions::default());
+        let table = owner_table();
+
+        let policy_t = policy.clone();
+        let reg_t = registry.clone();
+        let sess_t = sessions.clone();
+        let table_t = table.clone();
+        let ctx_t = ctx.clone();
+
+        let handle = std::thread::spawn(move || {
+            let mint_req = "POST /auth/token HTTP/1.1\r\nHost: 100.64.0.1:8443\r\nAuthorization: Bearer old-bootstrap\r\nContent-Length: 0\r\n\r\n";
+            exchange_with_direct(mint_req, reg_t, policy_t, &sess_t, &table_t, Some(ctx_t))
+        });
+
+        // Wait until Thread 1 has passed policy.check_with_generation and is blocked in WhoIs.
+        entered_rx.recv().unwrap();
+
+        // Rotate the bootstrap token file and trigger reload (bumps generation).
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&token_path, "new-bootstrap\n").unwrap();
+        let (tok_after, rotated) = policy.refresh_and_get_token();
+        assert_eq!(tok_after.as_deref(), Some("new-bootstrap"));
+        assert!(rotated);
+
+        // Unblock Thread 1's WhoIs lookup.
+        release_tx.send(()).unwrap();
+        let (code, _) = handle.join().unwrap();
+        assert_eq!(
+            code, 401,
+            "in-flight mint authenticated before rotation must not mint under post-rotation generation"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_token_http_conformance_vectors() {
+        const VECTORS: &str = include_str!("../../../conformance/session_token_http_vectors.json");
+        let root: Value = serde_json::from_str(VECTORS).unwrap();
+        let cases = root["cases"].as_array().unwrap();
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let policy =
+            Arc::new(AuthPolicy::new(Some("boot-secret".to_string()), vec![], false).unwrap());
+        let sessions = Arc::new(McpSessions::default());
+        let table = owner_table();
+
+        for c in cases {
+            let name = c["name"].as_str().unwrap();
+            let body = c["body"].as_str().unwrap();
+            let expected_status = c["expected_status"].as_u64().unwrap() as u16;
+            let raw_req = format!(
+                "POST /auth/token HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer boot-secret\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let (code, resp_body) = exchange(
+                &raw_req,
+                registry.clone(),
+                policy.clone(),
+                &sessions,
+                &table,
+            );
+            assert_eq!(code, expected_status, "vector {name}: body={resp_body}");
+            if expected_status == 200 {
+                if let Some(expected_ttl) = c["expected_expires_in_secs"].as_u64() {
+                    let v: Value = serde_json::from_str(&resp_body).unwrap();
+                    assert_eq!(
+                        v["expires_in_secs"].as_u64(),
+                        Some(expected_ttl),
+                        "vector {name}"
+                    );
+                    assert!(v["token"].as_str().is_some(), "vector {name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn session_token_is_bound_to_minting_principal() {
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let policy = Arc::new(
+            AuthPolicy::new(
+                Some("boot-secret".to_string()),
+                vec![
+                    "alice@example.com".to_string(),
+                    "bob@example.com".to_string(),
+                ],
+                false,
+            )
+            .unwrap(),
+        );
+        let sessions = Arc::new(McpSessions::default());
+        let table = owner_table();
+
+        // Mint as alice@example.com.
+        let mint_req = "POST /auth/token HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer boot-secret\r\nTailscale-User-Login: alice@example.com\r\nContent-Length: 0\r\n\r\n";
+        let (code, body) = exchange(
+            mint_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 200);
+        let alice_tok = serde_json::from_str::<Value>(&body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let ping_body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        // Calling /mcp as bob@example.com with Alice's token must be rejected (401).
+        let bob_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {alice_tok}\r\nTailscale-User-Login: bob@example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            ping_body.len(),
+            ping_body
+        );
+        let (code, _) = exchange(
+            &bob_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 401, "token minted by alice must not verify for bob");
+
+        // Calling /mcp as alice@example.com succeeds (200).
+        let alice_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {alice_tok}\r\nTailscale-User-Login: alice@example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            ping_body.len(),
+            ping_body
+        );
+        let (code, _) = exchange(&alice_req, registry, policy, &sessions, &table);
+        assert_eq!(code, 200);
+
+        // No-allowlist header path must not rebind a token to another principal.
+        let no_allowlist =
+            Arc::new(AuthPolicy::new(Some("boot-secret".to_string()), vec![], false).unwrap());
+        let reg2: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let sess2 = Arc::new(McpSessions::default());
+        let (code, body) = exchange(mint_req, reg2.clone(), no_allowlist.clone(), &sess2, &table);
+        assert_eq!(code, 200);
+        let tok2 = serde_json::from_str::<Value>(&body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let rebind_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok2}\r\nTailscale-User-Login: bob@example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            ping_body.len(),
+            ping_body
+        );
+        let (code, _) = exchange(&rebind_req, reg2, no_allowlist, &sess2, &table);
+        assert_eq!(
+            code, 401,
+            "no-allowlist header path must not rebind token to another principal"
+        );
     }
 }

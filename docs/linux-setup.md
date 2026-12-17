@@ -605,6 +605,7 @@ To change it, edit that file and run `OAB_UPDATE_DOCS=1 cargo test --release doc
 | --- | --- | --- |
 | `MCP_TOKEN` | daemon | The bearer token, inline. Mutually exclusive with `MCP_TOKEN_FILE` (refused if both are set; prefer `MCP_TOKEN_FILE` for `rotate-token` live reload). |
 | `MCP_TOKEN_FILE` | daemon | A file that holds the bearer token and reloads live on `oab-computer rotate-token` without restart. The installer writes a 256-bit hex token with mode 600. Mutually exclusive with `MCP_TOKEN`. |
+| `MCP_SESSION_MAX_TTL_SECS` | daemon | Maximum lifetime in seconds accepted by `POST /auth/token` for short-lived session tokens (default `3600`; default token TTL is `min(900, max)`; non-integer or `< 1` values are ignored and fall back to `3600`). |
 | `MCP_DIRECT_BIND` | daemon | Direct-only build: enabled by default (`1`, `true`, or unset). Setting `0`, `false`, or `off` is refused with exit 64. |
 | `MCP_DIRECT_BIND_PORT` | daemon | Tailnet HTTPS port for direct bind. Default 8444. |
 | `MCP_WHOIS_MODE` | daemon | `audit` (default) records the first-hand WhoIs decision without enforcing it; `enforce` requires `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG` and rejects callers that do not match with HTTP 403 after bearer authentication. |
@@ -731,11 +732,14 @@ authentication.
 Direct-bind HTTPS on port 8444:
 
 ```sh
-TOKEN=$(ssh <host> 'cat ~/.config/oab-computer/token')
+BOOTSTRAP_TOKEN=$(ssh <host> 'cat ~/.config/oab-computer/token')
 U=https://<host>.<tailnet>.ts.net:8444
 curl -s $U/healthz                                                  # ok
 curl -s -o /dev/null -w '%{http_code}\n' -X POST $U/mcp -H 'Authorization: Bearer nope' -d '{}'   # 401
-curl -s -X POST $U/mcp -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $U/mcp -H "Authorization: Bearer $BOOTSTRAP_TOKEN" -d '{}'   # 401 (bootstrap rejected on data plane)
+SESSION_TOKEN=$(curl -fsS -X POST $U/auth/token -H "Authorization: Bearer $BOOTSTRAP_TOKEN" \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+curl -s -X POST $U/mcp -H "Authorization: Bearer $SESSION_TOKEN" -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
   | python3 -c 'import sys,json;print([t["name"] for t in json.load(sys.stdin)["result"]["tools"]])'
 ```
@@ -743,7 +747,7 @@ curl -s -X POST $U/mcp -H "Authorization: Bearer $TOKEN" -H 'Content-Type: appli
 Expect the local tools plus 32 `browser_*` (with the managed browser installed; the daemon must have been restarted after the install, which the installer does) (owner surface; direct `/mcp` is always owner).
 
 **OpenAB Connect Screens pane:** Add a Mac screen with Name `<host>`, URL
-`https://<host>.<tailnet>.ts.net:8444/mcp`, Display `0`, the token above, Max FPS `1`. Frames are
+`https://<host>.<tailnet>.ts.net:8444/mcp`, Display `0`, the minted `SESSION_TOKEN` above (not `BOOTSTRAP_TOKEN`, which `/mcp` rejects with `401`), Max FPS `1`. Note that `SESSION_TOKEN` expires after the `900s` (15-minute) default TTL; as a transitional breaking change until OpenAB Connect automates `POST /auth/token`, re-mint a fresh `SESSION_TOKEN` via `POST /auth/token` and update it in Connect when it expires or returns `401`. Frames are
 JPEG, encoded in the daemon because Debian's `grim` has no libjpeg: about 50 KB for a 1080p
 desktop at Connect's quality 0.6, against about 2 MB as PNG.
 
@@ -824,7 +828,7 @@ IPv4 literal; the daemon refuses `ws://` and any other host, and the CLI sends w
 `POST /attach` with `"profile":"owner"` returns 403 and creates nothing. Observe grants still use `/attach`:
 
 ```sh
-curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' $U/attach \
+curl -s -X POST -H "Authorization: Bearer $SESSION_TOKEN" -H 'Content-Type: application/json' $U/attach \
   -d '{"runtime":"ws://<pod-tailnet-ip>:8090","session":"<name>","profile":"observe",
        "ttl_secs":3600,"admin_credential":"<openab-pty admin credential>"}'
 # → 202 {"id":"grant-…","profile":"observe","requested_profile":"observe","state":"idle",…}

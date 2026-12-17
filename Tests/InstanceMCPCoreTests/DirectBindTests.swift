@@ -705,7 +705,9 @@ final class DirectBindTests: XCTestCase {
     func testValidBearerAndAllowedLoginPassOnTheDirectListener() async throws {
         let (server, port, fixture) = try await verifiedDirectListener(prefix: "login-ok", login: "user@example.com")
         defer { server.stop() }
-        let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.mcpRaw(bearer: "x"))
+        let anc = try anchor(for: fixture)
+        let session = try await mintSessionToken(port: port, anchor: anc, bootstrap: "x")
+        let reply = try await tlsExchange(port: port, anchor: anc, raw: Self.mcpRaw(bearer: session))
         XCTAssertTrue(reply.hasPrefix("HTTP/1.1 200"), reply)
     }
 
@@ -713,7 +715,7 @@ final class DirectBindTests: XCTestCase {
     func testValidBearerAndDisallowedLoginAreRefusedOnTheDirectListener() async throws {
         let (server, port, fixture) = try await verifiedDirectListener(prefix: "login-bad", login: "evil@example.com")
         defer { server.stop() }
-        let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.mcpRaw(bearer: "x"))
+        let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.authTokenRaw(bearer: "x"))
         XCTAssertTrue(reply.hasPrefix("HTTP/1.1 403"), reply)
     }
 
@@ -722,7 +724,7 @@ final class DirectBindTests: XCTestCase {
     func testClientSuppliedLoginHeaderIsIgnoredOnTheDirectListener() async throws {
         let (server, port, fixture) = try await verifiedDirectListener(prefix: "spoof", login: nil)
         defer { server.stop() }
-        let raw = Self.mcpRaw(bearer: "x").replacingOccurrences(
+        let raw = Self.authTokenRaw(bearer: "x").replacingOccurrences(
             of: "Content-Length:", with: "Tailscale-User-Login: user@example.com\r\nContent-Length:")
         let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: raw)
         XCTAssertTrue(reply.hasPrefix("HTTP/1.1 403"), reply)
@@ -740,7 +742,7 @@ final class DirectBindTests: XCTestCase {
     func testMissingLoginIsRefusedOnTheDirectListener() async throws {
         let (server, port, fixture) = try await verifiedDirectListener(prefix: "login-none", login: nil)
         defer { server.stop() }
-        let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.mcpRaw(bearer: "x"))
+        let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.authTokenRaw(bearer: "x"))
         XCTAssertTrue(reply.hasPrefix("HTTP/1.1 403"), reply)
     }
 
@@ -777,10 +779,10 @@ final class DirectBindTests: XCTestCase {
                                          raw: "GET /nope HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer x\r\nConnection: close\r\n\r\n")
         XCTAssertTrue(nope.hasPrefix("HTTP/1.1 404"), nope)
 
-        let mcp403 = try await tlsExchange(port: port, anchor: anc, raw: Self.mcpRaw(bearer: "x"))
+        let mcp403 = try await tlsExchange(port: port, anchor: anc, raw: Self.authTokenRaw(bearer: "x"))
         XCTAssertTrue(mcp403.hasPrefix("HTTP/1.1 403"), mcp403)
 
-        let mcp401 = try await tlsExchange(port: port, anchor: anc, raw: Self.mcpRaw(bearer: "wrong"))
+        let mcp401 = try await tlsExchange(port: port, anchor: anc, raw: Self.authTokenRaw(bearer: "wrong"))
         XCTAssertTrue(mcp401.hasPrefix("HTTP/1.1 401"), mcp401)
 
         let audited = await waitUntil { auditLog.entries.count >= 3 }
@@ -788,14 +790,14 @@ final class DirectBindTests: XCTestCase {
         XCTAssertEqual(auditLog.entries.count, 3, "healthz must not be audited")
         XCTAssertEqual(auditLog.entries[0]["path"], .string("/nope"))
         XCTAssertEqual(auditLog.entries[1]["node"], .string("tagged-box"))
-        XCTAssertEqual(auditLog.entries[1]["path"], .string("/mcp"))
+        XCTAssertEqual(auditLog.entries[1]["path"], .string("/auth/token"))
         XCTAssertEqual(auditLog.entries[1]["reason"], .string("tagged-node-no-user"))
         XCTAssertEqual(auditLog.entries[1]["auth"], .string("deny"))
-        XCTAssertTrue(lines.contains("deny POST /mcp from local: tagged-node-no-user"))
+        XCTAssertTrue(lines.contains("deny POST /auth/token from local: tagged-node-no-user"))
         XCTAssertTrue(lines.contains("reason=tagged-node-no-user"))
         XCTAssertFalse(lines.contains("peer-has-no-login"))
         XCTAssertTrue(lines.contains("bad token"))
-        XCTAssertTrue(lines.contains("path=/mcp"))
+        XCTAssertTrue(lines.contains("path=/auth/token"))
     }
 
     /// Each direct-bind 403 refusal cause emits the exact same canonical reason in the daemon `deny` log line,
@@ -828,14 +830,14 @@ final class DirectBindTests: XCTestCase {
             XCTAssertTrue(ready, c.label)
             let port = try XCTUnwrap(server.port)
 
-            let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.mcpRaw(bearer: "x"))
+            let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.authTokenRaw(bearer: "x"))
             XCTAssertTrue(reply.hasPrefix("HTTP/1.1 403"), "\(c.label): \(reply)")
 
             let audited = await waitUntil { auditLog.entries.count >= 1 && lines.contains("direct-bind audit:") }
             XCTAssertTrue(audited, c.label)
             XCTAssertEqual(auditLog.entries[0]["reason"], .string(c.expectedReason), c.label)
             XCTAssertEqual(auditLog.entries[0]["auth"], .string("deny"), c.label)
-            XCTAssertTrue(lines.contains("deny POST /mcp from local: \(c.expectedReason)"), "\(c.label): \(lines.all)")
+            XCTAssertTrue(lines.contains("deny POST /auth/token from local: \(c.expectedReason)"), "\(c.label): \(lines.all)")
             XCTAssertTrue(lines.contains("reason=\(c.expectedReason)"), "\(c.label): \(lines.all)")
             XCTAssertFalse(lines.contains("peer-has-no-login"), c.label)
         }
@@ -869,17 +871,19 @@ final class DirectBindTests: XCTestCase {
         let port = try XCTUnwrap(server.port)
         let anc = try anchor(for: fixture)
 
-        let mcp200 = try await tlsExchange(port: port, anchor: anc, raw: Self.mcpRaw(bearer: "x"))
+        let session = try await mintSessionToken(port: port, anchor: anc, bootstrap: "x")
+        let mcp200 = try await tlsExchange(port: port, anchor: anc, raw: Self.mcpRaw(bearer: session))
         XCTAssertTrue(mcp200.hasPrefix("HTTP/1.1 200"), mcp200)
 
         let mcp401 = try await tlsExchange(port: port, anchor: anc, raw: Self.mcpRaw(bearer: "wrong"))
         XCTAssertTrue(mcp401.hasPrefix("HTTP/1.1 401"), mcp401)
 
-        let audited = await waitUntil { auditLog.entries.count >= 2 }
+        let audited = await waitUntil { auditLog.entries.count >= 3 }
         XCTAssertTrue(audited)
-        XCTAssertEqual(auditLog.entries[0]["node"], .string("tagged-box"))
-        XCTAssertEqual(auditLog.entries[0]["path"], .string("/mcp"))
-        XCTAssertEqual(auditLog.entries[0]["auth"], .string("allow"))
+        XCTAssertEqual(auditLog.entries[0]["path"], .string("/auth/token"))
+        XCTAssertEqual(auditLog.entries[1]["node"], .string("tagged-box"))
+        XCTAssertEqual(auditLog.entries[1]["path"], .string("/mcp"))
+        XCTAssertEqual(auditLog.entries[1]["auth"], .string("allow"))
     }
 
     /// Port conflict: a plain socket holds the port, so the first bind fails asynchronously. The listener must retry
@@ -1002,13 +1006,15 @@ final class DirectBindTests: XCTestCase {
         defer { server.stop() }
         let health = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.health)
         XCTAssertTrue(health.hasPrefix("HTTP/1.1 200"), health)
-        let mcp = try await tlsExchange(port: port, anchor: try anchor(for: fixture),
-                                        raw: Self.mcpRaw(bearer: "x"))
+        let anc = try anchor(for: fixture)
+        let session = try await mintSessionToken(port: port, anchor: anc, bootstrap: "x")
+        let mcp = try await tlsExchange(port: port, anchor: anc,
+                                        raw: Self.mcpRaw(bearer: session))
         XCTAssertTrue(mcp.hasPrefix("HTTP/1.1 200"), mcp)
         let audited = await waitUntil { served.all.count >= 1 }
         XCTAssertTrue(audited)
         try await Task.sleep(nanoseconds: 200_000_000)
-        XCTAssertEqual(served.all, ["allow"], "the health check must not be audited")
+        XCTAssertEqual(served.all, ["allow", "allow"], "the health check must not be audited")
     }
 
     func testUnknownRouteReturns404AndAuditsByAuthResult() async throws {
@@ -1065,22 +1071,29 @@ final class DirectBindTests: XCTestCase {
     func testAllowedRequestIsAuditedAsAllow() async throws {
         let (server, port, fixture, served) = try await servedListener(prefix: "allow")
         defer { server.stop() }
-        let reply = try await tlsExchange(port: port, anchor: try anchor(for: fixture), raw: Self.mcpRaw(bearer: "x"))
+        let anc = try anchor(for: fixture)
+        let session = try await mintSessionToken(port: port, anchor: anc, bootstrap: "x")
+        let reply = try await tlsExchange(port: port, anchor: anc, raw: Self.mcpRaw(bearer: session))
         XCTAssertTrue(reply.hasPrefix("HTTP/1.1 200"), reply)
-        let audited = await waitUntil { served.all.count >= 1 }
+        let audited = await waitUntil { served.all.count >= 2 }
         XCTAssertTrue(audited)
-        XCTAssertEqual(served.all, ["allow"])
+        XCTAssertEqual(served.all, ["allow", "allow"])
     }
 
     /// The label is the auth result, not the route's status. An unknown session is `not-found` (the request passed
     /// auth and named a session this daemon does not hold). An invalid attach body passed auth, so it is `allow`
     /// while the response is 400.
-    func testUnknownSessionAndInvalidAttachBodyAreAuditedByTheAuthResult() async {
+    func testUnknownSessionAndInvalidAttachBodyAreAuditedByTheAuthResult() async throws {
         let endpoint = MCPHTTPEndpoint(server: MCPServer(name: "t", version: "0", tools: []),
                                        auth: AuthPolicy(bearerToken: "x"),
                                        attach: AttachManager(server: MCPServer(name: "t", version: "0", tools: [])))
+        let mint = await endpoint.handle(
+            HTTPRequest(method: "POST", path: "/auth/token", query: nil,
+                        headers: ["authorization": "Bearer x"], body: Data()),
+            remoteIsLoopback: false)
+        let tok = try XCTUnwrap((try JSONSerialization.jsonObject(with: mint.body) as? [String: Any])?["token"] as? String)
         let served = LogLines()
-        let headers = ["content-type": "application/json", "authorization": "Bearer x"]
+        let headers = ["content-type": "application/json", "authorization": "Bearer \(tok)"]
         var unknown = HTTPRequest(method: "POST", path: "/mcp", query: nil,
                                   headers: headers.merging(["mcp-session-id": "no-such-session"]) { $1 },
                                   body: Data(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.utf8))
@@ -1231,6 +1244,7 @@ final class DirectBindTests: XCTestCase {
         let served = LogLines()
         let server = try LoopbackHTTPServer(host: "127.0.0.1", port: 0, endpoint: endpoint,
                                             log: { lines.add($0) }, identity: identity,
+                                            identify: { _ in WhoIsIdentity(node: "test-box", user: "alice@example.com", tags: []) },
                                             whois: { _, _, _, label, _ in served.add(label); return nil })
         server.start()
         let ready = await waitUntil { lines.contains("listening") }
@@ -1242,6 +1256,21 @@ final class DirectBindTests: XCTestCase {
         let auth = bearer.map { "Authorization: Bearer \($0)\r\n" } ?? ""
         return "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n" + auth
             + "Content-Length: \(initializeBody.utf8.count)\r\nConnection: close\r\n\r\n\(initializeBody)"
+    }
+
+    private static func authTokenRaw(bearer: String?) -> String {
+        let auth = bearer.map { "Authorization: Bearer \($0)\r\n" } ?? ""
+        return "POST /auth/token HTTP/1.1\r\nHost: localhost\r\n" + auth
+            + "Content-Length: 0\r\nConnection: close\r\n\r\n"
+    }
+
+    private func mintSessionToken(port: UInt16, anchor: SecCertificate, bootstrap: String) async throws -> String {
+        let reply = try await tlsExchange(port: port, anchor: anchor, raw: Self.authTokenRaw(bearer: bootstrap))
+        XCTAssertTrue(reply.hasPrefix("HTTP/1.1 200"), reply)
+        let parts = reply.components(separatedBy: "\r\n\r\n")
+        let bodyData = Data((parts.dropFirst().joined(separator: "\r\n\r\n")).utf8)
+        let json = try JSONSerialization.jsonObject(with: bodyData) as? [String: Any]
+        return try XCTUnwrap(json?["token"] as? String, "missing minted token in: \(reply)")
     }
 
     /// A blocking TCP socket connected to 127.0.0.1:`port`, with a two second receive timeout.

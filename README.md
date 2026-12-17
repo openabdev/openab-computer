@@ -162,9 +162,16 @@ screenshot, mouse and key tools are available, but the accessibility-tree tools 
 **macOS** — download `oab-computer-VERSION-universal.pkg` from
 [Releases](https://github.com/openabdev/openab-computer/releases), double-click, and follow the
 permissions wizard ([details](#download-and-install); with Tailscale 1.94, see the
-[known limit](#known-limit-tailscale-194-login)). Then point a caller at it. kiro-cli 3.6 has no
-header option, so register the URL and then add the bearer token to that server's entry in
-`~/.kiro/settings/mcp.json`:
+[known limit](#known-limit-tailscale-194-login)). Then point a caller at it. The file `~/.config/oab-computer/token` on the Mac holds the **bootstrap** bearer token: exchange it at `POST /auth/token` for a short-lived session token (900s default TTL) before calling `/mcp` or `/attach`:
+
+```sh
+BOOTSTRAP=$(ssh <host> 'cat ~/.config/oab-computer/token')
+SESSION=$(curl -fsS -X POST https://<host>.<tailnet>.ts.net:8444/auth/token \
+  -H "Authorization: Bearer $BOOTSTRAP" \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+```
+
+For clients like `kiro-cli` 3.6 that take a static header in `~/.kiro/settings/mcp.json`, register the URL and put the minted session token in `headers.Authorization` (re-minting when it expires):
 
 ```sh
 kiro-cli mcp add --name mac-mcp --url https://<host>.<tailnet>.ts.net:8444/mcp --scope global --timeout 30000
@@ -177,7 +184,7 @@ kiro-cli mcp add --name mac-mcp --url https://<host>.<tailnet>.ts.net:8444/mcp -
       "url": "https://<host>.<tailnet>.ts.net:8444/mcp",
       "timeout": 30000,
       "headers": {
-        "Authorization": "Bearer <token from ~/.config/oab-computer/token on the Mac>"
+        "Authorization": "Bearer <session token minted via POST /auth/token>"
       }
     }
   }
@@ -209,8 +216,8 @@ tar xzf oab-computer-$V-linux-$A.tar.gz && cd oab-computer-$V-linux-$A
                                             # a box with no desktop: add --headless-seat
 ```
 
-On both macOS and Linux, the direct-bind URL is `https://<host>.<tailnet>.ts.net:8444/mcp` and the bearer token is in
-`~/.config/oab-computer/token` on the node.
+On both macOS and Linux, the direct-bind base URL is `https://<host>.<tailnet>.ts.net:8444` and the bootstrap bearer token is in
+`~/.config/oab-computer/token` on the node (exchange it at `POST /auth/token` for a short-lived session token before calling `/mcp` or `/attach`).
 
 ## Platforms
 
@@ -289,18 +296,17 @@ Configured checks are **AND**-combined: a request must pass every check that is 
   lowercased; the principal logged is the lowercased login). On macOS direct-bind, the daemon strips
   any client-supplied identity headers and resolves the peer's login first-hand via `tailscale whois`
   with a Tailscale WhoIs check against the caller's tailnet identity.
-- `--token <s>` / `--token-file <p>` — require `Authorization: Bearer`, constant-time
-  compared (mandatory on macOS direct-bind). The token after the `Bearer` scheme (case-insensitive) must match byte for byte;
-  whitespace around the whole header value is stripped by the HTTP parser, nothing inside it is.
-  **The installer (`install-prebuilt.sh`, which the `.pkg` and `deploy.sh` both run) generates one at
+- `--token <s>` / `--token-file <p>` — configures the **bootstrap** bearer credential, required with `Authorization: Bearer` (constant-time compared; mandatory on macOS direct-bind). The token after the `Bearer` scheme (case-insensitive) must match byte for byte; whitespace around the whole header value is stripped by the HTTP parser, nothing inside it is.
+  **Bootstrap vs. session tokens:** the static file token is a **bootstrap credential only** — it is accepted **only** at `POST /auth/token` (together with `tailscale whois` / `--allow-login`) to mint a short-lived session token (900s default TTL, 3600s max). Data-plane endpoints (`/mcp`, `/attach`, `/connect-room`) **reject** the raw bootstrap token with `401 Unauthorized` and require a minted session token.
+  **The installer (`install-prebuilt.sh`, which the `.pkg` and `deploy.sh` both run) generates the bootstrap token at
   `~/.config/oab-computer/token` (mode 600) and passes `--token-file`**, so the deployed agent requires *both* an allow-listed Tailscale login *and* the
-  bearer token. This is defence-in-depth: a leaked tailnet auth key that enrols a node as
-  your Tailscale login passes the login check but still gets `401` without the token (verified
-  2026-09-23: no token → 401, correct token → 200, wrong token → 401). The token is stable across
-  re-deploys; rotate by deleting `~/.config/oab-computer/token` (macOS) and re-deploying. The first 0.12 run copies a 0.11 token from `~/.config/oab-instance-mcp/token` once, when `~/.config/oab-computer` is created; after that the old file is never read again, so a deleted token is not restored from it. The menu bar shows a masked form and
-  copies the full token (see below); it is never written to `agent.log`.
+  bootstrap bearer token to mint a session token. This is defence-in-depth: a leaked tailnet auth key that enrols a node as
+  your Tailscale login passes the login check but still gets `401` without the bootstrap token (verified
+  2026-09-23: no token → 401, correct token → 200, wrong token → 401). The bootstrap token is stable across
+  re-deploys; rotate by deleting `~/.config/oab-computer/token` (macOS) and re-deploying (or `oab-computer rotate-token`, which also revokes active session tokens). The first 0.12 run copies a 0.11 token from `~/.config/oab-instance-mcp/token` once, when `~/.config/oab-computer` is created; after that the old file is never read again, so a deleted token is not restored from it. The menu bar shows a masked form and
+  copies the full bootstrap token (see below); it is never written to `agent.log`.
 - `/healthz` is unauthenticated and says only `ok`.
-- Loopback flags (`--host`, `--port`, `--insecure-local`, `--direct-bind`) were retired in `0.14.0`; local scripts should target `https://<host>.<tailnet>.ts.net:8444/mcp` with `Authorization: Bearer <token>`.
+- Loopback flags (`--host`, `--port`, `--insecure-local`, `--direct-bind`) were retired in `0.14.0`; local scripts should exchange the bootstrap token at `POST /auth/token` for a short-lived session token and target `https://<host>.<tailnet>.ts.net:8444/mcp` with `Authorization: Bearer <session-token>`. Note: until OpenAB Connect / static-header clients automate `POST /auth/token`, this is a transitional breaking change for static-header callers, which must manually re-mint a session token on `401` or after the 900s default TTL.
 
 Trust model: `exec` is a full shell as the logged-in user. `/mcp` is "my CLI on my Mac". A
 sandboxed agent never gets `/mcp`; it gets a **reverse attach** under the `observe` or `owner`
@@ -317,7 +323,7 @@ no network listener is started.
 
 | Address:port | Protocol | Who can reach it | What it is for | How it is enabled | Auth |
 |---|---|---|---|---|---|
-| `<tailnet-ipv4>:8444` (`--direct-bind-port`; `--path` for `/mcp`) | HTTPS (TLS via `tailscale cert`), HTTP/1.1 | Your tailnet only | `/mcp` (POST, DELETE), `/attach` (reverse attach; off with `--no-attach`), `/healthz`. Anything else is 404 | Always on when a tailnet IPv4 address exists (no opt-out, no loopback fallback) | `/mcp` and `/attach`: bearer token (`--token` / `--token-file`) + `tailscale whois` when `--allow-login` is set. `/healthz`: none |
+| `<tailnet-ipv4>:8444` (`--direct-bind-port`; `--path` for `/mcp`) | HTTPS (TLS via `tailscale cert`), HTTP/1.1 | Your tailnet only | `/auth/token` (POST, DELETE), `/mcp` (POST, DELETE), `/attach` (reverse attach; off with `--no-attach`), `/healthz`. Anything else is 404 | Always on when a tailnet IPv4 address exists (no opt-out, no loopback fallback) | `POST /auth/token`: bootstrap bearer (`--token` / `--token-file`) + `tailscale whois`. `/mcp` and `/attach`: short-lived session token minted via `POST /auth/token` + `tailscale whois`. `/healthz`: none |
 | `127.0.0.1:8794` | TCP, HTTP | Processes on this Mac only. Other machines reach the browser tools only through the app's `--upstream` | Playwright MCP, a **separate process** the app only connects to (`--upstream`). It has no `:8443` or other tailnet access path | Its own LaunchAgent (`poc/pw-mcp/install.sh`), which binds `--host 127.0.0.1` and creates no `tailscale serve` mapping. The app never starts this one. The *managed* Playwright (see [Browser tools](#browser-tools)) is a different thing: a child over stdio that listens on nothing | None in Playwright. The app's [Auth](#auth) applies to callers before it relays browser tools |
 
 The macOS app opens one listening socket (when a tailnet IPv4 address exists). It uses no UDP and no Unix domain sockets. The tables here describe the macOS app; the Linux node's listeners are in
@@ -531,7 +537,11 @@ An agent in an `openab-pty` session cannot reach this Mac — the pod has no tai
 # the runtime with its admin credential (used once, not stored) and dials in. This route is
 # observe-only: "owner" returns 403. Owner grants are created on the computer itself, by the macOS
 # menu bar action or the Linux `oab-computer owner create` CLI (see docs/tool-profiles.md).
-curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+BOOTSTRAP=$(ssh <host> 'cat ~/.config/oab-computer/token')
+SESSION_TOKEN=$(curl -fsS -X POST -H "Authorization: Bearer $BOOTSTRAP" \
+  https://<host>.<tailnet>.ts.net:8444/auth/token \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+curl -s -X POST -H "Authorization: Bearer $SESSION_TOKEN" -H 'Content-Type: application/json' \
   -d '{"runtime":"ws://<pod>.<tailnet>.ts.net:8090","session":"laptop","profile":"observe",
        "ttl_secs":3600,"admin_credential":"<openab-pty admin credential>"}' \
   https://<host>.<tailnet>.ts.net:8444/attach
@@ -539,7 +549,7 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/
 #   GET /attach lists · DELETE /attach/{id} revokes
 ```
 
-- **`/attach` uses the same `AuthPolicy` as `/mcp`** — the human's tailnet login + bearer. The grant
+- **`/attach` uses the same `AuthPolicy` as `/mcp`** — the human's tailnet login + minted session token (exchanged from the bootstrap credential via `POST /auth/token`). The grant
   lives on this Mac; the phone can be put away after the tap.
 - **Profiles** are per grant and fixed for its life. There are two
   ([#59](https://github.com/openabdev/openab-computer/issues/59)): `owner` = every local tool and
