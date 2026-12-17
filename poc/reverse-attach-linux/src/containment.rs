@@ -63,12 +63,8 @@ pub struct Mode {
     pub name: &'static str,
     /// The mount namespace tier (`PrivateTmp`, `ProtectHome`, `ProtectSystem`) works on this host.
     pub mount_tier: bool,
-    /// `ProtectKernelModules=yes` is on the child's units. False only where the full base list
-    /// would not start here and the list without that one property did.
-    pub kernel_modules: bool,
-    /// `ProtectKernelTunables=yes` and `ProtectControlGroups=yes` are on the child's units. False
-    /// only where the probe unit ran in AppArmor's `unprivileged_userns` profile (#222).
-    pub tunables_cgroups: bool,
+    /// Base-tier mount/kernel hardening props the host can start (`BaseHardening`).
+    pub base_hardening: unit::BaseHardening,
     /// What the hardening probes found. `Tiers::NONE` when they did not run.
     pub tiers: Tiers,
 }
@@ -79,16 +75,14 @@ pub struct Mode {
 pub const SYSTEMD: Mode = Mode {
     name: "systemd",
     mount_tier: false,
-    kernel_modules: true,
-    tunables_cgroups: true,
+    base_hardening: unit::BaseHardening::Full,
     tiers: Tiers::NONE,
 };
 #[cfg(test)]
 pub const SYSTEMD_MOUNT: Mode = Mode {
     name: "systemd+mount",
     mount_tier: true,
-    kernel_modules: true,
-    tunables_cgroups: true,
+    base_hardening: unit::BaseHardening::Full,
     tiers: Tiers::NONE,
 };
 
@@ -520,7 +514,7 @@ impl Systemd {
     fn probe_tiers(&self) -> Result<Mode, &'static str> {
         let memory_max = crate::child::memory_max_for(crate::child::host_memory_kib());
         let tasks_max = crate::child::TASKS_MAX;
-        let (kernel_modules, tunables_cgroups, base_props, base) =
+        let (base_hardening, base_props, base) =
             probe_base_list(memory_max, tasks_max, |props, reduced| {
                 hardening::probe_base(
                     &self.sys,
@@ -531,11 +525,13 @@ impl Systemd {
                     tasks_max,
                 )
             })?;
-        if !kernel_modules {
+        let km_applied = base_hardening.has_kernel_modules();
+        let tc_applied = base_hardening.has_tunables_cgroups();
+        if !km_applied {
             eprintln!(
                 "note: the child runs without ProtectKernelModules=yes{} (unverified, see the \
                  hardening line)",
-                if tunables_cgroups {
+                if tc_applied {
                     ""
                 } else {
                     ", ProtectKernelTunables=yes and ProtectControlGroups=yes"
@@ -544,7 +540,7 @@ impl Systemd {
         }
         // The mount tier needs the same mount namespace that put the probe unit in
         // `unprivileged_userns`, so a host that reduced for the label does not get it.
-        let mount = if tunables_cgroups {
+        let mount = if tc_applied {
             self.probe_mount_tier(&base_props)
         } else {
             MountTier::Dropped
@@ -554,8 +550,7 @@ impl Systemd {
                 base: Some(base),
                 mount,
             },
-            kernel_modules,
-            tunables_cgroups,
+            base_hardening,
         );
         eprintln!("{}", mode.tiers.log_line());
         Ok(mode)
@@ -591,7 +586,9 @@ impl Systemd {
 ///
 /// 1. The full list. If its unit was refused with exactly exit 218 (`CAPABILITIES`), retry once
 ///    without `ProtectKernelModules=yes` and nothing else, on any systemd version (#215).
-/// 2. If a probe unit's label contains `unprivileged_userns` (`ProbeFail::Userns`), a
+/// 2. If `hardening::is_unprivileged_userns_label` matches a probe unit's label
+///    (`ProbeFail::Userns`, `enforce` or `mixed` mode where `unprivileged_userns` is a
+///    `//&`-delimited segment), a
 ///    mount-namespace property put it there (measured on Ubuntu 24.04 with
 ///    `apparmor_restrict_unprivileged_userns=1`, #222), and that label denies Chromium's sandbox
 ///    setup. The last step drops `ProtectKernelTunables=yes` and `ProtectControlGroups=yes` too.
@@ -616,23 +613,26 @@ fn probe_base_list(
     memory_max: u64,
     tasks_max: u32,
     mut probe: impl FnMut(&[String], bool) -> Result<hardening::BaseVals, hardening::ProbeFail>,
-) -> Result<(bool, bool, Vec<String>, hardening::BaseVals), &'static str> {
+) -> Result<(unit::BaseHardening, Vec<String>, hardening::BaseVals), &'static str> {
     use hardening::ProbeFail::{Capabilities, Other, Userns};
-    let full = unit::base_props_for(memory_max, tasks_max, true, true);
+    let full = unit::base_props_for(memory_max, tasks_max, unit::BaseHardening::Full);
     match probe(&full, false) {
-        Ok(base) => return Ok((true, true, full, base)),
+        Ok(base) => return Ok((unit::BaseHardening::Full, full, base)),
         Err(Capabilities) => {
             eprintln!(
                 "note: the base probe unit exited 218 (CAPABILITIES) with the full list; retrying once without ProtectKernelModules=yes"
             );
-            let no_modules = unit::base_props_for(memory_max, tasks_max, false, true);
+            let no_modules = unit::base_props_for(
+                memory_max,
+                tasks_max,
+                unit::BaseHardening::WithoutKernelModules,
+            );
             match probe(&no_modules, true) {
                 Ok(base) => {
                     return Ok((
-                        false,
-                        true,
+                        unit::BaseHardening::WithoutKernelModules,
                         no_modules,
-                        omitted_unverified(base, false, true),
+                        omitted_unverified(base, unit::BaseHardening::WithoutKernelModules),
                     ))
                 }
                 Err(Userns) => {}
@@ -645,9 +645,17 @@ fn probe_base_list(
     eprintln!(
         "note: the base probe unit runs in AppArmor's unprivileged_userns profile; retrying without ProtectKernelModules=yes, ProtectKernelTunables=yes and ProtectControlGroups=yes"
     );
-    let least = unit::base_props_for(memory_max, tasks_max, false, false);
+    let least = unit::base_props_for(
+        memory_max,
+        tasks_max,
+        unit::BaseHardening::WithoutMountNamespace,
+    );
     match probe(&least, true) {
-        Ok(base) => Ok((false, false, least, omitted_unverified(base, false, false))),
+        Ok(base) => Ok((
+            unit::BaseHardening::WithoutMountNamespace,
+            least,
+            omitted_unverified(base, unit::BaseHardening::WithoutMountNamespace),
+        )),
         Err(_) => Err(UNVERIFIED),
     }
 }
@@ -655,13 +663,12 @@ fn probe_base_list(
 /// `base` with the token of every property the probed list left out set to `Zero`.
 fn omitted_unverified(
     mut base: hardening::BaseVals,
-    kernel_modules: bool,
-    tunables_cgroups: bool,
+    base_hardening: unit::BaseHardening,
 ) -> hardening::BaseVals {
     for (i, t) in hardening::BASE_TOKENS.iter().enumerate() {
         let omitted = match *t {
-            "kernel_modules" => !kernel_modules,
-            "kernel_tunables" | "control_groups" => !tunables_cgroups,
+            "kernel_modules" => !base_hardening.has_kernel_modules(),
+            "kernel_tunables" | "control_groups" => !base_hardening.has_tunables_cgroups(),
             _ => false,
         };
         if omitted {
@@ -672,13 +679,12 @@ fn omitted_unverified(
 }
 
 /// The mode the probes' findings make: the mount tier is in force exactly when it was applied.
-fn mode_for(tiers: Tiers, kernel_modules: bool, tunables_cgroups: bool) -> Mode {
+fn mode_for(tiers: Tiers, base_hardening: unit::BaseHardening) -> Mode {
     let applied = matches!(tiers.mount, MountTier::Applied(_));
     Mode {
         name: if applied { "systemd+mount" } else { "systemd" },
         mount_tier: applied,
-        kernel_modules,
-        tunables_cgroups,
+        base_hardening,
         tiers,
     }
 }
@@ -966,8 +972,7 @@ impl Mechanism for Systemd {
             },
             memory_max: l.memory_max,
             tasks_max: l.tasks_max,
-            kernel_modules: mode.kernel_modules,
-            tunables_cgroups: mode.tunables_cgroups,
+            base_hardening: mode.base_hardening,
         };
         let args = unit::run_args(&req).map_err(other)?;
         let spec = Spec {

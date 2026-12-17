@@ -9,8 +9,9 @@
 //!
 //! - **base tier**: every property the ADR always sets, except that a
 //!   user manager that refused `ProtectKernelModules=yes` (exit 218) gets the list without it
-//!   (`Mode.kernel_modules`), and a unit that lands in AppArmor's `unprivileged_userns` profile
-//!   gets the list without the three mount-namespace properties (`Mode.tunables_cgroups`, #222).
+//!   (`BaseHardening::WithoutKernelModules`), and a unit that lands in AppArmor's
+//!   `unprivileged_userns` profile gets the list without the three mount-namespace properties
+//!   (`BaseHardening::WithoutMountNamespace`, #222).
 //!   Individual results never stop a start; they are reported.
 //! - **mount tier**: `PrivateTmp`, `ProtectHome=read-only`, `ProtectSystem=full` and
 //!   `ReadWritePaths` (the data root and the child's `TMPDIR`), applied where the probe shows the
@@ -120,8 +121,9 @@ impl Tiers {
         out
     }
 
-    /// `not_checked` when no probe ran, `none` when every token of every applied tier is `1`, else
-    /// a comma list of the tokens that are not.
+    /// `not_checked` when no probe ran, `none` when every token of every applied tier is `1`
+    /// (`Dropped` / `NotApplicable` mount tiers contribute no tokens and are reported separately via
+    /// `mount_state()` / `containment`), else a comma list of the tokens that are not.
     pub fn unverified_text(&self) -> String {
         if self.base.is_none() && self.mount == MountTier::NotProbed {
             return "not_checked".into();

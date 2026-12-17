@@ -74,11 +74,39 @@ pub struct Req {
     pub mount_rw: Vec<PathBuf>,
     pub memory_max: u64,
     pub tasks_max: u32,
-    /// Carry `ProtectKernelModules=yes`: exactly what the base probe found this host can start.
-    pub kernel_modules: bool,
-    /// Carry `ProtectKernelTunables=yes` and `ProtectControlGroups=yes` (#222). False only where
-    /// the probe unit landed in AppArmor's `unprivileged_userns` profile.
-    pub tunables_cgroups: bool,
+    /// Base-tier mount/kernel hardening props the host can start (`BaseHardening::Full`,
+    /// `WithoutKernelModules`, or `WithoutMountNamespace`).
+    pub base_hardening: BaseHardening,
+}
+
+/// Base-tier systemd hardening props that the host's base probes support.
+/// Replaces the coupled `(kernel_modules, tunables_cgroups)` booleans so the impossible
+/// `(true, false)` state (carrying `ProtectKernelModules=yes` without a mount namespace)
+/// cannot be constructed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaseHardening {
+    /// Host supports `ProtectKernelModules=yes`, `ProtectKernelTunables=yes`, and
+    /// `ProtectControlGroups=yes`.
+    Full,
+    /// Host supports `ProtectKernelTunables=yes` and `ProtectControlGroups=yes`, but not
+    /// `ProtectKernelModules=yes` (e.g. `CAP_SYS_MODULE` / kernel-module restriction).
+    WithoutKernelModules,
+    /// Probe unit landed in AppArmor's `unprivileged_userns` profile (Ubuntu 24.04), so all
+    /// mount-namespace props (`ProtectKernelModules=yes`, `ProtectKernelTunables=yes`,
+    /// `ProtectControlGroups=yes`) are omitted.
+    WithoutMountNamespace,
+}
+
+impl BaseHardening {
+    /// Whether `ProtectKernelModules=yes` is included in the base tier.
+    pub fn has_kernel_modules(self) -> bool {
+        matches!(self, Self::Full)
+    }
+
+    /// Whether `ProtectKernelTunables=yes` and `ProtectControlGroups=yes` are included.
+    pub fn has_tunables_cgroups(self) -> bool {
+        !matches!(self, Self::WithoutMountNamespace)
+    }
 }
 
 pub const INVALID: &str = "unit_request_invalid";
@@ -120,25 +148,25 @@ pub const KERNEL_MODULES_PROP: &str = "ProtectKernelModules=yes";
 /// one without creating an unprivileged user namespace puts the unit in AppArmor's
 /// `unprivileged_userns` profile on Ubuntu 24.04 (`apparmor_restrict_unprivileged_userns=1`), and
 /// that profile stacks over the Chromium profile and denies Chromium's sandbox setup. The probe
-/// reads the unit's label; `verify` drops these two (and `ProtectKernelModules=yes`) only when the
-/// label contains `unprivileged_userns`.
+/// reads the unit's label; `verify` drops these two (and `ProtectKernelModules=yes`) only when
+/// `hardening::is_unprivileged_userns_label` matches (`enforce` or `mixed` mode where
+/// `unprivileged_userns` is a `//&`-delimited segment).
 pub const TUNABLES_CGROUPS_PROPS: [&str; 2] =
     ["ProtectKernelTunables=yes", "ProtectControlGroups=yes"];
 
 /// The properties of the base tier: everything the ADR sets on every unit, minus
-/// `ProtectKernelModules=yes` unless `kernel_modules` (see `KERNEL_MODULES_PROP`), minus
-/// `TUNABLES_CGROUPS_PROPS` unless `tunables_cgroups`. The hardening probes build their units from
-/// this same function (a diagnostic uses the rule of the shipping code).
+/// `ProtectKernelModules=yes` unless `base_hardening.has_kernel_modules()`, minus
+/// `TUNABLES_CGROUPS_PROPS` unless `base_hardening.has_tunables_cgroups()`. The hardening probes
+/// build their units from this same function (a diagnostic uses the rule of the shipping code).
 pub fn base_props_for(
     memory_max: u64,
     tasks_max: u32,
-    kernel_modules: bool,
-    tunables_cgroups: bool,
+    base_hardening: BaseHardening,
 ) -> Vec<String> {
     let mut v: Vec<String> = COMMON_PROPS
         .iter()
-        .filter(|p| kernel_modules || **p != KERNEL_MODULES_PROP)
-        .filter(|p| tunables_cgroups || !TUNABLES_CGROUPS_PROPS.contains(p))
+        .filter(|p| base_hardening.has_kernel_modules() || **p != KERNEL_MODULES_PROP)
+        .filter(|p| base_hardening.has_tunables_cgroups() || !TUNABLES_CGROUPS_PROPS.contains(p))
         .map(|p| p.to_string())
         .collect();
     v.push("UMask=0077".into());
@@ -168,12 +196,7 @@ pub fn path_ok(p: &Path) -> bool {
 /// `After` the daemon, or a runtime bound), then the mount tier when `mount_rw` is non-empty. The
 /// request must already have passed `run_args`'s checks.
 pub fn props(r: &Req) -> Vec<String> {
-    let mut v = base_props_for(
-        r.memory_max,
-        r.tasks_max,
-        r.kernel_modules,
-        r.tunables_cgroups,
-    );
+    let mut v = base_props_for(r.memory_max, r.tasks_max, r.base_hardening);
     match &r.kind {
         Kind::Managed { daemon_unit } => {
             v.push(format!("BindsTo={daemon_unit}"));

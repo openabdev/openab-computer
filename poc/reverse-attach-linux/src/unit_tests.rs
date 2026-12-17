@@ -15,8 +15,7 @@ fn req(kind: Kind) -> Req {
         mount_rw: vec![],
         memory_max: 2 << 30,
         tasks_max: 4096,
-        kernel_modules: true,
-        tunables_cgroups: true,
+        base_hardening: BaseHardening::Full,
     }
 }
 
@@ -249,7 +248,7 @@ fn props_is_the_single_source_of_the_property_list() {
     assert!(with.iter().any(|p| p == "PrivateTmp=yes"));
     assert!(with.iter().any(|p| p == "ReadWritePaths=/data/x"));
     // The helpers the probes use are the same lists.
-    let base = base_props_for(2 << 30, 4096, true, true);
+    let base = base_props_for(2 << 30, 4096, BaseHardening::Full);
     assert!(super::props(&managed()).starts_with(&base));
     assert_eq!(&with[with.len() - 4..], mount_props(&m.mount_rw).as_slice());
     for never in NEVER {
@@ -270,10 +269,10 @@ fn the_kernel_modules_property_is_carried_only_when_the_probe_kept_it() {
     assert!(super::props(&r)
         .iter()
         .any(|p| p == "ProtectKernelModules=yes"));
-    r.kernel_modules = false;
+    r.base_hardening = BaseHardening::WithoutKernelModules;
     let off = super::props(&r);
     assert!(!off.iter().any(|p| p.starts_with("ProtectKernelModules")));
-    r.kernel_modules = true;
+    r.base_hardening = BaseHardening::Full;
     let on = super::props(&r);
     let expect: Vec<String> = on
         .iter()
@@ -282,7 +281,7 @@ fn the_kernel_modules_property_is_carried_only_when_the_probe_kept_it() {
         .collect();
     assert_eq!(off, expect);
     // The argv that is spawned carries the same list.
-    r.kernel_modules = false;
+    r.base_hardening = BaseHardening::WithoutKernelModules;
     let argv = run_args(&r).unwrap();
     assert!(!argv.iter().any(|a| a.starts_with("ProtectKernelModules")));
     assert_eq!(
@@ -297,22 +296,22 @@ fn the_kernel_modules_property_is_carried_only_when_the_probe_kept_it() {
 #[test]
 fn the_tunables_and_cgroups_properties_are_carried_only_when_the_probe_kept_them() {
     let mut r = managed();
-    r.tunables_cgroups = false;
+    r.base_hardening = BaseHardening::WithoutMountNamespace;
     let off = super::props(&r);
     for p in TUNABLES_CGROUPS_PROPS {
         assert!(!off.iter().any(|x| x == p), "{p}");
     }
+    assert!(!off.iter().any(|p| p == KERNEL_MODULES_PROP));
     // Nothing else changes, and the argv that is spawned carries the same list.
-    r.tunables_cgroups = true;
+    r.base_hardening = BaseHardening::Full;
     let on = super::props(&r);
     let expect: Vec<String> = on
         .iter()
-        .filter(|p| !TUNABLES_CGROUPS_PROPS.contains(&p.as_str()))
+        .filter(|p| *p != KERNEL_MODULES_PROP && !TUNABLES_CGROUPS_PROPS.contains(&p.as_str()))
         .cloned()
         .collect();
     assert_eq!(off, expect);
-    r.tunables_cgroups = false;
-    r.kernel_modules = false;
+    r.base_hardening = BaseHardening::WithoutMountNamespace;
     let argv = run_args(&r).unwrap();
     assert_eq!(
         props(&argv),
@@ -321,5 +320,9 @@ fn the_tunables_and_cgroups_properties_are_carried_only_when_the_probe_kept_them
             .map(String::as_str)
             .collect::<Vec<_>>()
     );
-    assert!(super::props(&r).starts_with(&base_props_for(r.memory_max, r.tasks_max, false, false)));
+    assert!(super::props(&r).starts_with(&base_props_for(
+        r.memory_max,
+        r.tasks_max,
+        BaseHardening::WithoutMountNamespace
+    )));
 }
