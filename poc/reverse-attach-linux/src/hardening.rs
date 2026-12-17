@@ -121,8 +121,9 @@ impl Tiers {
         out
     }
 
-    /// `not_checked` when no probe ran, `none` when every token of every applied tier is `1`, else
-    /// a comma list of the tokens that are not.
+    /// `not_checked` when no probe ran, `none` when every token of every applied tier is `1`
+    /// (`Dropped` / `NotApplicable` mount tiers contribute no tokens and are reported separately via
+    /// `mount_state()` / `containment`), else a comma list of the tokens that are not.
     pub fn unverified_text(&self) -> String {
         if self.base.is_none() && self.mount == MountTier::NotProbed {
             return "not_checked".into();

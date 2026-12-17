@@ -493,7 +493,10 @@ impl Supervisor {
     }
 
     /// The hardening properties the probes did not confirm, for `sys_info`: `not_checked` until
-    /// the mode verified.
+    /// verified, `verified` when every token of every *applied* hardening tier is confirmed
+    /// (`unverified_text() == "none"`; mount-tier absence such as `Dropped` or `NotApplicable` is
+    /// reported separately via `containment` and `browser status`, not here), `unverified` on probe
+    /// failure, or a comma-separated list of unverified tokens.
     pub fn hardening(&self) -> String {
         match self.avail.peek() {
             Some(Ok(m)) => {
