@@ -145,7 +145,6 @@ public actor PlaywrightBackend: BrowserBackend {
                     shuttingDown = task
                     await task.value
                     if shuttingDown == task { shuttingDown = nil }
-                    continue
                 }
                 let t = m.makeTransport(spec, m.locator.launchGate(for: spec), log)
                 transportEpoch &+= 1

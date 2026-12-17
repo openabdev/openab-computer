@@ -673,7 +673,8 @@ final class ManagedInstallChangeTests: XCTestCase {
             initializeTimeout: 1,
             healthTimeout: 0.05,
             callTimeout: 0.05,
-            clock: { clock.date() }
+            clock: { clock.date() },
+            launchGate: { _ in nil }
         )
         try await t.healthCheck()
 
@@ -762,7 +763,8 @@ final class ManagedInstallChangeTests: XCTestCase {
             initializeTimeout: 2,
             healthTimeout: 0.05,
             callTimeout: 0.5,
-            clock: { clock.date() }
+            clock: { clock.date() },
+            launchGate: { _ in nil }
         )
         try await t.healthCheck()
 
