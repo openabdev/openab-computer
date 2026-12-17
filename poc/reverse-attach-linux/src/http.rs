@@ -5592,21 +5592,20 @@ mod short_lived_credentials_tests {
 
         let cli: Arc<CliFn> = Arc::new(|_args: &[&str], _timeout| Err("whois failed".to_string()));
         let whois = Arc::new(WhoIs::new(cli));
-        let mut ctx = DirectCtx {
+        let ctx = Arc::new(DirectCtx {
+            peer: "192.0.2.30:4321".parse().unwrap(),
             cfg: direct_bind::Config {
+                port: 8443,
                 mode: WhoIsMode::Audit,
-                require_user: None,
-                require_tag: None,
-                audit_path: Some(audit_path.to_string_lossy().into_owned()),
+                require_users: Vec::new(),
+                require_tags: Vec::new(),
             },
             whois,
-            peer: SocketAddr::from(([192, 0, 2, 30], 4321)),
             audit_path: Some(audit_path.clone()),
+            audit_limiter: Arc::new(direct_bind::PreAuthAuditLimiter::new()),
             audit_max_bytes: 1_048_576,
-            audit_limiter: RateLimiter::new(100, Duration::from_secs(60)),
-            local_ip: "100.64.0.1".to_string(),
-        };
-        let _ = &mut ctx;
+            allowed_hosts: Some(vec!["100.64.0.1".to_string()]),
+        });
 
         let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
         let policy =
@@ -5615,14 +5614,8 @@ mod short_lived_credentials_tests {
         let table = owner_table();
         let mint_req = "POST /auth/token HTTP/1.1\r\nHost: 100.64.0.1:8443\r\nAuthorization: Bearer boot-secret\r\nContent-Length: 0\r\n\r\n";
 
-        let (code, _) = exchange_with_direct(
-            mint_req,
-            registry,
-            policy,
-            &sessions,
-            &table,
-            Some(Arc::new(ctx)),
-        );
+        let (code, _) =
+            exchange_with_direct(mint_req, registry, policy, &sessions, &table, Some(ctx));
         assert_eq!(code, 403);
 
         let audit_raw = std::fs::read_to_string(&audit_path).unwrap();
