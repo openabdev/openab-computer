@@ -1598,24 +1598,24 @@ where
             }
         };
         if let Some(ctx) = direct.as_deref() {
-            let (served, id) = audit_direct_with_identity(
-                ctx,
-                DirectIdentityMode::FreshLookup,
-                DirectAuditRateLimit::Unbounded,
-                DirectAuditEvent::Allow,
-            );
-            if !served {
-                write_response(&mut stream, 403, "Forbidden", "{\"error\":\"forbidden\"}");
-                return Ok(());
-            }
-            let Some(bound) = direct_principal(id.as_ref()) else {
+            let id = ctx.whois.lookup(ctx.peer.ip());
+            let (whois_allowed, _reason) = direct_bind::binding_decision(id.as_ref(), &ctx.cfg);
+            let binding_ok = ctx.cfg.mode != WhoIsMode::Enforce || whois_allowed;
+            let bound = if binding_ok {
+                direct_principal(id.as_ref())
+            } else {
+                None
+            };
+            let Some(bound) = bound else {
+                emit_direct_audit(ctx, id.as_ref(), false, DirectAuditEvent::Deny);
                 eprintln!(
-                    "deny {} {} : whois identity unavailable for direct mint",
+                    "deny {} {} : whois identity unavailable or rejected for direct mint",
                     req.method, route
                 );
                 write_response(&mut stream, 403, "Forbidden", "{\"error\":\"forbidden\"}");
                 return Ok(());
             };
+            emit_direct_audit(ctx, id.as_ref(), true, DirectAuditEvent::Allow);
             principal = bound;
         }
         if req.method != "POST" {
@@ -5560,11 +5560,11 @@ mod short_lived_credentials_tests {
         // Wait until Thread 1 has passed policy.check_with_generation and is blocked in WhoIs.
         entered_rx.recv().unwrap();
 
-        // Rotate the bootstrap token file and trigger reload (bumps generation).
-        std::thread::sleep(Duration::from_millis(20));
-        std::fs::write(&token_path, "new-bootstrap\n").unwrap();
+        // Rotate the bootstrap token file with a different byte length so metadata
+        // change detection is resilient even on 1-second mtime-granularity filesystems.
+        std::fs::write(&token_path, "new-bootstrap-rotated\n").unwrap();
         let (tok_after, rotated) = policy.refresh_and_get_token();
-        assert_eq!(tok_after.as_deref(), Some("new-bootstrap"));
+        assert_eq!(tok_after.as_deref(), Some("new-bootstrap-rotated"));
         assert!(rotated);
 
         // Unblock Thread 1's WhoIs lookup.
@@ -5573,6 +5573,61 @@ mod short_lived_credentials_tests {
         assert_eq!(
             code, 401,
             "in-flight mint authenticated before rotation must not mint under post-rotation generation"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_mint_whois_failure_audits_deny_not_allow() {
+        let dir = std::env::temp_dir().join(format!(
+            "oab-f19-audit-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let audit_path = dir.join("audit.jsonl");
+
+        let cli: Arc<CliFn> =
+            Arc::new(|_args: &[&str], _timeout| Err("whois failed".to_string()));
+        let whois = Arc::new(WhoIs::new(cli));
+        let mut ctx = DirectCtx {
+            cfg: direct_bind::Config {
+                mode: WhoIsMode::Audit,
+                require_user: None,
+                require_tag: None,
+                audit_path: Some(audit_path.to_string_lossy().into_owned()),
+            },
+            whois,
+            peer: SocketAddr::from(([192, 0, 2, 30], 4321)),
+            audit_path: Some(audit_path.clone()),
+            audit_max_bytes: 1_048_576,
+            audit_limiter: RateLimiter::new(100, Duration::from_secs(60)),
+            local_ip: "100.64.0.1".to_string(),
+        };
+        let _ = &mut ctx;
+
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let policy =
+            Arc::new(AuthPolicy::new(Some("boot-secret".to_string()), vec![], false).unwrap());
+        let sessions = Arc::new(McpSessions::default());
+        let table = owner_table();
+        let mint_req = "POST /auth/token HTTP/1.1\r\nHost: 100.64.0.1:8443\r\nAuthorization: Bearer boot-secret\r\nContent-Length: 0\r\n\r\n";
+
+        let (code, _) =
+            exchange_with_direct(mint_req, registry, policy, &sessions, &table, Some(Arc::new(ctx)));
+        assert_eq!(code, 403);
+
+        let audit_raw = std::fs::read_to_string(&audit_path).unwrap();
+        assert!(
+            audit_raw.contains("\"event\":\"deny\"") && audit_raw.contains("\"served\":false"),
+            "rejected direct mint must audit deny/served=false, got: {audit_raw}"
+        );
+        assert!(
+            !audit_raw.contains("\"event\":\"allow\""),
+            "rejected direct mint must never emit allow audit, got: {audit_raw}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

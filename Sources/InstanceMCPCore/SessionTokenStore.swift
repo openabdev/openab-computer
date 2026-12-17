@@ -84,8 +84,9 @@ public final class SessionTokenStore: @unchecked Sendable {
         self.clock = clock
     }
 
-    /// Builds a store honoring `MCP_SESSION_MAX_TTL_SECS` (positive integer >= 1; invalid or
-    /// non-positive values are ignored and fall back to `defaultMaxSessionTTL`).
+    /// Builds a store honoring `MCP_SESSION_MAX_TTL_SECS` (positive integer >= 1; values
+    /// exceeding `Int.max` are clamped to `Int.max`; invalid or non-positive values are ignored
+    /// and fall back to `defaultMaxSessionTTL`).
     public static func fromEnvironment(
         _ env: [String: String] = ProcessInfo.processInfo.environment
     ) -> SessionTokenStore {
@@ -93,7 +94,7 @@ public final class SessionTokenStore: @unchecked Sendable {
         if let raw = env["MCP_SESSION_MAX_TTL_SECS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            let parsed = UInt64(raw),
            parsed >= 1 {
-            maxTTL = TimeInterval(parsed)
+            maxTTL = TimeInterval(min(parsed, UInt64(Int.max)))
         } else {
             maxTTL = defaultMaxSessionTTL
         }
@@ -107,7 +108,8 @@ public final class SessionTokenStore: @unchecked Sendable {
     public func mintSession(principal: String, ttl: TimeInterval? = nil) throws -> MintedToken {
         let effectiveTTL = ttl ?? defaultSessionTTL
         guard effectiveTTL.isFinite, effectiveTTL >= 1, effectiveTTL <= maxSessionTTL else {
-            throw MintError.invalidTTL(max: Int(maxSessionTTL))
+            let maxInt = maxSessionTTL >= Double(Int.max) ? Int.max : Int(maxSessionTTL)
+            throw MintError.invalidTTL(max: maxInt)
         }
         let now = clock()
         let expiresAt = now.addingTimeInterval(effectiveTTL)
@@ -126,8 +128,8 @@ public final class SessionTokenStore: @unchecked Sendable {
 
         lock.lock()
         pruneLocked(now: now)
-        if entries.count >= maxEntries {
-            entries.removeFirst(entries.count - maxEntries + 1)
+        while entries.count >= maxEntries {
+            evictOneLocked()
         }
         let gen = generation
         entries.append(Entry(
@@ -147,6 +149,28 @@ public final class SessionTokenStore: @unchecked Sendable {
             generation: gen,
             scope: scope
         )
+    }
+
+    /// Evicts the oldest entry belonging to the principal with the most active entries,
+    /// preventing a single principal from evicting another principal's active sessions.
+    private func evictOneLocked() {
+        guard !entries.isEmpty else { return }
+        var counts: [String: Int] = [:]
+        for entry in entries {
+            counts[entry.principal, default: 0] += 1
+        }
+        var targetPrincipal = entries[0].principal
+        var maxCount = 0
+        for entry in entries {
+            let count = counts[entry.principal, default: 0]
+            if count > maxCount {
+                maxCount = count
+                targetPrincipal = entry.principal
+            }
+        }
+        if let idx = entries.firstIndex(where: { $0.principal == targetPrincipal }) {
+            entries.remove(at: idx)
+        }
     }
 
     /// Verifies a presented bearer token against active, non-expired, current-generation digests.
