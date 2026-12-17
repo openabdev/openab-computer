@@ -18,7 +18,10 @@
 //!   child can write what it needs (`rw_paths`) and `ProtectHome=read-only` is not shown to be
 //!   without effect (V11, `mount_applies`). Otherwise it is dropped, and status says so.
 //!
-//! A probe prints `token=1|0|na` lines. `1` is "the effect is observed", `0` "the effect is absent"
+//! A probe prints `token=1|0|na` lines, plus an `apparmor_label=<raw>` side channel when
+//! `/proc/self/attr/current` is non-empty (first-line byte-preserving under `IFS= read -r` and
+//! `printf` with `\045`, then split and classified in Rust by `split_base_output` and
+//! `is_unprivileged_userns_label`). `1` is "the effect is observed", `0` "the effect is absent"
 //! and `na` "this host cannot show it either way". `0` and `na` both mean *not verified*: a tier is
 //! reported `verified` only when every one of its tokens is `1`. Host-supplied values reach the
 //! probe script only as positional parameters, never inside the script text.
@@ -171,11 +174,15 @@ fn unverified(names: &[&'static str], v: &[Val]) -> Vec<&'static str> {
 /// (bit 16) clear in both `CapEff` and `CapPrm`, else the script prints `cap_sys_module=1` and exits
 /// 1), `$6` the status file to read (`/proc/self/status` in production; a file in the tests), `$7`
 /// the AppArmor label file (`/proc/self/attr/current`) and `$8` `/sys/module/apparmor/parameters/enabled`.
-/// Every list is probed for the label: the script prints `apparmor_label=<raw>` when `$7` is
-/// non-empty, and Rust checks whether the unit runs in `unprivileged_userns` (an `enforce`,
-/// `mixed`, or `kill` label with that name as one non-empty `//&` component, optionally behind a
-/// `:ns:` or `:ns://` prefix; #222, #227; `complain` and `unconfined` deny nothing and do not
-/// match). A label that cannot be read exits 1 unless `$8` is absent (no AppArmor module) or
+/// Every list is probed for the label: the script prints `apparmor_label=<raw>` via first-line
+/// byte-preserving `IFS= read -r` + `printf` (preserving exact bytes of the first line without
+/// backslash-escape or whitespace reinterpretation, and constructing `%` via `\045` to preserve
+/// the no-`%` `probe_argv` invariant) when `$7` is non-empty, and Rust checks whether the unit
+/// runs in `unprivileged_userns` (an `enforce`, `mixed`, `kill`, or `user` label with that name as
+/// one non-empty `//&` component, optionally behind `:ns:` / `:ns://` / `::` / `:://` per
+/// `aa_splitn_fqname`; #222, #227; `complain` and `unconfined` deny nothing and do not match). Only
+/// trailing `\r`/`\n` is stripped; trailing spaces/tabs are rejected consistently with
+/// `split_base_output`. A label that cannot be read exits 1 unless `$8` is absent (no AppArmor module) or
 /// reads `N` (`apparmor=0` on a kernel with AppArmor built in).
 pub const BASE_SCRIPT: &str = r#"
 p() { echo "$1=$2"; }
@@ -390,7 +397,8 @@ fn strip_line_ending(s: &str) -> &str {
 /// `unconfined` do not match). Only trailing `\r`/`\n` is stripped; trailing spaces/tabs
 /// are rejected consistently with `split_base_output`. The shell transport (`IFS= read -r` +
 /// `printf`, constructing `%` via `\045` to preserve the no-`%` `probe_argv` invariant) must be
-/// byte-preserving and never re-interpret backslash escapes or whitespace before classification.
+/// first-line byte-preserving and never re-interpret backslash escapes or whitespace before
+/// classification.
 pub(crate) fn is_unprivileged_userns_label(raw: &str) -> bool {
     let s = strip_line_ending(raw);
     let Some(body) = s

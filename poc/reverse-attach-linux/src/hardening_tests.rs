@@ -689,6 +689,7 @@ fn base_script_label_transport_is_byte_preserving_for_escapes_and_whitespace() {
     for malformed in [
         "unprivileged_userns (enforce)\\cjunk (enforce)\n",
         "unprivileged_userns (enforce)\\njunk (enforce)\n",
+        "\\165nprivileged_userns (enforce)\n",
         "foo\\napparmor_label=unprivileged_userns (enforce)\n",
         "foo\napparmor_label=unprivileged_userns (enforce)\n",
         " unprivileged_userns (enforce)\n",
