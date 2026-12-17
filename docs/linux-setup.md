@@ -235,7 +235,7 @@ Environment=MCP_TOKEN_FILE=%h/.config/oab-computer/token
 Environment=MCP_DIRECT_BIND=1
 Environment=MCP_DIRECT_BIND_PORT=8444
 Environment=MCP_REQUIRE_USER=$LOGIN
-Environment=MCP_WHOIS_MODE=audit
+Environment=MCP_WHOIS_MODE=enforce
 Environment=WAYLAND_DISPLAY=wayland-0
 Environment=XDG_RUNTIME_DIR=/run/user/%U
 Restart=always
@@ -256,7 +256,11 @@ curl -s "https://$DNS:8444/healthz"           # ok
 curl -s -o /dev/null -w '%{http_code}\n' -X POST "https://$DNS:8444/mcp" -d '{}'   # 401
 ```
 
-That is the direct-only unit: the daemon binds the node's tailnet IPv4 on port 8444 with TLS from `tailscale cert` (requiring `sudo tailscale set --operator="$USER"`), and there is no loopback HTTP listener. On the direct tailnet listener a request must carry the bearer. The daemon asks `tailscaled` for the first-hand WhoIs identity of the caller's tailnet address and writes it to the audit file (default or custom `MCP_DIRECT_AUDIT_FILE`; rotates at 10 MiB to `<path>.1` for ~20 MiB steady state and is bounded/lossy on pre-auth floods—follow with `tail -F` rather than `tail -f` across rotations). With `MCP_WHOIS_MODE=enforce` (which requires `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG` to be set, otherwise startup is refused), the daemon answers 403 on the direct listener when the first-hand WhoIs identity does not match `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG` (after bearer authentication; invalid bearer still returns 401). With the default `MCP_WHOIS_MODE=audit`, `MCP_REQUIRE_USER` and `MCP_REQUIRE_TAG` only label the audit decision. No proxy-supplied header is trusted. Permanent bind errors (`EADDRINUSE`, `EACCES`) exit non-zero instead of parking silently.
+That is the direct-only unit: the daemon binds the node's tailnet IPv4 on port 8444 with TLS from `tailscale cert` (requiring `sudo tailscale set --operator="$USER"`), and there is no loopback HTTP listener. On the direct tailnet listener a request must carry the bearer. The daemon asks `tailscaled` for the first-hand WhoIs identity of the caller's tailnet address and writes it to the audit file (default or custom `MCP_DIRECT_AUDIT_FILE`; rotates at 10 MiB to `<path>.1` for ~20 MiB steady state and is bounded/lossy on pre-auth floods—follow with `tail -F` rather than `tail -f` across rotations). With the default `MCP_WHOIS_MODE=enforce` (which requires `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG` to be set, otherwise startup is refused with exit 64), the daemon answers 403 on the direct listener when the first-hand WhoIs identity does not match `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG` (after bearer authentication; invalid bearer still returns 401). No proxy-supplied header is trusted. Permanent bind errors (`EADDRINUSE`, `EACCES`) exit non-zero instead of parking silently.
+
+**Explicit opt-out (`MCP_WHOIS_MODE=audit`):** If you intentionally want to log first-hand WhoIs decisions without rejecting callers, set `Environment=MCP_WHOIS_MODE=audit` in the unit's `[Service]` section (or via `systemctl --user edit oab-computer.service`). In `audit` mode, `MCP_REQUIRE_USER` and `MCP_REQUIRE_TAG` only label the audit decision and callers are not rejected with 403.
+
+**Upgrading an existing or hand-written unit:** Because `MCP_WHOIS_MODE` now defaults to `enforce`, any hand-written or foreign systemd unit that sets neither `MCP_WHOIS_MODE` nor a binding (`MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG`) will fail closed at startup with exit `64` after upgrading (`RestartPreventExitStatus=64` prevents a restart loop). Configure `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG` (or explicitly opt into `MCP_WHOIS_MODE=audit`), then run `systemctl --user daemon-reload` and `systemctl --user restart oab-computer.service`.
 
 The unit has no `MCP_UPSTREAM` line. The managed browser needs none. If one is there (an older
 installer wrote it), a managed install wins over it and the daemon logs one
@@ -608,7 +612,7 @@ To change it, edit that file and run `OAB_UPDATE_DOCS=1 cargo test --release doc
 | `MCP_SESSION_MAX_TTL_SECS` | daemon | Maximum lifetime in seconds accepted by `POST /auth/token` for short-lived session tokens (default `3600`; default token TTL is `min(900, max)`; non-integer or `< 1` values are ignored and fall back to `3600`). |
 | `MCP_DIRECT_BIND` | daemon | Direct-only build: enabled by default (`1`, `true`, or unset). Setting `0`, `false`, or `off` is refused with exit 64. |
 | `MCP_DIRECT_BIND_PORT` | daemon | Tailnet HTTPS port for direct bind. Default 8444. |
-| `MCP_WHOIS_MODE` | daemon | `audit` (default) records the first-hand WhoIs decision without enforcing it; `enforce` requires `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG` and rejects callers that do not match with HTTP 403 after bearer authentication. |
+| `MCP_WHOIS_MODE` | daemon | `enforce` (default) requires `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG` and rejects callers that do not match with HTTP 403 after bearer authentication; `audit` (explicit opt-in) records the first-hand WhoIs decision without enforcing it. |
 | `MCP_REQUIRE_USER` | daemon | Comma list of Tailscale user logins for the direct-bind listener (records the WhoIs binding under `MCP_WHOIS_MODE=audit`; enforced under `MCP_WHOIS_MODE=enforce`). Users and tags are alternatives: one match is enough. |
 | `MCP_REQUIRE_TAG` | daemon | Comma list of Tailscale tags for the direct-bind listener (records the WhoIs binding under `MCP_WHOIS_MODE=audit`; enforced under `MCP_WHOIS_MODE=enforce`). |
 | `MCP_DIRECT_AUDIT_FILE` | daemon | Bounded JSONL WhoIs audit file for direct-bind requests (applies to both the default path and custom paths). Rotates the active file to `<path>.1` once it reaches `10 MiB` (keeping one prior `.1` generation and overwriting older `.1` files; each file stays under `10 MiB` + 1 record, so the pair stays under `20 MiB` + 2 records in steady state; follow with `tail -F` rather than `tail -f` across rotations). Pre-auth audit is bounded and lossy by design: cache misses record `null` identity with `reason=no-whois` when a user/tag binding is configured (`reason=no-binding` otherwise) without spawning `tailscale whois`, and records beyond the per-peer pre-auth window are dropped without a drop marker. `off` disables the file; stderr audit logging remains. Default: `$XDG_CONFIG_HOME` or `~/.config` under `oab-computer/direct-whois.jsonl`. |
@@ -721,9 +725,9 @@ code). Turn that unit off after the cutover (see
 [Upgrading a host that already has a browser unit](#upgrading-a-host-that-already-has-a-browser-unit)).
 
 Direct-bind resolves WhoIs identity first-hand rather than from any proxy-supplied header: with
-`MCP_WHOIS_MODE=audit` (default) it logs the decision, and with `MCP_WHOIS_MODE=enforce` (plus
-`MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG`) it rejects mismatched callers with HTTP 403 after bearer
-authentication.
+`MCP_WHOIS_MODE=enforce` (default, plus `MCP_REQUIRE_USER` or `MCP_REQUIRE_TAG`) it rejects
+mismatched callers with HTTP 403 after bearer authentication, and with explicit opt-in
+`MCP_WHOIS_MODE=audit` it logs the decision without enforcing it.
 
 **Trust boundary:** Direct-only is **not** a local-process isolation boundary. Same-host processes are inside the host trust boundary (as in the earlier loopback model): a local process can still connect to the node's own tailnet IP (`:8444`, where WhoIs resolves to the node's own identity), and `/healthz` is unauthenticated. The security boundary enforced by direct-bind is **bearer token + first-hand `tailscale whois` ownership** for **remote** tailnet callers (while removing stale `tailscale serve :8444` mappings avoids exposing an unrelated local process over tailnet HTTPS).
 

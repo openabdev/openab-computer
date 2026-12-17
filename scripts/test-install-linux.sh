@@ -112,11 +112,11 @@ StartLimitBurst=5
 [Service]
 ExecStart=@BASE@/oab-computer
 Environment=MCP_TOKEN_FILE=@CFG@/token
-# With MCP_WHOIS_MODE=audit (installer default), MCP_REQUIRE_USER labels the audit decision only; set MCP_WHOIS_MODE=enforce to gate access.
+# With MCP_WHOIS_MODE=enforce (installer default), callers must match MCP_REQUIRE_USER (or MCP_REQUIRE_TAG); set MCP_WHOIS_MODE=audit to log without rejecting.
 Environment=MCP_DIRECT_BIND=1
 Environment=MCP_DIRECT_BIND_PORT=@SERVE@
 Environment=MCP_REQUIRE_USER=@LOGIN@
-Environment=MCP_WHOIS_MODE=audit
+Environment=MCP_WHOIS_MODE=enforce
 Environment=WAYLAND_DISPLAY=wayland-1
 Environment=XDG_RUNTIME_DIR=/run/user/%U
 Restart=always

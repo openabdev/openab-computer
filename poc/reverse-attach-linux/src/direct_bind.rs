@@ -94,7 +94,7 @@ impl Config {
             None | Some("") => DEFAULT_PORT,
             Some(p) => parse_port(p)?,
         };
-        let mode = match mode.unwrap_or("audit") {
+        let mode = match mode.unwrap_or("enforce") {
             "audit" => WhoIsMode::Audit,
             "enforce" => WhoIsMode::Enforce,
             other => {
@@ -1000,21 +1000,34 @@ mod tests {
     }
 
     #[test]
-    fn config_defaults_to_direct_and_audit_and_accepts_enforce() {
-        let c = Config::from_values(None, None, None, None, None).unwrap();
-        assert_eq!(c.port, DEFAULT_PORT);
-        assert_eq!(c.mode, WhoIsMode::Audit);
-        assert!(Config::from_values(Some("0"), None, None, None, None).is_err());
-        assert!(Config::from_values(Some("false"), None, None, None, None).is_err());
-        assert!(Config::from_values(Some("off"), None, None, None, None).is_err());
+    fn config_defaults_to_direct_and_enforce_and_accepts_audit() {
         assert_eq!(
-            Config::from_values(Some("TRUE"), None, None, None, None)
+            Config::from_values(None, None, None, None, None),
+            Err("MCP_WHOIS_MODE=enforce requires MCP_REQUIRE_USER or MCP_REQUIRE_TAG".to_string())
+        );
+        let c = Config::from_values(None, None, None, Some("user@example.com"), None).unwrap();
+        assert_eq!(c.port, DEFAULT_PORT);
+        assert_eq!(c.mode, WhoIsMode::Enforce);
+        let audit_opt_in = Config::from_values(None, None, Some("audit"), None, None).unwrap();
+        assert_eq!(audit_opt_in.port, DEFAULT_PORT);
+        assert_eq!(audit_opt_in.mode, WhoIsMode::Audit);
+        assert!(
+            Config::from_values(Some("0"), None, None, Some("user@example.com"), None).is_err()
+        );
+        assert!(
+            Config::from_values(Some("false"), None, None, Some("user@example.com"), None).is_err()
+        );
+        assert!(
+            Config::from_values(Some("off"), None, None, Some("user@example.com"), None).is_err()
+        );
+        assert_eq!(
+            Config::from_values(Some("TRUE"), None, None, Some("user@example.com"), None)
                 .unwrap()
                 .port,
             DEFAULT_PORT
         );
         assert_eq!(
-            Config::from_values(Some(" 1 "), None, None, None, None)
+            Config::from_values(Some(" 1 "), None, None, Some("user@example.com"), None)
                 .unwrap()
                 .port,
             DEFAULT_PORT
@@ -1028,7 +1041,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.port, DEFAULT_PORT);
-        assert_eq!(c.mode, WhoIsMode::Audit);
+        assert_eq!(c.mode, WhoIsMode::Enforce);
         assert!(Config::from_values(Some("1"), None, Some("enforce"), None, None).is_err());
         let enforced_user = Config::from_values(
             Some("1"),
@@ -1046,8 +1059,18 @@ mod tests {
         assert_eq!(WHOIS_TTL, Duration::from_secs(5));
         assert_eq!(c.require_users, ["user@example.com"]);
         assert_eq!(c.require_tags, ["tag:example"]);
-        assert!(Config::from_values(Some("1"), Some("0"), None, None, None).is_err());
-        assert!(Config::from_values(Some("1"), None, Some("invalid"), None, None).is_err());
+        assert!(
+            Config::from_values(Some("1"), Some("0"), None, Some("user@example.com"), None)
+                .is_err()
+        );
+        assert!(Config::from_values(
+            Some("1"),
+            None,
+            Some("invalid"),
+            Some("user@example.com"),
+            None
+        )
+        .is_err());
     }
 
     #[test]
