@@ -95,6 +95,44 @@ fn the_recorded_refusal_is_reported_by_class() {
     crate::run_record::refusal_set(&root, "launch_refused").unwrap();
     let x = gather(&t.base(), false, None, &Tables(HashMap::new()), &nothing);
     assert_eq!(x.refusal, "launch_refused");
+
+    crate::run_record::daemon_status_set(&root, "daemon_not_unit_main").unwrap();
+    let x = gather(&t.base(), false, None, &Tables(HashMap::new()), &nothing);
+    // D17 refusal.json wins over daemon_status.json when both exist.
+    assert_eq!(x.refusal, "launch_refused");
+
+    // browser status (--retry or not) is read-only on daemon_status.json and refusal.json.
+    let x = gather(&t.base(), true, None, &Tables(HashMap::new()), &|| {
+        Ok(SYSTEMD)
+    });
+    assert_eq!(x.containment, "systemd");
+    assert_eq!(x.refusal, "launch_refused");
+    assert_eq!(
+        crate::run_record::daemon_status_get(&root),
+        crate::run_record::SlotStatus::Class("daemon_not_unit_main".into())
+    );
+
+    // Without D17 refusal.json, daemon_status.json is reported, and corrupt records report unreadable.
+    let refusal_path = root
+        .abs_path()
+        .join("run")
+        .join(crate::run_record::REFUSAL_NAME);
+    std::fs::remove_file(refusal_path).unwrap();
+    let x = gather(&t.base(), true, None, &Tables(HashMap::new()), &|| {
+        Err(UNVERIFIED)
+    });
+    assert_eq!(x.containment, "unverified");
+    assert_eq!(x.refusal, "daemon_not_unit_main");
+
+    std::fs::write(
+        root.abs_path()
+            .join("run")
+            .join(crate::run_record::DAEMON_STATUS_NAME),
+        b"not json",
+    )
+    .unwrap();
+    let x = gather(&t.base(), false, None, &Tables(HashMap::new()), &nothing);
+    assert_eq!(x.refusal, "unreadable");
 }
 
 #[cfg(target_os = "linux")]

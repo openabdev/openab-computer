@@ -212,10 +212,72 @@ fn a_refusal_is_one_of_two_classes_and_is_not_a_run_record() {
     assert_eq!(refusal_get(&root).as_deref(), Some("launch_refused"));
     refusal_set(&root, "sandbox_unavailable").unwrap();
     assert_eq!(refusal_get(&root).as_deref(), Some("sandbox_unavailable"));
+    assert_eq!(
+        refusal_set(&root, "daemon_not_unit_main").err(),
+        Some(Fail("run_record_invalid"))
+    );
+    assert_eq!(
+        refusal_set(&root, "containment_unverified").err(),
+        Some(Fail("run_record_invalid"))
+    );
     assert!(live(&root).is_empty());
     assert_eq!(crate::state::live_run_records(&root), 0);
     let text = std::fs::read_to_string(run_dir(&t).join(REFUSAL_NAME)).unwrap();
     assert!(text.len() < 100, "{text}");
+
+    // Daemon status slot is isolated from D17 refusal.json.
+    assert_eq!(daemon_status_get(&root), SlotStatus::Absent);
+    assert_eq!(
+        daemon_status_set(&root, "launch_refused").err(),
+        Some(Fail("run_record_invalid"))
+    );
+    daemon_status_set(&root, "daemon_not_unit_main").unwrap();
+    assert_eq!(
+        daemon_status_get(&root),
+        SlotStatus::Class("daemon_not_unit_main".into())
+    );
+    let (_, old_id) = daemon_status_read_id(&root).unwrap();
+    daemon_status_set(&root, "containment_unverified").unwrap();
+    // CAS clear with stale Stat preserves the newer daemon_status record.
+    assert!(!daemon_status_clear_if(&root, &old_id).unwrap());
+    assert_eq!(
+        daemon_status_get(&root),
+        SlotStatus::Class("containment_unverified".into())
+    );
+    // Corrupt/oversized regular files, symlinks (target untouched), and FIFOs surface as
+    // Unreadable and do not wedge set/clear (directories are not unlinked as files).
+    let slot_path = run_dir(&t).join(DAEMON_STATUS_NAME);
+    let outside_target = t.path.join("outside-target.txt");
+    std::fs::write(&outside_target, b"keep-me").unwrap();
+    for kind in ["corrupt_regular", "oversized_regular", "symlink", "fifo"] {
+        match kind {
+            "corrupt_regular" => std::fs::write(&slot_path, b"{corrupt").unwrap(),
+            "oversized_regular" => {
+                std::fs::write(&slot_path, vec![b'x'; (RUN_RECORD_CAP as usize) + 64]).unwrap();
+            }
+            "symlink" => symlink(&outside_target, &slot_path).unwrap(),
+            "fifo" => {
+                rustix::fs::mkfifoat(rustix::fs::CWD, &slot_path, rustix::fs::Mode::RUSR).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(daemon_status_get(&root), SlotStatus::Unreadable, "{kind}");
+        daemon_status_set(&root, "daemon_not_unit_main").unwrap();
+        assert_eq!(
+            daemon_status_get(&root),
+            SlotStatus::Class("daemon_not_unit_main".into()),
+            "{kind}"
+        );
+        if kind == "symlink" {
+            assert_eq!(std::fs::read(&outside_target).unwrap(), b"keep-me");
+        }
+        assert!(daemon_status_clear(&root).unwrap(), "{kind}");
+        assert_eq!(daemon_status_get(&root), SlotStatus::Absent, "{kind}");
+    }
+    std::fs::create_dir(&slot_path).unwrap();
+    assert_eq!(daemon_status_get(&root), SlotStatus::Unreadable);
+    std::fs::remove_dir(&slot_path).unwrap();
+    assert!(!daemon_status_clear(&root).unwrap());
 }
 
 fn put_junk(t: &TempDir, n: usize) {
@@ -385,4 +447,37 @@ fn more_entries_than_the_scan_limit_is_saturated_even_without_json_names() {
         std::fs::write(run_dir(&t).join(format!("x{i}")), b"").unwrap();
     }
     assert!(saturated(&root));
+}
+
+#[test]
+fn daemon_status_is_excluded_from_run_record_scan_cap_and_pruning() {
+    let t = TempDir::new();
+    let root = root_with_run(&t);
+
+    // 1) daemon_status_set followed by write() preserves daemon_status.json.
+    daemon_status_set(&root, "daemon_not_unit_main").unwrap();
+    let mut c = sleeper();
+    let h = write(&root, "cli", c.id(), None).unwrap();
+    assert_eq!(
+        daemon_status_get(&root),
+        SlotStatus::Class("daemon_not_unit_main".into())
+    );
+    drop(h);
+    c.kill().unwrap();
+    c.wait().unwrap();
+
+    // 2) At-cap live records + daemon_status.json must not count daemon_status.json toward saturated().
+    put_live_records(&t, MAX_RECORDS);
+    assert!(!saturated(&root));
+    assert_eq!(state(&root), RunRecords::Full);
+
+    // 3) sweep_before_start preserves daemon_status.json.
+    let t2 = TempDir::new();
+    let root2 = root_with_run(&t2);
+    daemon_status_set(&root2, "containment_unverified").unwrap();
+    crate::sweep::sweep_before_start(&root2, &|_| {}).unwrap();
+    assert_eq!(
+        daemon_status_get(&root2),
+        SlotStatus::Class("containment_unverified".into())
+    );
 }

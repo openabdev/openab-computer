@@ -30,8 +30,19 @@ const SCAN_LIMIT: usize = 4096;
 pub const LATCH_NAME: &str = "latch.json";
 /// The recorded refusal that D17 needs before `--use-system-chromium` may be offered (a later PR reads it; `--use-system-chromium` is not available in this build).
 pub const REFUSAL_NAME: &str = "refusal.json";
-/// The only classes a refusal record may hold.
+/// The only classes a D17 refusal record may hold.
 pub const REFUSALS: [&str; 2] = ["launch_refused", "sandbox_unavailable"];
+/// Daemon-owned containment status record, isolated from D17 `refusal.json`.
+pub const DAEMON_STATUS_NAME: &str = "daemon_status.json";
+/// The only classes a daemon status record may hold.
+pub const DAEMON_STATUSES: [&str; 2] = ["daemon_not_unit_main", "containment_unverified"];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SlotStatus {
+    Absent,
+    Class(String),
+    Unreadable,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
@@ -97,10 +108,12 @@ fn parse(name: &str, bytes: &[u8]) -> Option<Record> {
 struct Scan {
     /// Every parsable record, with the identity of the file that was read.
     records: Vec<(Record, Stat)>,
-    /// `.json` names that are neither the latch nor the refusal, with the identity of each one
-    /// that could not be read or is not a record: junk, which `prune_in` removes.
+    /// `.json` names that are neither the latch, the refusal, nor the daemon status, with the
+    /// identity of each one that could not be read or is not a record: junk, which `prune_in`
+    /// removes.
     junk: Vec<(String, Stat)>,
-    /// `.json` names that are neither the latch nor the refusal: parsable or not.
+    /// `.json` names that are neither the latch, the refusal, nor the daemon status: parsable or
+    /// not.
     candidates: usize,
     /// More than `SCAN_LIMIT` directory entries: the listing is incomplete.
     overflow: bool,
@@ -147,7 +160,11 @@ fn scan(run: &OwnedFd) -> Scan {
             break;
         }
         let n = e.file_name().to_bytes();
-        if n.ends_with(b".json") && n != LATCH_NAME.as_bytes() && n != REFUSAL_NAME.as_bytes() {
+        if n.ends_with(b".json")
+            && n != LATCH_NAME.as_bytes()
+            && n != REFUSAL_NAME.as_bytes()
+            && n != DAEMON_STATUS_NAME.as_bytes()
+        {
             s.candidates += 1;
             // Past the cap the names are counted but not read: reads stay bounded.
             if names.len() < MAX_RECORDS {
@@ -334,27 +351,145 @@ pub fn latch_clear(root: &Root) -> bool {
     }
 }
 
-/// Records that the pinned Chromium was refused on this host (`launch_refused`,
-/// `sandbox_unavailable`), replacing an earlier record. Holds the class and the time, nothing else.
-pub fn refusal_set(root: &Root, class: &str) -> R<()> {
-    if !REFUSALS.contains(&class) {
+fn write_slot_atomic(root: &Root, name: &str, allowed: &[&str], class: &str) -> R<()> {
+    if !allowed.contains(&class) {
         return Err(Fail("run_record_invalid"));
     }
     let run = open_run(root)?;
-    if let Ok((_, id)) = state::read_file_id(&run, REFUSAL_NAME, RUN_RECORD_CAP) {
-        state::unlink_if_same(&run, REFUSAL_NAME, &id)?;
-    }
     let body = json!({"class": class, "at": state::now_iso8601()}).to_string();
-    state::write_record(&run, REFUSAL_NAME, body.as_bytes())
+    for _ in 0..2 {
+        match state::lstat_at(&run, name)? {
+            None => match state::write_record(&run, name, body.as_bytes()) {
+                Ok(()) => return Ok(()),
+                Err(_) if matches!(state::lstat_at(&run, name), Ok(Some(_))) => continue,
+                Err(e) => return Err(e),
+            },
+            Some(st) => {
+                let is_reg = rustix::fs::FileType::from_raw_mode(st.st_mode)
+                    == rustix::fs::FileType::RegularFile;
+                if is_reg && st.st_size >= 0 && (st.st_size as u64) <= RUN_RECORD_CAP {
+                    match state::read_file_id(&run, name, RUN_RECORD_CAP) {
+                        Ok((cur_bytes, _)) => {
+                            match state::write_record_cas(&run, name, body.as_bytes(), &cur_bytes) {
+                                Ok(()) => return Ok(()),
+                                Err(Fail("record_changed")) => continue,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Err(_) => continue,
+                    }
+                }
+                // Oversized or non-regular file (e.g. symlink/FIFO): unlink it and write fresh.
+                match state::unlink_if_same(&run, name, &st) {
+                    Ok(()) => match state::write_record(&run, name, body.as_bytes()) {
+                        Ok(()) => return Ok(()),
+                        Err(_) if matches!(state::lstat_at(&run, name), Ok(Some(_))) => continue,
+                        Err(e) => return Err(e),
+                    },
+                    Err(Fail("record_changed")) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    Err(Fail("record_changed"))
 }
 
-/// The recorded refusal class, if one exists and is one of the two fixed classes.
+fn slot_status(root: &Root, name: &str, allowed: &[&str]) -> SlotStatus {
+    match state::lstat_at(root.fd(), "run") {
+        Ok(None) => return SlotStatus::Absent,
+        Err(_) => return SlotStatus::Unreadable,
+        Ok(Some(_)) => {}
+    }
+    let Ok(run) = open_run(root) else {
+        return SlotStatus::Unreadable;
+    };
+    match state::lstat_at(&run, name) {
+        Ok(None) => SlotStatus::Absent,
+        Err(_) => SlotStatus::Unreadable,
+        Ok(Some(_)) => {
+            let Ok((bytes, _)) = state::read_file_id(&run, name, RUN_RECORD_CAP) else {
+                return SlotStatus::Unreadable;
+            };
+            let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+                return SlotStatus::Unreadable;
+            };
+            match v.get("class").and_then(Value::as_str) {
+                Some(c) if allowed.contains(&c) => SlotStatus::Class(c.to_string()),
+                _ => SlotStatus::Unreadable,
+            }
+        }
+    }
+}
+
+/// Records that the pinned Chromium was refused on this host (`launch_refused`,
+/// `sandbox_unavailable`), atomically replacing an earlier record. Holds the class and the time, nothing else.
+pub fn refusal_set(root: &Root, class: &str) -> R<()> {
+    write_slot_atomic(root, REFUSAL_NAME, &REFUSALS, class)
+}
+
+/// The recorded D17 refusal status (distinguishing absent from corrupt/unreadable).
+pub fn refusal_status(root: &Root) -> SlotStatus {
+    slot_status(root, REFUSAL_NAME, &REFUSALS)
+}
+
+/// The recorded refusal class, if one exists and is one of the two fixed D17 classes.
+#[cfg(test)]
 pub fn refusal_get(root: &Root) -> Option<String> {
+    match refusal_status(root) {
+        SlotStatus::Class(c) => Some(c),
+        SlotStatus::Absent | SlotStatus::Unreadable => None,
+    }
+}
+
+/// Records a daemon-owned containment status (`daemon_not_unit_main`, `containment_unverified`),
+/// atomically replacing any earlier daemon status record.
+pub fn daemon_status_set(root: &Root, class: &str) -> R<()> {
+    write_slot_atomic(root, DAEMON_STATUS_NAME, &DAEMON_STATUSES, class)
+}
+
+/// The recorded daemon status (distinguishing absent from corrupt/unreadable).
+pub fn daemon_status_get(root: &Root) -> SlotStatus {
+    slot_status(root, DAEMON_STATUS_NAME, &DAEMON_STATUSES)
+}
+
+/// Returns the current `lstat` identity of `daemon_status.json` if any entry exists (valid or unreadable).
+pub fn daemon_status_lstat(root: &Root) -> Option<rustix::fs::Stat> {
     let run = open_run(root).ok()?;
-    let (bytes, _) = state::read_file_id(&run, REFUSAL_NAME, RUN_RECORD_CAP).ok()?;
+    state::lstat_at(&run, DAEMON_STATUS_NAME).ok().flatten()
+}
+
+/// Reads the daemon status along with its file identity (`Stat`) for CAS clearing.
+#[cfg(test)]
+pub fn daemon_status_read_id(root: &Root) -> Option<(String, rustix::fs::Stat)> {
+    let run = open_run(root).ok()?;
+    let (bytes, id) = state::read_file_id(&run, DAEMON_STATUS_NAME, RUN_RECORD_CAP).ok()?;
     let v: Value = serde_json::from_slice(&bytes).ok()?;
     let c = v.get("class")?.as_str()?;
-    REFUSALS.contains(&c).then(|| c.to_string())
+    DAEMON_STATUSES.contains(&c).then(|| (c.to_string(), id))
+}
+
+/// Conditionally clears `daemon_status.json` only if it still has the exact `Stat` captured before verify.
+pub fn daemon_status_clear_if(root: &Root, expected_id: &rustix::fs::Stat) -> R<bool> {
+    let run = open_run(root)?;
+    match state::unlink_if_same(&run, DAEMON_STATUS_NAME, expected_id) {
+        Ok(()) => Ok(true),
+        Err(Fail("record_changed")) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Removes `daemon_status.json` if present (including corrupt/oversized regular files).
+#[cfg(test)]
+pub fn daemon_status_clear(root: &Root) -> R<bool> {
+    let run = open_run(root)?;
+    match state::lstat_at(&run, DAEMON_STATUS_NAME)? {
+        None => Ok(false),
+        Some(st) => {
+            state::unlink_if_same(&run, DAEMON_STATUS_NAME, &st)?;
+            Ok(true)
+        }
+    }
 }
 
 #[cfg(test)]

@@ -11,7 +11,8 @@
 //!   or staging directory of the root, the sweep's own rule) holds. `not_running`, `none`,
 //!   `tcp=N udp=N unix=N unix_outside=N tmpdir=S result=pass|fail` (see `listeners_word`) or
 //!   `unknown` when a table cannot be read.
-//! - `refusal`: `none`, `launch_refused` or `sandbox_unavailable`.
+//! - `refusal`: `none`, `launch_refused`, `sandbox_unavailable`, `daemon_not_unit_main`,
+//!   `containment_unverified`, or `unreadable`.
 //!
 //! L4 adds four more, appended after those so existing readers keep their order:
 //!
@@ -175,7 +176,17 @@ pub fn gather(
         if retry {
             run_record::latch_clear(&root);
         }
-        x.refusal = run_record::refusal_get(&root).unwrap_or_else(|| "none".into());
+        x.refusal = match (
+            run_record::refusal_status(&root),
+            run_record::daemon_status_get(&root),
+        ) {
+            (run_record::SlotStatus::Class(c), _) => c,
+            (_, run_record::SlotStatus::Class(c)) => c,
+            (run_record::SlotStatus::Unreadable, _) | (_, run_record::SlotStatus::Unreadable) => {
+                "unreadable".into()
+            }
+            (run_record::SlotStatus::Absent, run_record::SlotStatus::Absent) => "none".into(),
+        };
         x.run_records = run_record::state(&root).word().into();
         let pids = tree_pids(root.abs_path());
         let tmp = crate::child::RuntimeTmp::expected_path(root.abs_path());
