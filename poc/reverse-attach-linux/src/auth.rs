@@ -760,9 +760,8 @@ impl SessionTokenStore {
             guard
                 .entries
                 .retain(|e| e.generation == gen_num && e.expires_at_epoch_secs > now_secs);
-            if guard.entries.len() >= self.max_entries {
-                let drain = guard.entries.len() - self.max_entries + 1;
-                guard.entries.drain(0..drain);
+            while guard.entries.len() >= self.max_entries {
+                evict_one_entry(&mut guard.entries);
             }
             guard.entries.push(SessionEntry {
                 digest,
@@ -827,12 +826,40 @@ impl SessionTokenStore {
         guard.entries.len() < before
     }
 
+    /// Bumps the daemon token generation and clears all prior-generation tokens.
+    ///
+    /// Note: `generation` uses `saturating_add(1)`. At `u64::MAX` rotations (~5.8e11 years at
+    /// 1 rotation/sec), `guard.entries.clear()` still invalidates every existing token in-memory,
+    /// though in-flight mints captured before a theoretical saturation would share the saturated
+    /// generation number.
     pub(crate) fn bump_generation(&self) -> u64 {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         guard.generation = guard.generation.saturating_add(1);
         guard.entries.clear();
         guard.generation
     }
+}
+
+/// Evicts the oldest entry belonging to the principal with the most active entries,
+/// preventing a single principal from evicting another principal's active sessions.
+fn evict_one_entry(entries: &mut Vec<SessionEntry>) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for entry in entries.iter() {
+        *counts.entry(entry.principal.as_str()).or_insert(0) += 1;
+    }
+    let mut target_idx = 0usize;
+    let mut max_count = 0usize;
+    for (idx, entry) in entries.iter().enumerate() {
+        let count = counts.get(entry.principal.as_str()).copied().unwrap_or(0);
+        if count > max_count {
+            max_count = count;
+            target_idx = idx;
+        }
+    }
+    entries.remove(target_idx);
 }
 
 fn generate_hex_token() -> String {
@@ -1258,6 +1285,34 @@ mod session_store_tests {
         assert_eq!(
             AuthPolicy::extract_bearer_token(Some("bEaReR tok123")),
             Some("tok123")
+        );
+    }
+
+    #[test]
+    fn capacity_eviction_protects_other_principals_and_bounds_store() {
+        let store = SessionTokenStore::new(60, 300, 8);
+        let bob1 = store.mint_session("bob@example.com", None).unwrap();
+        let bob2 = store.mint_session("bob@example.com", None).unwrap();
+        for _ in 0..24 {
+            let _ = store.mint_session("alice@example.com", None).unwrap();
+        }
+        assert!(
+            store.verify(&bob1.token).is_some(),
+            "alice flood must not evict bob's active session"
+        );
+        assert!(
+            store.verify(&bob2.token).is_some(),
+            "alice flood must not evict bob's active session"
+        );
+
+        let large = SessionTokenStore::new(60, 300, 2048);
+        let carol = large.mint_session("carol@example.com", None).unwrap();
+        for _ in 0..2100 {
+            let _ = large.mint_session("mallory@example.com", None).unwrap();
+        }
+        assert!(
+            large.verify(&carol.token).is_some(),
+            "mallory flood at 2048 cap must not evict carol's active session"
         );
     }
 }

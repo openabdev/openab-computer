@@ -73,7 +73,7 @@ public struct AuthPolicy: Sendable, Equatable {
             guard direct, let peerNode, !peerNode.isEmpty else {
                 return .forbidden(reason: "pairing code redemption requires a verified direct tailnet connection")
             }
-            return .allow(principal: login ?? "tailnet-node:\(peerNode)")
+            return .allow(principal: login ?? "tailnet-node:\(peerNode.lowercased())")
         }
 
         // Bearer check first: a wrong token is a deny even for an allowlisted login.
@@ -117,7 +117,9 @@ public struct AuthPolicy: Sendable, Equatable {
         if let login { return .allow(principal: login) }
         if bearerToken != nil {
             if direct {
-                if let peerNode, !peerNode.isEmpty { return .allow(principal: peerNode) }
+                if let peerNode, !peerNode.isEmpty {
+                    return .allow(principal: "tailnet-node:\(peerNode.lowercased())")
+                }
                 return .forbidden(reason: DirectBindWhoIs.Reason.noWhoIs)
             }
             return .allow(principal: "token")

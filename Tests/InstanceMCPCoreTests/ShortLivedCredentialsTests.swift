@@ -305,4 +305,51 @@ final class ShortLivedCredentialsTests: XCTestCase {
             XCTAssertEqual(rMcp.status, 403, "anonymous direct peer must not spend '\(genericPrincipal)' token")
         }
     }
+
+    func testTaggedNodeMintsCanonicalTailnetNodePrincipal() async throws {
+        let ep = MCPHTTPEndpoint(
+            server: makeServer(),
+            auth: AuthPolicy(bearerToken: "boot-secret")
+        )
+        let mintReq = HTTPRequest(
+            method: "POST", path: "/auth/token", query: nil,
+            headers: ["authorization": "Bearer boot-secret"],
+            body: Data()
+        )
+        let rMint = await ep.handle(mintReq, remoteIsLoopback: false, direct: true, peerNode: "Tag-Node-1")
+        XCTAssertEqual(rMint.status, 200)
+        let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: rMint.body) as? [String: Any])
+        XCTAssertEqual(obj["principal"] as? String, "tailnet-node:tag-node-1")
+        let tok = try XCTUnwrap(obj["token"] as? String)
+
+        let mcpReq = HTTPRequest(
+            method: "POST", path: "/mcp", query: nil,
+            headers: ["authorization": "Bearer \(tok)", "content-type": "application/json"],
+            body: Data("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}".utf8)
+        )
+        let rSame = await ep.handle(mcpReq, remoteIsLoopback: false, direct: true, peerNode: "tag-node-1")
+        XCTAssertEqual(rSame.status, 200)
+        let rOther = await ep.handle(mcpReq, remoteIsLoopback: false, direct: true, peerNode: "tag-node-2")
+        XCTAssertEqual(rOther.status, 403)
+    }
+
+    func testCapacityEvictionProtectsOtherPrincipals() throws {
+        let store = SessionTokenStore(defaultSessionTTL: 60, maxSessionTTL: 300, maxEntries: 8)
+        let bob1 = try store.mintSession(principal: "bob@example.com")
+        let bob2 = try store.mintSession(principal: "bob@example.com")
+        for _ in 0..<24 {
+            _ = try store.mintSession(principal: "alice@example.com")
+        }
+        XCTAssertEqual(store.activeCount(), 8)
+        XCTAssertNotNil(store.verify(bob1.token), "alice's flood must not evict bob's active sessions")
+        XCTAssertNotNil(store.verify(bob2.token), "alice's flood must not evict bob's active sessions")
+    }
+
+    func testFromEnvironmentLargeMaxTTLClampsSafely() {
+        let store = SessionTokenStore.fromEnvironment(["MCP_SESSION_MAX_TTL_SECS": "\(UInt64.max)"])
+        XCTAssertEqual(store.maxSessionTTL, TimeInterval(Int.max))
+        XCTAssertThrowsError(try store.mintSession(principal: "alice@example.com", ttl: 0)) { err in
+            XCTAssertEqual(err as? SessionTokenStore.MintError, .invalidTTL(max: Int.max))
+        }
+    }
 }
