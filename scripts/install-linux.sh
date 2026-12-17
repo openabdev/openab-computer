@@ -22,7 +22,7 @@
 # --apply-system-changes  run the root actions this script prints, each with sudo (linger,
 #                         `tailscale set --operator`, removing stale `tailscale serve` mappings,
 #                         the AppArmor profile, missing libraries, fonts).
-#                         Without it they are only printed. Nothing here runs sudo by itself.
+#                         Without either apply flag they are only printed. Nothing here runs sudo by itself.
 # --apply-browser-root-actions
 #                         run only the browser preflight root actions (AppArmor profile, missing
 #                         libraries) with sudo before `browser install`, without running
@@ -281,7 +281,15 @@ flush_root() {
   if [ "$scope" = browser ]; then
     return 0
   fi
-  echo "root actions, NOT run (add --apply-system-changes to run them with sudo, or run them yourself):"
+  local has_browser=0
+  for s in "${ROOT_SCOPE[@]}"; do
+    if [ "$s" = browser ]; then has_browser=1; break; fi
+  done
+  if [ "$has_browser" = 1 ]; then
+    echo "root actions, NOT run (add --apply-browser-root-actions for browser actions only, --apply-system-changes for all, or run them yourself):"
+  else
+    echo "root actions, NOT run (add --apply-system-changes to run them with sudo, or run them yourself):"
+  fi
   for i in "${!ROOT_CMDS[@]}"; do
     echo "  ${ROOT_CMDS[$i]}"
     echo "    why: ${ROOT_WHY[$i]}"

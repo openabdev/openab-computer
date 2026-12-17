@@ -497,7 +497,7 @@ macOS:
 
 After 0.12.0 (`main`, the first release that contains these; 0.12.0 does not):
 
-- Historical (`0.12.0`–`0.15.0`): `0.12.0` and earlier ran `sudo tailscale serve` and installed `oab-computer-pw-mcp.service`; `0.13`–`0.15.0` defaulted to `tailscale serve` `:8444` with `--access-mode direct` opt-in. Starting with direct-only Linux, `install-linux.sh` prints each root action (`tailscale set --operator`, removing any stale `tailscale serve` mapping, `loginctl enable-linger`, the AppArmor profile, missing libraries, fonts) with its exact command and reason, runs them only with `--apply-system-changes`, and blocks if a stale `tailscale serve` mapping is present without `--apply-system-changes`.
+- Historical (`0.12.0`–`0.15.0`): `0.12.0` and earlier ran `sudo tailscale serve` and installed `oab-computer-pw-mcp.service`; `0.13`–`0.15.0` defaulted to `tailscale serve` `:8444` with `--access-mode direct` opt-in. Starting with direct-only Linux, `install-linux.sh` prints each root action (`tailscale set --operator`, removing any stale `tailscale serve` mapping, `loginctl enable-linger`, the AppArmor profile, missing libraries, fonts) with its exact command and reason, runs them with `--apply-system-changes` (or only the browser preflight subset — AppArmor profile, missing libraries — with `--apply-browser-root-actions`), and blocks if a stale `tailscale serve` mapping is present without `--apply-system-changes`.
 - After 0.12.0, `install-linux.sh` downloads nothing without consent. On a terminal it shows what the browser
   install downloads and asks `[Y/n]`; with no terminal it downloads only with `--browser managed` or
   `--yes`; `--browser none` (or `--no-browser`) skips it. It writes no browser unit and no

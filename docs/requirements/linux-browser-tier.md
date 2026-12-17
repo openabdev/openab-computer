@@ -66,9 +66,10 @@
   hints, and never installs packages. It also reports libc, the glibc floor, the user-namespace
   state, disk needed and free, and seat presence. musl is refused with a clear message (D16).
 - R3.6 Without root the installer does everything under the user's home. Root actions are printed
-  with the exact command and the reason, and run only with `--apply-system-changes` (D7). The only
-  entry point of that flag is `scripts/install-linux.sh`; `oab-computer browser` never runs a root
-  action and refuses the flag.
+  with the exact command and the reason, and run only with `--apply-system-changes` (full set) or
+  `--apply-browser-root-actions` (browser preflight subset: AppArmor profile and missing libraries)
+  (D7). The only entry point of those flags is `scripts/install-linux.sh`; `oab-computer browser`
+  never runs a root action and refuses the flags.
 
 ### R4. Router
 
@@ -346,8 +347,9 @@ unit, and restart the daemon.
 - `scripts/test-install-linux.sh` is extended, with a fake `HOME` and stubbed `systemctl`, `sudo`,
   `apt-get` and `oab-computer browser`: expected unit text with no browser unit and no
   `MCP_UPSTREAM`; the consent prompt text equals the stub's `plan` output; `--browser none`; the
-  non-interactive default (D6); no `sudo` call of any kind without `--apply-system-changes`, and the
-  printed commands match what the flag would run (D7); no `8794` in any written file; and an upgrade
+  non-interactive default (D6); no `sudo` call of any kind without `--apply-system-changes` or
+  `--apply-browser-root-actions`, and the printed commands match what the flags would run (D7); no
+  `8794` in any written file; and an upgrade
   on a host with an enabled old unit prints the warning and leaves the unit unchanged.
 - `scripts/test-pw-mcp-check.sh` scans that nothing under `poc/reverse-attach-linux/` and
   `scripts/install-linux.sh` starts Playwright with a port.
