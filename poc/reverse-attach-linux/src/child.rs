@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::containment::{Availability, Launch, SpawnKind, Spawned};
+use crate::containment::{Availability, Launch, Mode, SpawnKind, Spawned};
 use crate::proc::{Child, StderrClass};
 use crate::run_record::{self, Handle};
 use crate::state::{self, Fail, InstallRecord, Root, State, MARKER_TEXT, OWNED_DATA};
@@ -577,20 +577,10 @@ impl Supervisor {
 
     fn start(&self, g: &mut Inner) -> Result<Arc<Client>, &'static str> {
         let now = (self.cfg.clock)();
-        let mode = match self.avail.get() {
+        let mode = match self.verify_avail() {
             Ok(m) => m,
             Err(class) => {
                 // Not a failure of the child: a host with no verified mechanism starts nothing.
-                if let Ok(root) = self.root() {
-                    if let Err(e) = run_record::latch_set(&root) {
-                        eprintln!("child: latch_set failed: {e:?}");
-                    }
-                    if run_record::DAEMON_STATUSES.contains(&class) {
-                        if let Err(e) = run_record::daemon_status_set(&root, class) {
-                            eprintln!("child: daemon_status_set({class}) failed: {e:?}");
-                        }
-                    }
-                }
                 g.health.permanent(class);
                 return Err(class);
             }
@@ -834,20 +824,22 @@ impl Supervisor {
         }
     }
 
-    /// Runs the containment self-test now if it has not run, and records a failure as the latch
-    /// (`browser status --retry` clears it) so the answer is the same whether a call came first.
-    pub fn verify_now(&self) {
+    /// Captures any pre-existing `daemon_status.json` identity, runs `self.avail.get()`, and either
+    /// clears an unchanged `daemon_status.json` on `Ok(mode)` or persists the latch and daemon
+    /// status on `Err(class)`.
+    fn verify_avail(&self) -> Result<Mode, &'static str> {
         let pre = self
             .root()
             .ok()
             .and_then(|root| run_record::daemon_status_lstat(&root).map(|id| (root, id)));
         match self.avail.get() {
-            Ok(_) => {
+            Ok(mode) => {
                 if let Some((root, id)) = pre {
                     if let Err(e) = run_record::daemon_status_clear_if(&root, &id) {
                         eprintln!("child: daemon_status_clear_if failed: {e:?}");
                     }
                 }
+                Ok(mode)
             }
             Err(class) => {
                 if let Ok(root) = self.root() {
@@ -860,11 +852,19 @@ impl Supervisor {
                         }
                     }
                 }
-                if let Ok(mut g) = self.inner.lock() {
-                    g.health.permanent(class);
-                }
-                self.set_reason(class);
+                Err(class)
             }
+        }
+    }
+
+    /// Runs the containment self-test now if it has not run, and records a failure as the latch
+    /// (`browser status --retry` clears it) so the answer is the same whether a call came first.
+    pub fn verify_now(&self) {
+        if let Err(class) = self.verify_avail() {
+            if let Ok(mut g) = self.inner.lock() {
+                g.health.permanent(class);
+            }
+            self.set_reason(class);
         }
     }
 

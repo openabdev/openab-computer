@@ -108,10 +108,12 @@ fn parse(name: &str, bytes: &[u8]) -> Option<Record> {
 struct Scan {
     /// Every parsable record, with the identity of the file that was read.
     records: Vec<(Record, Stat)>,
-    /// `.json` names that are neither the latch nor the refusal, with the identity of each one
-    /// that could not be read or is not a record: junk, which `prune_in` removes.
+    /// `.json` names that are neither the latch, the refusal, nor the daemon status, with the
+    /// identity of each one that could not be read or is not a record: junk, which `prune_in`
+    /// removes.
     junk: Vec<(String, Stat)>,
-    /// `.json` names that are neither the latch nor the refusal: parsable or not.
+    /// `.json` names that are neither the latch, the refusal, nor the daemon status: parsable or
+    /// not.
     candidates: usize,
     /// More than `SCAN_LIMIT` directory entries: the listing is incomplete.
     overflow: bool,

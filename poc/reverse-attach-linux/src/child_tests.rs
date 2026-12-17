@@ -971,3 +971,69 @@ fn verify_now_persists_and_clears_daemon_status_without_clobbering_concurrent_wr
         run_record::SlotStatus::Absent
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_successful_retry_clears_daemon_status() {
+    struct FlippableMech {
+        ok: AtomicBool,
+        inner: Direct,
+    }
+    impl Mechanism for FlippableMech {
+        fn verify(&self) -> Result<Mode, &'static str> {
+            self.inner.verified.fetch_add(1, Ordering::SeqCst);
+            if self.ok.load(Ordering::SeqCst) {
+                Ok(SYSTEMD)
+            } else {
+                Err(UNVERIFIED)
+            }
+        }
+        fn spawn(
+            &self,
+            mode: Mode,
+            kind: SpawnKind,
+            l: &Launch,
+        ) -> std::io::Result<crate::containment::Spawned> {
+            self.inner.spawn(mode, kind, l)
+        }
+        fn stop_unit(&self, unit: &str) {
+            self.inner.stop_unit(unit);
+        }
+    }
+
+    let fx = Fx::new(GOOD);
+    let mech = Arc::new(FlippableMech {
+        ok: AtomicBool::new(false),
+        inner: Direct::new(Err(UNVERIFIED)),
+    });
+    let mut cfg = Config::production(fx.t.base());
+    cfg.seat = Arc::new(|| None);
+    cfg.init_timeout = Duration::from_secs(5);
+    let m: Arc<dyn Mechanism> = mech.clone();
+    let sup = Supervisor::new(cfg, Arc::new(Availability::new(m)));
+
+    // 1) Initial ensure() fails: latch and daemon_status.json are both written.
+    assert_eq!(sup.ensure().err(), Some(UNVERIFIED));
+    assert!(run_record::latch_is_set(&fx.root()));
+    assert_eq!(
+        run_record::daemon_status_get(&fx.root()),
+        run_record::SlotStatus::Class(UNVERIFIED.into())
+    );
+
+    // 2) `browser status --retry` clears the latch (not daemon_status.json); flip mechanism to Ok.
+    assert!(run_record::latch_clear(&fx.root()));
+    assert_eq!(
+        run_record::daemon_status_get(&fx.root()),
+        run_record::SlotStatus::Class(UNVERIFIED.into())
+    );
+    mech.ok.store(true, Ordering::SeqCst);
+
+    // 3) Next ensure() succeeds via start()'s Ok(mode) branch and clears daemon_status.json.
+    assert!(sup.ensure().is_ok());
+    assert_eq!(
+        run_record::daemon_status_get(&fx.root()),
+        run_record::SlotStatus::Absent
+    );
+    assert_eq!(mech.inner.verified.load(Ordering::SeqCst), 2);
+    sup.stop();
+}
