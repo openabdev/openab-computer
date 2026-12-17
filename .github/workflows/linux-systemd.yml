@@ -10,10 +10,10 @@ name: Linux systemd units (optional)
 #     and a successful managed Chromium launch with the per-browser AppArmor profile.
 #
 # Optional on purpose: a separate workflow, not a job of `CI`, so it cannot change the result of a
-# required check, and it is not itself required. Where the runner cannot provide a user manager the
-# job says so and passes: the release smoke (L5), not this job, is what fails a release for a missing
-# manager. A probe that reports "mount tier dropped" on a runner is a pass: these tests assert that
-# the report is truthful, not that a tier is available.
+# required check, and it is not itself required. Covers both Ubuntu 22.04 (systemd 249) and Ubuntu
+# 24.04 (systemd 255) on amd64 and arm64. Each cell fails if no user manager comes up so a green
+# result means the transient-unit tests actually ran. A probe that reports "mount tier dropped" on
+# a runner is a pass: these tests assert that the report is truthful, not that a tier is available.
 
 on:
   pull_request:
@@ -32,14 +32,22 @@ concurrency:
 
 jobs:
   transient-units:
-    name: Transient units (${{ matrix.arch }}, optional)
+    name: Transient units (${{ matrix.os }} ${{ matrix.arch }}, optional)
     strategy:
       fail-fast: false
       matrix:
         include:
-          - arch: amd64
-            runner: ubuntu-latest
-          - arch: arm64
+          - os: ubuntu-22.04
+            arch: amd64
+            runner: ubuntu-22.04
+          - os: ubuntu-22.04
+            arch: arm64
+            runner: ubuntu-22.04-arm
+          - os: ubuntu-24.04
+            arch: amd64
+            runner: ubuntu-24.04
+          - os: ubuntu-24.04
+            arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
@@ -52,10 +60,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: poc/reverse-attach-linux
-          key: systemd-${{ matrix.arch }}
+          key: systemd-${{ matrix.os }}-${{ matrix.arch }}
       - id: um
         name: Provide a user manager (linger, the per-user service of the runner uid, XDG_RUNTIME_DIR)
-        # Never fails the job: it only answers whether a manager is there.
         run: |
           set -u
           uid=$(id -u)
@@ -80,9 +87,11 @@ jobs:
             } >> "$GITHUB_ENV"
           fi
           echo "available=$available" >> "$GITHUB_OUTPUT"
-      - name: No user manager on this runner
+      - name: A user manager is required so a green result means the tests ran
         if: steps.um.outputs.available != 'true'
-        run: echo "::notice::no systemd user manager on this runner; the transient-unit tests were skipped (this job is optional)"
+        run: |
+          echo "::error::no systemd user manager on this runner; the transient-unit tests did not run"
+          exit 1
       - name: Transient-unit tests (self-test fixture, hardening probes, CLI-child signals)
         if: steps.um.outputs.available == 'true'
         # `--ignored` selects only the tests that need a manager; `containment` and `sigstop` pick the
