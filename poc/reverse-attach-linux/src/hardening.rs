@@ -237,7 +237,7 @@ case "$pids" in na) p tasks_max na;; "$3") p tasks_max 1;; *) p tasks_max 0;; es
 p kernel_tunables "$kt"
 p control_groups "$cgm"
 p kernel_modules "$km"
-if [ -n "$label" ]; then echo "apparmor_label=$label"; fi
+if [ -n "$label" ]; then pct=$(printf '\045'); printf "apparmor_label=${pct}s\n" "$label"; fi
 "#;
 
 /// `$1` the mountinfo file to read, `$2` a home directory that is writable on the host or `-`,
@@ -386,7 +386,9 @@ fn strip_line_ending(s: &str) -> &str {
 /// (exact component in a `//&` stack, optionally behind `:ns:` / `:ns://` / `::` / `:://` per
 /// `aa_splitn_fqname`, in `enforce`, `mixed`, `kill`, or `user` mode; `complain` and
 /// `unconfined` do not match). Only trailing `\r`/`\n` is stripped; trailing spaces/tabs
-/// are rejected consistently with `split_base_output`.
+/// are rejected consistently with `split_base_output`. The shell transport (`IFS= read -r` +
+/// `printf`, constructing `%` via `\045` to preserve the no-`%` `probe_argv` invariant) must be
+/// byte-preserving and never re-interpret backslash escapes or whitespace before classification.
 pub(crate) fn is_unprivileged_userns_label(raw: &str) -> bool {
     let s = strip_line_ending(raw);
     let Some(body) = s

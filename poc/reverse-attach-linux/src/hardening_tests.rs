@@ -685,6 +685,80 @@ fn trailing_whitespace_is_rejected_consistently_by_framing_and_classifier() {
 }
 
 #[test]
+fn base_script_label_transport_is_byte_preserving_for_escapes_and_whitespace() {
+    for malformed in [
+        "unprivileged_userns (enforce)\\cjunk (enforce)\n",
+        "unprivileged_userns (enforce)\\njunk (enforce)\n",
+        "foo\\napparmor_label=unprivileged_userns (enforce)\n",
+        "foo\napparmor_label=unprivileged_userns (enforce)\n",
+        " unprivileged_userns (enforce)\n",
+        "\tunprivileged_userns (enforce)\n",
+        "unprivileged_userns (enforce)\t\n",
+        "unprivileged_userns (enforce)\\\n",
+    ] {
+        let t = crate::state::tests::TempDir::new();
+        let (code, out) = run_label(&t, Some(malformed), Some("Y\n"));
+        assert_eq!(code, 0, "{malformed:?}: {out}");
+        let (extracted, rest) = split_base_output(&out);
+        let extracted = extracted.expect("apparmor_label line must be emitted");
+        assert!(
+            !is_unprivileged_userns_label(extracted),
+            "false accept for {malformed:?} -> {extracted:?}"
+        );
+        assert!(
+            parse(&rest, &BASE_TOKENS).is_some(),
+            "{malformed:?}: {rest}"
+        );
+
+        // Feed the actual BASE_SCRIPT stdout through fake systemd-run -> probe_base.
+        let t_probe = crate::state::tests::TempDir::new();
+        let out_file = t_probe.path.join("stdout");
+        std::fs::write(&out_file, &out).unwrap();
+        let sys = fake_probe_tools(
+            &t_probe,
+            &format!("/bin/cat {}; exit 0", out_file.display()),
+            "inactive",
+        );
+        assert_ne!(
+            probe_base(
+                &sys,
+                crate::test_exec::TEST_UNIT_PREFIX,
+                &[],
+                false,
+                100,
+                100
+            ),
+            Err(ProbeFail::Userns),
+            "probe_base false accept for {malformed:?}"
+        );
+    }
+
+    // Genuine label fed through BASE_SCRIPT -> fake systemd-run -> probe_base still yields Userns.
+    let t = crate::state::tests::TempDir::new();
+    let (code, out) = run_label(&t, Some("unprivileged_userns (enforce)\n"), Some("Y\n"));
+    assert_eq!(code, 0, "{out}");
+    let t_probe = crate::state::tests::TempDir::new();
+    let out_file = t_probe.path.join("stdout");
+    std::fs::write(&out_file, &out).unwrap();
+    let sys = fake_probe_tools(
+        &t_probe,
+        &format!("/bin/cat {}; exit 0", out_file.display()),
+        "inactive",
+    );
+    assert_eq!(
+        probe_base(
+            &sys,
+            crate::test_exec::TEST_UNIT_PREFIX,
+            &[],
+            false,
+            100,
+            100
+        ),
+        Err(ProbeFail::Userns)
+    );
+}
+
+#[test]
 fn probe_base_routes_apparmor_label_through_fake_systemd_to_userns_or_vals() {
     let t = crate::state::tests::TempDir::new();
     let base_lines = BASE_TOKENS
