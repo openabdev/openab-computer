@@ -513,41 +513,68 @@ fn run_label(
 
 #[test]
 fn a_label_with_unprivileged_userns_exits_77_and_any_other_label_does_not() {
-    for (label, code) in [
-        ("unprivileged_userns (enforce)\n", 77),
+    for (label, expected_match) in [
+        ("unprivileged_userns (enforce)\n", true),
         (
             "oab-computer-chromium-b14d4180//&unprivileged_userns (mixed)\n",
-            77,
+            true,
         ),
         (
             "unprivileged_userns//&oab-computer-chromium-b14d4180 (enforce)\n",
-            77,
+            true,
         ),
-        // A complain-mode label denies nothing: no reduction.
-        ("unprivileged_userns (complain)\n", 0),
-        ("unprivileged_userns (unconfined)\n", 0),
+        ("unprivileged_userns (kill)\n", true),
+        ("unprivileged_userns (user)\n", true),
+        (
+            "oab-computer-chromium-b14d4180//&unprivileged_userns (user)\n",
+            true,
+        ),
+        // A complain-mode or unconfined label denies nothing: no reduction.
+        ("unprivileged_userns (complain)\n", false),
+        ("unprivileged_userns (unconfined)\n", false),
         (
             "oab-computer-chromium-b14d4180//&unprivileged_userns (unconfined)\n",
-            0,
+            false,
         ),
         // Another profile's child or look-alike name: not the profile.
-        ("unprivileged_userns//child (enforce)\n", 0),
-        ("my&unprivileged_userns (enforce)\n", 0),
-        // A label inside another AppArmor namespace is still the profile.
-        (":ns://unprivileged_userns (enforce)\n", 77),
-        ("unconfined\n", 0),
-        ("oab-computer-chromium-b14d4180 (unconfined)\n", 0),
-        ("/usr/bin/foo (enforce)\n", 0),
-        ("/opt/unprivileged_userns_tools/x (enforce)\n", 0),
+        ("unprivileged_userns//child (enforce)\n", false),
+        ("my&unprivileged_userns (enforce)\n", false),
+        // A label inside another AppArmor namespace (kernel `:ns:name` or `:ns://name`), including
+        // non-first components, is still the profile; contrived mid-string `://` or empty parts are not.
+        (":ns://unprivileged_userns (enforce)\n", true),
+        (":ns:unprivileged_userns (enforce)\n", true),
+        ("foo//&:ns:unprivileged_userns (kill)\n", true),
+        ("foo//&:ns://unprivileged_userns (mixed)\n", true),
+        (":ns:foo//&bar://unprivileged_userns (enforce)\n", false),
+        (":ns:foo://unprivileged_userns (enforce)\n", false),
+        ("foo///&unprivileged_userns (enforce)\n", false),
+        ("foo//&//&unprivileged_userns (enforce)\n", false),
+        ("foo//&//&unprivileged_userns\n", false),
+        // Kernel `aa_splitn_fqname`: `://name` has no second `:` (no profile name -> false),
+        // whereas `::name` and `:://name` have `*ns_len == 0` -> current namespace (`true`).
+        ("://unprivileged_userns (enforce)\n", false),
+        ("::unprivileged_userns (enforce)\n", true),
+        (":://unprivileged_userns (enforce)\n", true),
+        ("foo//&::unprivileged_userns (enforce)\n", true),
+        ("foo//&:ns:bar://unprivileged_userns (enforce)\n", false),
+        // Trailing space is rejected consistently by both direct classifier and framing path.
+        ("unprivileged_userns (enforce) \n", false),
+        ("unconfined\n", false),
+        ("oab-computer-chromium-b14d4180 (unconfined)\n", false),
+        ("/usr/bin/foo (enforce)\n", false),
+        ("/opt/unprivileged_userns_tools/x (enforce)\n", false),
     ] {
         let t = crate::state::tests::TempDir::new();
         let (got, out) = run_label(&t, Some(label), Some("Y\n"));
-        assert_eq!(got, code, "{label:?}: {out}");
-        if code == 0 {
-            assert!(parse(&out, &BASE_TOKENS).is_some(), "{label:?}");
-        } else {
-            assert_eq!(out, "userns=1\n", "{label:?}");
-        }
+        assert_eq!(got, 0, "{label:?}: {out}");
+        let (extracted, rest) = split_base_output(&out);
+        let extracted = extracted.expect("apparmor_label line must be emitted");
+        assert_eq!(
+            is_unprivileged_userns_label(extracted),
+            expected_match,
+            "{label:?} -> extracted {extracted:?}"
+        );
+        assert!(parse(&rest, &BASE_TOKENS).is_some(), "{label:?}: {rest}");
     }
 }
 
@@ -646,6 +673,133 @@ fn an_exit_218_with_the_unit_gone_is_the_capabilities_refusal() {
 fn an_exit_218_with_the_unit_not_shown_gone_is_not_a_retry() {
     let r = probe_with("exit 218", "active", Duration::from_secs(5));
     assert_eq!(r, Err(ProbeFail::Other));
+}
+
+#[test]
+fn trailing_whitespace_is_rejected_consistently_by_framing_and_classifier() {
+    let raw = "unprivileged_userns (enforce) \n";
+    assert!(!is_unprivileged_userns_label(raw));
+    let framed = format!("apparmor_label={raw}no_new_privs=1\n");
+    let (extracted, _) = split_base_output(&framed);
+    assert!(!is_unprivileged_userns_label(extracted.unwrap()));
+}
+
+#[test]
+fn base_script_label_transport_is_byte_preserving_for_escapes_and_whitespace() {
+    for malformed in [
+        "unprivileged_userns (enforce)\\cjunk (enforce)\n",
+        "unprivileged_userns (enforce)\\njunk (enforce)\n",
+        "foo\\napparmor_label=unprivileged_userns (enforce)\n",
+        "foo\napparmor_label=unprivileged_userns (enforce)\n",
+        " unprivileged_userns (enforce)\n",
+        "\tunprivileged_userns (enforce)\n",
+        "unprivileged_userns (enforce)\t\n",
+        "unprivileged_userns (enforce)\\\n",
+    ] {
+        let t = crate::state::tests::TempDir::new();
+        let (code, out) = run_label(&t, Some(malformed), Some("Y\n"));
+        assert_eq!(code, 0, "{malformed:?}: {out}");
+        let (extracted, rest) = split_base_output(&out);
+        let extracted = extracted.expect("apparmor_label line must be emitted");
+        assert!(
+            !is_unprivileged_userns_label(extracted),
+            "false accept for {malformed:?} -> {extracted:?}"
+        );
+        assert!(
+            parse(&rest, &BASE_TOKENS).is_some(),
+            "{malformed:?}: {rest}"
+        );
+
+        // Feed the actual BASE_SCRIPT stdout through fake systemd-run -> probe_base.
+        let t_probe = crate::state::tests::TempDir::new();
+        let out_file = t_probe.path.join("stdout");
+        std::fs::write(&out_file, &out).unwrap();
+        let sys = fake_probe_tools(
+            &t_probe,
+            &format!("/bin/cat {}; exit 0", out_file.display()),
+            "inactive",
+        );
+        assert_ne!(
+            probe_base(
+                &sys,
+                crate::test_exec::TEST_UNIT_PREFIX,
+                &[],
+                false,
+                100,
+                100
+            ),
+            Err(ProbeFail::Userns),
+            "probe_base false accept for {malformed:?}"
+        );
+    }
+
+    // Genuine label fed through BASE_SCRIPT -> fake systemd-run -> probe_base still yields Userns.
+    let t = crate::state::tests::TempDir::new();
+    let (code, out) = run_label(&t, Some("unprivileged_userns (enforce)\n"), Some("Y\n"));
+    assert_eq!(code, 0, "{out}");
+    let t_probe = crate::state::tests::TempDir::new();
+    let out_file = t_probe.path.join("stdout");
+    std::fs::write(&out_file, &out).unwrap();
+    let sys = fake_probe_tools(
+        &t_probe,
+        &format!("/bin/cat {}; exit 0", out_file.display()),
+        "inactive",
+    );
+    assert_eq!(
+        probe_base(
+            &sys,
+            crate::test_exec::TEST_UNIT_PREFIX,
+            &[],
+            false,
+            100,
+            100
+        ),
+        Err(ProbeFail::Userns)
+    );
+}
+
+#[test]
+fn probe_base_routes_apparmor_label_through_fake_systemd_to_userns_or_vals() {
+    let t = crate::state::tests::TempDir::new();
+    let base_lines = BASE_TOKENS
+        .iter()
+        .map(|tok| format!("echo {tok}=1"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let sys_userns = fake_probe_tools(
+        &t,
+        &format!("{base_lines}; echo 'apparmor_label=unprivileged_userns (enforce)'; exit 0"),
+        "inactive",
+    );
+    assert_eq!(
+        probe_base(
+            &sys_userns,
+            crate::test_exec::TEST_UNIT_PREFIX,
+            &[],
+            false,
+            100,
+            100
+        ),
+        Err(ProbeFail::Userns)
+    );
+
+    let t2 = crate::state::tests::TempDir::new();
+    let sys_ok = fake_probe_tools(
+        &t2,
+        &format!("{base_lines}; echo 'apparmor_label=unconfined'; exit 0"),
+        "inactive",
+    );
+    assert_eq!(
+        probe_base(
+            &sys_ok,
+            crate::test_exec::TEST_UNIT_PREFIX,
+            &[],
+            false,
+            100,
+            100
+        ),
+        Ok([Val::One; BASE_TOKENS.len()])
+    );
 }
 
 #[test]

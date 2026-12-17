@@ -169,11 +169,12 @@ fn unverified(names: &[&'static str], v: &[Val]) -> Vec<&'static str> {
 /// (bit 16) clear in both `CapEff` and `CapPrm`, else the script prints `cap_sys_module=1` and exits
 /// 1), `$6` the status file to read (`/proc/self/status` in production; a file in the tests), `$7`
 /// the AppArmor label file (`/proc/self/attr/current`) and `$8` `/sys/module/apparmor/parameters/enabled`.
-/// Every list is probed for the label: when the unit runs in `unprivileged_userns` (an `enforce` or
-/// `mixed` label with that name as one of its `//&` components, optionally behind a `:ns:`
-/// prefix) the script prints `userns=1` and exits 77 (#222; a `complain` or `unconfined` mode
-/// denies nothing and is not matched). A label that cannot be read exits 1 unless `$8` is absent
-/// (no AppArmor module) or reads `N` (`apparmor=0` on a kernel with AppArmor built in).
+/// Every list is probed for the label: the script prints `apparmor_label=<raw>` when `$7` is
+/// non-empty, and Rust checks whether the unit runs in `unprivileged_userns` (an `enforce`,
+/// `mixed`, or `kill` label with that name as one non-empty `//&` component, optionally behind a
+/// `:ns:` or `:ns://` prefix; #222, #227; `complain` and `unconfined` deny nothing and do not
+/// match). A label that cannot be read exits 1 unless `$8` is absent (no AppArmor module) or
+/// reads `N` (`apparmor=0` on a kernel with AppArmor built in).
 pub const BASE_SCRIPT: &str = r#"
 p() { echo "$1=$2"; }
 umask_v=$(umask)
@@ -210,14 +211,7 @@ if [ -r "$1" ]; then
   done < "$1"
 fi
 label=
-if [ -r "$7" ]; then read -r label < "$7"; fi
-x=${label#:*://}
-case "$label" in
-  *' (enforce)'|*' (mixed)')
-    case "//&$x" in
-      *'//&unprivileged_userns (enforce)'|*'//&unprivileged_userns (mixed)'|*'//&unprivileged_userns//&'*) echo userns=1; exit 77;;
-    esac;;
-esac
+if [ -r "$7" ]; then IFS= read -r label < "$7"; fi
 if [ -z "$label" ] && [ -e "$8" ]; then
   en=
   read -r en < "$8"
@@ -243,6 +237,7 @@ case "$pids" in na) p tasks_max na;; "$3") p tasks_max 1;; *) p tasks_max 0;; es
 p kernel_tunables "$kt"
 p control_groups "$cgm"
 p kernel_modules "$km"
+if [ -n "$label" ]; then pct=$(printf '\045'); printf "apparmor_label=${pct}s\n" "$label"; fi
 "#;
 
 /// `$1` the mountinfo file to read, `$2` a home directory that is writable on the host or `-`,
@@ -364,8 +359,73 @@ fn to_array<const N: usize>(v: Vec<Val>) -> Option<[Val; N]> {
 /// The exit status systemd gives a service whose capability change was refused (`218/CAPABILITIES`).
 const CAPABILITIES_EXIT: i32 = 218;
 
-/// The exit status `BASE_SCRIPT` gives, with `USERNS_TOKEN` on stdout, when its unit's label is
-/// the `unprivileged_userns` profile.
+const APPARMOR_LABEL_PREFIX: &str = "apparmor_label=";
+
+/// Strips an AppArmor namespace prefix following kernel `aa_splitn_fqname` semantics:
+/// `:ns:name` and `:ns://name` yield `name`; an empty namespace (`::name` or `:://name`)
+/// means the current namespace (`*ns_len == 0` -> `*ns_name = NULL`) and also yields `name`;
+/// `://name` has no second `:` so it has no profile name and is returned unchanged.
+fn strip_aa_namespace(comp: &str) -> &str {
+    let Some(rest) = comp.strip_prefix(':') else {
+        return comp;
+    };
+    let Some((ns, after)) = rest.split_once(':') else {
+        return comp;
+    };
+    if ns.contains('/') {
+        return comp;
+    }
+    after.strip_prefix("//").unwrap_or(after)
+}
+
+fn strip_line_ending(s: &str) -> &str {
+    s.trim_end_matches(['\r', '\n'])
+}
+
+/// Whether an AppArmor `/proc/self/attr/current` label enforces `unprivileged_userns`
+/// (exact component in a `//&` stack, optionally behind `:ns:` / `:ns://` / `::` / `:://` per
+/// `aa_splitn_fqname`, in `enforce`, `mixed`, `kill`, or `user` mode; `complain` and
+/// `unconfined` do not match). Only trailing `\r`/`\n` is stripped; trailing spaces/tabs
+/// are rejected consistently with `split_base_output`. The shell transport (`IFS= read -r` +
+/// `printf`, constructing `%` via `\045` to preserve the no-`%` `probe_argv` invariant) must be
+/// byte-preserving and never re-interpret backslash escapes or whitespace before classification.
+pub(crate) fn is_unprivileged_userns_label(raw: &str) -> bool {
+    let s = strip_line_ending(raw);
+    let Some(body) = s
+        .strip_suffix(" (enforce)")
+        .or_else(|| s.strip_suffix(" (mixed)"))
+        .or_else(|| s.strip_suffix(" (kill)"))
+        .or_else(|| s.strip_suffix(" (user)"))
+    else {
+        return false;
+    };
+    let mut matched = false;
+    for comp in body.split("//&") {
+        if comp.is_empty() || comp.ends_with('/') {
+            return false;
+        }
+        if strip_aa_namespace(comp) == "unprivileged_userns" {
+            matched = true;
+        }
+    }
+    matched
+}
+
+pub(crate) fn split_base_output(out: &str) -> (Option<&str>, String) {
+    let mut label = None;
+    let mut rest = String::with_capacity(out.len());
+    for line in out.lines() {
+        let line_no_eol = strip_line_ending(line);
+        if let Some(raw) = line_no_eol.strip_prefix(APPARMOR_LABEL_PREFIX) {
+            label = Some(raw);
+        } else {
+            rest.push_str(line.trim_end());
+            rest.push('\n');
+        }
+    }
+    (label, rest)
+}
+
 const USERNS_EXIT: i32 = 77;
 const USERNS_TOKEN: &str = "userns=1";
 
@@ -374,8 +434,7 @@ const USERNS_TOKEN: &str = "userns=1";
 pub enum ProbeFail {
     /// The unit exited 218 and was shown to be gone.
     Capabilities,
-    /// The unit's AppArmor label is `unprivileged_userns` (the script printed `USERNS_TOKEN` and
-    /// exited `USERNS_EXIT`), #222.
+    /// The unit's AppArmor label is `unprivileged_userns` (#222, #227).
     Userns,
     /// Anything else: not started, timed out, another exit, a signal, not shown to be gone.
     Other,
@@ -458,7 +517,11 @@ pub fn probe_base(
         "/sys/module/apparmor/parameters/enabled".to_string(),
     ];
     let out = run_probe(sys, prefix, props, BASE_SCRIPT, &args)?;
-    parse(&out, &BASE_TOKENS)
+    let (label, rest) = split_base_output(&out);
+    if label.is_some_and(is_unprivileged_userns_label) {
+        return Err(ProbeFail::Userns);
+    }
+    parse(&rest, &BASE_TOKENS)
         .and_then(to_array)
         .ok_or(ProbeFail::Other)
 }
