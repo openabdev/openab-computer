@@ -19,11 +19,14 @@ public protocol PlaywrightTransport: Sendable {
     func shutdown() async
     /// True once a managed child failed too often and waits for Retry.
     var isLatched: Bool { get async }
+    /// True while a managed child is waiting out its restart backoff.
+    var isRestarting: Bool { get async }
 }
 
 extension PlaywrightTransport {
     public func shutdown() async {}
     public var isLatched: Bool { get async { false } }
+    public var isRestarting: Bool { get async { false } }
 }
 
 /// Streamable-HTTP client for an operator-supplied loopback Playwright MCP (R7.5.3, R7.5.4).

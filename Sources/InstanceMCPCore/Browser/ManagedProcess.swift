@@ -87,11 +87,13 @@ public final class ManagedChildRegistry: @unchecked Sendable {
         }
         for _ in 0..<40 {
             if settled() { return }
-            tree.formUnion(ProcessTree.descendantIdentities(of: lock.withLock { groups }))
+            let roots = lock.withLock { groups }.union(tree.filter { ProcessTree.isAlive($0) }.map(\.pid))
+            tree.formUnion(ProcessTree.descendantIdentities(of: roots))
             usleep(50_000)
         }
         let live = lock.withLock { groups }
-        tree.formUnion(ProcessTree.descendantIdentities(of: live))
+        let killRoots = live.union(tree.filter { ProcessTree.isAlive($0) }.map(\.pid))
+        tree.formUnion(ProcessTree.descendantIdentities(of: killRoots))
         for g in live { killpg(g, SIGKILL) }
         ProcessTree.signal(tree, SIGKILL)
         for _ in 0..<20 {
@@ -178,6 +180,7 @@ enum ProcessTree {
             if live.isEmpty { return }
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
+        live.formUnion(descendantIdentities(of: Set(live.map(\.pid))))
         signal(live.filter { isAlive($0) }, SIGKILL)
     }
 }
@@ -197,9 +200,11 @@ public final class ManagedProcess: StdioChannel, @unchecked Sendable {
     private var exitStatus: ExitInfo?
     private let writeQueue = DispatchQueue(label: "oab.managed.stdin")
     private var onExit: (@Sendable (ExitInfo) -> Void)?
+    private var knownDescendants: Set<ProcessTree.Identity> = []
     private let stdoutDone = DispatchSemaphore(value: 0)
 
     public var exitInfo: ExitInfo? { lock.withLock { exitStatus } }
+    var stdinFDForTests: Int32 { lock.withLock { stdinFD } }
     public var hasExited: Bool { exitInfo != nil }
 
     private init(pid: pid_t, stdinFD: Int32, stdoutFD: Int32, stderrFD: Int32) {
@@ -217,12 +222,35 @@ public final class ManagedProcess: StdioChannel, @unchecked Sendable {
         t.start()
     }
 
+    static func makeCloexecPipe(
+        setCloexec: (Int32) -> Bool = { fd in
+            let flags = fcntl(fd, F_GETFD)
+            return flags >= 0 && fcntl(fd, F_SETFD, flags | FD_CLOEXEC) != -1
+        }
+    ) -> [Int32]? {
+        var fds = [Int32](repeating: -1, count: 2)
+        guard pipe(&fds) == 0 else { return nil }
+        for fd in fds {
+            guard setCloexec(fd) else {
+                Darwin.close(fds[0])
+                Darwin.close(fds[1])
+                return nil
+            }
+        }
+        return fds
+    }
+
     /// `environment` is used as given: nothing is inherited.
     public static func spawn(executable: String, arguments: [String], environment: [String: String],
                              workingDirectory: String,
                              onExit: (@Sendable (ExitInfo) -> Void)? = nil) throws -> ManagedProcess {
-        var inP = [Int32](repeating: -1, count: 2), outP = inP, errP = inP
-        guard pipe(&inP) == 0, pipe(&outP) == 0, pipe(&errP) == 0 else {
+        guard let inP = makeCloexecPipe() else { throw PlaywrightTransportError(errorClass: "playwright_spawn_failed") }
+        guard let outP = makeCloexecPipe() else {
+            Darwin.close(inP[0]); Darwin.close(inP[1])
+            throw PlaywrightTransportError(errorClass: "playwright_spawn_failed")
+        }
+        guard let errP = makeCloexecPipe() else {
+            Darwin.close(inP[0]); Darwin.close(inP[1]); Darwin.close(outP[0]); Darwin.close(outP[1])
             throw PlaywrightTransportError(errorClass: "playwright_spawn_failed")
         }
         var attr: posix_spawnattr_t?; posix_spawnattr_init(&attr)
@@ -322,19 +350,37 @@ public final class ManagedProcess: StdioChannel, @unchecked Sendable {
         return true
     }
 
+    /// Snapshots live descendants while the root is alive so a detached Chromium can still be
+    /// swept if the child dies on its own and re-parents it before `terminate()` runs.
+    public func refreshDescendants() {
+        guard !hasExited else { return }
+        let aliveKnown = lock.withLock { knownDescendants.filter { ProcessTree.isAlive($0) } }
+        let roots = Set([pid]).union(aliveKnown.map(\.pid))
+        let snap = ProcessTree.descendantIdentities(of: roots)
+        lock.withLock {
+            knownDescendants = aliveKnown.union(snap)
+        }
+    }
+
+    private func collectDescendants(into tree: inout Set<ProcessTree.Identity>) {
+        let roots = Set([pid]).union(tree.filter { ProcessTree.isAlive($0) }.map(\.pid))
+        tree.formUnion(ProcessTree.descendantIdentities(of: roots))
+    }
+
     /// Close stdin and wait 1 s, then SIGTERM the group and the descendants and wait 3 s, then
     /// SIGKILL. Descendants that outlive the child (a detached Chromium) are swept afterwards.
     public func terminate() async {
-        var tree = ProcessTree.descendantIdentities(of: [pid])
+        var tree = lock.withLock { knownDescendants }
+        collectDescendants(into: &tree)
         closeStdin()
         var done = await waitExit(1)
         if !done {
-            tree.formUnion(ProcessTree.descendantIdentities(of: [pid]))
+            collectDescendants(into: &tree)
             killpg(pid, SIGTERM); ProcessTree.signal(tree, SIGTERM)
             done = await waitExit(3)
         }
         if !done {
-            tree.formUnion(ProcessTree.descendantIdentities(of: [pid]))
+            collectDescendants(into: &tree)
             killpg(pid, SIGKILL); ProcessTree.signal(tree, SIGKILL)
             _ = await waitExit(2)
         }

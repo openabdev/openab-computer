@@ -291,13 +291,13 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
     /// One exception: while the pass of a successful launch of the same bundle stands, a full check that passes on a
     /// changed identity (Chrome updated itself while the child runs) replaces that pass, so the running child does
     /// not pay the full check on every call. The launch gate never reads `last`; it checks in full, or reuses the fresh pending check of the `locate()` just before it.
-    public func locate() -> Result<ManagedLaunchSpec, PlaywrightTransportError> {
-        let r = locateInstall()
+    public func locate(createDirectories: Bool = true) -> Result<ManagedLaunchSpec, PlaywrightTransportError> {
+        let r = locateInstall(createDirectories: createDirectories)
         if case .failure = r { forgetChromeCheck() }
         return r
     }
 
-    private func locateInstall() -> Result<ManagedLaunchSpec, PlaywrightTransportError> {
+    private func locateInstall(createDirectories: Bool) -> Result<ManagedLaunchSpec, PlaywrightTransportError> {
         let (capturedGeneration, isRemoving) = lock.withLock { (generation, removing) }
         if isRemoving {
             return .failure(.init(errorClass: "playwright_not_installed"))
@@ -355,9 +355,11 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
         }
         let profile = root.appendingPathComponent("profile").path
         let output = root.appendingPathComponent("output").path
-        for d in [profile, output] {
-            do { try fm.createDirectory(atPath: d, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
-            catch { return .failure(.init(errorClass: "playwright_install_invalid")) }
+        if createDirectories {
+            for d in [profile, output] {
+                do { try fm.createDirectory(atPath: d, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
+                catch { return .failure(.init(errorClass: "playwright_install_invalid")) }
+            }
         }
         return .success(Self.launchSpec(node: node, cli: cli, chromium: chromium, profile: profile, output: output,
                                         workingDirectory: root.path, chromeAppPath: chromePath,
@@ -393,6 +395,11 @@ public protocol ManagedChild: AnyObject, Sendable {
     var exitInfo: ExitInfo? { get }
     var stderrClass: StderrClass? { get }
     func terminate() async
+    func refreshDescendants()
+}
+
+extension ManagedChild {
+    public func refreshDescendants() {}
 }
 
 extension ManagedProcess: ManagedChild {
@@ -464,6 +471,8 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
     private var closed = false
     /// The child launched by an in-flight `start()`, so `shutdown()` can end it before it is adopted.
     private var launching: (any ManagedChild)?
+    /// An in-flight `terminate()` after a hang or exit, so a new child is not started while the old one still holds the profile lock.
+    private var terminating: Task<Void, Never>?
     private var notBefore: Date?
     public private(set) var latched = false
 
@@ -481,6 +490,7 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
     var nextBackoff: TimeInterval { Self.backoff[min(step, Self.backoff.count - 1)] }
 
     public var isLatched: Bool { latched }
+    public var isRestarting: Bool { !latched && notBefore.map { clock() < $0 } ?? false }
 
     public func retry() {
         latched = false; failures = []; step = 0; notBefore = nil; startedAt = nil
@@ -493,6 +503,10 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
         await c?.terminate()
         await launched?.terminate()   // its initialize ends at once instead of after the timeout
         _ = try? await starting?.value
+        while let t = terminating {
+            await t.value
+            if terminating == t { terminating = nil }
+        }
     }
 
     // MARK: PlaywrightTransport
@@ -500,14 +514,26 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
     public func healthCheck() async throws {
         let fresh = child == nil
         try await ensureRunning()
-        if fresh { return }
-        do { try await client!.ping(timeout: healthTimeout) }
-        catch { await noteFailure(error); throw error }
+        if fresh {
+            child?.refreshDescendants()
+            return
+        }
+        do {
+            try await client!.ping(timeout: healthTimeout)
+            child?.refreshDescendants()
+        } catch {
+            await noteFailure(error)
+            throw error
+        }
     }
 
     public func listTools() async throws -> [JSONValue] {
         try await ensureRunning()
-        do { return try await client!.listTools(timeout: callTimeout) }
+        do {
+            let tools = try await client!.listTools(timeout: callTimeout)
+            child?.refreshDescendants()
+            return tools
+        }
         catch {
             // A cap, cycle or bad cursor is the server's answer on a live channel, not a crash or a hang.
             // Whether the child died while answering is still checked, and still counts.
@@ -524,7 +550,11 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
 
     public func callTool(_ name: String, arguments: JSONValue) async throws -> JSONValue {
         try await ensureRunning()
-        do { return try await client!.callTool(name, arguments: arguments, timeout: callTimeout) }
+        do {
+            let result = try await client!.callTool(name, arguments: arguments, timeout: callTimeout)
+            child?.refreshDescendants()
+            return result
+        }
         catch { await noteFailure(error); throw error }
     }
 
@@ -541,6 +571,18 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
         if failures.count >= Self.failureLimit { latched = true; log("browser: playwright_unavailable failures=\(failures.count)") }
     }
 
+    private func terminateChild(_ c: any ManagedChild, client cl: StdioMCPClient?) async {
+        let prev = terminating
+        let t = Task {
+            await prev?.value
+            await cl?.close()
+            await c.terminate()
+        }
+        terminating = t
+        await t.value
+        if terminating == t { terminating = nil }
+    }
+
     /// If the child is gone (or its channel closed), log one classified line, record the failure
     /// and drop it. A live child that timed out is handled by `noteFailure`.
     private func noteFailureIfDead() async {
@@ -551,7 +593,7 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
         log("browser: playwright_exit class=\(cls) \(c.exitInfo?.summary ?? "status=unknown")")
         child = nil; client = nil
         recordFailure()
-        await c.terminate()
+        await terminateChild(c, client: nil)
     }
 
     /// After a failed request: a dead child is recorded as before. A live child that timed out is
@@ -566,8 +608,7 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
         log("browser: playwright_hung \(c.exitInfo?.summary ?? "status=running")")
         child = nil; client = nil
         recordFailure()
-        await cl.close()
-        await c.terminate()
+        await terminateChild(c, client: cl)
     }
 
     private func ensureRunning() async throws {
@@ -575,10 +616,15 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
         if latched { throw PlaywrightTransportError(errorClass: "playwright_unavailable") }
         if let t = starting { try await t.value; return }
         await noteFailureIfDead()
+        while let t = terminating {
+            await t.value
+            if terminating == t { terminating = nil }
+        }
+        if closed { throw PlaywrightTransportError(errorClass: "playwright_closed") }
         if latched { throw PlaywrightTransportError(errorClass: "playwright_unavailable") }
+        if let t = starting { try await t.value; return }
         if child != nil { return }
         if let nb = notBefore, clock() < nb { throw PlaywrightTransportError(errorClass: "playwright_restarting") }
-        if closed { throw PlaywrightTransportError(errorClass: "playwright_closed") }
         let t = Task { try await self.start() }
         starting = t
         defer { starting = nil }
@@ -618,5 +664,6 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
         child = c; client = cl
         startedAt = clock()
         _ = launchGate(.succeeded)
+        c.refreshDescendants()
     }
 }
