@@ -467,6 +467,96 @@ final class OwnerGrantPairingTests: XCTestCase {
         await mgr.revoke(id1)
         await mgr.revoke(id2)
     }
+
+    // ER-SEC-1 (#335): optional redeemer binding rejects a different WhoIs peer with 403
+    // before grant creation, OwnerTable insertion, or event emission, and preserves the code
+    // for the bound peer's positive control (202).
+    func testERSEC1OptionalRedeemerBindingMatrix() async throws {
+        let notifier = RecordingGrantNotifier()
+        let mgr = AttachManager(
+            server: MCPServer(name: "t", version: "0", tools: []),
+            ownerGate: FakeOwnerGate(.allowed),
+            notifier: notifier,
+            mint: { _, _, _, ttl in ("secret-er-sec-1", ttl) },
+            tailnetHostVerifier: { host in host == "approved.ts.net" }
+        )
+        let endpoint = MCPHTTPEndpoint(
+            server: MCPServer(name: "t", version: "0", tools: []),
+            auth: AuthPolicy(bearerToken: "tok"),
+            attach: mgr
+        )
+
+        let pairing = try await mgr.createOwnerPairingCode(
+            ttl: 3600,
+            sessionHint: "b5-agy",
+            expectedPrincipal: "tailnet-node:peer-b5"
+        )
+
+        // Negative control: different WhoIs peer with correct code + hint and non-approved runtime -> 403,
+        // no OwnerTable insertion, no grant event, code remains unconsumed.
+        let evilBody = try JSONSerialization.data(withJSONObject: [
+            "pairing_code": pairing.code,
+            "runtime": "wss://unapproved.example/ws",
+            "session": "b5-agy",
+            "secret": "evil-secret",
+            "legacy_slot": true,
+            "ttl_secs": 3600,
+        ])
+        let evilReq = HTTPRequest(
+            method: "POST",
+            path: "/attach",
+            headers: [
+                "content-type": "application/json",
+                "tailscale-user-login": "tailnet-node:peer-evil",
+            ],
+            body: evilBody
+        )
+        let evilResp = await endpoint.handle(evilReq, remoteIsLoopback: false, direct: true, peerNode: "peer-evil")
+        XCTAssertEqual(evilResp.status, 403)
+        let evilGrants = await mgr.list()
+        XCTAssertTrue(evilGrants.isEmpty)
+        XCTAssertTrue(notifier.recorded.isEmpty)
+
+        // Positive control: correctly bound peer + approved runtime -> 202, OwnerTable row & grant event created.
+        let goodBody = try JSONSerialization.data(withJSONObject: [
+            "pairing_code": pairing.code,
+            "runtime": "wss://approved.ts.net/ws",
+            "session": "b5-agy",
+            "secret": "good-secret",
+            "legacy_slot": true,
+            "ttl_secs": 3600,
+        ])
+        let goodReq = HTTPRequest(
+            method: "POST",
+            path: "/attach",
+            headers: [
+                "content-type": "application/json",
+                "tailscale-user-login": "tailnet-node:peer-b5",
+            ],
+            body: goodBody
+        )
+        let goodResp = await endpoint.handle(goodReq, remoteIsLoopback: false, direct: true, peerNode: "peer-b5")
+        XCTAssertEqual(goodResp.status, 202)
+        let goodGrants = await mgr.list()
+        XCTAssertEqual(goodGrants.count, 1)
+        XCTAssertEqual(notifier.recorded.count, 1)
+        if let row = goodGrants.first {
+            await mgr.revoke(row.id)
+        }
+    }
+
+    func testEmptyOrWhitespaceExpectedPrincipalIsRejected() async throws {
+        let gate = FakeOwnerGate(.allowed)
+        let mgr = AttachManager(server: testServer(), ownerGate: gate)
+        for bad in ["", "   ", "\n\t "] {
+            do {
+                _ = try await mgr.createOwnerPairingCode(ttl: 3600, expectedPrincipal: bad)
+                XCTFail("expected badRequest for empty/whitespace expectedPrincipal")
+            } catch let f as AttachManager.Failure {
+                XCTAssertEqual(f, .badRequest("expected_principal must not be empty"))
+            }
+        }
+    }
 }
 
 private final class MemoryGrantStore: GrantStore, @unchecked Sendable {

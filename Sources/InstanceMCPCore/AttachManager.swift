@@ -159,6 +159,8 @@ public actor AttachManager {
         case ownerLocalOnly
         /// The supplied pairing code is missing, expired, or already redeemed.
         case pairingCodeInvalid
+        /// The pairing code is bound to a different redeemer identity (#335).
+        case pairingRedeemerMismatch
         /// The owner's pending row was removed (revoke) or expired while the mint ran. The minted secret was dropped; nothing was attached.
         case revokedDuringCreate
 
@@ -169,6 +171,7 @@ public actor AttachManager {
             case .runtimeTTLCap(let max): return "the runtime allows a lease of at most \(max) seconds"
             case .ownerLocalOnly: return AttachManager.ownerLocalOnlyMessage
             case .pairingCodeInvalid: return "pairing code is invalid, expired, or already used"
+            case .pairingRedeemerMismatch: return "redeemer does not match pairing code"
             case .revokedDuringCreate: return "owner grant was revoked or expired while it was being created; nothing was attached"
             case .notAuthorized(let outcome):
                 switch outcome {
@@ -219,12 +222,14 @@ public actor AttachManager {
         public let code: String
         public let ttl: TimeInterval
         public let sessionHint: String?
+        public let expectedPrincipal: String?
         public let expiresAt: Date
 
-        public init(code: String, ttl: TimeInterval, sessionHint: String?, expiresAt: Date) {
+        public init(code: String, ttl: TimeInterval, sessionHint: String?, expectedPrincipal: String? = nil, expiresAt: Date) {
             self.code = code
             self.ttl = ttl
             self.sessionHint = sessionHint
+            self.expectedPrincipal = expectedPrincipal
             self.expiresAt = expiresAt
         }
     }
@@ -419,6 +424,7 @@ public actor AttachManager {
     /// Generates a memory-only, single-use pairing code after passing local owner presence check (#332).
     public func createOwnerPairingCode(ttl: TimeInterval,
                                        sessionHint: String? = nil,
+                                       expectedPrincipal: String? = nil,
                                        codeTTL: TimeInterval = AttachManager.defaultPairingCodeTTL) async throws -> PairingCode {
         guard ttl > 0, ttl <= Self.ownerGrantMaxSeconds else {
             throw Failure.badRequest("ttl_secs must be 1...\(Int(Self.ownerGrantMaxSeconds))")
@@ -434,6 +440,16 @@ public actor AttachManager {
                 throw Failure.badRequest("session must match [a-z0-9-]{1,32}")
             }
         }
+        let normalizedPeer: String?
+        if let rawPeer = expectedPrincipal {
+            let trimmed = rawPeer.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                throw Failure.badRequest("expected_principal must not be empty")
+            }
+            normalizedPeer = trimmed
+        } else {
+            normalizedPeer = nil
+        }
         let outcome = await ownerGate.authorize(
             reason: normalizedHint.map { "Create one-time owner pairing code for session \($0)" }
                 ?? "Create a one-time owner pairing code for this Mac")
@@ -447,9 +463,10 @@ public actor AttachManager {
         }
         let token = "oabp_" + bytes.map { String(format: "%02x", $0) }.joined()
         let entry = PairingCode(code: token, ttl: ttl, sessionHint: normalizedHint,
+                                expectedPrincipal: normalizedPeer,
                                 expiresAt: now.addingTimeInterval(codeTTL))
         pairingCodes[token] = entry
-        log("owner pairing code created (expires in \(Int(codeTTL))s, grant ttl \(Int(ttl))s\(normalizedHint.map { ", session=\($0)" } ?? ""))")
+        log("owner pairing code created (expires in \(Int(codeTTL))s, grant ttl \(Int(ttl))s\(normalizedHint.map { ", session=\($0)" } ?? "")\(normalizedPeer.map { ", peer=\($0)" } ?? ""))")
         return entry
     }
 
@@ -468,6 +485,9 @@ public actor AttachManager {
               let entry = pairingCodes[code],
               entry.expiresAt > now else {
             throw Failure.pairingCodeInvalid
+        }
+        if let expected = entry.expectedPrincipal, principal != expected {
+            throw Failure.pairingRedeemerMismatch
         }
         if let hint = entry.sessionHint, req.session != hint {
             throw Failure.badRequest("session does not match pairing code")

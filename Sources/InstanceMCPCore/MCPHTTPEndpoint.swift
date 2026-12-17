@@ -329,7 +329,7 @@ extension MCPHTTPEndpoint {
             return .json(400, JSONValue.object(["error": .string(f.description),
                                                 "max_ttl_secs": .number(Double(max)),
                                                 "max_ttl_profile": .string("runtime")]))
-        case .notAuthorized, .ownerLocalOnly, .pairingCodeInvalid:
+        case .notAuthorized, .ownerLocalOnly, .pairingCodeInvalid, .pairingRedeemerMismatch:
             return .json(403, JSONValue.object(["error": .string(f.description)]))
         case .mintFailed, .mintTransportFailed, .mintResponseInvalid:
             return .json(502, JSONValue.object(["error": .string(f.description)]))
