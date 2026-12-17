@@ -5624,7 +5624,8 @@ mod short_lived_credentials_tests {
             "rejected direct mint must audit auth=deny and served=deny, got: {audit_raw}"
         );
         assert!(
-            !audit_raw.contains("\"auth\":\"allow\"") && !audit_raw.contains("\"served\":\"allow\""),
+            !audit_raw.contains("\"auth\":\"allow\"")
+                && !audit_raw.contains("\"served\":\"allow\""),
             "rejected direct mint must never emit auth=allow or served=allow, got: {audit_raw}"
         );
 
