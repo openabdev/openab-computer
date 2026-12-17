@@ -1,13 +1,13 @@
-//! Test helpers for fixtures that write an executable and then run it (#147).
+//! Test helpers for fixtures that write an executable and then run it (#147, #254).
 //!
-//! Linux refuses to `exec` a file that any process still holds open for writing (`ETXTBSY`). A
-//! fixture that wrote the file and closed it is not enough on its own: while the test binary runs
-//! many threads, another thread's `fork` can copy the writer's descriptor into a child that keeps
-//! it until that child's own `exec`. An `exec` of the new file in that window fails. The fixtures
-//! therefore write, `fsync`, close, and then wait until no process holds the file open for writing
-//! (`settle`). Once our own writer is closed no new fork can inherit it, so after `settle` returns
-//! no writer can remain. Only the test helpers retry (`spawn_retry`), and only on `ETXTBSY`;
-//! production code never retries.
+//! Linux refuses to `exec` a file that any process still holds open for writing (`ETXTBSY`). In a
+//! multi-threaded test runner, opening a fixture for writing in the parent process allows another
+//! thread's concurrent `fork()`/`clone()` to inherit the write descriptor. `write_exec` avoids
+//! this by writing and `chmod`ing the executable inside a single-threaded child process and waiting
+//! for it to exit, so no parent write descriptor ever exists. The legacy `settle()` `/proc` scan
+//! cannot prove no inherited writer remains and is retained only for `extract_tests.rs` (tracked as
+//! a known residual flake in #442). Only the test helpers retry (`spawn_retry`), and only on
+//! `ETXTBSY`; production code never retries.
 
 use std::io::{self, Write};
 use std::path::Path;
