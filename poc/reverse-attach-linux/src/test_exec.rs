@@ -1,18 +1,17 @@
-//! Test helpers for fixtures that write an executable and then run it (#147).
+//! Test helpers for fixtures that write an executable and then run it (#147, #254).
 //!
-//! Linux refuses to `exec` a file that any process still holds open for writing (`ETXTBSY`). A
-//! fixture that wrote the file and closed it is not enough on its own: while the test binary runs
-//! many threads, another thread's `fork` can copy the writer's descriptor into a child that keeps
-//! it until that child's own `exec`. An `exec` of the new file in that window fails. The fixtures
-//! therefore write, `fsync`, close, and then wait until no process holds the file open for writing
-//! (`settle`). Once our own writer is closed no new fork can inherit it, so after `settle` returns
-//! no writer can remain. Only the test helpers retry (`spawn_retry`), and only on `ETXTBSY`;
-//! production code never retries.
+//! Linux refuses to `exec` a file that any process still holds open for writing (`ETXTBSY`). In a
+//! multi-threaded test runner, opening a fixture for writing in the parent process allows another
+//! thread's concurrent `fork()`/`clone()` to inherit the write descriptor. `write_exec` avoids
+//! this by writing and `chmod`ing the executable inside a single-threaded child process and waiting
+//! for it to exit, so no parent write descriptor ever exists. The legacy `settle()` `/proc` scan
+//! cannot prove no inherited writer remains and is retained only for `extract_tests.rs` (tracked as
+//! a known residual flake in #442). Only the test helpers retry (`spawn_retry`), and only on
+//! `ETXTBSY`; production code never retries.
 
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// `ETXTBSY` ("text file busy") on Linux.
@@ -22,24 +21,29 @@ const ETXTBSY: i32 = 26;
 /// covers them all (self-test, probe and browser units share it).
 pub(crate) const TEST_UNIT_PREFIX: &str = "oab-l4-test";
 
-/// Writes `bytes` to a new file with mode 0755, syncs and closes it, and returns only once no
-/// process holds it open for writing.
+/// Writes `bytes` to a new file with mode 0755 in a single-threaded child process, and returns
+/// only after that child exits. Because the multi-threaded test runner never opens `path` for
+/// writing, no concurrent `fork()`/`clone()` in another test thread can inherit a write descriptor
+/// to `path` (eliminating the `copy_files()` -> `attach_pid()` `ETXTBSY` race window).
 pub(crate) fn write_exec(path: &Path, bytes: &[u8]) {
+    // A fixture may be rewritten; unlink first so a still-running old copy is not written to.
+    let _ = std::fs::remove_file(path);
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 0755 \"$1\"", "_"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
     {
-        // A fixture may be rewritten; unlink first so a still-running old copy is not written to.
-        let _ = std::fs::remove_file(path);
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o755)
-            .open(path)
-            .unwrap();
-        f.write_all(bytes).unwrap();
-        f.sync_all().unwrap();
-        // Close before settling: the fd must not be ours any more.
-        drop(f);
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(bytes).unwrap();
     }
-    settle(path);
+    let st = child.wait().unwrap();
+    assert!(
+        st.success(),
+        "write_exec failed for {}: {st}",
+        path.display()
+    );
 }
 
 /// Copies `src` to `dst` as an executable, through memory (not `fs::copy`, which leaves the
