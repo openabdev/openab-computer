@@ -464,7 +464,9 @@ fn a_filesystem_root_scope_is_refused_before_spawning() {
     let spec = sh("exit 0", &t.path);
     let root_link = t.path.join("root-link");
     std::os::unix::fs::symlink("/", &root_link).unwrap();
-    for scope in [Path::new("/"), Path::new("/tmp/.."), root_link.as_path()] {
+    // `/..` canonicalizes to `/` on both Linux and macOS (unlike `/tmp/..`, which
+    // resolves to `/private` on macOS where `/tmp` is a symlink to `private/tmp`).
+    for scope in [Path::new("/"), Path::new("/.."), root_link.as_path()] {
         match Child::spawn(&spec, false, false, 0, scope) {
             Ok(child) => {
                 // A regression must not turn the test's own cleanup into a root sweep.
