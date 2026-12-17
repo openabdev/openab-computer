@@ -65,6 +65,10 @@ public actor PlaywrightBackend: BrowserBackend {
     public var ownerSummary: String? { lastOwner.map { "\($0.name) (uid \($0.uid))" } }
 
     /// Stops the managed child, if one was started. Call on app quit.
+    ///
+    /// Terminal contract: a transport created after this call's entry epoch (for example by a
+    /// concurrent tool call arriving while an earlier shutdown is draining) is intentionally not
+    /// killed by this call.
     public func shutdown() async {
         health = nil; toolCache = nil   // a restarted child is judged afresh, never by the old one's cached status
         let epochAtEntry = transportEpoch

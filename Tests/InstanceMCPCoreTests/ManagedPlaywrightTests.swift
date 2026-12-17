@@ -703,6 +703,92 @@ final class ManagedInstallChangeTests: XCTestCase {
         await t.shutdown()
     }
 
+    // R2-F1 / B6: two concurrent callTools waiting on terminating must not double-start when replacement initialize is delayed.
+    func testConcurrentCallToolDuringTerminateDoesNotDoubleStart() async throws {
+        final class DelayedChild: ManagedChild, @unchecked Sendable {
+            let script = ScriptedChannel()
+            var channel: any StdioChannel { script }
+            private let lock = NSLock()
+            private var _exit: ExitInfo?
+            let events: EventLog
+            let name: String
+            var stderrClass: StderrClass?
+            var hasExited: Bool { lock.withLock { _exit != nil } }
+            var exitInfo: ExitInfo? { lock.withLock { _exit } }
+            init(_ name: String, _ events: EventLog, hangOnCall: Bool, delayInitNs: UInt64) {
+                self.name = name; self.events = events
+                events.add("launch \(name)")
+                script.onSend = { [script] v in
+                    guard let id = v["id"]?.intValue else { return }
+                    let m = v["method"]?.stringValue
+                    if hangOnCall && (m == "tools/call" || m == "ping") {
+                        return   // simulate hang
+                    }
+                    let result = m == "tools/call" ? "{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}" : "{}"
+                    let reply = "{\"jsonrpc\":\"2.0\",\"id\":\(id),\"result\":\(result)}\n"
+                    if m == "initialize" && delayInitNs > 0 {
+                        Task {
+                            try? await Task.sleep(nanoseconds: delayInitNs)
+                            script.feed(reply)
+                        }
+                    } else {
+                        script.feed(reply)
+                    }
+                }
+            }
+            func terminate() async {
+                events.add("term_start \(name)")
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                lock.withLock { _exit = .exited(0) }
+                script.finish()
+                events.add("term_end \(name)")
+            }
+        }
+        final class SeqLauncher: ChildLauncher, @unchecked Sendable {
+            let events: EventLog
+            private let lock = NSLock(); private var n = 0
+            init(_ events: EventLog) { self.events = events }
+            func launch(_ spec: ManagedLaunchSpec) throws -> any ManagedChild {
+                let i = lock.withLock { n += 1; return n }
+                return DelayedChild("c\(i)", events, hangOnCall: i == 1, delayInitNs: i >= 2 ? 100_000_000 : 0)
+            }
+        }
+
+        let events = EventLog()
+        let clock = TestClock()
+        let t = ManagedPlaywrightTransport(
+            spec: dummySpec,
+            launcher: SeqLauncher(events),
+            initializeTimeout: 2,
+            healthTimeout: 0.05,
+            callTimeout: 0.5,
+            clock: { clock.date() }
+        )
+        try await t.healthCheck()
+
+        let call1 = Task {
+            _ = try? await t.callTool("browser_navigate", arguments: [:])
+        }
+        let deadline = Date().addingTimeInterval(5)
+        while !events.all.contains("term_start c1") && Date() < deadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(events.all.contains("term_start c1"), "c1.terminate() did not start within 5s")
+        clock.advance(2)
+
+        // Dispatch two concurrent callTools while c1.terminate() is in flight.
+        async let call2 = t.callTool("browser_navigate", arguments: [:])
+        async let call3 = t.callTool("browser_navigate", arguments: [:])
+        let (r2, r3) = try await (call2, call3)
+        XCTAssertEqual(r2["content"]?.arrayValue?.first?["text"]?.stringValue, "ok")
+        XCTAssertEqual(r3["content"]?.arrayValue?.first?["text"]?.stringValue, "ok")
+        await call1.value
+
+        let replacementLaunches = events.all.filter { $0.hasPrefix("launch ") && $0 != "launch c1" }
+        XCTAssertEqual(replacementLaunches.count, 1, "concurrent callers after terminate drain must launch strictly one replacement: \(events.all)")
+        await t.shutdown()
+    }
+
     // F2 / B6: call() spawns a detached grandchild -> SIGKILL root within TTL (no manual refresh) -> shutdown sweeps grandchild.
     func testCallSpawnsDetachedGrandchildAndSigkillWithinTTLStillSweepsIt() async throws {
         final class RealShLauncher: ChildLauncher, @unchecked Sendable {

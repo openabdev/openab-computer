@@ -622,6 +622,7 @@ public actor ManagedPlaywrightTransport: PlaywrightTransport {
         }
         if closed { throw PlaywrightTransportError(errorClass: "playwright_closed") }
         if latched { throw PlaywrightTransportError(errorClass: "playwright_unavailable") }
+        if let t = starting { try await t.value; return }
         if child != nil { return }
         if let nb = notBefore, clock() < nb { throw PlaywrightTransportError(errorClass: "playwright_restarting") }
         let t = Task { try await self.start() }
