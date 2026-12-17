@@ -19,6 +19,7 @@ on:
   pull_request:
     paths:
       - "poc/reverse-attach-linux/**"
+      - "scripts/smoke-wayland-headed.sh"
       - ".github/workflows/linux-systemd.yml"
   workflow_dispatch:
 
@@ -262,5 +263,101 @@ jobs:
           left=$(systemctl --user list-units 'oab-l[45]-test-*' --all --no-legend | wc -l)
           if [ "$left" -ne 0 ]; then
             systemctl --user list-units 'oab-l[45]-test-*' --all --no-legend
+            exit 1
+          fi
+
+  headed-wayland:
+    name: Headed Wayland smoke (${{ matrix.arch }}, optional)
+    # Exercises #239: headless sway seat (no Xwayland, no DISPLAY), full managed transient unit
+    # with production pw-config.json (--ozone-platform=wayland) + AppArmor coverage, and live
+    # `oab-computer browser signin` in a PTY.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: poc/reverse-attach-linux
+          key: systemd-${{ matrix.arch }}
+      - name: Ensure kernel.apparmor_restrict_unprivileged_userns=1
+        run: |
+          set -euo pipefail
+          f=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          test -e "$f"
+          if [ "$(cat "$f")" != 1 ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+          fi
+          test "$(cat "$f")" = 1
+      - id: um
+        name: Provide a user manager (linger, the per-user service of the runner uid, XDG_RUNTIME_DIR)
+        run: |
+          set -u
+          uid=$(id -u)
+          rt="/run/user/$uid"
+          available=false
+          if [ -d /run/systemd/system ]; then
+            sudo loginctl enable-linger "$USER" || true
+            sudo systemctl start "user@${uid}.service" || true
+            for _ in $(seq 1 30); do
+              state=$(XDG_RUNTIME_DIR="$rt" systemctl --user is-system-running 2>/dev/null || true)
+              if [ -S "$rt/bus" ] && { [ "$state" = running ] || [ "$state" = degraded ]; }; then
+                available=true
+                break
+              fi
+              sleep 2
+            done
+          fi
+          if [ "$available" = true ]; then
+            {
+              echo "XDG_RUNTIME_DIR=$rt"
+              echo "DBUS_SESSION_BUS_ADDRESS=unix:path=$rt/bus"
+            } >> "$GITHUB_ENV"
+          fi
+          echo "available=$available" >> "$GITHUB_OUTPUT"
+      - name: No user manager on this runner
+        if: steps.um.outputs.available != 'true'
+        run: echo "::notice::no systemd user manager on this runner; the headed Wayland smoke was skipped (this job is optional)"
+      - name: Install headless Wayland seat (sway)
+        if: steps.um.outputs.available == 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq sway
+      - name: Build the binary and the end-to-end harness
+        if: steps.um.outputs.available == 'true'
+        working-directory: poc/reverse-attach-linux
+        run: |
+          set -euo pipefail
+          cargo build --release
+          cargo test --release --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null and .target.name == "oab-computer") | .executable' \
+            | tail -n 1 > "$RUNNER_TEMP/harness-path"
+          test -x "$(cat "$RUNNER_TEMP/harness-path")"
+      - name: Headed Chromium + browser signin smoke on headless sway
+        if: steps.um.outputs.available == 'true'
+        run: |
+          set -euo pipefail
+          bash scripts/test-smoke-wayland-headed.sh
+          bash scripts/smoke-wayland-headed.sh \
+            --bin "$PWD/poc/reverse-attach-linux/target/release/oab-computer" \
+            --harness "$(cat "$RUNNER_TEMP/harness-path")"
+      - name: Nothing left behind
+        if: always() && steps.um.outputs.available == 'true'
+        run: |
+          set -euo pipefail
+          left=$(systemctl --user list-units 'oab-l[45]-test-*' 'oab-browser-cli-*' 'oab-selftest-*' --all --no-legend | wc -l)
+          if [ "$left" -ne 0 ]; then
+            systemctl --user list-units 'oab-l[45]-test-*' 'oab-browser-cli-*' 'oab-selftest-*' --all --no-legend
             exit 1
           fi
