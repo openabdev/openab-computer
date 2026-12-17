@@ -557,6 +557,89 @@ final class OwnerGrantPairingTests: XCTestCase {
             }
         }
     }
+
+    func testUIAndCLIInputWiringBearerDefaultWhitespaceRejectionAndBoundRedemption() async throws {
+        let gate = FakeOwnerGate(.allowed)
+        let verifier = ToggleVerifier(allow: true)
+        let mgr = AttachManager(
+            server: testServer(),
+            ownerGate: gate,
+            mint: { _, _, _, ttl in ("secret-431", ttl) },
+            tailnetHostVerifier: { host in await verifier.verify(host) }
+        )
+        let endpoint = MCPHTTPEndpoint(
+            server: testServer(),
+            auth: AuthPolicy(bearerToken: "tok"),
+            attach: mgr
+        )
+
+        // 1) Empty UI field -> bearer default (expectedPrincipal == nil).
+        let uiBearer = OwnerPairingCodeInput(rawSession: "", rawExpectedPrincipal: "", duration: 3600)
+        XCTAssertNil(uiBearer.expectedPrincipal)
+        let bearerCode = try await mgr.createOwnerPairingCode(
+            ttl: uiBearer.duration,
+            sessionHint: uiBearer.sessionHint,
+            expectedPrincipal: uiBearer.expectedPrincipal
+        )
+        XCTAssertNil(bearerCode.expectedPrincipal)
+        let bearerBody = try JSONSerialization.data(withJSONObject: [
+            "pairing_code": bearerCode.code,
+            "runtime": "wss://sb.tail1234.ts.net/ws",
+            "session": "any-sess",
+            "secret": "sec-bearer",
+            "legacy_slot": true,
+            "ttl_secs": 3600,
+        ])
+        let bearerReq = HTTPRequest(method: "POST", path: "/attach", headers: ["content-type": "application/json"], body: bearerBody)
+        let bearerRedeem = await endpoint.handle(bearerReq, remoteIsLoopback: false, direct: true, peerNode: "anyone@example.com")
+        XCTAssertEqual(bearerRedeem.status, 202)
+        if let id = (try? JSONSerialization.jsonObject(with: bearerRedeem.body) as? [String: Any])?["id"] as? String {
+            await mgr.revoke(id)
+        }
+
+        // 2) Whitespace-only UI input must NOT silently downgrade to bearer.
+        let uiWhitespace = OwnerPairingCodeInput(rawSession: "", rawExpectedPrincipal: "   \t ", duration: 3600)
+        XCTAssertNotNil(uiWhitespace.expectedPrincipal)
+        do {
+            _ = try await mgr.createOwnerPairingCode(
+                ttl: uiWhitespace.duration,
+                sessionHint: uiWhitespace.sessionHint,
+                expectedPrincipal: uiWhitespace.expectedPrincipal
+            )
+            XCTFail("expected badRequest for whitespace-only UI expectedPrincipal")
+        } catch let f as AttachManager.Failure {
+            XCTAssertEqual(f, .badRequest("expected_principal must not be empty"))
+        }
+
+        // 3) Bound issuance through UI wiring (including surrounding whitespace) normalizes,
+        // refuses mismatched principal, and redeems for the bound principal.
+        let uiBound = OwnerPairingCodeInput(rawSession: " s1 ", rawExpectedPrincipal: " tailnet-node:alice ", duration: 3600)
+        XCTAssertEqual(uiBound.sessionHint, "s1")
+        let boundCode = try await mgr.createOwnerPairingCode(
+            ttl: uiBound.duration,
+            sessionHint: uiBound.sessionHint,
+            expectedPrincipal: uiBound.expectedPrincipal
+        )
+        XCTAssertEqual(boundCode.expectedPrincipal, "tailnet-node:alice")
+
+        let boundBody = try JSONSerialization.data(withJSONObject: [
+            "pairing_code": boundCode.code,
+            "runtime": "wss://sb.tail1234.ts.net/ws",
+            "session": "s1",
+            "secret": "sec-bound",
+            "legacy_slot": true,
+            "ttl_secs": 3600,
+        ])
+        let boundReq = HTTPRequest(method: "POST", path: "/attach", headers: ["content-type": "application/json"], body: boundBody)
+        let mismatch = await endpoint.handle(boundReq, remoteIsLoopback: false, direct: true, peerNode: "bob")
+        XCTAssertEqual(mismatch.status, 403)
+
+        let matched = await endpoint.handle(boundReq, remoteIsLoopback: false, direct: true, peerNode: "alice")
+        XCTAssertEqual(matched.status, 202)
+        if let id = (try? JSONSerialization.jsonObject(with: matched.body) as? [String: Any])?["id"] as? String {
+            await mgr.revoke(id)
+        }
+    }
 }
 
 private final class MemoryGrantStore: GrantStore, @unchecked Sendable {
