@@ -190,6 +190,9 @@ enum ProcessTree {
 /// by parent pid. An orphan left by a crashed app is not killed because the app cannot prove it
 /// is ours (R7.4).
 public final class ManagedProcess: StdioChannel, @unchecked Sendable {
+    public static let defaultWriteTimeoutSeconds: TimeInterval = 5.0
+    public static let defaultMaxQueuedWriteBytes: Int = 4 * 1024 * 1024
+
     public let pid: pid_t
     public let stderrRing = StderrRing()
     public let incoming: AsyncStream<Data>
@@ -197,6 +200,10 @@ public final class ManagedProcess: StdioChannel, @unchecked Sendable {
     private let continuation: AsyncStream<Data>.Continuation
     private let lock = NSLock()
     private var stdinFD: Int32
+    private var stdinAcceptingWrites = true
+    private var pendingWriteBytes = 0
+    private let writeTimeoutSeconds: TimeInterval
+    private let maxQueuedWriteBytes: Int
     private var exitStatus: ExitInfo?
     private let writeQueue = DispatchQueue(label: "oab.managed.stdin")
     private var onExit: (@Sendable (ExitInfo) -> Void)?
@@ -207,8 +214,16 @@ public final class ManagedProcess: StdioChannel, @unchecked Sendable {
     var stdinFDForTests: Int32 { lock.withLock { stdinFD } }
     public var hasExited: Bool { exitInfo != nil }
 
-    private init(pid: pid_t, stdinFD: Int32, stdoutFD: Int32, stderrFD: Int32) {
+    private init(pid: pid_t, stdinFD: Int32, stdoutFD: Int32, stderrFD: Int32,
+                 writeTimeoutSeconds: TimeInterval = defaultWriteTimeoutSeconds,
+                 maxQueuedWriteBytes: Int = defaultMaxQueuedWriteBytes) {
         self.pid = pid; self.stdinFD = stdinFD
+        self.writeTimeoutSeconds = writeTimeoutSeconds
+        self.maxQueuedWriteBytes = maxQueuedWriteBytes
+        if stdinFD >= 0 {
+            let flags = fcntl(stdinFD, F_GETFL, 0)
+            if flags >= 0 { _ = fcntl(stdinFD, F_SETFL, flags | O_NONBLOCK) }
+        }
         var c: AsyncStream<Data>.Continuation!
         incoming = AsyncStream(bufferingPolicy: .unbounded) { c = $0 }
         continuation = c
@@ -243,6 +258,8 @@ public final class ManagedProcess: StdioChannel, @unchecked Sendable {
     /// `environment` is used as given: nothing is inherited.
     public static func spawn(executable: String, arguments: [String], environment: [String: String],
                              workingDirectory: String,
+                             writeTimeoutSeconds: TimeInterval = defaultWriteTimeoutSeconds,
+                             maxQueuedWriteBytes: Int = defaultMaxQueuedWriteBytes,
                              onExit: (@Sendable (ExitInfo) -> Void)? = nil) throws -> ManagedProcess {
         guard let inP = makeCloexecPipe() else { throw PlaywrightTransportError(errorClass: "playwright_spawn_failed") }
         guard let outP = makeCloexecPipe() else {
@@ -279,7 +296,9 @@ public final class ManagedProcess: StdioChannel, @unchecked Sendable {
             throw PlaywrightTransportError(errorClass: "playwright_spawn_failed")
         }
         _ = fcntl(inP[1], F_SETNOSIGPIPE, 1)
-        let p = ManagedProcess(pid: pid, stdinFD: inP[1], stdoutFD: outP[0], stderrFD: errP[0])
+        let p = ManagedProcess(pid: pid, stdinFD: inP[1], stdoutFD: outP[0], stderrFD: errP[0],
+                               writeTimeoutSeconds: writeTimeoutSeconds,
+                               maxQueuedWriteBytes: maxQueuedWriteBytes)
         p.lock.withLock { p.onExit = onExit }
         return p
     }
@@ -319,23 +338,94 @@ public final class ManagedProcess: StdioChannel, @unchecked Sendable {
     // MARK: StdioChannel
 
     public func send(_ data: Data) {
+        guard !data.isEmpty else { return }
+        enum EnqueueAction { case write, close, ignore }
+        let action = lock.withLock { () -> EnqueueAction in
+            guard stdinAcceptingWrites, stdinFD >= 0 else { return .ignore }
+            if pendingWriteBytes + data.count > maxQueuedWriteBytes {
+                stdinAcceptingWrites = false
+                return .close
+            }
+            pendingWriteBytes += data.count
+            return .write
+        }
+        switch action {
+        case .ignore:
+            return
+        case .close:
+            // Close only on writeQueue so Darwin.close(fd) is strictly serialized with active write/poll.
+            writeQueue.async { [self] in closeStdinOnWriteQueue() }
+            return
+        case .write:
+            break
+        }
         writeQueue.async { [self] in
+            defer {
+                lock.withLock { pendingWriteBytes = max(0, pendingWriteBytes - data.count) }
+            }
             let fd = lock.withLock { stdinFD }
             guard fd >= 0 else { return }
+            let deadline = Date().addingTimeInterval(writeTimeoutSeconds)
             var off = 0
             data.withUnsafeBytes { raw in
                 while off < raw.count {
                     let n = write(fd, raw.baseAddress! + off, raw.count - off)
-                    if n > 0 { off += n } else if n < 0 && errno == EINTR { continue } else { return }
+                    if n > 0 {
+                        off += n
+                    } else if n < 0 && errno == EINTR {
+                        continue
+                    } else if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        let remainingMs = Int32(max(0, deadline.timeIntervalSinceNow * 1000.0))
+                        if remainingMs <= 0 {
+                            closeStdinOnWriteQueue()
+                            return
+                        }
+                        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                        let pr = Darwin.poll(&pfd, 1, remainingMs)
+                        if pr > 0 {
+                            if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0,
+                               (pfd.revents & Int16(POLLOUT)) == 0 {
+                                closeStdinOnWriteQueue()
+                                return
+                            }
+                            continue
+                        } else if pr < 0 && errno == EINTR {
+                            continue
+                        } else {
+                            // Timed out or poll failed: close stdin so later sends/closeStdin never wedge.
+                            closeStdinOnWriteQueue()
+                            return
+                        }
+                    } else {
+                        closeStdinOnWriteQueue()
+                        return
+                    }
                 }
             }
         }
     }
 
+    private func closeStdinOnWriteQueue() {
+        let fd = lock.withLock { () -> Int32 in
+            stdinAcceptingWrites = false
+            let f = stdinFD
+            stdinFD = -1
+            return f
+        }
+        if fd >= 0 { Darwin.close(fd) }
+    }
+
     public func closeStdin() {
-        writeQueue.async { [self] in
-            let fd = lock.withLock { () -> Int32 in let f = stdinFD; stdinFD = -1; return f }
-            if fd >= 0 { Darwin.close(fd) }
+        lock.withLock { stdinAcceptingWrites = false }
+        writeQueue.async { [self] in closeStdinOnWriteQueue() }
+    }
+
+    var isStdinClosed: Bool { lock.withLock { stdinFD < 0 || !stdinAcceptingWrites } }
+    var queuedWriteBytes: Int { lock.withLock { pendingWriteBytes } }
+
+    func drainWriteQueue() async {
+        await withCheckedContinuation { cont in
+            writeQueue.async { cont.resume() }
         }
     }
 
