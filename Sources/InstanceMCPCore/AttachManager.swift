@@ -535,7 +535,7 @@ public actor AttachManager {
         let id = UUID().uuidString.lowercased()
         let secret: String
         let grantComputerId: String?
-        var expiresAt = Date().addingTimeInterval(req.ttl)
+        var expiresAt = clock().addingTimeInterval(req.ttl)
         do {
             switch (req.secret, req.adminCredential) {
             case (let s?, nil) where !s.isEmpty:
@@ -560,7 +560,8 @@ public actor AttachManager {
                     session: req.session,
                     credential: cred)
                 try await requireOwnerAuthorization(req, runtimeURL: runtimeURL, profile: profile,
-                                                    presenceAlreadyVerified: presenceAlreadyVerified)
+                                                    presenceAlreadyVerified: presenceAlreadyVerified,
+                                                    runtimeAlreadyValidated: true)
                 reserveOwnerRow(id, profile: profile, session: req.session, expiresAt: expiresAt)
                 let reqCid: String? = req.legacySlot ? nil : (req.computerId ?? self.computerId)
                 let minted: MintResult
@@ -582,7 +583,7 @@ public actor AttachManager {
                 )
                 secret = minted.secret
                 // The runtime's TTL wins; ours is a request, theirs is the grant.
-                expiresAt = min(expiresAt, Date().addingTimeInterval(minted.expiresIn))
+                expiresAt = min(expiresAt, clock().addingTimeInterval(minted.expiresIn))
             default:
                 throw Failure.badRequest("provide exactly one of secret or admin_credential")
             }
@@ -599,15 +600,16 @@ public actor AttachManager {
         if profile == .owner {
             // Bind the secret to the pending row. Nil means a revoke removed the row during the mint: the secret is
             // dropped here, and nothing is started or persisted.
-            guard ownerTable.commit(id, secret: secret, expiresAt: expiresAt, now: Date()) != nil else {
+            guard ownerTable.commit(id, secret: secret, expiresAt: expiresAt, now: clock()) != nil else {
                 throw Failure.revokedDuringCreate
             }
         }
 
+        let now = clock()
         let grant = Grant(id: id, runtime: runtimeURL, session: req.session, computerId: grantComputerId,
                           profile: profile, requestedProfile: resolved.requested, warning: resolved.warning,
-                          principal: principal, createdAt: Date(), expiresAt: expiresAt, state: .idle)
-        if expiresAt.timeIntervalSinceNow > TimeInterval(LeaseCap.defaultSecs) {
+                          principal: principal, createdAt: now, expiresAt: expiresAt, state: .idle)
+        if expiresAt.timeIntervalSince(now) > TimeInterval(LeaseCap.defaultSecs) {
             audit?.append(ProfileAudit.leaseOverDefault(grant: id, session: req.session, principal: principal,
                                                          profile: profile, capSecs: Int(cap), expiresAt: expiresAt))
         }
@@ -636,9 +638,12 @@ public actor AttachManager {
     /// Owner grants pass the runtime allow-list (literal or verified tailnet peer), then one presence
     /// check (unless already verified when issuing a pairing code), before anything is minted, dialled or persisted.
     private func requireOwnerAuthorization(_ req: Request, runtimeURL: URL, profile: ToolProfile,
-                                           presenceAlreadyVerified: Bool = false) async throws {
+                                           presenceAlreadyVerified: Bool = false,
+                                           runtimeAlreadyValidated: Bool = false) async throws {
         guard profile == .owner else { return }
-        try await validateOwnerRuntime(runtimeURL)
+        if !runtimeAlreadyValidated {
+            try await validateOwnerRuntime(runtimeURL)
+        }
         if presenceAlreadyVerified { return }
         let outcome = await ownerGate.authorize(reason: "Grant owner control of this Mac to session \(req.session)")
         guard outcome == .allowed else { throw Failure.notAuthorized(outcome) }
@@ -690,6 +695,7 @@ public actor AttachManager {
         var config = ReverseAttachClient.Config(runtime: grant.runtime, session: grant.session, secret: secret,
                                                 profile: grant.profile, deadline: grant.expiresAt,
                                                 computerId: grant.computerId)
+        config.now = clock
         if grant.profile == .owner {
             config.owner = .init(table: ownerTable, id: id)
         }
@@ -733,7 +739,7 @@ public actor AttachManager {
     /// Drop grants whose client has reached a terminal state or whose deadline
     /// passed. Called from the HTTP layer opportunistically; nothing depends on it.
     public func sweep() async {
-        let now = Date()   // one sample and the table's rule (expired at now >= expiresAt) for both passes
+        let now = clock()   // one sample and the table's rule (expired at now >= expiresAt) for both passes
         for (id, g) in grants {
             // An ended grant goes through the revoke path too: the owner row is removed under
             // the table lock, so its minted secret does not outlive the grant and a later DELETE finds no row.
@@ -773,7 +779,7 @@ public actor AttachManager {
     /// Write the live grants (not ended, not expired) to the store, if any.
     private func persist() {
         guard let store else { return }
-        let now = Date()
+        let now = clock()
         let live: [PersistedGrant] = grants.values.compactMap { g in
             if case .ended = g.state { return nil }
             // Owner grants are memory-only: they never reach the store.

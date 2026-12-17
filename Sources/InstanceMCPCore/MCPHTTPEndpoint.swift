@@ -65,24 +65,20 @@ public actor MCPHTTPEndpoint {
             return .text(404, "not found\n")
         }
 
+        let pairingRequest: (attach: AttachManager, code: String, body: JSONValue)?
         if isAttach, req.method == "POST", req.path == "/attach",
            let attach,
            req.header("content-type")?.lowercased().hasPrefix("application/json") == true,
            let body = try? JSONCoding.decoder.decode(JSONValue.self, from: req.body),
            let pairingCode = body["pairing_code"]?.stringValue, !pairingCode.isEmpty {
-            // Pairing-code redemption is strictly direct-bind + WhoIs-verified peer only (#332).
-            if direct, let peerNode {
-                let principal = req.header("tailscale-user-login") ?? "tailnet-node:\(peerNode)"
-                let resp = await redeemPairingRoute(attach: attach, code: pairingCode, body: body, principal: principal)
-                auditLabel?(resp.status == 202 ? "allow" : "deny")
-                return resp
-            }
-            auditLabel?("deny")
-            return .json(403, JSONValue.object(["error": "pairing code redemption requires a verified direct tailnet connection"]))
+            pairingRequest = (attach, pairingCode, body)
+        } else {
+            pairingRequest = nil
         }
 
         switch effectiveAuth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback,
-                                    direct: direct, peerNode: peerNode) {
+                                    direct: direct, peerNode: peerNode,
+                                    isPairingRedemption: pairingRequest != nil) {
         case .deny(let why):
             auditLabel?("deny")
             log("deny \(req.method) \(req.path) from \(req.headers["x-forwarded-for"] ?? "local"): \(why)")
@@ -90,8 +86,17 @@ public actor MCPHTTPEndpoint {
         case .forbidden(let why):
             auditLabel?("deny")
             log("deny \(req.method) \(req.path) from \(req.headers["x-forwarded-for"] ?? "local"): \(why)")
+            if pairingRequest != nil {
+                return .json(403, JSONValue.object(["error": .string(why)]))
+            }
             return direct ? .text(403, "forbidden\n") : .text(401, "unauthorized\n")
         case .allow(let who):
+            if let pairing = pairingRequest {
+                let resp = await redeemPairingRoute(attach: pairing.attach, code: pairing.code,
+                                                    body: pairing.body, principal: who)
+                auditLabel?(resp.status == 202 ? "allow" : "deny")
+                return resp
+            }
             if isAttach {
                 auditLabel?("allow")
                 return await attachRoute(req, principal: who)

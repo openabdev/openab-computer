@@ -132,7 +132,7 @@ public actor ReverseAttachClient {
         /// Stable `computer_id` routing label for `/tools/attach/{session}/{computer_id}` (#384, #389).
         /// When nil/empty, `attachURL` uses the legacy `/tools/attach/{session}` route.
         public var computerId: String? = nil
-        /// The clock for every owner-binding check. Tests pass a fake one.
+        /// The clock for deadline and owner-binding checks. Tests pass a fake one.
         public var now: @Sendable () -> Date = { Date() }
 
         /// The owner row a dial is bound to. Each dial, including each jittered redial, calls `OwnerTable.bind`.
@@ -329,7 +329,7 @@ public actor ReverseAttachClient {
     private func run() async {
         var backoff = config.initialBackoff
         while !Task.isCancelled {
-            if Date() >= config.deadline { set(.ended(.deadline)); return }
+            if config.now() >= config.deadline { set(.ended(.deadline)); return }
             set(.dialing)
             let outcome = await dialOnce()
             await server.browser?.releaseOwner("attach:\(config.session)")
@@ -350,7 +350,7 @@ public actor ReverseAttachClient {
                 base = backoff
                 backoff = min(backoff * 2, config.maxBackoff)
             }
-            let remaining = config.deadline.timeIntervalSinceNow
+            let remaining = config.deadline.timeIntervalSince(config.now())
             guard remaining > 0 else { set(.ended(.deadline)); return }
             let jittered = config.kind == .switchboard
                 ? Self.jitter(base)

@@ -300,6 +300,217 @@ final class OwnerGrantPairingTests: XCTestCase {
         XCTAssertNotNil(stored)
         await mgr.revoke(grant.id)
     }
+
+    func testAdminCredentialPathValidatesOwnerRuntimeOnce() async throws {
+        let gate = FakeOwnerGate(.allowed)
+        let verifier = CountingVerifier(allow: true)
+        let mgr = AttachManager(
+            server: testServer(),
+            ownerGate: gate,
+            mint: { _, _, _, ttl in ("minted-sec", min(ttl, 3600)) },
+            tailnetHostVerifier: { host in await verifier.verify(host) }
+        )
+        let req = AttachManager.Request(
+            runtime: "wss://sb.example.ts.net/tools/attach",
+            session: "b5-agy",
+            profile: .owner,
+            ttl: 3600,
+            secret: nil,
+            adminCredential: "adm-tok",
+            legacySlot: true
+        )
+        let grant = try await mgr.createOwner(req, principal: "local")
+        let callCount = await verifier.callCount()
+        XCTAssertEqual(callCount, 1)
+        await mgr.revoke(grant.id)
+    }
+
+    func testControlledClockSweepsExpiredGrantAndEndpointClampsTTL() async throws {
+        let start = Date()
+        let clock = MutableClock(now: start)
+        let gate = FakeOwnerGate(.allowed)
+        let mgr = AttachManager(
+            server: testServer(),
+            ownerGate: gate,
+            tailnetHostVerifier: { host in host == "sb.example.ts.net" },
+            clock: { clock.now() }
+        )
+        let pairing = try await mgr.createOwnerPairingCode(ttl: 300, sessionHint: "mac")
+        let endpoint = MCPHTTPEndpoint(
+            path: "/mcp",
+            server: testServer(),
+            auth: AuthPolicy(bearerToken: "secret-token"),
+            attach: mgr
+        )
+        let payload: [String: Any] = [
+            "pairing_code": pairing.code,
+            "runtime": "wss://sb.example.ts.net/tools/attach",
+            "session": "mac",
+            "ttl_secs": 3600,
+            "secret": "sec-1",
+            "legacy_slot": true
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let httpReq = HTTPRequest(
+            method: "POST",
+            path: "/attach",
+            headers: ["content-type": "application/json"],
+            body: body
+        )
+        let resp = await endpoint.handle(httpReq, remoteIsLoopback: false, direct: true, peerNode: "b5-agy")
+        XCTAssertEqual(resp.status, 202)
+        let live = await mgr.liveGrants()
+        XCTAssertEqual(live.count, 1)
+        XCTAssertEqual(live.first?.expiresAt, start.addingTimeInterval(300))
+
+        clock.advance(by: 301)
+        await mgr.sweep()
+        let afterSweep = await mgr.liveGrants()
+        XCTAssertTrue(afterSweep.isEmpty)
+    }
+
+    func testEndpointPairingRedemptionIgnoresLoginAllowlist() async throws {
+        let gate = FakeOwnerGate(.allowed)
+        let mgr = AttachManager(
+            server: testServer(),
+            ownerGate: gate,
+            tailnetHostVerifier: { host in host == "sb.example.ts.net" }
+        )
+        let pairing = try await mgr.createOwnerPairingCode(ttl: 3600, sessionHint: "mac")
+        let endpoint = MCPHTTPEndpoint(
+            path: "/mcp",
+            server: testServer(),
+            auth: AuthPolicy(allowedLogins: ["alice@example.com"], bearerToken: "secret-token"),
+            attach: mgr
+        )
+        let payload: [String: Any] = [
+            "pairing_code": pairing.code,
+            "runtime": "wss://sb.example.ts.net/tools/attach",
+            "session": "mac",
+            "ttl_secs": 3600,
+            "secret": "sec-2",
+            "legacy_slot": true
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+
+        // Verified direct peer succeeds even when allowedLogins is set and no tailscale-user-login header is present.
+        let ok = await endpoint.handle(
+            HTTPRequest(method: "POST", path: "/attach", headers: ["content-type": "application/json"], body: body),
+            remoteIsLoopback: false, direct: true, peerNode: "b5-agy"
+        )
+        XCTAssertEqual(ok.status, 202)
+        if let id = (try? JSONSerialization.jsonObject(with: ok.body) as? [String: Any])?["id"] as? String {
+            await mgr.revoke(id)
+        }
+    }
+
+    func testControlledClockPersistIncludesHistoricalAnchorAndDropsExpired() async throws {
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = MutableClock(now: start)
+        let store = MemoryGrantStore()
+        let mgr = AttachManager(
+            server: testServer(),
+            ownerGate: FakeOwnerGate(.allowed),
+            store: store,
+            clock: { clock.now() }
+        )
+        let endpoint = MCPHTTPEndpoint(
+            path: "/mcp",
+            server: testServer(),
+            auth: AuthPolicy(bearerToken: "secret-token"),
+            attach: mgr
+        )
+        func attachObserve(session: String, ttl: Int) async throws -> String {
+            let body = try JSONSerialization.data(withJSONObject: [
+                "runtime": "wss://127.0.0.1:9/tools/attach",
+                "session": session,
+                "profile": "observe",
+                "ttl_secs": ttl,
+                "secret": "sec-\(session)",
+                "legacy_slot": true,
+            ])
+            let resp = await endpoint.handle(
+                HTTPRequest(
+                    method: "POST",
+                    path: "/attach",
+                    headers: ["content-type": "application/json", "authorization": "Bearer secret-token"],
+                    body: body
+                ),
+                remoteIsLoopback: true
+            )
+            XCTAssertEqual(resp.status, 202)
+            let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: resp.body) as? [String: Any])
+            return try XCTUnwrap(obj["id"] as? String)
+        }
+
+        // At historical anchor (2023), persist() must retain the grant relative to clock(), not wall-clock Date().
+        let id1 = try await attachObserve(session: "s1", ttl: 60)
+        XCTAssertEqual(store.latest().map(\.session), ["s1"])
+
+        // Advance past id1's deadline and trigger persist() via a second grant: id1 is excluded, id2 is persisted.
+        clock.advance(by: 61)
+        let id2 = try await attachObserve(session: "s2", ttl: 60)
+        XCTAssertEqual(store.latest().map(\.session), ["s2"])
+
+        await mgr.revoke(id1)
+        await mgr.revoke(id2)
+    }
+}
+
+private final class MemoryGrantStore: GrantStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var grants: [PersistedGrant] = []
+
+    func load() -> [PersistedGrant] {
+        lock.withLock { grants }
+    }
+
+    func save(_ grants: [PersistedGrant]) {
+        lock.withLock { self.grants = grants }
+    }
+
+    func latest() -> [PersistedGrant] {
+        load()
+    }
+}
+
+private actor CountingVerifier {
+    private let allow: Bool
+    private var count: Int = 0
+
+    init(allow: Bool) {
+        self.allow = allow
+    }
+
+    func verify(_ host: String) -> Bool {
+        count += 1
+        return allow
+    }
+
+    func callCount() -> Int {
+        count
+    }
+}
+
+private final class MutableClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Date
+
+    init(now: Date) {
+        self.current = now
+    }
+
+    func now() -> Date {
+        lock.lock()
+        defer { lock.unlock() }
+        return current
+    }
+
+    func advance(by seconds: TimeInterval) {
+        lock.lock()
+        current = current.addingTimeInterval(seconds)
+        lock.unlock()
+    }
 }
 
 private actor VerifierGate {

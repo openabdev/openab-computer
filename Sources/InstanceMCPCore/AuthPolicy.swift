@@ -57,10 +57,24 @@ public struct AuthPolicy: Sendable, Equatable {
     /// On the direct (TLS) listener the caller replaces `tailscale-user-login` with the login from `tailscale whois`
     /// for the peer, and drops any login the client sent (openabdev/openab-computer#257). The same two checks then
     /// apply there: a valid bearer and an allowed login.
+    ///
+    /// Exception (`isPairingRedemption == true`): direct-bind pairing-code redemption (`POST /attach` with
+    /// `pairing_code`) skips both bearer and `allowedLogins` checks and requires only `direct == true` plus
+    /// a WhoIs-verified `peerNode`, because the one-time pairing code + local owner presence gate is the credential (#332, #336).
     public func decide(headers: [String: String], remoteIsLoopback: Bool,
-                       direct: Bool = false, peerNode: String? = nil) -> Decision {
+                       direct: Bool = false, peerNode: String? = nil,
+                       isPairingRedemption: Bool = false) -> Decision {
         let login = headers["tailscale-user-login"]?.lowercased()
         let viaTailscale = login != nil || headers["x-forwarded-for"] != nil
+
+        if isPairingRedemption {
+            // Pairing-code redemption is strictly direct-bind + WhoIs-verified peer only (#332, #336);
+            // the one-time pairing code itself is the credential rather than a bearer token or login allowlist.
+            guard direct, let peerNode, !peerNode.isEmpty else {
+                return .forbidden(reason: "pairing code redemption requires a verified direct tailnet connection")
+            }
+            return .allow(principal: login ?? "tailnet-node:\(peerNode)")
+        }
 
         // Bearer check first: a wrong token is a deny even for an allowlisted login.
         if let expected = bearerToken {
