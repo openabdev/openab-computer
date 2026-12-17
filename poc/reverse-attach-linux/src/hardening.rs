@@ -211,7 +211,7 @@ if [ -r "$1" ]; then
   done < "$1"
 fi
 label=
-if [ -r "$7" ]; then read -r label < "$7"; fi
+if [ -r "$7" ]; then IFS= read -r label < "$7"; fi
 if [ -z "$label" ] && [ -e "$8" ]; then
   en=
   read -r en < "$8"
@@ -361,6 +361,10 @@ const CAPABILITIES_EXIT: i32 = 218;
 
 const APPARMOR_LABEL_PREFIX: &str = "apparmor_label=";
 
+/// Strips an AppArmor namespace prefix following kernel `aa_splitn_fqname` semantics:
+/// `:ns:name` and `:ns://name` yield `name`; an empty namespace (`::name` or `:://name`)
+/// means the current namespace (`*ns_len == 0` -> `*ns_name = NULL`) and also yields `name`;
+/// `://name` has no second `:` so it has no profile name and is returned unchanged.
 fn strip_aa_namespace(comp: &str) -> &str {
     let Some(rest) = comp.strip_prefix(':') else {
         return comp;
@@ -368,21 +372,28 @@ fn strip_aa_namespace(comp: &str) -> &str {
     let Some((ns, after)) = rest.split_once(':') else {
         return comp;
     };
-    if ns.is_empty() || ns.contains('/') {
+    if ns.contains('/') {
         return comp;
     }
     after.strip_prefix("//").unwrap_or(after)
 }
 
+fn strip_line_ending(s: &str) -> &str {
+    s.trim_end_matches(['\r', '\n'])
+}
+
 /// Whether an AppArmor `/proc/self/attr/current` label enforces `unprivileged_userns`
-/// (exact component in a `//&` stack, optionally behind `:ns:` or `:ns://`, in `enforce`,
-/// `mixed`, or `kill` mode).
+/// (exact component in a `//&` stack, optionally behind `:ns:` / `:ns://` / `::` / `:://` per
+/// `aa_splitn_fqname`, in `enforce`, `mixed`, `kill`, or `user` mode; `complain` and
+/// `unconfined` do not match). Only trailing `\r`/`\n` is stripped; trailing spaces/tabs
+/// are rejected consistently with `split_base_output`.
 pub(crate) fn is_unprivileged_userns_label(raw: &str) -> bool {
-    let s = raw.trim_end_matches(['\r', '\n']);
+    let s = strip_line_ending(raw);
     let Some(body) = s
         .strip_suffix(" (enforce)")
         .or_else(|| s.strip_suffix(" (mixed)"))
         .or_else(|| s.strip_suffix(" (kill)"))
+        .or_else(|| s.strip_suffix(" (user)"))
     else {
         return false;
     };
@@ -402,11 +413,11 @@ pub(crate) fn split_base_output(out: &str) -> (Option<&str>, String) {
     let mut label = None;
     let mut rest = String::with_capacity(out.len());
     for line in out.lines() {
-        let trimmed = line.trim_end();
-        if let Some(raw) = trimmed.strip_prefix(APPARMOR_LABEL_PREFIX) {
+        let line_no_eol = strip_line_ending(line);
+        if let Some(raw) = line_no_eol.strip_prefix(APPARMOR_LABEL_PREFIX) {
             label = Some(raw);
         } else {
-            rest.push_str(trimmed);
+            rest.push_str(line.trim_end());
             rest.push('\n');
         }
     }
