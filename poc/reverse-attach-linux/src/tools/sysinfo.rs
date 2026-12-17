@@ -108,6 +108,21 @@ fn display_capabilities(probe: DisplayProbe) -> (Value, Value, bool) {
     }
 }
 
+fn wayland_displays(layout: Option<platform::desktop::Rect>) -> Value {
+    match layout {
+        Some(r) => json!([{
+            "id": 0,
+            "index": 0,
+            "kind": "wayland",
+            "main": true,
+            "origin": { "x": r.x, "y": r.y },
+            "points": { "width": r.width, "height": r.height },
+            "pixels": { "width": r.width, "height": r.height },
+        }]),
+        None => json!([]),
+    }
+}
+
 pub fn tool_sys_info() -> Value {
     let pretty_name = std::fs::read_to_string("/etc/os-release")
         .ok()
@@ -137,6 +152,11 @@ pub fn tool_sys_info() -> Value {
 
     let (screen_cap, gui_cap, display_ok) =
         display_capabilities(platform::desktop().display_probe());
+    let display_layout = if display_ok {
+        platform::desktop().layout().ok()
+    } else {
+        None
+    };
     let load_averages = read_load_averages();
     let load_value = match load_averages {
         Some((load1, load5, load15)) => json!({
@@ -176,7 +196,7 @@ pub fn tool_sys_info() -> Value {
         "arch": std::env::consts::ARCH,
         "load": load_value,
         "capabilities": capabilities,
-        "displays": if display_ok { json!([{ "index": 0, "kind": "wayland" }]) } else { json!([]) },
+        "displays": wayland_displays(display_layout),
         "permissions": { "screen_recording": display_ok, "accessibility": false },
         "agent": { "name": AGENT_NAME, "version": AGENT_VERSION, "platform": "linux" },
         // Which Playwright serves `browser_*` and whether it may start: fixed fields only (R4.1).
@@ -459,5 +479,28 @@ mod tests {
             resolve_bash_in_path(Some(dir.path().as_os_str())),
             Some(bash_path)
         );
+    }
+
+    #[test]
+    fn displays_match_switchboard_shape() {
+        assert_eq!(wayland_displays(None), json!([]));
+        let rect = platform::desktop::Rect {
+            x: 100,
+            y: 20,
+            width: 1920,
+            height: 1080,
+        };
+        let list = wayland_displays(Some(rect));
+        let arr = list.as_array().expect("displays array");
+        assert_eq!(arr.len(), 1);
+        let d = &arr[0];
+        assert_eq!(d.get("id").and_then(Value::as_u64), Some(0));
+        assert_eq!(d.get("main").and_then(Value::as_bool), Some(true));
+        assert_eq!(d["origin"]["x"].as_i64(), Some(100));
+        assert_eq!(d["origin"]["y"].as_i64(), Some(20));
+        assert_eq!(d["points"]["width"].as_u64(), Some(1920));
+        assert_eq!(d["points"]["height"].as_u64(), Some(1080));
+        assert_eq!(d["pixels"]["width"].as_u64(), Some(1920));
+        assert_eq!(d["pixels"]["height"].as_u64(), Some(1080));
     }
 }

@@ -310,7 +310,7 @@ The Linux flag is `--switchboard-secret-file`, not the macOS `--token-file`.
 An unrecognized daemon flag exits 2 instead of falling back to HTTP.
 Exit 78 means the node was replaced or its secret was revoked or rotated.
 Keep 78 in this list even if you use `Restart=always`. Exit 2 means invalid
-startup configuration, including a missing or invalid secret file.
+startup configuration (including an unreadable, non-private, or malformed secret file; a missing secret file at startup is retried with exponential backoff, and atomic `tmp` + `rename` delivery is expected for secret mounts; retry status is logged to stderr/journald).
 Network drops, a stalled handshake, or 75 seconds without an inbound
 WebSocket frame trigger a retry; the secret file is read again on each dial.
 Inbound messages must be text and at most 2 MiB; the node admits at most

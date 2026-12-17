@@ -102,8 +102,12 @@ impl Config {
         }
         let url = url.ok_or("--switchboard is required with switchboard options")?;
         let secret_file = secret_file.ok_or("--switchboard requires --switchboard-secret-file")?;
-        // Validate before warming up the desktop; re-read for every dial.
-        read_secret(&secret_file)?;
+        // Missing secret file (or dangling symlink) at startup is retried at runtime;
+        // any other open/permission/format error fails fast with exit 2.
+        match read_secret(&secret_file) {
+            Ok(_) | Err(SecretReadError::NotFound(_)) => {}
+            Err(SecretReadError::Invalid(msg)) => return Err(msg),
+        }
         let profile = profile.map_or(DEFAULT_PROFILE, |resolved| {
             if let Some(warning) = resolved.warning {
                 eprintln!("switchboard: {warning}");
@@ -125,34 +129,49 @@ fn validate_url(value: &str) -> Result<String, &'static str> {
     }
     let uri: Uri = value.parse().map_err(|_| INVALID)?;
     let host = uri.host().ok_or(INVALID)?;
-    if !uri.path().ends_with("/vm/attach")
-        || uri.authority().is_some_and(|a| a.as_str().contains('@'))
-    {
+    let authority = uri.authority().ok_or(INVALID)?;
+    if authority.as_str().contains('@') || !uri.path().ends_with("/vm/attach") {
         return Err(INVALID);
     }
-    match uri.scheme_str() {
-        Some("wss") => Ok(uri.to_string()),
+    let scheme = uri.scheme_str().ok_or(INVALID)?;
+    if scheme.eq_ignore_ascii_case("wss") {
+        Ok(format!("wss://{}{}", authority.as_str(), uri.path()))
+    } else if scheme.eq_ignore_ascii_case("ws") {
         // Do not resolve a plaintext hostname: even localhost must stay loopback.
-        Some("ws") if host.eq_ignore_ascii_case("localhost") => {
+        if host.eq_ignore_ascii_case("localhost") {
             let port = uri
                 .port()
                 .map_or_else(String::new, |p| format!(":{}", p.as_u16()));
             Ok(format!("ws://127.0.0.1{port}{}", uri.path()))
-        }
-        Some("ws")
-            if host
-                .trim_matches(['[', ']'])
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback()) =>
+        } else if host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
         {
-            Ok(uri.to_string())
+            Ok(format!("ws://{}{}", authority.as_str(), uri.path()))
+        } else {
+            Err("--switchboard: ws:// is only allowed on loopback; use wss://")
         }
-        Some("ws") => Err("--switchboard: ws:// is only allowed on loopback; use wss://"),
-        _ => Err(INVALID),
+    } else {
+        Err(INVALID)
     }
 }
 
-fn read_secret(path: &Path) -> Result<String, &'static str> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SecretReadError {
+    NotFound(&'static str),
+    Invalid(&'static str),
+}
+
+impl SecretReadError {
+    fn message(self) -> &'static str {
+        match self {
+            Self::NotFound(m) | Self::Invalid(m) => m,
+        }
+    }
+}
+
+fn read_secret(path: &Path) -> Result<String, SecretReadError> {
     // Inspect the same descriptor we read. Nonblocking open prevents a
     // misconfigured FIFO from hanging startup before we can reject it.
     use std::os::unix::fs::OpenOptionsExt;
@@ -160,23 +179,33 @@ fn read_secret(path: &Path) -> Result<String, &'static str> {
         .read(true)
         .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
         .open(path)
-        .map_err(|_| "switchboard: cannot open secret file")?;
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                SecretReadError::NotFound("switchboard: secret file not found")
+            } else {
+                SecretReadError::Invalid("switchboard: cannot open secret file")
+            }
+        })?;
     let meta = file
         .metadata()
-        .map_err(|_| "switchboard: cannot inspect secret file")?;
+        .map_err(|_| SecretReadError::Invalid("switchboard: cannot inspect secret file"))?;
     if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
-        return Err("switchboard: secret file must be a regular private file (chmod 600)");
+        return Err(SecretReadError::Invalid(
+            "switchboard: secret file must be a regular private file (chmod 600)",
+        ));
     }
     let mut text = String::new();
     file.take((MAX_SECRET_BYTES + 1) as u64)
         .read_to_string(&mut text)
-        .map_err(|_| "switchboard: cannot read secret file")?;
+        .map_err(|_| SecretReadError::Invalid("switchboard: cannot read secret file"))?;
     let secret = text.trim();
     if text.len() > MAX_SECRET_BYTES
         || secret.is_empty()
         || !secret.bytes().all(|b| b.is_ascii_graphic())
     {
-        return Err("switchboard: invalid secret file contents");
+        return Err(SecretReadError::Invalid(
+            "switchboard: invalid secret file contents",
+        ));
     }
     Ok(secret.to_string())
 }
@@ -246,8 +275,15 @@ fn run_with_retry_policy(config: Config, retry: RetryPolicy) -> i32 {
                 reconnect_attempts = reconnect_attempts.saturating_add(1);
                 let prev_backoff = backoff;
                 let delay = next_retry_wait(&mut backoff);
+                if reconnect_attempts >= 10 && reconnect_attempts.is_multiple_of(10) {
+                    eprintln!(
+                        "switchboard: FATAL: {reconnect_attempts} consecutive secret-read failures ({}); still retrying",
+                        error.message()
+                    );
+                }
                 eprintln!(
-                    "{error}; retrying (attempt #{reconnect_attempts} in {:.1}s, backoff {prev_backoff}s, max 60s)",
+                    "{}; retrying (attempt #{reconnect_attempts} in {:.1}s, backoff {prev_backoff}s, max 60s)",
+                    error.message(),
                     delay.as_secs_f64()
                 );
                 thread::sleep(delay);
@@ -301,6 +337,15 @@ fn run_with_retry_policy(config: Config, retry: RetryPolicy) -> i32 {
                 Some(status) if retry.auth_delay_for(status).is_some() => {
                     let delay = retry.auth_delay_for(status).expect("401 or 403");
                     reconnect_attempts = reconnect_attempts.saturating_add(1);
+                    // If the secret file changed (e.g. truncated read replaced atomically), retry promptly.
+                    if matches!(read_secret(&config.secret_file), Ok(ref updated) if updated != &secret)
+                    {
+                        eprintln!(
+                            "switchboard: credential refused (HTTP {status}); secret file updated, retrying promptly (attempt #{reconnect_attempts})"
+                        );
+                        thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
                     eprintln!(
                         "switchboard: credential refused (HTTP {status}); redial attempt #{reconnect_attempts} in {} seconds",
                         delay.as_secs()
@@ -327,6 +372,11 @@ fn run_with_retry_policy(config: Config, retry: RetryPolicy) -> i32 {
             },
         }
         reconnect_attempts = reconnect_attempts.saturating_add(1);
+        if reconnect_attempts >= 10 && reconnect_attempts.is_multiple_of(10) {
+            eprintln!(
+                "switchboard: FATAL: {reconnect_attempts} consecutive failures ({failure_reason}); still retrying"
+            );
+        }
         let prev_backoff = backoff;
         let delay = next_retry_wait(&mut backoff);
         eprintln!(
@@ -406,8 +456,16 @@ mod tests {
     #[test]
     fn urls_require_tls_except_on_literal_loopback() {
         assert!(validate_url("wss://sb.example/vm/attach").is_ok());
-        assert!(validate_url("wss://sb.example:8443/prefix/vm/attach").is_ok());
+        assert!(validate_url("WSS://sb.example/vm/attach").is_ok());
+        assert_eq!(
+            validate_url("WsS://sb.example:8443/prefix/vm/attach"),
+            Ok("wss://sb.example:8443/prefix/vm/attach".into())
+        );
         assert!(validate_url("ws://[::1]:1234/vm/attach").is_ok());
+        assert_eq!(
+            validate_url("WS://localhost:1234/vm/attach"),
+            Ok("ws://127.0.0.1:1234/vm/attach".into())
+        );
         assert_eq!(
             validate_url("ws://localhost:1234/vm/attach"),
             Ok("ws://127.0.0.1:1234/vm/attach".into())
@@ -636,6 +694,395 @@ mod tests {
         assert_eq!(accepted.load(Ordering::Acquire), before);
 
         stop_server.store(true, Ordering::Release);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn dns_lookup_timeout_is_bounded() {
+        use std::sync::{Condvar, Mutex};
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut cap_hits = 0usize;
+        let mut timeouts = 0usize;
+        for _ in 0..50 {
+            let g = Arc::clone(&gate);
+            let err =
+                crate::attach::client::resolve_with_fn(Duration::from_millis(10), move || {
+                    let (lock, cv) = &*g;
+                    let mut done = lock.lock().unwrap();
+                    while !*done {
+                        done = cv.wait(done).unwrap();
+                    }
+                    Ok(Vec::new())
+                });
+            match err {
+                Err(DialError::Network("DNS resolution timed out")) => timeouts += 1,
+                Err(DialError::Network("DNS lookup capacity reached")) => cap_hits += 1,
+                other => panic!("unexpected DNS result: {other:?}"),
+            }
+            assert!(
+                crate::attach::client::dns_inflight_count()
+                    <= crate::attach::client::MAX_DNS_INFLIGHT
+            );
+        }
+        assert!(timeouts > 0);
+        assert!(cap_hits > 0);
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        for _ in 0..100 {
+            if crate::attach::client::dns_inflight_count() == 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(crate::attach::client::dns_inflight_count(), 0);
+    }
+
+    #[test]
+    fn dial_with_timeout_aborts_trickle_handshake() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Drip a valid-prefix incomplete HTTP response (< 120ms per-read timeout)
+            // for > 300ms total so httparse stays partial until the deadline fires.
+            let prefix = b"HTTP/1.1 101 Switching Protocols\r\nX-Pad: aaaaaaaaaaaaaaaaaaaa";
+            for chunk in prefix.chunks(2) {
+                if stream.write_all(chunk).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                thread::sleep(Duration::from_millis(25));
+            }
+        });
+        let req = build_ws_request(&format!("ws://127.0.0.1:{port}/vm/attach"), "sec").unwrap();
+        let start = Instant::now();
+        let res = dial_with_timeout(
+            req,
+            Duration::from_secs(2),
+            Duration::from_millis(120),
+            2 * 1024 * 1024,
+        );
+        assert!(matches!(
+            res,
+            Err(DialError::Network("handshake timed out"))
+        ));
+        assert!(start.elapsed() < Duration::from_millis(600));
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn run_with_retry_policy_retries_401_and_missing_secret() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::atomic::Ordering;
+        use tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+
+        let scratch = TempDir::new();
+        let path = scratch.path.join("secret");
+        // Missing secret file at startup is accepted by Config::parse and retried at runtime.
+        let args = [
+            OsString::from("--switchboard"),
+            OsString::from("ws://127.0.0.1:1/vm/attach"),
+            OsString::from("--switchboard-secret-file"),
+            path.clone().into_os_string(),
+        ];
+        assert!(Config::parse(&args).unwrap().is_some());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let srv_attempt = attempt.clone();
+        let srv = thread::spawn(move || {
+            // Attempt 1: reject with HTTP 401.
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s1.read(&mut buf);
+            let _ = s1.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+            let _ = s1.flush();
+            drop(s1);
+            srv_attempt.fetch_add(1, Ordering::AcqRel);
+
+            // Attempt 2: accept WebSocket and close with 4002.
+            let (s2, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(s2).unwrap();
+            srv_attempt.fetch_add(1, Ordering::AcqRel);
+            let _ = ws.close(Some(CloseFrame {
+                code: CloseCode::from(4002),
+                reason: "replaced".into(),
+            }));
+            let _ = ws.flush();
+            let _ = ws.read();
+        });
+
+        let secret_writer_path = path.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            let tmp = secret_writer_path.with_extension("tmp");
+            fs::write(&tmp, "synthetic-test\n").unwrap();
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::rename(&tmp, &secret_writer_path).unwrap();
+        });
+
+        let config = Config {
+            url: format!("ws://127.0.0.1:{port}/vm/attach"),
+            secret_file: path,
+            profile: "observe",
+        };
+        let policy = RetryPolicy {
+            auth_delay: Duration::from_millis(50),
+            stable_after: Duration::from_secs(60),
+        };
+        assert_eq!(run_with_retry_policy(config, policy), TERMINAL_EXIT);
+        assert_eq!(attempt.load(Ordering::Acquire), 2);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn sixteen_call_cap_and_two_mib_limit_are_enforced() {
+        use std::net::TcpListener;
+        use tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+        use tungstenite::Message;
+
+        // 1) 16-call cap: when in_flight == 16, a 17th call receives "node busy".
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            ws.send(Message::Text(
+                r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"sys_info","arguments":{}}}"#
+                    .into(),
+            ))
+            .unwrap();
+            let reply = ws.read().unwrap().into_text().unwrap();
+            assert!(
+                reply.contains("node busy"),
+                "expected node busy, got {reply}"
+            );
+            let _ = ws.close(Some(CloseFrame {
+                code: CloseCode::from(4002),
+                reason: "done".into(),
+            }));
+            let _ = ws.flush();
+        });
+
+        let req = build_ws_request(&format!("ws://127.0.0.1:{port}/vm/attach"), "sec").unwrap();
+        let mut socket = dial_with_timeout(
+            req,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            2 * 1024 * 1024,
+        )
+        .unwrap();
+        let cancelled = AtomicBool::new(false);
+        let tuning = DialTuning {
+            max_calls: Some(16),
+            ..DialTuning::default()
+        };
+        let full = Arc::new(AtomicUsize::new(16));
+        let end = serve_socket(
+            &mut socket,
+            "observe",
+            &cancelled,
+            &tuning,
+            switchboard_close,
+            None,
+            Some(&full),
+        );
+        assert!(matches!(end, SocketEnd::Stop(_)));
+        srv.join().unwrap();
+
+        // 2) 2 MiB message limit: exact 2 MiB succeeds, 2 MiB + 1 causes Redial.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            // Exact 2 MiB frame (valid text, not a JSON-RPC request -> ignored by serve_socket, no Redial).
+            let exact = "x".repeat(2 * 1024 * 1024);
+            ws.send(Message::Text(exact.into())).unwrap();
+            ws.flush().unwrap();
+            let _ = ws.close(Some(CloseFrame {
+                code: CloseCode::from(4002),
+                reason: "done".into(),
+            }));
+            let _ = ws.flush();
+        });
+        let req = build_ws_request(&format!("ws://127.0.0.1:{port}/vm/attach"), "sec").unwrap();
+        let mut socket = dial_with_timeout(
+            req,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            2 * 1024 * 1024,
+        )
+        .unwrap();
+        let end = serve_socket(
+            &mut socket,
+            "observe",
+            &cancelled,
+            &tuning,
+            switchboard_close,
+            None,
+            None,
+        );
+        assert!(matches!(end, SocketEnd::Stop(_)));
+        srv.join().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let oversized = "x".repeat(2 * 1024 * 1024 + 1);
+            let _ = ws.send(Message::Text(oversized.into()));
+            let _ = ws.flush();
+        });
+        let req = build_ws_request(&format!("ws://127.0.0.1:{port}/vm/attach"), "sec").unwrap();
+        let mut socket = dial_with_timeout(
+            req,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            2 * 1024 * 1024,
+        )
+        .unwrap();
+        let end = serve_socket(
+            &mut socket,
+            "observe",
+            &cancelled,
+            &tuning,
+            switchboard_close,
+            None,
+            None,
+        );
+        assert!(matches!(end, SocketEnd::Redial));
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn dangling_symlink_retries_and_eacces_fails_fast() {
+        use std::net::TcpListener;
+        use tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+
+        let scratch = TempDir::new();
+        let target = scratch.path.join("real-secret");
+        let link = scratch.path.join("secret-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // Dangling symlink -> ErrorKind::NotFound -> Config::parse accepts and retries.
+        let args = [
+            OsString::from("--switchboard"),
+            OsString::from("ws://127.0.0.1:1/vm/attach"),
+            OsString::from("--switchboard-secret-file"),
+            link.clone().into_os_string(),
+        ];
+        assert!(Config::parse(&args).unwrap().is_some());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(s).unwrap();
+            let _ = ws.close(Some(CloseFrame {
+                code: CloseCode::from(4002),
+                reason: "done".into(),
+            }));
+            let _ = ws.flush();
+            let _ = ws.read();
+        });
+        let t_clone = target.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            let tmp = t_clone.with_extension("tmp");
+            fs::write(&tmp, "secret-ok\n").unwrap();
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::rename(&tmp, &t_clone).unwrap();
+        });
+        let cfg = Config {
+            url: format!("ws://127.0.0.1:{port}/vm/attach"),
+            secret_file: link,
+            profile: "observe",
+        };
+        assert_eq!(
+            run_with_retry_policy(cfg, RetryPolicy::default()),
+            TERMINAL_EXIT
+        );
+        srv.join().unwrap();
+
+        // Parent dir EACCES -> ErrorKind::PermissionDenied -> Config::parse fails fast (non-root).
+        if rustix::process::geteuid().as_raw() != 0 {
+            let locked_dir = scratch.path.join("locked");
+            fs::create_dir(&locked_dir).unwrap();
+            let secret = locked_dir.join("secret");
+            fs::write(&secret, "s\n").unwrap();
+            fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let args_bad = [
+                OsString::from("--switchboard"),
+                OsString::from("ws://127.0.0.1:1/vm/attach"),
+                OsString::from("--switchboard-secret-file"),
+                secret.into_os_string(),
+            ];
+            assert!(Config::parse(&args_bad).is_err());
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    #[test]
+    fn truncated_secret_401_recovers_promptly_after_atomic_replace() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+
+        let scratch = TempDir::new();
+        let path = scratch.path.join("secret");
+        fs::write(&path, "trunc\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let p_clone = path.clone();
+        let srv = thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s1.read(&mut buf);
+            // Atomically replace truncated secret before returning 401 so the client
+            // deterministically observes the updated secret on immediate re-read.
+            let tmp = p_clone.with_extension("tmp");
+            fs::write(&tmp, "full-secret\n").unwrap();
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::rename(&tmp, &p_clone).unwrap();
+
+            let _ = s1.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+            let _ = s1.flush();
+            drop(s1);
+
+            let (s2, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(s2).unwrap();
+            let _ = ws.close(Some(CloseFrame {
+                code: CloseCode::from(4002),
+                reason: "done".into(),
+            }));
+            let _ = ws.flush();
+            let _ = ws.read();
+        });
+
+        let cfg = Config {
+            url: format!("ws://127.0.0.1:{port}/vm/attach"),
+            secret_file: path,
+            profile: "observe",
+        };
+        let policy = RetryPolicy {
+            auth_delay: Duration::from_secs(10),
+            stable_after: Duration::from_secs(60),
+        };
+        let start = Instant::now();
+        assert_eq!(run_with_retry_policy(cfg, policy), TERMINAL_EXIT);
+        assert!(start.elapsed() < Duration::from_secs(3));
         srv.join().unwrap();
     }
 }

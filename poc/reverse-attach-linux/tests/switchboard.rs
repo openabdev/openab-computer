@@ -205,7 +205,7 @@ fn outbound_process_serves_observe_without_http_and_redials_only_when_allowed() 
         let mut log = String::new();
         for line in std::io::BufReader::new(stderr).lines() {
             let line = line.unwrap();
-            if line.contains("cannot open secret file; retrying") {
+            if line.contains("secret file not found; retrying") {
                 let _ = noticed.send(());
             }
             log.push_str(&line);

@@ -849,9 +849,89 @@ pub(crate) fn dial_loop(config: DialGrant) {
     }
 }
 
+#[derive(Debug)]
 pub(crate) enum DialError {
     Network(&'static str),
     Handshake(Box<Error>),
+}
+
+pub(crate) const MAX_DNS_INFLIGHT: usize = 8;
+static DNS_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn dns_inflight_count() -> usize {
+    DNS_INFLIGHT.load(Ordering::Acquire)
+}
+
+struct DnsSlotGuard;
+
+impl DnsSlotGuard {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = DNS_INFLIGHT.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_DNS_INFLIGHT {
+                return None;
+            }
+            match DNS_INFLIGHT.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for DnsSlotGuard {
+    fn drop(&mut self) {
+        DNS_INFLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn resolve_with_fn<F>(timeout: Duration, lookup: F) -> Result<Vec<SocketAddr>, DialError>
+where
+    F: FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+{
+    let Some(guard) = DnsSlotGuard::try_acquire() else {
+        return Err(DialError::Network("DNS lookup capacity reached"));
+    };
+    let (tx, rx) = mpsc::channel();
+    let spawn = thread::Builder::new()
+        .name("ws-dns-lookup".into())
+        .spawn(move || {
+            let _guard = guard;
+            let _ = tx.send(lookup());
+        });
+    if spawn.is_err() {
+        return Err(DialError::Network("cannot start DNS lookup"));
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(addrs)) if !addrs.is_empty() => Ok(addrs),
+        Ok(Ok(_)) | Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(DialError::Network("DNS resolution failed"))
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(DialError::Network("DNS resolution timed out")),
+    }
+}
+
+fn resolve_with_timeout(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<Vec<SocketAddr>, DialError> {
+    let bare = host.trim_matches(['[', ']']);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let host_owned = bare.to_string();
+    resolve_with_fn(timeout, move || {
+        (host_owned.as_str(), port)
+            .to_socket_addrs()
+            .map(Iterator::collect)
+    })
 }
 
 pub(crate) fn dial_with_timeout(
@@ -909,16 +989,13 @@ pub(crate) fn dial_with_timeout_pinned_connector(
             80
         }
     });
+    let deadline = Instant::now() + connect_timeout;
     // When pinned IPs are present (verified tailnet peer), connect directly to those IPs
     // instead of consulting DNS so DNS spoofing or rebinding cannot redirect the peer.
     let addresses: Vec<SocketAddr> = match pinned_ips {
         Some(ips) => ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect(),
-        None => (host.trim_matches(['[', ']']), port)
-            .to_socket_addrs()
-            .map_err(|_| DialError::Network("DNS resolution failed"))?
-            .collect(),
+        None => resolve_with_timeout(host, port, connect_timeout)?,
     };
-    let deadline = Instant::now() + connect_timeout;
     let mut stream = None;
     let mut failure = "no usable address";
     for addr in addresses {
@@ -1495,5 +1572,74 @@ mod redial_tests;
 #[cfg(test)]
 #[path = "owner_dial_tests.rs"]
 mod owner_dial_tests;
+
+#[cfg(test)]
+mod switchboard_cap_tests {
+    use super::*;
+    use std::sync::{Condvar, Mutex};
+
+    #[test]
+    fn spawn_call_on_tracks_in_flight_inc_dec_and_recovers_after_release() {
+        let (tx, _rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let calls = Calls {
+            profile: "observe",
+            replies: &tx,
+            cancel: &cancel,
+            in_flight: &in_flight,
+        };
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut handles = Vec::new();
+        for i in 0..16 {
+            let g = Arc::clone(&gate);
+            let req = format!(
+                r#"{{"jsonrpc":"2.0","id":{i},"method":"tools/call","params":{{"name":"sys_info","arguments":{{}}}}}}"#
+            );
+            let mut spawned = None;
+            spawn_call_on(req, &calls, |job| {
+                spawned = Some(thread::spawn(move || {
+                    let (lock, cv) = &*g;
+                    let mut go = lock.lock().unwrap();
+                    while !*go {
+                        go = cv.wait(go).unwrap();
+                    }
+                    drop(job);
+                }));
+                Ok(())
+            });
+            handles.push(spawned.unwrap());
+        }
+        assert_eq!(in_flight.load(Ordering::Acquire), 16);
+        assert!(busy_reply(
+            r#"{"jsonrpc":"2.0","id":17,"method":"tools/call"}"#,
+            "node busy"
+        )
+        .is_some());
+
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+
+        // After all 16 calls finish, a subsequent call increments and decrements cleanly.
+        let mut h_after = None;
+        spawn_call_on(
+            r#"{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"sys_info","arguments":{}}}"#.into(),
+            &calls,
+            |job| {
+                h_after = Some(thread::spawn(move || drop(job)));
+                Ok(())
+            },
+        );
+        h_after.unwrap().join().unwrap();
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+    }
+}
 
 // ---------------------------------------------------------------------------
