@@ -1601,15 +1601,15 @@ where
             let id = ctx.whois.lookup(ctx.peer.ip());
             let (whois_allowed, _reason) = direct_bind::binding_decision(id.as_ref(), &ctx.cfg);
             let binding_ok = ctx.cfg.mode != WhoIsMode::Enforce || whois_allowed;
-            let bound = if binding_ok {
-                direct_principal(id.as_ref())
-            } else {
-                None
-            };
-            let Some(bound) = bound else {
+            if !binding_ok {
                 emit_direct_audit(ctx, id.as_ref(), false, DirectAuditEvent::Allow);
+                write_response(&mut stream, 403, "Forbidden", "{\"error\":\"forbidden\"}");
+                return Ok(());
+            }
+            let Some(bound) = direct_principal(id.as_ref()) else {
+                emit_direct_audit(ctx, id.as_ref(), false, DirectAuditEvent::Deny);
                 eprintln!(
-                    "deny {} {} : whois identity unavailable or rejected for direct mint",
+                    "deny {} {} : whois identity unavailable for direct mint",
                     req.method, route
                 );
                 write_response(&mut stream, 403, "Forbidden", "{\"error\":\"forbidden\"}");
@@ -5620,12 +5620,12 @@ mod short_lived_credentials_tests {
 
         let audit_raw = std::fs::read_to_string(&audit_path).unwrap();
         assert!(
-            audit_raw.contains("\"served\":\"deny\""),
-            "rejected direct mint must audit served=deny, got: {audit_raw}"
+            audit_raw.contains("\"auth\":\"deny\"") && audit_raw.contains("\"served\":\"deny\""),
+            "rejected direct mint must audit auth=deny and served=deny, got: {audit_raw}"
         );
         assert!(
-            !audit_raw.contains("\"served\":\"allow\""),
-            "rejected direct mint must never emit served=allow audit, got: {audit_raw}"
+            !audit_raw.contains("\"auth\":\"allow\"") && !audit_raw.contains("\"served\":\"allow\""),
+            "rejected direct mint must never emit auth=allow or served=allow, got: {audit_raw}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
