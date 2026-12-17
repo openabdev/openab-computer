@@ -326,7 +326,7 @@ jobs:
           fi
           echo "available=$available" >> "$GITHUB_OUTPUT"
       - name: No user manager on this runner
-        if: steps.um.outputs.available != true
+        if: steps.um.outputs.available != 'true'
         run: echo "::notice::no systemd user manager on this runner; the headed Wayland smoke was skipped (this job is optional)"
       - name: Install headless Wayland seat (sway)
         if: steps.um.outputs.available == 'true'
@@ -355,8 +355,8 @@ jobs:
         if: always() && steps.um.outputs.available == 'true'
         run: |
           set -euo pipefail
-          left=$(systemctl --user list-units 'oab-l[45]-test-*' --all --no-legend | wc -l)
+          left=$(systemctl --user list-units 'oab-l[45]-test-*' 'oab-browser-cli-*' 'oab-selftest-*' --all --no-legend | wc -l)
           if [ "$left" -ne 0 ]; then
-            systemctl --user list-units 'oab-l[45]-test-*' --all --no-legend
+            systemctl --user list-units 'oab-l[45]-test-*' 'oab-browser-cli-*' 'oab-selftest-*' --all --no-legend
             exit 1
           fi

@@ -66,6 +66,19 @@ HARNESS_UNIT=""
 SWAY_PID=""
 HTTP_PID=""
 AA_PROFILE_NAME=""
+INSTALL_DIR=""
+
+kill_tree_pid() {
+  local pid="$1"
+  [ -n "$pid" ] || return 0
+  kill -TERM "$pid" >/dev/null 2>&1 || return 0
+  for _ in $(seq 1 20); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  kill -KILL "$pid" >/dev/null 2>&1 || true
+  wait "$pid" >/dev/null 2>&1 || true
+}
 
 cleanup() {
   set +e
@@ -75,14 +88,42 @@ cleanup() {
     XDG_RUNTIME_DIR="$USER_RT" DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR" \
       systemctl --user reset-failed "$HARNESS_UNIT.service" >/dev/null 2>&1 || true
   fi
-  if [ -n "$HTTP_PID" ]; then
-    kill "$HTTP_PID" >/dev/null 2>&1 || true
-    wait "$HTTP_PID" >/dev/null 2>&1 || true
+  for unit in $(XDG_RUNTIME_DIR="$USER_RT" DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR" \
+      systemctl --user list-units 'oab-browser-cli-*' 'oab-selftest-*' --all --no-legend --plain 2>/dev/null | awk '{print $1}'); do
+    uenv=$(XDG_RUNTIME_DIR="$USER_RT" DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR" \
+      systemctl --user show -p Environment --value "$unit" 2>/dev/null || true)
+    case "$uenv" in
+      *"HOME=$HOME"*|*"XDG_RUNTIME_DIR=$SWAY_RT"*)
+        XDG_RUNTIME_DIR="$USER_RT" DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR" \
+          systemctl --user stop "$unit" >/dev/null 2>&1 || true
+        XDG_RUNTIME_DIR="$USER_RT" DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR" \
+          systemctl --user reset-failed "$unit" >/dev/null 2>&1 || true
+        ;;
+    esac
+  done
+  if [ -n "$INSTALL_DIR" ] && [ -d "$INSTALL_DIR" ]; then
+    local pids="" p exe
+    for p in /proc/[0-9]*; do
+      exe=$(readlink "$p/exe" 2>/dev/null || true)
+      case "$exe" in
+        "$INSTALL_DIR"/*) pids="$pids ${p#/proc/}" ;;
+      esac
+    done
+    if [ -n "$pids" ]; then
+      kill -TERM $pids >/dev/null 2>&1 || true
+      for _ in $(seq 1 20); do
+        local alive=""
+        for p in $pids; do
+          kill -0 "$p" 2>/dev/null && alive="$alive $p"
+        done
+        [ -n "$alive" ] || break
+        sleep 0.1
+      done
+      kill -KILL $pids >/dev/null 2>&1 || true
+    fi
   fi
-  if [ -n "$SWAY_PID" ]; then
-    kill "$SWAY_PID" >/dev/null 2>&1 || true
-    wait "$SWAY_PID" >/dev/null 2>&1 || true
-  fi
+  kill_tree_pid "$HTTP_PID"
+  kill_tree_pid "$SWAY_PID"
   if [ -n "$AA_PROFILE_NAME" ] && [ -f "/etc/apparmor.d/$AA_PROFILE_NAME" ]; then
     sudo apparmor_parser -R "/etc/apparmor.d/$AA_PROFILE_NAME" >/dev/null 2>&1 || true
     sudo rm -f "/etc/apparmor.d/$AA_PROFILE_NAME" >/dev/null 2>&1 || true
@@ -134,10 +175,82 @@ done
 export WAYLAND_DISPLAY="$WAYLAND_SOCK"
 echo "seat=sway-headless arch=$ARCH wayland_display=$WAYLAND_DISPLAY display=${DISPLAY:-unset}"
 
-if pgrep -af "Xwayland.*$SWAY_RT" >/dev/null 2>&1; then
-  echo "unexpected Xwayland process for $SWAY_RT" >&2
-  exit 1
-fi
+# Verify no Xwayland process is attached to this sway seat (by sway ancestor PID or seat env).
+python3 - "$SWAY_PID" "$SWAY_RT" "$WAYLAND_DISPLAY" <<'PY'
+import glob, os, sys
+
+sway_pid = int(sys.argv[1])
+sway_rt, expected_wl = sys.argv[2], sys.argv[3]
+
+def ppid_of(pid):
+    try:
+        stat = open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace").read()
+    except OSError:
+        return None
+    rp = stat.rfind(")")
+    if rp == -1:
+        return None
+    fields = stat[rp + 2:].split()
+    return int(fields[1]) if len(fields) > 1 else None
+
+def is_descendant(pid, ancestor):
+    seen = set()
+    cur = pid
+    while cur and cur > 1 and cur not in seen:
+        if cur == ancestor:
+            return True
+        seen.add(cur)
+        cur = ppid_of(cur)
+    return False
+
+matches = []
+for pdir in glob.glob("/proc/[0-9]*"):
+    pid_s = pdir.rsplit("/", 1)[1]
+    if not pid_s.isdigit():
+        continue
+    pid = int(pid_s)
+    is_xwayland = False
+    try:
+        if os.path.basename(os.readlink(f"{pdir}/exe")) == "Xwayland":
+            is_xwayland = True
+    except OSError:
+        pass
+    if not is_xwayland:
+        try:
+            if open(f"{pdir}/comm", "r", encoding="utf-8", errors="replace").read().strip() == "Xwayland":
+                is_xwayland = True
+        except OSError:
+            pass
+    if not is_xwayland:
+        continue
+
+    reasons = []
+    if is_descendant(pid, sway_pid):
+        reasons.append(f"descendant_of_sway={sway_pid}")
+    try:
+        raw_env = open(f"{pdir}/environ", "rb").read()
+        env = {}
+        for entry in raw_env.split(b"\x00"):
+            if b"=" in entry:
+                k, v = entry.split(b"=", 1)
+                env[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
+        if env.get("XDG_RUNTIME_DIR") == sway_rt:
+            reasons.append(f"XDG_RUNTIME_DIR={sway_rt}")
+        if env.get("WAYLAND_DISPLAY") == expected_wl:
+            reasons.append(f"WAYLAND_DISPLAY={expected_wl}")
+    except OSError:
+        pass
+
+    if reasons:
+        matches.append((pid, reasons))
+
+if matches:
+    for pid, reasons in matches:
+        print(f"unexpected Xwayland pid={pid} ({', '.join(reasons)})", file=sys.stderr)
+    sys.exit(1)
+
+print(f"verified no Xwayland process for seat (sway_pid={sway_pid}, runtime_dir={sway_rt}, wayland_display={expected_wl})")
+PY
 
 echo "== 2. Preflight (AppArmor profile if restricted userns) and browser install"
 tsv="$TMP/root-actions.tsv"
@@ -226,8 +339,8 @@ grep -q "^DISPLAY headed$" "$log"
 
 verify_pw_config
 
-# Prove live Chromium processes under $INSTALL_DIR use Wayland (--ozone-platform=wayland,
-# WAYLAND_DISPLAY) and never fall back to X11 (no DISPLAY).
+# Prove live Chromium processes under $INSTALL_DIR never fall back to X11 (DISPLAY unset on all),
+# and that main Chromium process(es) use Wayland (--ozone-platform=wayland, WAYLAND_DISPLAY).
 python3 - "$INSTALL_DIR" "$WAYLAND_DISPLAY" <<'PY'
 import glob, os, sys
 
@@ -272,7 +385,7 @@ for exe_link in glob.glob("/proc/[0-9]*/exe"):
         main_wayland += 1
 assert total > 0, f"no live Chromium process found under {install_dir}"
 assert main_wayland > 0, f"no main Chromium process with WAYLAND_DISPLAY={expected_wl} found (total={total})"
-print(f"verified {total} Chromium process(es) ({main_wayland} main): --ozone-platform=wayland, WAYLAND_DISPLAY={expected_wl}, DISPLAY unset")
+print(f"verified {total} Chromium process(es) (DISPLAY unset on all {total}; {main_wayland} main process(es) with --ozone-platform=wayland and WAYLAND_DISPLAY={expected_wl})")
 PY
 
 XDG_RUNTIME_DIR="$USER_RT" DBUS_SESSION_BUS_ADDRESS="$DBUS_ADDR" \
