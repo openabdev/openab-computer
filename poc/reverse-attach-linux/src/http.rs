@@ -5590,8 +5590,7 @@ mod short_lived_credentials_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let audit_path = dir.join("audit.jsonl");
 
-        let cli: Arc<CliFn> =
-            Arc::new(|_args: &[&str], _timeout| Err("whois failed".to_string()));
+        let cli: Arc<CliFn> = Arc::new(|_args: &[&str], _timeout| Err("whois failed".to_string()));
         let whois = Arc::new(WhoIs::new(cli));
         let mut ctx = DirectCtx {
             cfg: direct_bind::Config {
@@ -5616,8 +5615,14 @@ mod short_lived_credentials_tests {
         let table = owner_table();
         let mint_req = "POST /auth/token HTTP/1.1\r\nHost: 100.64.0.1:8443\r\nAuthorization: Bearer boot-secret\r\nContent-Length: 0\r\n\r\n";
 
-        let (code, _) =
-            exchange_with_direct(mint_req, registry, policy, &sessions, &table, Some(Arc::new(ctx)));
+        let (code, _) = exchange_with_direct(
+            mint_req,
+            registry,
+            policy,
+            &sessions,
+            &table,
+            Some(Arc::new(ctx)),
+        );
         assert_eq!(code, 403);
 
         let audit_raw = std::fs::read_to_string(&audit_path).unwrap();

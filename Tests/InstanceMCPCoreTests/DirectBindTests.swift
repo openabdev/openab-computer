@@ -849,7 +849,7 @@ final class DirectBindTests: XCTestCase {
         let auth = AuthPolicy(bearerToken: "x")
         XCTAssertEqual(auth.decide(headers: ["authorization": "Bearer x"], remoteIsLoopback: false,
                                    direct: true, peerNode: "tagged-box"),
-                       .allow(principal: "tagged-box"))
+                       .allow(principal: "tailnet-node:tagged-box"))
 
         let fixture = try makeCertificate(names: "localhost", prefix: "tagged-token")
         let identity = try DirectBindCertificate.identity(bundleURL: try makeBundle(fixture, name: "tagged-token-bundle"))
