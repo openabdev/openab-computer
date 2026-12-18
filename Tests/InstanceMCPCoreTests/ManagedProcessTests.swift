@@ -293,15 +293,19 @@ final class ManagedProcessTests: XCTestCase {
         let once = Once()
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let timerTask = Task {
-                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                } catch {
+                    return
+                }
                 if once.claim() {
                     cont.resume(throwing: DrainWriteQueueTimeoutError(timeoutSeconds: timeoutSeconds))
                 }
             }
             Task {
                 await operation()
-                timerTask.cancel()
                 if once.claim() {
+                    timerTask.cancel()
                     cont.resume()
                 }
             }
@@ -312,9 +316,9 @@ final class ManagedProcessTests: XCTestCase {
         let start = Date()
         do {
             try await drainWithTimeout(timeoutSeconds: 0.2) {
-                await withCheckedContinuation { (_: CheckedContinuation<Void, Never>) in
-                    // Deliberately never resumed to simulate a wedged writeQueue.
-                }
+                // Bounded stand-in well past the 0.2s timeout to simulate a wedged writeQueue
+                // without leaking an unresumed CheckedContinuation.
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
             }
             XCTFail("Expected drainWithTimeout to fail when operation never drains")
         } catch {
@@ -322,6 +326,20 @@ final class ManagedProcessTests: XCTestCase {
             XCTAssertTrue(error is DrainWriteQueueTimeoutError, "unexpected error: \(error)")
             XCTAssertLessThan(elapsed, 2.0, "timeout should fail promptly, not hang")
         }
+    }
+
+    func testDrainWithTimeoutDoesNotFalseTimeoutUnderRepeatedShortOperations() async {
+        var timeoutErrors = 0
+        for _ in 0..<200 {
+            do {
+                try await drainWithTimeout(timeoutSeconds: 0.5) {
+                    await Task.yield()
+                }
+            } catch {
+                timeoutErrors += 1
+            }
+        }
+        XCTAssertEqual(timeoutErrors, 0, "short operations must not trigger false timeouts")
     }
 
     func testSendToChildThatNeverReadsStdinIsBoundedAndDoesNotBlockTerminate() async throws {
