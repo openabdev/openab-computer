@@ -1012,12 +1012,24 @@ impl McpReply {
 ///
 /// Direct callers, such as a CLI or the OpenAB Connect Screens pane, get the
 /// full `owner` tool surface; profiles apply to reverse-attached sessions.
+#[cfg(test)]
 pub(crate) fn mcp_route(
     method: &str,
     content_type: Option<&str>,
     session_id: Option<&str>,
     body: &[u8],
     sessions: &McpSessions,
+) -> McpReply {
+    mcp_route_with_profile(method, content_type, session_id, body, sessions, "owner")
+}
+
+pub(crate) fn mcp_route_with_profile(
+    method: &str,
+    content_type: Option<&str>,
+    session_id: Option<&str>,
+    body: &[u8],
+    sessions: &McpSessions,
+    profile: &str,
 ) -> McpReply {
     match method {
         "POST" => {}
@@ -1055,7 +1067,7 @@ pub(crate) fn mcp_route(
             return McpReply::text(404, "unknown session\n");
         }
     }
-    match answer_request(&req, "owner", None) {
+    match answer_request(&req, profile, None) {
         Some(reply) => McpReply {
             status: 200,
             content_type: "application/json",
@@ -1073,13 +1085,15 @@ fn handle_mcp(
     stream: &mut (impl Write + ResponseDeadline),
     req: &HttpRequest,
     sessions: &McpSessions,
+    profile: &str,
 ) {
-    let reply = mcp_route(
+    let reply = mcp_route_with_profile(
         &req.method,
         req.content_type.as_deref(),
         req.mcp_session_id.as_deref(),
         &req.body_bytes,
         sessions,
+        profile,
     );
     let reason = match reply.status {
         200 => "OK",
@@ -1524,6 +1538,8 @@ where
                 pairing_codes,
                 now_epoch_secs(),
                 &status_json,
+                &policy.session_store,
+                Some(policy.session_store.current_generation()),
             )?;
             if let Some(ctx) = direct.as_deref() {
                 let event = if status == 202 {
@@ -1671,6 +1687,12 @@ where
                 return Ok(());
             }
             Err(crate::auth::MintError::InvalidTtl(msg)) => return bad_request(&mut stream, &msg),
+            Err(crate::auth::MintError::ExpiredCapability) => {
+                return bad_request(
+                    &mut stream,
+                    "capability token expires_at must be in the future",
+                )
+            }
         };
         let payload = json!({
             "token": minted.token,
@@ -1685,6 +1707,8 @@ where
     }
 
     let (bootstrap_opt, _) = policy.refresh_and_get_token();
+    let mut verified_scope: Option<crate::auth::TokenScope> = None;
+    let mut auth_gen: Option<u64> = None;
     let principal = if let Some(bootstrap) = bootstrap_opt {
         let presented = crate::auth::AuthPolicy::extract_bearer_token(req.authorization.as_deref());
         let verified = presented.and_then(|tok| policy.session_store.verify(tok));
@@ -1713,6 +1737,8 @@ where
             );
             return Ok(());
         };
+        verified_scope = Some(verified.scope);
+        auth_gen = Some(verified.generation);
         if let Some(ctx) = direct.as_deref() {
             let id = ctx.whois.lookup(ctx.peer.ip());
             let (whois_allowed, _) = direct_bind::binding_decision(id.as_ref(), &ctx.cfg);
@@ -1793,14 +1819,41 @@ where
         principal
     };
 
+    let mcp_profile: &str = match &verified_scope {
+        Some(crate::auth::TokenScope::AttachCapability(scope)) => {
+            if !scope.allows_route(&req.method, &route) {
+                eprintln!(
+                    "deny {} {} : capability token scope denied for grant {}",
+                    req.method, route, scope.grant_id
+                );
+                write_response(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    "{\"error\":\"capability token scope denied\"}",
+                );
+                return Ok(());
+            }
+            &scope.profile
+        }
+        _ => "owner",
+    };
+
     match (req.method.as_str(), route.as_str()) {
         (_, "/mcp") => {
-            handle_mcp(&mut stream, &req, sessions);
+            handle_mcp(&mut stream, &req, sessions, mcp_profile);
             Ok(())
         }
-        ("POST", "/attach") => {
-            handle_attach(&mut stream, &req.body, registry, &principal, lease, table)
-        }
+        ("POST", "/attach") => handle_attach(
+            &mut stream,
+            &req.body,
+            registry,
+            &principal,
+            lease,
+            table,
+            &policy.session_store,
+            auth_gen,
+        ),
         ("GET", "/attach") => handle_attachments(&mut stream, registry, lease),
         _ if route.starts_with("/attach/") => {
             let grant_id = route.trim_start_matches("/attach/");
@@ -1812,7 +1865,13 @@ where
             }
             match req.method.as_str() {
                 "GET" => handle_attachment(&mut stream, registry, grant_id),
-                "DELETE" => handle_delete_attachment(&mut stream, registry, table, grant_id),
+                "DELETE" => handle_delete_attachment(
+                    &mut stream,
+                    registry,
+                    table,
+                    &policy.session_store,
+                    grant_id,
+                ),
                 _ => {
                     write_response(
                         &mut stream,
@@ -1891,6 +1950,42 @@ fn extract_pairing_code(req: &HttpRequest) -> Option<String> {
     }
 }
 
+struct CapabilityRollback<'a> {
+    store: &'a crate::auth::SessionTokenStore,
+    grant_id: String,
+    committed: bool,
+}
+
+impl Drop for CapabilityRollback<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.store.revoke_grant(&self.grant_id);
+        }
+    }
+}
+
+fn attach_capability_fields(response: &mut Value, minted: &crate::auth::MintedToken) {
+    if let Some(obj) = response.as_object_mut() {
+        obj.insert(
+            "capability_token".to_string(),
+            Value::String(minted.token.clone()),
+        );
+        obj.insert(
+            "capability_expires_in_secs".to_string(),
+            Value::Number(minted.expires_in_secs.into()),
+        );
+        obj.insert(
+            "capability_expires_at".to_string(),
+            Value::String(crate::attach::format_iso8601_utc(
+                minted.expires_at_epoch_secs,
+            )),
+        );
+        if let crate::auth::TokenScope::AttachCapability(scope) = &minted.scope {
+            obj.insert("capability_scope".to_string(), scope.to_json());
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_pairing_attach<F>(
     stream: &mut (impl Write + ResponseDeadline),
@@ -1902,6 +1997,8 @@ fn handle_pairing_attach<F>(
     pairing_codes: &Arc<owner_auth::PairingCodeTable>,
     now: u64,
     status_json: F,
+    session_store: &crate::auth::SessionTokenStore,
+    expected_generation: Option<u64>,
 ) -> Result<u16, String>
 where
     F: FnOnce() -> Option<String>,
@@ -2062,11 +2159,43 @@ where
         };
 
     let grant_id = new_grant_id();
+    let deadline = now.saturating_add(expires_in_secs);
+    let cap_scope = crate::auth::AttachCapabilityScope {
+        session: session.to_string(),
+        grant_id: grant_id.clone(),
+        profile: "owner".to_string(),
+        runtime: runtime.to_string(),
+    };
+    let minted_cap = match session_store.mint_attach_capability_for_generation(
+        cap_scope,
+        principal,
+        deadline,
+        expected_generation,
+    ) {
+        Ok(m) => m,
+        Err(crate::auth::MintError::GenerationMismatch) => {
+            write_response(stream, 401, "Unauthorized", "{\"error\":\"unauthorized\"}");
+            return Ok(401);
+        }
+        Err(crate::auth::MintError::ExpiredCapability) => {
+            bad_request(stream, "capability token expires_at must be in the future")?;
+            return Ok(400);
+        }
+        Err(crate::auth::MintError::InvalidTtl(msg)) => {
+            bad_request(stream, &msg)?;
+            return Ok(400);
+        }
+    };
+    let mut rollback = CapabilityRollback {
+        store: session_store,
+        grant_id: grant_id.clone(),
+        committed: false,
+    };
     let row = crate::attach::owner_table::OwnerRow {
         id: grant_id.clone(),
         session: session.to_string(),
         secret: effective_secret,
-        expires_at_epoch_secs: now.saturating_add(expires_in_secs),
+        expires_at_epoch_secs: deadline,
         target,
     };
     if !table.insert(row) {
@@ -2087,9 +2216,11 @@ where
         "expires_in_secs": expires_in_secs,
     });
     match start_owner_dial_with_principal(&registry, table, &created, now, principal) {
-        Ok(response) => {
+        Ok(mut response) => {
+            rollback.committed = true;
             guard.consume();
             owner_auth::notify("created", &grant_id, session, runtime, principal);
+            attach_capability_fields(&mut response, &minted_cap);
             write_response(stream, 202, "Accepted", &response.to_string());
             Ok(202)
         }
@@ -2118,6 +2249,7 @@ fn parse_ttl_secs(val: &Value, max_ttl_secs: u64) -> Option<u64> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_attach(
     stream: &mut (impl Write + ResponseDeadline),
     body: &str,
@@ -2125,6 +2257,8 @@ fn handle_attach(
     principal: &str,
     lease: crate::lease_cap::Config,
     table: &Arc<OwnerTable>,
+    session_store: &crate::auth::SessionTokenStore,
+    expected_generation: Option<u64>,
 ) -> Result<(), String> {
     let parsed: Value = match serde_json::from_str(body) {
         Ok(v) => v,
@@ -2257,6 +2391,36 @@ fn handle_attach(
     let grant_id = new_grant_id();
     let cancelled = Arc::new(AtomicBool::new(false));
 
+    // Atomically pre-mint the scoped capability token BEFORE replacing any incumbent grant,
+    // inserting into the registry, saving to disk, or spawning the dial loop (PR #418 R2 F9).
+    let cap_scope = crate::auth::AttachCapabilityScope {
+        session: session.to_string(),
+        grant_id: grant_id.clone(),
+        profile: profile.clone(),
+        runtime: runtime.to_string(),
+    };
+    let minted_cap = match session_store.mint_attach_capability_for_generation(
+        cap_scope,
+        principal,
+        deadline,
+        expected_generation,
+    ) {
+        Ok(m) => m,
+        Err(crate::auth::MintError::GenerationMismatch) => {
+            write_response(stream, 401, "Unauthorized", "{\"error\":\"unauthorized\"}");
+            return Ok(());
+        }
+        Err(crate::auth::MintError::ExpiredCapability) => {
+            return bad_request(stream, "capability token expires_at must be in the future");
+        }
+        Err(crate::auth::MintError::InvalidTtl(msg)) => return bad_request(stream, &msg),
+    };
+    let mut rollback = CapabilityRollback {
+        store: session_store,
+        grant_id: grant_id.clone(),
+        committed: false,
+    };
+
     {
         let mut map = registry
             .lock()
@@ -2269,6 +2433,7 @@ fn handle_attach(
             .map(|(id, _)| id.clone())
             .collect();
         for id in replaced {
+            session_store.revoke_grant(&id);
             if let Some(old) = map.remove(&id) {
                 if old.profile == "owner" {
                     // Row out of the owner table first, then the cancel flag.
@@ -2333,7 +2498,7 @@ fn handle_attach(
         cancelled,
     );
 
-    let response = {
+    let mut response = {
         let map = registry
             .lock()
             .map_err(|_| "registry poisoned".to_string())?;
@@ -2342,6 +2507,8 @@ fn handle_attach(
                 .ok_or_else(|| "grant disappeared".to_string())?,
         )
     };
+    rollback.committed = true;
+    attach_capability_fields(&mut response, &minted_cap);
     write_response(stream, 202, "Accepted", &response.to_string());
     Ok(())
 }
@@ -2390,12 +2557,14 @@ fn handle_delete_attachment(
     stream: &mut (impl Write + ResponseDeadline),
     registry: Registry,
     table: &Arc<OwnerTable>,
+    session_store: &crate::auth::SessionTokenStore,
     grant_id: &str,
 ) -> Result<(), String> {
     let removed = registry
         .lock()
         .map_err(|_| "registry poisoned".to_string())?
         .remove(grant_id);
+    session_store.revoke_grant(grant_id);
     match removed {
         Some(grant) => {
             if grant.profile == "owner" {
@@ -5751,6 +5920,183 @@ mod short_lived_credentials_tests {
         assert_eq!(
             code, 401,
             "no-allowlist header path must not rebind token to another principal"
+        );
+    }
+
+    #[test]
+    fn attach_capability_mint_scope_mcp_and_immediate_revocation() {
+        let policy = Arc::new(
+            AuthPolicy::new(
+                Some("bootstrap-secret".to_string()),
+                vec!["alice@example.com".to_string()],
+                false,
+            )
+            .unwrap(),
+        );
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let sessions = Arc::new(McpSessions::default());
+        let table = Arc::new(OwnerTable::default());
+
+        // 1. Mint session token
+        let mint_req = "POST /auth/token HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer bootstrap-secret\r\nTailscale-User-Login: alice@example.com\r\nContent-Length: 0\r\n\r\n";
+        let (code, body) = exchange(
+            mint_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 200);
+        let session_tok = serde_json::from_str::<Value>(&body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 2. POST /attach creates observe grant and returns capability_token ONCE
+        let attach_body = r#"{"runtime":"wss://runtime.example.test/ws","session":"sess-cap","profile":"observe","ttl_secs":300,"secret":"runtime-slot-secret","computer_id":"test-linux"}"#;
+        let attach_req = format!(
+            "POST /attach HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {session_tok}\r\nTailscale-User-Login: alice@example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            attach_body.len(),
+            attach_body
+        );
+        let (code, body) = exchange(
+            &attach_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 202, "attach body: {body}");
+        let created: Value = serde_json::from_str(&body).unwrap();
+        let grant_id = created["id"].as_str().unwrap().to_string();
+        let cap_tok = created["capability_token"].as_str().unwrap().to_string();
+        assert_eq!(
+            created["capability_scope"]["grant_id"].as_str(),
+            Some(grant_id.as_str())
+        );
+        assert_eq!(
+            created["capability_scope"]["session"].as_str(),
+            Some("sess-cap")
+        );
+        assert_eq!(
+            created["capability_scope"]["profile"].as_str(),
+            Some("observe")
+        );
+        assert_eq!(
+            created["capability_scope"]["runtime"].as_str(),
+            Some("wss://runtime.example.test/ws")
+        );
+
+        // 3. GET /attach and GET /attach/{id} never expose capability_token
+        let list_req = format!(
+            "GET /attach HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {session_tok}\r\nTailscale-User-Login: alice@example.com\r\n\r\n"
+        );
+        let (code, body) = exchange(
+            &list_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 200);
+        assert!(!body.contains(&cap_tok));
+
+        let get_own_req = format!(
+            "GET /attach/{grant_id} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {cap_tok}\r\nTailscale-User-Login: alice@example.com\r\n\r\n"
+        );
+        let (code, body) = exchange(
+            &get_own_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 200);
+        assert!(!body.contains(&cap_tok));
+
+        // 4. Out-of-scope routes rejected with 403
+        for (method, path) in [
+            ("GET", "/attach"),
+            ("POST", "/attach"),
+            ("GET", "/attach/other-grant"),
+            ("DELETE", "/attach/other-grant"),
+        ] {
+            let req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {cap_tok}\r\nTailscale-User-Login: alice@example.com\r\n\r\n"
+            );
+            let (code, _) = exchange(&req, registry.clone(), policy.clone(), &sessions, &table);
+            assert_eq!(
+                code, 403,
+                "{method} {path} must return 403 for capability token"
+            );
+        }
+
+        // 5. Scoped MCP routing: observe sees sys_info + screenshot, never bash
+        let tools_list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let mcp_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {cap_tok}\r\nTailscale-User-Login: alice@example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            tools_list.len(),
+            tools_list
+        );
+        let (code, body) = exchange(
+            &mcp_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 200);
+        assert!(body.contains("sys_info"));
+        assert!(body.contains("screenshot"));
+        assert!(!body.contains("\"bash\""));
+
+        // 6. Replacing grant on same (runtime, session) immediately revokes old capability token
+        let (code2, body2) = exchange(
+            &attach_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code2, 202);
+        let created2: Value = serde_json::from_str(&body2).unwrap();
+        let grant_id2 = created2["id"].as_str().unwrap().to_string();
+        let cap_tok2 = created2["capability_token"].as_str().unwrap().to_string();
+        assert!(
+            policy.session_store.verify(&cap_tok).is_none(),
+            "replaced grant capability must be revoked"
+        );
+        assert!(
+            policy.session_store.verify(&cap_tok2).is_some(),
+            "new grant capability must be active"
+        );
+
+        // 7. DELETE /attach/{grant_id2} immediately invalidates cap_tok2 while session_tok remains valid
+        let del_req = format!(
+            "DELETE /attach/{grant_id2} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {cap_tok2}\r\nTailscale-User-Login: alice@example.com\r\n\r\n"
+        );
+        let (code, _) = exchange(
+            &del_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 204);
+
+        let after_del_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {cap_tok2}\r\nTailscale-User-Login: alice@example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            tools_list.len(),
+            tools_list
+        );
+        let (code, _) = exchange(&after_del_req, registry, policy.clone(), &sessions, &table);
+        assert_eq!(
+            code, 401,
+            "capability token must be rejected immediately after DELETE"
+        );
+        assert!(
+            policy.session_store.verify(&session_tok).is_some(),
+            "session token must remain valid"
         );
     }
 }

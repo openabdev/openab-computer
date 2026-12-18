@@ -1,0 +1,243 @@
+{
+  "description": "Shared conformance vectors for Phase 3 scoped /attach capability tokens (openabdev/openab-computer#427). Executed by both Swift (macOS) and Rust (Linux).",
+  "routeCases": [
+    {
+      "name": "observe_get_own_grant_allowed",
+      "scope": {
+        "session": "sess-alpha",
+        "grant_id": "grant-1",
+        "profile": "observe",
+        "runtime": "wss://runtime.example.test/ws"
+      },
+      "method": "GET",
+      "path": "/attach/grant-1",
+      "expectedAllow": true
+    },
+    {
+      "name": "observe_get_other_grant_denied",
+      "scope": {
+        "session": "sess-alpha",
+        "grant_id": "grant-1",
+        "profile": "observe",
+        "runtime": "wss://runtime.example.test/ws"
+      },
+      "method": "GET",
+      "path": "/attach/grant-2",
+      "expectedAllow": false,
+      "expectedStatus": 403
+    },
+    {
+      "name": "observe_delete_own_grant_allowed",
+      "scope": {
+        "session": "sess-alpha",
+        "grant_id": "grant-1",
+        "profile": "observe",
+        "runtime": "wss://runtime.example.test/ws"
+      },
+      "method": "DELETE",
+      "path": "/attach/grant-1",
+      "expectedAllow": true
+    },
+    {
+      "name": "observe_delete_other_grant_denied",
+      "scope": {
+        "session": "sess-alpha",
+        "grant_id": "grant-1",
+        "profile": "observe",
+        "runtime": "wss://runtime.example.test/ws"
+      },
+      "method": "DELETE",
+      "path": "/attach/grant-2",
+      "expectedAllow": false,
+      "expectedStatus": 403
+    },
+    {
+      "name": "observe_list_grants_denied",
+      "scope": {
+        "session": "sess-alpha",
+        "grant_id": "grant-1",
+        "profile": "observe",
+        "runtime": "wss://runtime.example.test/ws"
+      },
+      "method": "GET",
+      "path": "/attach",
+      "expectedAllow": false,
+      "expectedStatus": 403
+    },
+    {
+      "name": "observe_create_grant_denied",
+      "scope": {
+        "session": "sess-alpha",
+        "grant_id": "grant-1",
+        "profile": "observe",
+        "runtime": "wss://runtime.example.test/ws"
+      },
+      "method": "POST",
+      "path": "/attach",
+      "expectedAllow": false,
+      "expectedStatus": 403
+    },
+    {
+      "name": "observe_connect_room_denied",
+      "scope": {
+        "session": "sess-alpha",
+        "grant_id": "grant-1",
+        "profile": "observe",
+        "runtime": "wss://runtime.example.test/ws"
+      },
+      "method": "POST",
+      "path": "/connect-room",
+      "expectedAllow": false,
+      "expectedStatus": 403
+    },
+    {
+      "name": "observe_nested_attach_subpath_denied",
+      "scope": {
+        "session": "sess-alpha",
+        "grant_id": "grant-1",
+        "profile": "observe",
+        "runtime": "wss://runtime.example.test/ws"
+      },
+      "method": "GET",
+      "path": "/attach/grant-1/extra",
+      "expectedAllow": false,
+      "expectedStatus": 403
+    },
+    {
+      "name": "observe_mcp_post_allowed",
+      "scope": {
+        "session": "sess-alpha",
+        "grant_id": "grant-1",
+        "profile": "observe",
+        "runtime": "wss://runtime.example.test/ws"
+      },
+      "method": "POST",
+      "path": "/mcp",
+      "expectedAllow": true
+    },
+    {
+      "name": "observe_mcp_delete_allowed",
+      "scope": {
+        "session": "sess-alpha",
+        "grant_id": "grant-1",
+        "profile": "observe",
+        "runtime": "wss://runtime.example.test/ws"
+      },
+      "method": "DELETE",
+      "path": "/mcp",
+      "expectedAllow": true
+    },
+    {
+      "name": "owner_capability_get_other_grant_denied",
+      "scope": {
+        "session": "sess-owner",
+        "grant_id": "grant-owner-1",
+        "profile": "owner",
+        "runtime": "wss://runtime.example.test/ws"
+      },
+      "method": "GET",
+      "path": "/attach/grant-other",
+      "expectedAllow": false,
+      "expectedStatus": 403
+    },
+    {
+      "name": "owner_capability_list_grants_denied",
+      "scope": {
+        "session": "sess-owner",
+        "grant_id": "grant-owner-1",
+        "profile": "owner",
+        "runtime": "wss://runtime.example.test/ws"
+      },
+      "method": "GET",
+      "path": "/attach",
+      "expectedAllow": false,
+      "expectedStatus": 403
+    },
+    {
+      "name": "owner_capability_create_grant_denied",
+      "scope": {
+        "session": "sess-owner",
+        "grant_id": "grant-owner-1",
+        "profile": "owner",
+        "runtime": "wss://runtime.example.test/ws"
+      },
+      "method": "POST",
+      "path": "/attach",
+      "expectedAllow": false,
+      "expectedStatus": 403
+    },
+    {
+      "name": "owner_capability_own_grant_allowed",
+      "scope": {
+        "session": "sess-owner",
+        "grant_id": "grant-owner-1",
+        "profile": "owner",
+        "runtime": "wss://runtime.example.test/ws"
+      },
+      "method": "GET",
+      "path": "/attach/grant-owner-1",
+      "expectedAllow": true
+    },
+    {
+      "name": "owner_capability_mcp_post_allowed",
+      "scope": {
+        "session": "sess-owner",
+        "grant_id": "grant-owner-1",
+        "profile": "owner",
+        "runtime": "wss://runtime.example.test/ws"
+      },
+      "method": "POST",
+      "path": "/mcp",
+      "expectedAllow": true
+    }
+  ],
+  "toolCases": [
+    {
+      "profile": "observe",
+      "allowed": ["sys_info", "screenshot"],
+      "denied": ["mouse", "key", "exec_start", "exec_poll", "exec_list", "exec_cancel", "browser_navigate"]
+    },
+    {
+      "profile": "owner",
+      "allowed": ["sys_info", "screenshot", "mouse", "key", "exec_start", "exec_poll", "exec_list", "exec_cancel", "browser_navigate"],
+      "denied": []
+    }
+  ],
+  "lifecycleCases": [
+    {
+      "name": "reject_already_expired_grant_mint",
+      "expiresOffsetSecs": -1,
+      "expectedMint": "expired_capability"
+    },
+    {
+      "name": "reject_zero_remaining_grant_mint",
+      "expiresOffsetSecs": 0,
+      "expectedMint": "expired_capability"
+    },
+    {
+      "name": "accept_future_grant_mint_and_expire_at_deadline",
+      "expiresOffsetSecs": 60,
+      "expectedMint": "ok",
+      "verifyAtOffsetSecs": 60,
+      "expectedVerifyAtDeadline": false
+    },
+    {
+      "name": "revoke_grant_invalidates_only_target_grant",
+      "action": "revoke_grant",
+      "targetGrantId": "grant-1",
+      "otherGrantId": "grant-2",
+      "expectedTargetValid": false,
+      "expectedOtherValid": true,
+      "expectedSessionValid": true
+    },
+    {
+      "name": "bump_generation_invalidates_all_capabilities_and_sessions",
+      "action": "bump_generation",
+      "targetGrantId": "grant-1",
+      "otherGrantId": "grant-2",
+      "expectedTargetValid": false,
+      "expectedOtherValid": false,
+      "expectedSessionValid": false
+    }
+  ]
+}

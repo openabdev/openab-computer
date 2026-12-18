@@ -2,10 +2,65 @@ import CryptoKit
 import Foundation
 import Security
 
+/// Scoped capability binding for a minted `/attach` token (openabdev/openab-computer#427).
+public struct AttachCapabilityScope: Codable, Equatable, Sendable {
+    public let session: String
+    public let grantId: String
+    public let profile: ToolProfile
+    public let runtime: String
+
+    enum CodingKeys: String, CodingKey {
+        case session
+        case grantId = "grant_id"
+        case profile
+        case runtime
+    }
+
+    public init(session: String, grantId: String, profile: ToolProfile, runtime: String) {
+        self.session = session
+        self.grantId = grantId
+        self.profile = profile
+        self.runtime = runtime
+    }
+
+    /// Whether this capability token may invoke the given HTTP method and path.
+    /// Scoped strictly to its own `/attach/{grant_id}` (`GET`/`DELETE`), `/mcp` (filtered by
+    /// `profile`), and self-revocation (`DELETE /auth/token`).
+    public func allowsRoute(method: String, path: String) -> Bool {
+        if path == "/mcp" {
+            return true
+        }
+        if path == "/auth/token" && method == "DELETE" {
+            return true
+        }
+        let prefix = "/attach/"
+        guard path.hasPrefix(prefix) else { return false }
+        let rest = path.dropFirst(prefix.count)
+        guard !rest.isEmpty, !rest.contains("/") else { return false }
+        return String(rest) == grantId && (method == "GET" || method == "DELETE")
+    }
+
+    /// Whether a tool name is permitted under this capability scope's profile.
+    public func allowsTool(_ name: String) -> Bool {
+        profile.allows(name)
+    }
+
+    public var json: JSONValue {
+        .object([
+            "session": .string(session),
+            "grant_id": .string(grantId),
+            "profile": .string(profile.rawValue),
+            "runtime": .string(runtime),
+        ])
+    }
+}
+
 /// Scope carried by a short-lived minted token.
 public enum TokenScope: Equatable, Sendable {
     /// Full data-plane session token minted via `POST /auth/token`.
     case session
+    /// Capability token bound to a single `/attach` grant.
+    case attachCapability(AttachCapabilityScope)
 }
 
 /// In-memory, hash-only, generation-scoped store for short-lived session tokens
@@ -20,11 +75,17 @@ public final class SessionTokenStore: @unchecked Sendable {
 
     public enum MintError: Error, Equatable, CustomStringConvertible, Sendable {
         case invalidTTL(max: Int)
+        case expiredCapability
+        case generationMismatch
 
         public var description: String {
             switch self {
             case .invalidTTL(let max):
                 return "ttl_secs must be in 1..=\(max)"
+            case .expiredCapability:
+                return "capability token expiresAt must be in the future"
+            case .generationMismatch:
+                return "bootstrap token rotated during mint"
             }
         }
     }
@@ -113,25 +174,72 @@ public final class SessionTokenStore: @unchecked Sendable {
         }
         let now = clock()
         let expiresAt = now.addingTimeInterval(effectiveTTL)
-        return insert(principal: principal, scope: .session, expiresAt: expiresAt, now: now)
+        return try insert(principal: principal, scope: .session, expiresAt: expiresAt, now: now)
+    }
+
+    /// Mints a scoped capability token bound to a single `/attach` grant using `ttl` relative to
+    /// this store's clock. Fails fast if `ttl <= 0` or if generation changed.
+    public func mintAttachCapability(
+        scope: AttachCapabilityScope,
+        principal: String,
+        ttl: TimeInterval,
+        expectedGeneration: UInt64? = nil
+    ) throws -> MintedToken {
+        guard ttl.isFinite, ttl > 0 else {
+            throw MintError.expiredCapability
+        }
+        let now = clock()
+        return try insert(
+            principal: principal,
+            scope: .attachCapability(scope),
+            expiresAt: now.addingTimeInterval(ttl),
+            now: now,
+            expectedGeneration: expectedGeneration
+        )
+    }
+
+    /// Mints a scoped capability token bound to a single `/attach` grant.
+    /// Fails fast if `expiresAt <= now` or if the store generation changed since `expectedGeneration`.
+    public func mintAttachCapability(
+        scope: AttachCapabilityScope,
+        principal: String,
+        expiresAt: Date,
+        expectedGeneration: UInt64? = nil
+    ) throws -> MintedToken {
+        let now = clock()
+        guard expiresAt > now else {
+            throw MintError.expiredCapability
+        }
+        return try insert(
+            principal: principal,
+            scope: .attachCapability(scope),
+            expiresAt: expiresAt,
+            now: now,
+            expectedGeneration: expectedGeneration
+        )
     }
 
     private func insert(
         principal: String,
         scope: TokenScope,
         expiresAt: Date,
-        now: Date
-    ) -> MintedToken {
+        now: Date,
+        expectedGeneration: UInt64? = nil
+    ) throws -> MintedToken {
         let token = Self.generateHexToken()
         let digest = Self.sha256(token)
         let expiresInSecs = max(0, Int(ceil(expiresAt.timeIntervalSince(now))))
 
         lock.lock()
+        let gen = generation
+        if let expected = expectedGeneration, gen != expected {
+            lock.unlock()
+            throw MintError.generationMismatch
+        }
         pruneLocked(now: now)
         while entries.count >= maxEntries {
             evictOneLocked()
         }
-        let gen = generation
         entries.append(Entry(
             digest: digest,
             principal: principal,
@@ -208,6 +316,23 @@ public final class SessionTokenStore: @unchecked Sendable {
         let before = entries.count
         entries.removeAll { Self.constantTimeEquals(candidate, $0.digest) }
         let removed = entries.count < before
+        lock.unlock()
+        return removed
+    }
+
+    /// Immediately revokes all capability tokens bound to `grantId`.
+    @discardableResult
+    public func revokeGrant(_ grantId: String) -> Int {
+        guard !grantId.isEmpty else { return 0 }
+        lock.lock()
+        let before = entries.count
+        entries.removeAll {
+            if case .attachCapability(let scope) = $0.scope {
+                return scope.grantId == grantId
+            }
+            return false
+        }
+        let removed = before - entries.count
         lock.unlock()
         return removed
     }
