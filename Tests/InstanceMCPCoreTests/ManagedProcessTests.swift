@@ -268,6 +268,62 @@ final class ManagedProcessTests: XCTestCase {
         XCTAssertTrue(gone2, "helper forked by surviving descendant must be swept by ManagedChildRegistry.terminateAllSync()")
     }
 
+    private struct DrainWriteQueueTimeoutError: Error, CustomStringConvertible {
+        let timeoutSeconds: TimeInterval
+        var description: String {
+            "drainWriteQueue() did not complete within \(timeoutSeconds)s"
+        }
+    }
+
+    private func drainWithTimeout(
+        timeoutSeconds: TimeInterval = 5.0,
+        operation: @escaping @Sendable () async -> Void
+    ) async throws {
+        final class Once: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            func claim() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if done { return false }
+                done = true
+                return true
+            }
+        }
+        let once = Once()
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let timerTask = Task {
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                if once.claim() {
+                    cont.resume(throwing: DrainWriteQueueTimeoutError(timeoutSeconds: timeoutSeconds))
+                }
+            }
+            Task {
+                await operation()
+                timerTask.cancel()
+                if once.claim() {
+                    cont.resume()
+                }
+            }
+        }
+    }
+
+    func testDrainWithTimeoutFailsPromptlyWhenUndrained() async {
+        let start = Date()
+        do {
+            try await drainWithTimeout(timeoutSeconds: 0.2) {
+                await withCheckedContinuation { (_: CheckedContinuation<Void, Never>) in
+                    // Deliberately never resumed to simulate a wedged writeQueue.
+                }
+            }
+            XCTFail("Expected drainWithTimeout to fail when operation never drains")
+        } catch {
+            let elapsed = Date().timeIntervalSince(start)
+            XCTAssertTrue(error is DrainWriteQueueTimeoutError, "unexpected error: \(error)")
+            XCTAssertLessThan(elapsed, 2.0, "timeout should fail promptly, not hang")
+        }
+    }
+
     func testSendToChildThatNeverReadsStdinIsBoundedAndDoesNotBlockTerminate() async throws {
         // Child sleeps and never reads stdin; flooding past the pipe buffer must time out / trip
         // the queued-bytes cap and drain writeQueue + closeStdin() within a tight bound.
@@ -280,13 +336,16 @@ final class ManagedProcessTests: XCTestCase {
             writeTimeoutSeconds: 0.25,
             maxQueuedWriteBytes: 128 * 1024
         )
+        defer {
+            if !p.hasExited { kill(p.pid, SIGKILL) }
+        }
         let chunk = Data(repeating: 0x41, count: 64 * 1024)
         for _ in 0..<8 {
             p.send(chunk)
         }
         let start = Date()
         p.closeStdin()
-        await p.drainWriteQueue()
+        try await drainWithTimeout { await p.drainWriteQueue() }
         let writeElapsed = Date().timeIntervalSince(start)
         XCTAssertTrue(p.isStdinClosed)
         XCTAssertEqual(p.queuedWriteBytes, 0)
@@ -305,6 +364,9 @@ final class ManagedProcessTests: XCTestCase {
             writeTimeoutSeconds: 0.2,
             maxQueuedWriteBytes: 128 * 1024
         )
+        defer {
+            if !p.hasExited { kill(p.pid, SIGKILL) }
+        }
         let chunk = Data(repeating: 0x42, count: 64 * 1024)
         for _ in 0..<16 {
             p.send(chunk)
@@ -312,7 +374,7 @@ final class ManagedProcessTests: XCTestCase {
         }
         let start = Date()
         p.closeStdin()
-        await p.drainWriteQueue()
+        try await drainWithTimeout { await p.drainWriteQueue() }
         let elapsed = Date().timeIntervalSince(start)
         XCTAssertTrue(p.isStdinClosed)
         XCTAssertEqual(p.queuedWriteBytes, 0)
