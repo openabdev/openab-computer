@@ -316,6 +316,79 @@ final class AttachCapabilityTokenTests: XCTestCase {
         XCTAssertTrue(grants.isEmpty, "failed pre-mint must leave zero orphan grants")
         XCTAssertEqual(store.activeCount(), 0)
     }
+
+    func testObserveGrantTerminalTransitionImmediatelyRevokesCapabilityWithoutSweep() async throws {
+        let store = SessionTokenStore(defaultSessionTTL: 900, maxSessionTTL: 3600)
+        let server = MCPServer(
+            name: "test-server",
+            version: "0.0.1",
+            tools: [
+                SimpleTestTool(name: "sys_info"),
+                SimpleTestTool(name: "screenshot"),
+            ]
+        )
+        let attach = AttachManager(
+            server: server,
+            computerId: "test-mac",
+            log: { _ in }
+        )
+        let auth = AuthPolicy(allowedLogins: ["alice@example.com"], bearerToken: "bootstrap-secret")
+        let endpoint = MCPHTTPEndpoint(server: server, auth: auth, attach: attach, sessionStore: store)
+
+        let session = try store.mintSession(principal: "alice@example.com")
+
+        func createObserveGrant(sessionName: String) async throws -> (grantId: String, capToken: String) {
+            let body = try JSONCoding.encoder.encode(JSONValue.object([
+                "runtime": "wss://runtime.example.test/ws",
+                "session": .string(sessionName),
+                "profile": "observe",
+                "ttl_secs": .number(300),
+                "secret": "runtime-slot-secret",
+                "computer_id": "test-mac",
+            ]))
+            let resp = await endpoint.handle(
+                makeHTTPRequest(method: "POST", path: "/attach", token: session.token, body: body),
+                remoteIsLoopback: true
+            )
+            XCTAssertEqual(resp.status, 202)
+            let created = try JSONCoding.decoder.decode(JSONValue.self, from: resp.body)
+            return (
+                try XCTUnwrap(created["id"]?.stringValue),
+                try XCTUnwrap(created["capability_token"]?.stringValue)
+            )
+        }
+
+        let g1 = try await createObserveGrant(sessionName: "sess-term-1")
+        let g2 = try await createObserveGrant(sessionName: "sess-term-2")
+
+        XCTAssertNotNil(store.verify(g1.capToken))
+        XCTAssertNotNil(store.verify(g2.capToken))
+
+        let listToolsBody = Data(#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.utf8)
+        let beforeEnd = await endpoint.handle(
+            makeHTTPRequest(method: "POST", path: "/mcp", token: g1.capToken, body: listToolsBody),
+            remoteIsLoopback: true
+        )
+        XCTAssertEqual(beforeEnd.status, 200)
+
+        // Transition observe grant 1 to a terminal state WITHOUT calling sweep().
+        await attach.update(g1.grantId, state: .ended(.sessionEnded))
+
+        XCTAssertNil(store.verify(g1.capToken), "observe grant capability token must be revoked immediately on .ended without sweep")
+        let afterEnd = await endpoint.handle(
+            makeHTTPRequest(method: "POST", path: "/mcp", token: g1.capToken, body: listToolsBody),
+            remoteIsLoopback: true
+        )
+        XCTAssertEqual(afterEnd.status, 401, "ended observe grant capability token must return 401 immediately without sweep")
+
+        // Unrelated observe grant and session token remain valid.
+        XCTAssertNotNil(store.verify(g2.capToken), "other observe grant capability token must remain valid")
+        XCTAssertNotNil(store.verify(session.token), "session token must remain valid")
+
+        // Verify another terminal reason (.deadline) also revokes immediately without sweep.
+        await attach.update(g2.grantId, state: .ended(.deadline))
+        XCTAssertNil(store.verify(g2.capToken), "observe grant capability token must be revoked immediately on .ended(.deadline) without sweep")
+    }
 }
 
 private struct SimpleTestTool: Tool {

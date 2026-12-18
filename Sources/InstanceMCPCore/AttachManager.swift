@@ -878,6 +878,9 @@ public actor AttachManager {
             // an ended owner grant is retired through the revoke path at once, so its row and
             // minted secret do not wait for a sweep.
             if let g = grants[id], g.profile == .owner { await revoke(id, reason: "ended"); return }
+            // Revoke observe-grant capability tokens immediately on terminal transition rather
+            // than waiting for the periodic sweep (matching owner grants and Linux set_ended, #456).
+            grantRevokedHook.invoke(id)
             // A terminal grant must not be resumed after a restart.
             persist()
         }
