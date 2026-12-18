@@ -1182,7 +1182,8 @@ pub(crate) fn start_owner_dial(
     created: &Value,
     now: u64,
 ) -> Result<(), String> {
-    start_owner_dial_with_principal(registry, table, created, now, "local owner socket").map(|_| ())
+    start_owner_dial_with_principal(registry, table, created, now, "local owner socket", None)
+        .map(|_| ())
 }
 
 fn start_owner_dial_with_principal(
@@ -1191,6 +1192,7 @@ fn start_owner_dial_with_principal(
     created: &Value,
     now: u64,
     principal: &str,
+    session_store: Option<&crate::auth::SessionTokenStore>,
 ) -> Result<Value, String> {
     let text = |k: &str| created.get(k).and_then(Value::as_str).unwrap_or("");
     let (id, runtime, session) = (text("id"), text("runtime"), text("session"));
@@ -1217,6 +1219,9 @@ fn start_owner_dial_with_principal(
             .map(|(old, _)| old.clone())
             .collect();
         for old in replaced {
+            if let Some(store) = session_store {
+                store.revoke_grant(&old);
+            }
             if let Some(g) = map.remove(&old) {
                 if g.profile == "owner" {
                     crate::attach::owner_table::revoke_owner(table, &old, &g.cancelled);
@@ -1528,6 +1533,8 @@ where
                 );
                 return Ok(());
             };
+            let _ = policy.refresh_and_get_token();
+            let expected_generation = Some(policy.session_store.current_generation());
             let status = handle_pairing_attach(
                 &mut stream,
                 &req.body,
@@ -1539,7 +1546,7 @@ where
                 now_epoch_secs(),
                 &status_json,
                 &policy.session_store,
-                Some(policy.session_store.current_generation()),
+                expected_generation,
             )?;
             if let Some(ctx) = direct.as_deref() {
                 let event = if status == 202 {
@@ -2215,7 +2222,14 @@ where
         "computer_id": computer_id.unwrap_or_else(crate::attach::computer_id::current),
         "expires_in_secs": expires_in_secs,
     });
-    match start_owner_dial_with_principal(&registry, table, &created, now, principal) {
+    match start_owner_dial_with_principal(
+        &registry,
+        table,
+        &created,
+        now,
+        principal,
+        Some(session_store),
+    ) {
         Ok(mut response) => {
             rollback.committed = true;
             guard.consume();
@@ -6097,6 +6111,274 @@ mod short_lived_credentials_tests {
         assert!(
             policy.session_store.verify(&session_tok).is_some(),
             "session token must remain valid"
+        );
+    }
+
+    #[test]
+    fn pairing_attach_replacement_revokes_old_capability_token() {
+        let policy = Arc::new(
+            AuthPolicy::new(
+                Some("bootstrap-secret".to_string()),
+                vec!["alice@example.com".to_string()],
+                false,
+            )
+            .unwrap(),
+        );
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let sessions = Arc::new(McpSessions::default());
+        let table = Arc::new(OwnerTable::default());
+        let pairing = Arc::new(owner_auth::PairingCodeTable::default());
+        let now = now_epoch_secs();
+        let runtime = "wss://peer.tail1234.ts.net";
+        let session = "sess-pair-repl";
+        let fake_status = || {
+            Some(
+                r#"{
+                    "Self": {"DNSName": "local.tail1234.ts.net.", "TailscaleIPs": ["100.64.0.1"]},
+                    "Peer": {
+                        "k1": {"DNSName": "peer.tail1234.ts.net.", "TailscaleIPs": ["100.64.0.2"]}
+                    }
+                }"#
+                .to_string(),
+            )
+        };
+
+        let redeem = |code: &str| -> (u16, Value) {
+            let body = json!({
+                "runtime": runtime,
+                "session": session,
+                "ttl_secs": 300,
+                "secret": "runtime-slot-secret",
+                "computer_id": "test-linux",
+            })
+            .to_string();
+            let mut out = TestRespWriter::default();
+            let status = handle_pairing_attach(
+                &mut out,
+                &body,
+                code,
+                registry.clone(),
+                "alice@example.com",
+                &table,
+                &pairing,
+                now,
+                fake_status,
+                &policy.session_store,
+                Some(policy.session_store.current_generation()),
+            )
+            .unwrap();
+            let text = String::from_utf8(out.buf).unwrap();
+            let (_, json_part) = text.split_once("\r\n\r\n").unwrap();
+            (status, serde_json::from_str(json_part).unwrap())
+        };
+
+        // 1. First pairing grant
+        let code1 = pairing.create(3600, Some(session), 600, now).unwrap();
+        let (status1, created1) = redeem(&code1.code);
+        assert_eq!(status1, 202, "first pairing attach body: {created1}");
+        let cap_tok1 = created1["capability_token"].as_str().unwrap().to_string();
+
+        let tools_list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let mcp_req = |tok: &str| {
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok}\r\nTailscale-User-Login: alice@example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                tools_list.len(),
+                tools_list
+            )
+        };
+        let (code, _) = exchange(
+            &mcp_req(&cap_tok1),
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(
+            code, 200,
+            "first pairing capability token must work on /mcp"
+        );
+
+        // 2. Replace grant on same (runtime, session) via pairing path
+        let code2 = pairing.create(3600, Some(session), 600, now).unwrap();
+        let (status2, created2) = redeem(&code2.code);
+        assert_eq!(status2, 202, "second pairing attach body: {created2}");
+        let cap_tok2 = created2["capability_token"].as_str().unwrap().to_string();
+
+        // 3. Old capability token must be rejected immediately on /mcp; new token works
+        assert!(
+            policy.session_store.verify(&cap_tok1).is_none(),
+            "replaced pairing grant capability token must be revoked immediately"
+        );
+        let (old_code, _) = exchange(
+            &mcp_req(&cap_tok1),
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(
+            old_code, 401,
+            "replaced pairing capability token must be rejected on /mcp"
+        );
+        let (new_code, _) = exchange(&mcp_req(&cap_tok2), registry, policy, &sessions, &table);
+        assert_eq!(
+            new_code, 200,
+            "new pairing capability token must work on /mcp"
+        );
+    }
+
+    #[derive(Default)]
+    struct TestRespWriter {
+        buf: Vec<u8>,
+    }
+
+    impl Write for TestRespWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ResponseDeadline for TestRespWriter {
+        fn begin_response(&mut self) {}
+    }
+
+    #[test]
+    fn start_owner_dial_replacement_revokes_old_capability_token() {
+        let policy = Arc::new(
+            AuthPolicy::new(
+                Some("bootstrap-secret".to_string()),
+                vec!["alice@example.com".to_string()],
+                false,
+            )
+            .unwrap(),
+        );
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let sessions = Arc::new(McpSessions::default());
+        let table = Arc::new(OwnerTable::default());
+        let runtime = "wss://runtime.example.test/ws";
+        let session = "sess-owner-repl";
+        let now = now_epoch_secs();
+
+        // 1. Mint session token and create incumbent grant via POST /attach
+        let session_tok = policy
+            .session_store
+            .mint_session("alice@example.com", None)
+            .unwrap()
+            .token;
+        let attach_body = json!({
+            "runtime": runtime,
+            "session": session,
+            "profile": "observe",
+            "ttl_secs": 300,
+            "secret": "runtime-slot-secret",
+            "computer_id": "test-linux",
+        })
+        .to_string();
+        let attach_req = format!(
+            "POST /attach HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {session_tok}\r\nTailscale-User-Login: alice@example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            attach_body.len(),
+            attach_body
+        );
+        let (code, body) = exchange(
+            &attach_req,
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(code, 202, "attach body: {body}");
+        let created1: Value = serde_json::from_str(&body).unwrap();
+        let cap_tok1 = created1["capability_token"].as_str().unwrap().to_string();
+
+        let tools_list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let mcp_req = |tok: &str| {
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok}\r\nTailscale-User-Login: alice@example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                tools_list.len(),
+                tools_list
+            )
+        };
+        let (ok_code, _) = exchange(
+            &mcp_req(&cap_tok1),
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(ok_code, 200, "incumbent capability token must work on /mcp");
+
+        // 2. Replace incumbent grant via start_owner_dial_with_principal
+        let new_id = "owner-repl-2";
+        let deadline = now + 300;
+        assert!(table.insert(crate::attach::owner_table::OwnerRow {
+            id: new_id.to_string(),
+            session: session.to_string(),
+            secret: "owner-slot-secret".to_string(),
+            expires_at_epoch_secs: deadline,
+            target: owner_auth::OwnerRuntimeTarget::Literal,
+        }));
+        let new_cap = policy
+            .session_store
+            .mint_attach_capability_for_generation(
+                crate::auth::AttachCapabilityScope {
+                    session: session.to_string(),
+                    grant_id: new_id.to_string(),
+                    profile: "owner".to_string(),
+                    runtime: runtime.to_string(),
+                },
+                "alice@example.com",
+                deadline,
+                Some(policy.session_store.current_generation()),
+            )
+            .unwrap();
+        let created2 = json!({
+            "id": new_id,
+            "profile": "owner",
+            "session": session,
+            "runtime": runtime,
+            "computer_id": "test-linux",
+            "expires_in_secs": 300,
+        });
+        start_owner_dial_with_principal(
+            &registry,
+            &table,
+            &created2,
+            now,
+            "alice@example.com",
+            Some(&policy.session_store),
+        )
+        .unwrap();
+
+        // 3. Old capability token must be rejected immediately on /mcp; new token works
+        assert!(
+            policy.session_store.verify(&cap_tok1).is_none(),
+            "replaced incumbent capability token must be revoked immediately"
+        );
+        let (old_code, _) = exchange(
+            &mcp_req(&cap_tok1),
+            registry.clone(),
+            policy.clone(),
+            &sessions,
+            &table,
+        );
+        assert_eq!(
+            old_code, 401,
+            "replaced incumbent capability token must be rejected on /mcp"
+        );
+        let (new_code, _) = exchange(
+            &mcp_req(&new_cap.token),
+            registry,
+            policy,
+            &sessions,
+            &table,
+        );
+        assert_eq!(
+            new_code, 200,
+            "new owner capability token must work on /mcp"
         );
     }
 }

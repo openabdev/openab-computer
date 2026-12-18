@@ -635,6 +635,16 @@ impl AttachCapabilityScope {
             || crate::mcp::upstream_tool_allowed(name, &self.profile)
     }
 
+    /// Whether this capability scope matches the expected `(session, runtime)` binding.
+    /// Fails closed on any mismatch or empty value.
+    #[cfg(test)]
+    pub(crate) fn matches_binding(&self, session: &str, runtime: &str) -> bool {
+        !session.is_empty()
+            && !runtime.is_empty()
+            && self.session == session
+            && self.runtime == runtime
+    }
+
     pub(crate) fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "session": self.session,
@@ -1572,6 +1582,26 @@ mod attach_capability_conformance {
             } else {
                 panic!("unhandled lifecycleCase {name}");
             }
+        }
+
+        // 4. Session / runtime binding vectors (F2)
+        for case in doc["bindingCases"].as_array().expect("bindingCases array") {
+            let name = case["name"].as_str().unwrap_or("?");
+            let scope_val = &case["scope"];
+            let scope = AttachCapabilityScope {
+                session: scope_val["session"].as_str().unwrap().to_string(),
+                grant_id: scope_val["grant_id"].as_str().unwrap().to_string(),
+                profile: scope_val["profile"].as_str().unwrap().to_string(),
+                runtime: scope_val["runtime"].as_str().unwrap().to_string(),
+            };
+            let presented_session = case["presentedSession"].as_str().unwrap();
+            let presented_runtime = case["presentedRuntime"].as_str().unwrap();
+            let expected = case["expectedMatch"].as_bool().unwrap();
+            assert_eq!(
+                scope.matches_binding(presented_session, presented_runtime),
+                expected,
+                "bindingCase {name}"
+            );
         }
     }
 }

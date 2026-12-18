@@ -148,6 +148,36 @@ final class AttachCapabilityTokenTests: XCTestCase {
                 XCTFail("unhandled lifecycleCase \(name)")
             }
         }
+
+        // 4. Session / runtime binding vectors (F2)
+        guard case .array(let bindingCases) = vectors["bindingCases"] else {
+            return XCTFail("missing bindingCases")
+        }
+        for item in bindingCases {
+            let name = item["name"]?.stringValue ?? "?"
+            guard let scopeObj = item["scope"],
+                  let session = scopeObj["session"]?.stringValue,
+                  let grantId = scopeObj["grant_id"]?.stringValue,
+                  let profileRaw = scopeObj["profile"]?.stringValue,
+                  let profile = ToolProfile(rawValue: profileRaw),
+                  let runtime = scopeObj["runtime"]?.stringValue,
+                  let presentedSession = item["presentedSession"]?.stringValue,
+                  let presentedRuntime = item["presentedRuntime"]?.stringValue,
+                  let expectedMatch = item["expectedMatch"]?.boolValue else {
+                return XCTFail("malformed bindingCase: \(name)")
+            }
+            let scope = AttachCapabilityScope(
+                session: session,
+                grantId: grantId,
+                profile: profile,
+                runtime: runtime
+            )
+            XCTAssertEqual(
+                scope.matchesBinding(session: presentedSession, runtime: presentedRuntime),
+                expectedMatch,
+                "bindingCase \(name)"
+            )
+        }
     }
 
     func testAttachCapabilityMintScopeAndImmediateRevocation() async throws {

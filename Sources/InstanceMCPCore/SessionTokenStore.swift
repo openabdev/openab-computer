@@ -45,6 +45,12 @@ public struct AttachCapabilityScope: Codable, Equatable, Sendable {
         profile.allows(name)
     }
 
+    /// Whether this capability scope matches the expected `(session, runtime)` binding.
+    /// Fails closed on any mismatch or empty value.
+    public func matchesBinding(session: String, runtime: String) -> Bool {
+        !session.isEmpty && !runtime.isEmpty && self.session == session && self.runtime == runtime
+    }
+
     public var json: JSONValue {
         .object([
             "session": .string(session),

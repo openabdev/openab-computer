@@ -239,5 +239,91 @@
       "expectedOtherValid": false,
       "expectedSessionValid": false
     }
+  ],
+  "bindingCases": [
+    {
+      "name": "exact_session_and_runtime_match",
+      "scope": {
+        "session": "sess-alpha",
+        "grant_id": "grant-1",
+        "profile": "observe",
+        "runtime": "wss://runtime.example.test/ws"
+      },
+      "presentedSession": "sess-alpha",
+      "presentedRuntime": "wss://runtime.example.test/ws",
+      "expectedMatch": true
+    },
+    {
+      "name": "session_mismatch_rejected",
+      "scope": {
+        "session": "sess-alpha",
+        "grant_id": "grant-1",
+        "profile": "observe",
+        "runtime": "wss://runtime.example.test/ws"
+      },
+      "presentedSession": "sess-beta",
+      "presentedRuntime": "wss://runtime.example.test/ws",
+      "expectedMatch": false
+    },
+    {
+      "name": "runtime_mismatch_rejected",
+      "scope": {
+        "session": "sess-alpha",
+        "grant_id": "grant-1",
+        "profile": "observe",
+        "runtime": "wss://runtime.example.test/ws"
+      },
+      "presentedSession": "sess-alpha",
+      "presentedRuntime": "wss://other.example.test/ws",
+      "expectedMatch": false
+    },
+    {
+      "name": "both_session_and_runtime_mismatch_rejected",
+      "scope": {
+        "session": "sess-alpha",
+        "grant_id": "grant-1",
+        "profile": "observe",
+        "runtime": "wss://runtime.example.test/ws"
+      },
+      "presentedSession": "sess-beta",
+      "presentedRuntime": "wss://other.example.test/ws",
+      "expectedMatch": false
+    },
+    {
+      "name": "empty_session_rejected",
+      "scope": {
+        "session": "sess-alpha",
+        "grant_id": "grant-1",
+        "profile": "observe",
+        "runtime": "wss://runtime.example.test/ws"
+      },
+      "presentedSession": "",
+      "presentedRuntime": "wss://runtime.example.test/ws",
+      "expectedMatch": false
+    },
+    {
+      "name": "empty_runtime_rejected",
+      "scope": {
+        "session": "sess-alpha",
+        "grant_id": "grant-1",
+        "profile": "observe",
+        "runtime": "wss://runtime.example.test/ws"
+      },
+      "presentedSession": "sess-alpha",
+      "presentedRuntime": "",
+      "expectedMatch": false
+    },
+    {
+      "name": "runtime_scheme_mismatch_rejected",
+      "scope": {
+        "session": "sess-alpha",
+        "grant_id": "grant-1",
+        "profile": "observe",
+        "runtime": "wss://runtime.example.test/ws"
+      },
+      "presentedSession": "sess-alpha",
+      "presentedRuntime": "ws://runtime.example.test/ws",
+      "expectedMatch": false
+    }
   ]
 }
