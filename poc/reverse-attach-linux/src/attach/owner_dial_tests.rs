@@ -164,6 +164,7 @@ fn registry_with(grant_ids: &[&str]) -> Registry {
                     last_connected_at: None,
                     redial_in_secs: None,
                     secret: String::new(),
+                    capability_store: None,
                 },
             );
         }
@@ -891,7 +892,14 @@ fn create_grant_to_start_owner_dial_pins_ip_and_dials_mixed_case_ts_net() {
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
     let runtime = format!("WSS://PEER.tail1234.TS.NET.:{port}/tools/attach");
     let created = serde_json::json!({"id": wire_id, "runtime": runtime, "session": "mac"});
-    crate::http::start_owner_dial(&registry, &table, &created, now).unwrap();
+    crate::http::start_owner_dial(
+        &registry,
+        &table,
+        &Arc::new(crate::auth::SessionTokenStore::default()),
+        &created,
+        now,
+    )
+    .unwrap();
 
     let deadline = Instant::now() + WAIT;
     while accepts.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
@@ -943,7 +951,14 @@ fn verified_target_with_empty_pin_fails_closed_without_dns_in_start_owner_dial()
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
     let runtime = format!("wss://localhost:{port}/tools/attach");
     let created = serde_json::json!({"id": wire_id, "runtime": runtime, "session": "s1"});
-    crate::http::start_owner_dial(&registry, &table, &created, now).unwrap();
+    crate::http::start_owner_dial(
+        &registry,
+        &table,
+        &Arc::new(crate::auth::SessionTokenStore::default()),
+        &created,
+        now,
+    )
+    .unwrap();
 
     // Wait for at least one failed dial attempt to be recorded in registry.
     let deadline = Instant::now() + WAIT;
@@ -1149,7 +1164,14 @@ fn redial_reuses_pinned_ip_and_rejects_untrusted_cert_after_status_change() {
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
     let runtime = format!("wss://peer.tail1234.ts.net:{port}/tools/attach");
     let created = serde_json::json!({"id": wire_id, "runtime": runtime, "session": "mac"});
-    crate::http::start_owner_dial(&registry, &table, &created, now).unwrap();
+    crate::http::start_owner_dial(
+        &registry,
+        &table,
+        &Arc::new(crate::auth::SessionTokenStore::default()),
+        &created,
+        now,
+    )
+    .unwrap();
 
     let deadline = Instant::now() + WAIT;
     while accepts.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {

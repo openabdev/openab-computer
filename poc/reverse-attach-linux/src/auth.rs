@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -149,7 +149,7 @@ pub(crate) fn rotate_token_file(path: &Path) -> Result<(), String> {
 pub(crate) struct AuthPolicy {
     token: RwLock<Option<String>>,
     token_file: Option<TokenFileWatcher>,
-    pub(crate) session_store: SessionTokenStore,
+    pub(crate) session_store: Arc<SessionTokenStore>,
     // Retained for #[cfg(test)] conformance/auth_vectors.json (shared with Swift); always empty/false in from_env().
     allow_logins: Vec<String>,
     insecure_local: bool,
@@ -245,7 +245,7 @@ impl AuthPolicy {
         Ok(AuthPolicy {
             token: RwLock::new(token),
             token_file,
-            session_store: SessionTokenStore::default(),
+            session_store: Arc::new(SessionTokenStore::default()),
             allow_logins,
             insecure_local,
             serve_identity,

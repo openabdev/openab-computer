@@ -89,6 +89,7 @@ pub fn serve() {
             owner_table(),
             pairing_codes(),
             Some(registry.clone()),
+            policy.session_store.clone(),
         ) {
             Ok(()) => eprintln!("owner: socket at {}", path.display()),
             Err(e) => eprintln!("owner: socket not served at {}: {e}", path.display()),
@@ -1179,11 +1180,19 @@ fn spawn_dial(
 pub(crate) fn start_owner_dial(
     registry: &Registry,
     table: &Arc<OwnerTable>,
+    session_store: &Arc<crate::auth::SessionTokenStore>,
     created: &Value,
     now: u64,
 ) -> Result<(), String> {
-    start_owner_dial_with_principal(registry, table, created, now, "local owner socket", None)
-        .map(|_| ())
+    start_owner_dial_with_principal(
+        registry,
+        table,
+        created,
+        now,
+        "local owner socket",
+        session_store,
+    )
+    .map(|_| ())
 }
 
 fn start_owner_dial_with_principal(
@@ -1192,7 +1201,7 @@ fn start_owner_dial_with_principal(
     created: &Value,
     now: u64,
     principal: &str,
-    session_store: Option<&crate::auth::SessionTokenStore>,
+    session_store: &Arc<crate::auth::SessionTokenStore>,
 ) -> Result<Value, String> {
     let text = |k: &str| created.get(k).and_then(Value::as_str).unwrap_or("");
     let (id, runtime, session) = (text("id"), text("runtime"), text("session"));
@@ -1219,9 +1228,7 @@ fn start_owner_dial_with_principal(
             .map(|(old, _)| old.clone())
             .collect();
         for old in replaced {
-            if let Some(store) = session_store {
-                store.revoke_grant(&old);
-            }
+            session_store.revoke_grant(&old);
             if let Some(g) = map.remove(&old) {
                 if g.profile == "owner" {
                     crate::attach::owner_table::revoke_owner(table, &old, &g.cancelled);
@@ -1249,6 +1256,7 @@ fn start_owner_dial_with_principal(
                 last_connected_at: None,
                 redial_in_secs: None,
                 secret: String::new(),
+                capability_store: Some(session_store.clone()),
             },
         );
     }
@@ -1338,6 +1346,7 @@ fn resume_grants_from(registry: &Registry, grants: Vec<store::Persisted>) {
                     last_connected_at: None,
                     redial_in_secs: None,
                     secret: g.secret.clone(),
+                    capability_store: None,
                 },
             );
         }
@@ -2004,7 +2013,7 @@ fn handle_pairing_attach<F>(
     pairing_codes: &Arc<owner_auth::PairingCodeTable>,
     now: u64,
     status_json: F,
-    session_store: &crate::auth::SessionTokenStore,
+    session_store: &Arc<crate::auth::SessionTokenStore>,
     expected_generation: Option<u64>,
 ) -> Result<u16, String>
 where
@@ -2222,14 +2231,8 @@ where
         "computer_id": computer_id.unwrap_or_else(crate::attach::computer_id::current),
         "expires_in_secs": expires_in_secs,
     });
-    match start_owner_dial_with_principal(
-        &registry,
-        table,
-        &created,
-        now,
-        principal,
-        Some(session_store),
-    ) {
+    match start_owner_dial_with_principal(&registry, table, &created, now, principal, session_store)
+    {
         Ok(mut response) => {
             rollback.committed = true;
             guard.consume();
@@ -2271,7 +2274,7 @@ fn handle_attach(
     principal: &str,
     lease: crate::lease_cap::Config,
     table: &Arc<OwnerTable>,
-    session_store: &crate::auth::SessionTokenStore,
+    session_store: &Arc<crate::auth::SessionTokenStore>,
     expected_generation: Option<u64>,
 ) -> Result<(), String> {
     let parsed: Value = match serde_json::from_str(body) {
@@ -2476,6 +2479,7 @@ fn handle_attach(
                 last_connected_at: None,
                 redial_in_secs: None,
                 secret: effective_secret.clone(),
+                capability_store: Some(session_store.clone()),
             },
         );
     }
@@ -2918,6 +2922,7 @@ mod owner_grant_socket_tests {
             last_connected_at: None,
             redial_in_secs: None,
             secret: "attach-secret".into(),
+            capability_store: None,
         }
     }
 
@@ -2945,7 +2950,14 @@ mod owner_grant_socket_tests {
             crate::owner_socket::create_grant(&table, body.to_string().as_bytes(), now);
         assert_eq!(status, 201, "{created}");
         let id = created["id"].as_str().unwrap().to_string();
-        start_owner_dial(&registry, &table, &created, now).unwrap();
+        start_owner_dial(
+            &registry,
+            &table,
+            &Arc::new(crate::auth::SessionTokenStore::default()),
+            &created,
+            now,
+        )
+        .unwrap();
 
         // Dialled: the dial loop bound the row and connected to the runtime address.
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -3101,7 +3113,14 @@ mod owner_grant_socket_tests {
             crate::owner_socket::create_grant(&table, body.to_string().as_bytes(), now);
         assert_eq!(status, 201, "{created}");
         let id = created["id"].as_str().unwrap().to_string();
-        start_owner_dial(&registry, &table, &created, now).unwrap();
+        start_owner_dial(
+            &registry,
+            &table,
+            &Arc::new(crate::auth::SessionTokenStore::default()),
+            &created,
+            now,
+        )
+        .unwrap();
         let cancelled = registry.lock().unwrap()[&id].cancelled.clone();
         assert!(
             owner_table().lookup(&id, now).is_none(),
@@ -3146,7 +3165,13 @@ mod owner_grant_socket_tests {
         assert_eq!(status, 201, "{created}");
         let id = created["id"].as_str().unwrap().to_string();
 
-        let result = start_owner_dial(&registry, &table, &created, now);
+        let result = start_owner_dial(
+            &registry,
+            &table,
+            &Arc::new(crate::auth::SessionTokenStore::default()),
+            &created,
+            now,
+        );
         assert!(result.is_err(), "a poisoned registry must refuse the dial");
         assert!(table.lookup(&id, now).is_none(), "the row survived");
         assert!(table.bind(&id, "fake-owner-passphrase", now).is_none());
@@ -3166,7 +3191,14 @@ mod owner_grant_socket_tests {
             crate::owner_socket::create_grant(&table, body.to_string().as_bytes(), now);
         assert_eq!(status, 201, "{created}");
         let id = created["id"].as_str().unwrap().to_string();
-        start_owner_dial(&registry, &table, &created, now).unwrap();
+        start_owner_dial(
+            &registry,
+            &table,
+            &Arc::new(crate::auth::SessionTokenStore::default()),
+            &created,
+            now,
+        )
+        .unwrap();
         let cancelled = registry.lock().unwrap()[&id].cancelled.clone();
 
         let observe = json!({"runtime": "wss://127.0.0.1:9", "session": "s-repl", "secret": "k", "profile": "observe", "legacy_slot": true});
@@ -6247,7 +6279,20 @@ mod short_lived_credentials_tests {
     }
 
     #[test]
-    fn start_owner_dial_replacement_revokes_old_capability_token() {
+    fn owner_socket_replacement_revokes_old_capability_token() {
+        use std::os::unix::net::UnixStream;
+
+        let dir = std::env::temp_dir().join(format!(
+            "oab-owner-sock-repl-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sock = dir.join("oab-computer/owner.sock");
+        std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        let pass =
+            crate::owner_passphrase::init(&dir.join("oab-computer/owner.passphrase")).unwrap();
+
         let policy = Arc::new(
             AuthPolicy::new(
                 Some("bootstrap-secret".to_string()),
@@ -6259,9 +6304,18 @@ mod short_lived_credentials_tests {
         let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
         let sessions = Arc::new(McpSessions::default());
         let table = Arc::new(OwnerTable::default());
-        let runtime = "wss://runtime.example.test/ws";
+        let pairing = Arc::new(owner_auth::PairingCodeTable::default());
+        crate::owner_socket::serve_at_dialing(
+            &sock,
+            table.clone(),
+            pairing,
+            Some(registry.clone()),
+            policy.session_store.clone(),
+        )
+        .unwrap();
+
+        let runtime = "wss://127.0.0.1:9/ws";
         let session = "sess-owner-repl";
-        let now = now_epoch_secs();
 
         // 1. Mint session token and create incumbent grant via POST /attach
         let session_tok = policy
@@ -6311,74 +6365,123 @@ mod short_lived_credentials_tests {
         );
         assert_eq!(ok_code, 200, "incumbent capability token must work on /mcp");
 
-        // 2. Replace incumbent grant via start_owner_dial_with_principal
-        let new_id = "owner-repl-2";
-        let deadline = now + 300;
-        assert!(table.insert(crate::attach::owner_table::OwnerRow {
-            id: new_id.to_string(),
-            session: session.to_string(),
-            secret: "owner-slot-secret".to_string(),
-            expires_at_epoch_secs: deadline,
-            target: owner_auth::OwnerRuntimeTarget::Literal,
-        }));
-        let new_cap = policy
-            .session_store
-            .mint_attach_capability_for_generation(
-                crate::auth::AttachCapabilityScope {
-                    session: session.to_string(),
-                    grant_id: new_id.to_string(),
-                    profile: "owner".to_string(),
-                    runtime: runtime.to_string(),
-                },
-                "alice@example.com",
-                deadline,
-                Some(policy.session_store.current_generation()),
-            )
-            .unwrap();
-        let created2 = json!({
-            "id": new_id,
-            "profile": "owner",
-            "session": session,
+        // 2. Replace incumbent grant through the real owner Unix socket -> http::start_owner_dial
+        let owner_body = json!({
             "runtime": runtime,
-            "computer_id": "test-linux",
-            "expires_in_secs": 300,
-        });
-        start_owner_dial_with_principal(
-            &registry,
-            &table,
-            &created2,
-            now,
-            "alice@example.com",
-            Some(&policy.session_store),
-        )
-        .unwrap();
+            "session": session,
+            "secret": "owner-slot-secret",
+            "ttl_secs": 300,
+            "passphrase": pass,
+        })
+        .to_string();
+        let mut conn = UnixStream::connect(&sock).unwrap();
+        let req = format!(
+            "POST {} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{owner_body}",
+            crate::owner_socket::ROUTE,
+            owner_body.len()
+        );
+        conn.write_all(req.as_bytes()).unwrap();
+        let mut answer = String::new();
+        conn.read_to_string(&mut answer).unwrap();
+        let sock_status: u16 = answer
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        assert_eq!(sock_status, 201, "owner socket response: {answer}");
 
-        // 3. Old capability token must be rejected immediately on /mcp; new token works
+        // 3. Old capability token must be revoked immediately and rejected on /mcp with 401
         assert!(
             policy.session_store.verify(&cap_tok1).is_none(),
-            "replaced incumbent capability token must be revoked immediately"
+            "replaced incumbent capability token must be revoked immediately by owner socket"
         );
-        let (old_code, _) = exchange(
-            &mcp_req(&cap_tok1),
-            registry.clone(),
-            policy.clone(),
-            &sessions,
-            &table,
-        );
+        let (old_code, _) = exchange(&mcp_req(&cap_tok1), registry, policy, &sessions, &table);
         assert_eq!(
             old_code, 401,
             "replaced incumbent capability token must be rejected on /mcp"
         );
-        let (new_code, _) = exchange(
-            &mcp_req(&new_cap.token),
-            registry,
-            policy,
-            &sessions,
-            &table,
-        );
-        assert_eq!(
-            new_code, 200,
-            "new owner capability token must work on /mcp"
-        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_session_end_revokes_capability_token() {
+        for (code_label, reason) in [
+            ("4002", "runtime closed session (4002)"),
+            ("4004", "runtime closed session (4004)"),
+            ("4010", "runtime closed session (4010)"),
+        ] {
+            let policy = Arc::new(
+                AuthPolicy::new(
+                    Some("bootstrap-secret".to_string()),
+                    vec!["alice@example.com".to_string()],
+                    false,
+                )
+                .unwrap(),
+            );
+            let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+            let sessions = Arc::new(McpSessions::default());
+            let table = Arc::new(OwnerTable::default());
+            let session_tok = policy
+                .session_store
+                .mint_session("alice@example.com", None)
+                .unwrap()
+                .token;
+            let attach_body = json!({
+                "runtime": "wss://127.0.0.1:9/ws",
+                "session": format!("sess-end-{code_label}"),
+                "profile": "observe",
+                "ttl_secs": 300,
+                "secret": "runtime-slot-secret",
+                "computer_id": "test-linux",
+            })
+            .to_string();
+            let attach_req = format!(
+                "POST /attach HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {session_tok}\r\nTailscale-User-Login: alice@example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                attach_body.len(),
+                attach_body
+            );
+            let (code, body) = exchange(
+                &attach_req,
+                registry.clone(),
+                policy.clone(),
+                &sessions,
+                &table,
+            );
+            assert_eq!(code, 202, "attach body: {body}");
+            let created: Value = serde_json::from_str(&body).unwrap();
+            let grant_id = created["id"].as_str().unwrap().to_string();
+            let cap_tok = created["capability_token"].as_str().unwrap().to_string();
+
+            let tools_list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+            let mcp_req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {cap_tok}\r\nTailscale-User-Login: alice@example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                tools_list.len(),
+                tools_list
+            );
+            let (ok_code, _) = exchange(
+                &mcp_req,
+                registry.clone(),
+                policy.clone(),
+                &sessions,
+                &table,
+            );
+            assert_eq!(
+                ok_code, 200,
+                "{code_label}: capability token must work before session end"
+            );
+
+            // Runtime session end (4002/4004/4010) calls set_ended -> revokes capability token.
+            crate::attach::set_ended(&registry, &grant_id, reason);
+
+            assert!(
+                policy.session_store.verify(&cap_tok).is_none(),
+                "{code_label}: capability token must be revoked immediately on session end"
+            );
+            let (after_code, _) = exchange(&mcp_req, registry, policy, &sessions, &table);
+            assert_eq!(
+                after_code, 401,
+                "{code_label}: capability token must return 401 on /mcp after session end"
+            );
+        }
     }
 }
