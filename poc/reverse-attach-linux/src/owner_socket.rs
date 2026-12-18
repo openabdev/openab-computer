@@ -27,6 +27,7 @@ use crate::attach::owner_auth::{
 use crate::attach::owner_table::{OwnerRow, OwnerTable};
 use crate::attach::Registry;
 use crate::attach::{new_grant_id, now_epoch_secs, valid_session};
+use crate::auth::SessionTokenStore;
 use crate::owner_passphrase;
 
 /// The owner grant creation route on the owner socket.
@@ -58,7 +59,13 @@ pub(crate) fn socket_path() -> Option<PathBuf> {
 /// not a socket is refused and left alone.
 #[cfg(test)]
 pub(crate) fn serve_at(path: &Path, table: Arc<OwnerTable>) -> io::Result<()> {
-    serve_at_dialing(path, table, Arc::new(PairingCodeTable::default()), None)
+    serve_at_dialing(
+        path,
+        table,
+        Arc::new(PairingCodeTable::default()),
+        None,
+        Arc::new(SessionTokenStore::default()),
+    )
 }
 
 #[cfg(test)]
@@ -67,7 +74,13 @@ pub(crate) fn serve_at_with_pairing(
     table: Arc<OwnerTable>,
     pairing_codes: Arc<PairingCodeTable>,
 ) -> io::Result<()> {
-    serve_at_dialing(path, table, pairing_codes, None)
+    serve_at_dialing(
+        path,
+        table,
+        pairing_codes,
+        None,
+        Arc::new(SessionTokenStore::default()),
+    )
 }
 
 /// `serve_at`, and with a registry every created owner row is also registered and dialled through the
@@ -77,6 +90,7 @@ pub(crate) fn serve_at_dialing(
     table: Arc<OwnerTable>,
     pairing_codes: Arc<PairingCodeTable>,
     registry: Option<Registry>,
+    session_store: Arc<SessionTokenStore>,
 ) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::DirBuilder::new()
@@ -112,9 +126,17 @@ pub(crate) fn serve_at_dialing(
             let table = table.clone();
             let pairing_codes = pairing_codes.clone();
             let registry = registry.clone();
+            let session_store = session_store.clone();
             let verifier = verifier.clone();
             thread::spawn(move || {
-                let _ = handle(conn, &table, &pairing_codes, registry.as_ref(), &verifier);
+                let _ = handle(
+                    conn,
+                    &table,
+                    &pairing_codes,
+                    registry.as_ref(),
+                    &session_store,
+                    &verifier,
+                );
             });
         }
     });
@@ -140,6 +162,7 @@ fn handle(
     table: &Arc<OwnerTable>,
     pairing_codes: &Arc<PairingCodeTable>,
     registry: Option<&Registry>,
+    session_store: &Arc<SessionTokenStore>,
     verifier: &Path,
 ) -> io::Result<()> {
     conn.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -163,7 +186,9 @@ fn handle(
             let now = now_epoch_secs();
             let (status, reason, answer) = create_grant(table, &body, now);
             if let (201, Some(registry)) = (status, registry) {
-                if let Err(e) = crate::http::start_owner_dial(registry, table, &answer, now) {
+                if let Err(e) =
+                    crate::http::start_owner_dial(registry, table, session_store, &answer, now)
+                {
                     let body = json!({ "error": format!("owner grant not started: {e}") });
                     return write_response(
                         &mut conn,

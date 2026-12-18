@@ -231,6 +231,7 @@ impl Client {
                 last_connected_at: None,
                 redial_in_secs: None,
                 secret: "s".to_string(),
+                capability_store: None,
             },
         );
         let grant = DialGrant {

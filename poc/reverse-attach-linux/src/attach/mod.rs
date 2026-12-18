@@ -48,6 +48,8 @@ pub(crate) struct GrantInfo {
     /// The attach secret this grant dials with. Held so the grant can be
     /// persisted and resumed after a restart (#12); never in `grant_json`.
     pub(crate) secret: String,
+    /// In-memory session/capability store to revoke capability tokens immediately when the grant ends.
+    pub(crate) capability_store: Option<Arc<crate::auth::SessionTokenStore>>,
 }
 
 pub(crate) type Registry = Arc<Mutex<HashMap<String, GrantInfo>>>;
@@ -132,12 +134,22 @@ pub(crate) fn set_reconnecting(
 }
 
 pub(crate) fn set_ended(registry: &Registry, grant_id: &str, reason: &str) {
-    if let Ok(mut map) = registry.lock() {
-        if let Some(g) = map.get_mut(grant_id) {
-            g.state = "ended".to_string();
-            g.ended = Some(reason.to_string());
-            g.redial_in_secs = None;
+    let capability_store = {
+        if let Ok(mut map) = registry.lock() {
+            if let Some(g) = map.get_mut(grant_id) {
+                g.state = "ended".to_string();
+                g.ended = Some(reason.to_string());
+                g.redial_in_secs = None;
+                g.capability_store.take()
+            } else {
+                None
+            }
+        } else {
+            None
         }
+    };
+    if let Some(store) = capability_store {
+        store.revoke_grant(grant_id);
     }
     // A terminal grant must not be resumed after a restart.
     store::save(registry);
@@ -374,6 +386,7 @@ mod conformance {
                 last_connected_at: Some(epoch),
                 redial_in_secs: Some(5),
                 secret: "s".into(),
+                capability_store: None,
             };
             let v = grant_json(&grant);
             if v["last_connected_at"] != Value::String(want_iso.to_string()) {

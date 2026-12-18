@@ -81,7 +81,7 @@ See also the Phases 2–3 design note: [`short-lived-credentials.md`](../designs
 
 1. **Short-lived session tokens (`POST /auth/token`, Phase 2):** When a static bearer is configured (`--token` / `--token-file` or `MCP_TOKEN` / `MCP_TOKEN_FILE`), it acts strictly as a **bootstrap credential** for `POST /auth/token`. Both checks (bootstrap bearer + first-hand `tailscale whois` / `--allow-login`) must pass before `SessionTokenStore` (`SessionTokenStore.swift`, `auth.rs`) mints a 256-bit opaque session token (64 lowercase hex chars, default `900` s TTL, max `3600` s or `MCP_SESSION_MAX_TTL_SECS`, clamping the default to `min(900, max)` and ignoring invalid/`< 1` values). Only the SHA-256 digest, owning principal, scope, expiry, and daemon generation are kept in memory; plaintext is returned once and never stored.
 2. **Data-plane separation & revocation:** Data-plane endpoints (`/mcp`, `/attach`, `/connect-room`) accept only active minted tokens matched by principal and constant-time digest, and reject the raw bootstrap credential with `401 Unauthorized`. `DELETE /auth/token` revokes the caller's current session token. Rotating the bootstrap file via `oab-computer rotate-token` bumps the daemon's token generation on the next live-reload check (and rejects any in-flight mint authenticated under the prior generation), immediately revoking all prior-generation minted tokens. Restarting the daemon clears the in-memory store, and legitimate clients transparently re-mint at `POST /auth/token`.
-3. **Scoped `/attach` capability tokens (Phase 3):** Planned separately from Phase 2; see [`short-lived-credentials.md`](../designs/short-lived-credentials.md).
+3. **Scoped `/attach` capability tokens (Phase 3, #427):** Both macOS (Swift) and Linux (Rust) mint an opaque 256-bit capability token bound to `AttachCapabilityScope` (`session`, `grant_id`, `profile`, `runtime`) **atomically before** replacing any incumbent grant, committing the new grant, or spawning the dial loop (closing PR #418 Round 2 F9). Minting rejects already-expired deadlines (`expires_at <= now`, closing F5) and generation mismatches after bootstrap rotation. The plaintext token is returned **once** on the `202 Accepted` creation response (alongside `capability_scope`, `capability_expires_in_secs`, `capability_expires_at`), is never stored on disk, and is never emitted on `GET /attach` or `GET /attach/{id}`. Presenting a capability token restricts HTTP routes strictly to `GET /attach/{grant_id}`, `DELETE /attach/{grant_id}`, `DELETE /auth/token` (self-revoke), and `/mcp` scoped to `profile` (`observe` sees only `sys_info`/`screenshot`; `owner` keeps full tools). Calling `DELETE /attach/{grant_id}`, replacing the grant for `(runtime, session)` (including via the Linux owner Unix socket `POST /owner/grant`), ending the grant when the runtime closes the session (Linux `set_ended` on `4002`/`4004`/`4010`/deadline/terminal stop), grant expiry sweep (macOS), or rotating the bootstrap file invalidates the capability token immediately via `revoke_grant` / `revokeGrant`. **Enforcement key note:** `grant_id` is the runtime enforcement key; `session` and `runtime` inside `AttachCapabilityScope` are descriptive fields (HTTP routes such as `/mcp` do not carry `session`/`runtime` headers). Shared conformance vectors live in `conformance/attach_capability_vectors.json`; its `bindingCases` verify the `matches_binding` / `matchesBinding` helper's value semantics only.
 
 ### Minting flow (bootstrap → WhoIs → short-lived token)
 
@@ -119,6 +119,65 @@ stateDiagram-v2
     active --> expired: TTL elapses (900s default, 3600s max)
     active --> revoked: Generation bump (rotate-token live reload)
     active --> revoked: Explicit revoke (DELETE /auth/token)
+    active --> revoked: Daemon restart (in-memory store cleared)
+    expired --> [*]
+    revoked --> [*]
+```
+
+### Phase 3 `/attach` capability token minting flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client (Session Token / Pairing Code)
+    participant D as oab-computer (Swift / Rust)
+    participant S as SessionTokenStore (In-Memory SHA-256)
+    participant R as Attach Registry & Dial Loop
+
+    C->>D: POST /attach (runtime, session, profile, ttl_secs)
+    D->>D: Validate request, profile, lease cap & mint slot
+    D->>S: Pre-mint capability (session, grant_id, profile, runtime, expires_at, gen)
+    alt expires_at <= now or generation bumped
+        S-->>D: Reject (400 / 401)
+        D-->>C: Error (no grant committed, no dial started)
+    else Pre-mint succeeded
+        S-->>D: Minted capability token (SHA-256 stored)
+        D->>S: revoke_grant(old_id) if replacing (runtime, session)
+        D->>R: Commit grant & start reverse-attach dial
+        Note over D,S: On commit/start failure, rollback calls revoke_grant(grant_id)
+        D-->>C: 202 Accepted { ...grant, capability_token, capability_scope, ... }
+    end
+
+    C->>D: POST /mcp (Authorization: Bearer <capability_token>)
+    D->>S: Verify sha256, expiry, generation & principal
+    S-->>D: Verified AttachCapabilityScope
+    D-->>C: 200 OK (tools/list & tools/call filtered to scope.profile)
+
+    C->>D: GET /attach/{other_id} or GET /attach or POST /attach
+    D-->>C: 403 Forbidden (outside capability scope)
+
+    C->>D: DELETE /attach/{grant_id}
+    D->>R: Remove grant & cancel dial
+    D->>S: revoke_grant(grant_id) immediately
+    D-->>C: 204 No Content
+
+    C->>D: GET /attach/{grant_id} (Authorization: Bearer <capability_token>)
+    D-->>C: 401 Unauthorized (immediately invalidated)
+```
+
+### Phase 3 capability token lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> pre_minted: Pre-minted before grant commit (F9 atomic)
+    pre_minted --> active: Grant committed & dial started
+    pre_minted --> revoked: Commit/start failed (rollback revoke_grant)
+    active --> expired: Grant deadline reached (expires_at <= now)
+    active --> revoked: DELETE /attach/{grant_id} (revoke_grant)
+    active --> revoked: Grant replaced for same (runtime, session) incl. owner socket
+    active --> revoked: Runtime session ended (Linux set_ended on 4002/4004/4010/deadline)
+    active --> revoked: Generation bump (rotate-token live reload)
+    active --> revoked: Explicit self-revoke (DELETE /auth/token)
     active --> revoked: Daemon restart (in-memory store cleared)
     expired --> [*]
     revoked --> [*]

@@ -27,6 +27,7 @@ fn grant_json_never_carries_the_attach_secret() {
             last_connected_at: None,
             redial_in_secs: None,
             secret: CANARY.to_string(),
+            capability_store: None,
         };
         let body = grant_json(&g);
         assert!(

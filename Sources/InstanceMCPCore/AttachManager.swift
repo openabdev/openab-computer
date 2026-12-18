@@ -297,6 +297,25 @@ public actor AttachManager {
     nonisolated let ownerTable = OwnerTable()
     /// Test seam: runs inside `revoke` right after an owner row is removed and before anything is closed.
     private var afterOwnerRowRemoved: (@Sendable (String) -> Void)?
+    private let grantRevokedHook = GrantRevokedHookBox()
+
+    final class GrantRevokedHookBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var hook: (@Sendable (String) -> Void)?
+
+        func set(_ hook: (@Sendable (String) -> Void)?) {
+            lock.withLock { self.hook = hook }
+        }
+
+        func invoke(_ grantId: String) {
+            let current = lock.withLock { hook }
+            current?(grantId)
+        }
+    }
+
+    nonisolated func setOnGrantRevoked(_ hook: (@Sendable (String) -> Void)?) {
+        grantRevokedHook.set(hook)
+    }
 
     public init(server: MCPServer,
                 ownerGate: OwnerPresenceGate = DenyingOwnerGate(),
@@ -410,7 +429,22 @@ public actor AttachManager {
 
     @discardableResult
     public func create(_ req: Request, principal: String) async throws -> Grant {
-        try await admit(req, principal: principal, local: false)
+        try await admit(req, principal: principal, local: false).grant
+    }
+
+    /// Creates a grant and atomically pre-mints its scoped `/attach` capability token before
+    /// replacing any incumbent grant, committing to storage, or starting the dial loop.
+    public func createWithCapability(
+        _ req: Request,
+        principal: String,
+        mint: @escaping @Sendable (AttachCapabilityScope, TimeInterval) throws -> SessionTokenStore.MintedToken
+    ) async throws -> (grant: Grant, capability: SessionTokenStore.MintedToken) {
+        let result = try await admit(req, principal: principal, local: false, mintCapability: mint)
+        guard let capability = result.capability else {
+            grantRevokedHook.invoke(result.grant.id)
+            throw Failure.badRequest("capability token was not minted")
+        }
+        return (result.grant, capability)
     }
 
     /// Owner grants are created only from this machine's own UI (the menu bar grant row) or by
@@ -418,7 +452,7 @@ public actor AttachManager {
     /// presence check runs before any mint, dial, table insert, or pairing code issuance.
     @discardableResult
     public func createOwner(_ req: Request, principal: String) async throws -> Grant {
-        try await admit(req, principal: principal, local: true)
+        try await admit(req, principal: principal, local: true).grant
     }
 
     /// Generates a memory-only, single-use pairing code after passing local owner presence check (#332).
@@ -478,6 +512,29 @@ public actor AttachManager {
     /// single-use code cannot be redeemed twice across actor suspension points.
     @discardableResult
     public func redeemOwnerPairingCode(_ code: String, request req: Request, principal: String) async throws -> Grant {
+        try await redeemOwnerPairingCodeInner(code, request: req, principal: principal, mintCapability: nil).grant
+    }
+
+    public func redeemOwnerPairingCodeWithCapability(
+        _ code: String,
+        request req: Request,
+        principal: String,
+        mint: @escaping @Sendable (AttachCapabilityScope, TimeInterval) throws -> SessionTokenStore.MintedToken
+    ) async throws -> (grant: Grant, capability: SessionTokenStore.MintedToken) {
+        let result = try await redeemOwnerPairingCodeInner(code, request: req, principal: principal, mintCapability: mint)
+        guard let capability = result.capability else {
+            grantRevokedHook.invoke(result.grant.id)
+            throw Failure.badRequest("capability token was not minted")
+        }
+        return (result.grant, capability)
+    }
+
+    private func redeemOwnerPairingCodeInner(
+        _ code: String,
+        request req: Request,
+        principal: String,
+        mintCapability: (@Sendable (AttachCapabilityScope, TimeInterval) throws -> SessionTokenStore.MintedToken)?
+    ) async throws -> (grant: Grant, capability: SessionTokenStore.MintedToken?) {
         let now = clock()
         sweepExpiredPairingCodes(now: now)
         guard !code.isEmpty,
@@ -499,16 +556,22 @@ public actor AttachManager {
                                computerId: req.computerId, legacySlot: req.legacySlot)
         inFlightPairingCodes.insert(code)
         defer { inFlightPairingCodes.remove(code) }
-        let grant = try await admit(ownerReq, principal: principal, local: true, presenceAlreadyVerified: true)
+        let result = try await admit(ownerReq, principal: principal, local: true, presenceAlreadyVerified: true, mintCapability: mintCapability)
         pairingCodes.removeValue(forKey: code)
-        return grant
+        return result
     }
 
     private func sweepExpiredPairingCodes(now: Date) {
         pairingCodes = pairingCodes.filter { $0.value.expiresAt > now }
     }
 
-    private func admit(_ req: Request, principal: String, local: Bool, presenceAlreadyVerified: Bool = false) async throws -> Grant {
+    private func admit(
+        _ req: Request,
+        principal: String,
+        local: Bool,
+        presenceAlreadyVerified: Bool = false,
+        mintCapability: (@Sendable (AttachCapabilityScope, TimeInterval) throws -> SessionTokenStore.MintedToken)? = nil
+    ) async throws -> (grant: Grant, capability: SessionTokenStore.MintedToken?) {
         // One source of truth: the caller supplies the raw runtime string, and
         // `admit` parses it once here so validation, minting, dialing and
         // persistence all operate on the same runtime.
@@ -612,6 +675,28 @@ public actor AttachManager {
             ownerTable.remove(id)
             throw error
         }
+        // Atomically pre-mint the scoped capability token BEFORE replacing any incumbent grant,
+        // committing to the owner table, persisting, or starting the dial loop (PR #418 R2 F9).
+        var mintedCapability: SessionTokenStore.MintedToken?
+        if let mintCapability {
+            let scope = AttachCapabilityScope(
+                session: req.session,
+                grantId: id,
+                profile: profile,
+                runtime: runtimeURL.absoluteString
+            )
+            let remaining = expiresAt.timeIntervalSince(clock())
+            guard remaining > 0 else {
+                ownerTable.remove(id)
+                throw SessionTokenStore.MintError.expiredCapability
+            }
+            do {
+                mintedCapability = try mintCapability(scope, remaining)
+            } catch {
+                ownerTable.remove(id)
+                throw error
+            }
+        }
         // Replace any grant for the same target. This runs before the commit: a suspension after the commit would
         // let a revoke miss the grant, which is not registered until startClient.
         for (oldID, g) in grants where g.runtime == runtimeURL && g.session == req.session {
@@ -621,6 +706,7 @@ public actor AttachManager {
             // Bind the secret to the pending row. Nil means a revoke removed the row during the mint: the secret is
             // dropped here, and nothing is started or persisted.
             guard ownerTable.commit(id, secret: secret, expiresAt: expiresAt, now: clock()) != nil else {
+                grantRevokedHook.invoke(id)
                 throw Failure.revokedDuringCreate
             }
         }
@@ -645,7 +731,7 @@ public actor AttachManager {
             notifier.ownerGrantEvent("created", principal: principal, profile: profile.rawValue,
                                      session: req.session, runtimeHost: runtimeURL.host ?? "?")
         }
-        return started
+        return (started, mintedCapability)
     }
 
     /// Owner creation, first half: a pending row with no secret yet, so a revoke during the mint can find it.
@@ -737,6 +823,7 @@ public actor AttachManager {
     /// commits. Only then do we drop the grant and close its socket and calls, which the lock does not cover.
     public func revoke(_ id: String, reason: String = "revoked") async {
         let ownerRow = ownerTable.remove(id)
+        grantRevokedHook.invoke(id)
         if ownerRow != nil, let hook = afterOwnerRowRemoved { hook(id) }
         guard let g = grants.removeValue(forKey: id) else {
             if ownerRow != nil { log("grant \(id.prefix(8)) \(reason) before it was attached") }

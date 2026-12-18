@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -149,7 +149,7 @@ pub(crate) fn rotate_token_file(path: &Path) -> Result<(), String> {
 pub(crate) struct AuthPolicy {
     token: RwLock<Option<String>>,
     token_file: Option<TokenFileWatcher>,
-    pub(crate) session_store: SessionTokenStore,
+    pub(crate) session_store: Arc<SessionTokenStore>,
     // Retained for #[cfg(test)] conformance/auth_vectors.json (shared with Swift); always empty/false in from_env().
     allow_logins: Vec<String>,
     insecure_local: bool,
@@ -245,7 +245,7 @@ impl AuthPolicy {
         Ok(AuthPolicy {
             token: RwLock::new(token),
             token_file,
-            session_store: SessionTokenStore::default(),
+            session_store: Arc::new(SessionTokenStore::default()),
             allow_logins,
             insecure_local,
             serve_identity,
@@ -599,14 +599,72 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 // Short-lived session & capability tokens (openabdev/openab-computer#292 Phases 2-3)
 // ---------------------------------------------------------------------------
 
+/// Scoped capability binding for a minted `/attach` token (openabdev/openab-computer#427).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttachCapabilityScope {
+    pub(crate) session: String,
+    pub(crate) grant_id: String,
+    pub(crate) profile: String,
+    pub(crate) runtime: String,
+}
+
+impl AttachCapabilityScope {
+    /// Whether this capability token may invoke the given HTTP method and path.
+    /// Scoped strictly to its own `/attach/{grant_id}` (`GET`/`DELETE`), `/mcp` (filtered by
+    /// `profile`), and self-revocation (`DELETE /auth/token`).
+    pub(crate) fn allows_route(&self, method: &str, path: &str) -> bool {
+        if path == "/mcp" {
+            return true;
+        }
+        if path == "/auth/token" && method == "DELETE" {
+            return true;
+        }
+        let Some(rest) = path.strip_prefix("/attach/") else {
+            return false;
+        };
+        if rest.is_empty() || rest.contains('/') {
+            return false;
+        }
+        rest == self.grant_id && matches!(method, "GET" | "DELETE")
+    }
+
+    /// Whether a tool name is permitted under this capability scope's profile.
+    #[cfg(test)]
+    pub(crate) fn allows_tool(&self, name: &str) -> bool {
+        crate::mcp::local_tool_allowed(name, &self.profile)
+            || crate::mcp::upstream_tool_allowed(name, &self.profile)
+    }
+
+    /// Whether this capability scope matches the expected `(session, runtime)` binding.
+    /// Fails closed on any mismatch or empty value.
+    #[cfg(test)]
+    pub(crate) fn matches_binding(&self, session: &str, runtime: &str) -> bool {
+        !session.is_empty()
+            && !runtime.is_empty()
+            && self.session == session
+            && self.runtime == runtime
+    }
+
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "session": self.session,
+            "grant_id": self.grant_id,
+            "profile": self.profile,
+            "runtime": self.runtime,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TokenScope {
     Session,
+    AttachCapability(AttachCapabilityScope),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MintError {
     InvalidTtl(String),
+    ExpiredCapability,
     GenerationMismatch,
 }
 
@@ -617,6 +675,7 @@ pub(crate) struct MintedToken {
     pub(crate) expires_at_epoch_secs: u64,
     pub(crate) principal: String,
     pub(crate) generation: u64,
+    pub(crate) scope: TokenScope,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -698,8 +757,49 @@ impl SessionTokenStore {
         self.mint_session_for_generation(principal, ttl_secs, None)
             .map_err(|e| match e {
                 MintError::InvalidTtl(msg) => msg,
+                MintError::ExpiredCapability => {
+                    "capability token expires_at must be in the future".to_string()
+                }
                 MintError::GenerationMismatch => "bootstrap token rotated during mint".to_string(),
             })
+    }
+
+    /// Mints a scoped capability token bound to a single `/attach` grant.
+    /// Fails fast if `expires_at_epoch_secs <= now` or if generation changed since `expected_generation`.
+    pub(crate) fn mint_attach_capability_for_generation(
+        &self,
+        scope: AttachCapabilityScope,
+        principal: &str,
+        expires_at_epoch_secs: u64,
+        expected_generation: Option<u64>,
+    ) -> Result<MintedToken, MintError> {
+        self.mint_attach_capability_at(
+            scope,
+            principal,
+            expires_at_epoch_secs,
+            Self::now_secs(),
+            expected_generation,
+        )
+    }
+
+    pub(crate) fn mint_attach_capability_at(
+        &self,
+        scope: AttachCapabilityScope,
+        principal: &str,
+        expires_at_epoch_secs: u64,
+        now_secs: u64,
+        expected_generation: Option<u64>,
+    ) -> Result<MintedToken, MintError> {
+        if expires_at_epoch_secs <= now_secs {
+            return Err(MintError::ExpiredCapability);
+        }
+        self.insert_at_expected_generation(
+            principal,
+            TokenScope::AttachCapability(scope),
+            expires_at_epoch_secs,
+            now_secs,
+            expected_generation,
+        )
     }
 
     pub(crate) fn mint_session_for_generation(
@@ -749,6 +849,7 @@ impl SessionTokenStore {
         let token = generate_hex_token();
         let digest = sha256_bytes(token.as_bytes());
 
+        let scope_for_return = scope.clone();
         let gen_num = {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let gen_num = guard.generation;
@@ -779,6 +880,7 @@ impl SessionTokenStore {
             expires_at_epoch_secs,
             principal: principal.to_string(),
             generation: gen_num,
+            scope: scope_for_return,
         })
     }
 
@@ -824,6 +926,20 @@ impl SessionTokenStore {
             .entries
             .retain(|e| !constant_time_eq(&candidate, &e.digest));
         guard.entries.len() < before
+    }
+
+    /// Immediately revokes all capability tokens bound to `grant_id`.
+    pub(crate) fn revoke_grant(&self, grant_id: &str) -> usize {
+        if grant_id.is_empty() {
+            return 0;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let before = guard.entries.len();
+        guard.entries.retain(|e| match &e.scope {
+            TokenScope::AttachCapability(scope) => scope.grant_id != grant_id,
+            TokenScope::Session => true,
+        });
+        before - guard.entries.len()
     }
 
     /// Bumps the daemon token generation and clears all prior-generation tokens.
@@ -1314,5 +1430,178 @@ mod session_store_tests {
             large.verify(&carol.token).is_some(),
             "mallory flood at 2048 cap must not evict carol's active session"
         );
+    }
+}
+
+#[cfg(test)]
+mod attach_capability_conformance {
+    //! `conformance/attach_capability_vectors.json` — shared with Swift `AttachCapabilityTokenTests`.
+    use super::*;
+    use serde_json::Value;
+
+    const VECTORS: &str = include_str!("../../../conformance/attach_capability_vectors.json");
+
+    #[test]
+    fn shared_attach_capability_vectors_match() {
+        let doc: Value =
+            serde_json::from_str(VECTORS).expect("parse attach_capability_vectors.json");
+
+        // 1. Route scope vectors
+        for case in doc["routeCases"].as_array().expect("routeCases array") {
+            let name = case["name"].as_str().unwrap_or("?");
+            let scope_val = &case["scope"];
+            let scope = AttachCapabilityScope {
+                session: scope_val["session"].as_str().unwrap().to_string(),
+                grant_id: scope_val["grant_id"].as_str().unwrap().to_string(),
+                profile: scope_val["profile"].as_str().unwrap().to_string(),
+                runtime: scope_val["runtime"].as_str().unwrap().to_string(),
+            };
+            let method = case["method"].as_str().unwrap();
+            let path = case["path"].as_str().unwrap();
+            let expected = case["expectedAllow"].as_bool().unwrap();
+            assert_eq!(
+                scope.allows_route(method, path),
+                expected,
+                "routeCase {name}"
+            );
+        }
+
+        // 2. Tool scope vectors
+        for case in doc["toolCases"].as_array().expect("toolCases array") {
+            let profile = case["profile"].as_str().unwrap();
+            let scope = AttachCapabilityScope {
+                session: "sess-test".to_string(),
+                grant_id: "grant-test".to_string(),
+                profile: profile.to_string(),
+                runtime: "wss://runtime.example.test/ws".to_string(),
+            };
+            for tool in case["allowed"].as_array().unwrap() {
+                let name = tool.as_str().unwrap();
+                assert!(scope.allows_tool(name), "{profile} should allow {name}");
+            }
+            for tool in case["denied"].as_array().unwrap() {
+                let name = tool.as_str().unwrap();
+                assert!(!scope.allows_tool(name), "{profile} should deny {name}");
+            }
+        }
+
+        // 3. Lifecycle & revocation vectors
+        for case in doc["lifecycleCases"]
+            .as_array()
+            .expect("lifecycleCases array")
+        {
+            let name = case["name"].as_str().unwrap_or("?");
+            let store = SessionTokenStore::new(900, 3600, 32);
+            let now = 1_700_000_000u64;
+            let scope1 = AttachCapabilityScope {
+                session: "sess-1".to_string(),
+                grant_id: "grant-1".to_string(),
+                profile: "observe".to_string(),
+                runtime: "wss://runtime.example.test/ws".to_string(),
+            };
+            let scope2 = AttachCapabilityScope {
+                session: "sess-2".to_string(),
+                grant_id: "grant-2".to_string(),
+                profile: "observe".to_string(),
+                runtime: "wss://runtime.example.test/ws".to_string(),
+            };
+
+            if let Some(offset) = case.get("expiresOffsetSecs").and_then(Value::as_i64) {
+                let deadline = (now as i64 + offset) as u64;
+                if case.get("expectedMint").and_then(Value::as_str) == Some("expired_capability") {
+                    assert_eq!(
+                        store
+                            .mint_attach_capability_at(
+                                scope1,
+                                "alice@example.com",
+                                deadline,
+                                now,
+                                None
+                            )
+                            .unwrap_err(),
+                        MintError::ExpiredCapability,
+                        "lifecycleCase {name}"
+                    );
+                } else {
+                    let minted = store
+                        .mint_attach_capability_at(scope1, "alice@example.com", deadline, now, None)
+                        .expect("expected mint ok");
+                    assert!(
+                        store.verify_at(&minted.token, now).is_some(),
+                        "lifecycleCase {name}"
+                    );
+                    if let Some(verify_offset) =
+                        case.get("verifyAtOffsetSecs").and_then(Value::as_i64)
+                    {
+                        let check_at = (now as i64 + verify_offset) as u64;
+                        let expected_valid = case
+                            .get("expectedVerifyAtDeadline")
+                            .and_then(Value::as_bool)
+                            .unwrap();
+                        assert_eq!(
+                            store.verify_at(&minted.token, check_at).is_some(),
+                            expected_valid,
+                            "lifecycleCase {name}"
+                        );
+                    }
+                }
+            } else if let Some(action) = case.get("action").and_then(Value::as_str) {
+                let target_id = case["targetGrantId"].as_str().unwrap_or("grant-1");
+                let session =
+                    store.insert_at("alice@example.com", TokenScope::Session, now + 600, now);
+                let cap1 = store
+                    .mint_attach_capability_at(scope1, "alice@example.com", now + 600, now, None)
+                    .unwrap();
+                let cap2 = store
+                    .mint_attach_capability_at(scope2, "alice@example.com", now + 600, now, None)
+                    .unwrap();
+                match action {
+                    "revoke_grant" => {
+                        assert_eq!(store.revoke_grant(target_id), 1, "lifecycleCase {name}")
+                    }
+                    "bump_generation" => {
+                        let _ = store.bump_generation();
+                    }
+                    other => panic!("unknown action {other}"),
+                }
+                assert_eq!(
+                    store.verify_at(&cap1.token, now).is_some(),
+                    case["expectedTargetValid"].as_bool().unwrap(),
+                    "lifecycleCase {name}"
+                );
+                assert_eq!(
+                    store.verify_at(&cap2.token, now).is_some(),
+                    case["expectedOtherValid"].as_bool().unwrap(),
+                    "lifecycleCase {name}"
+                );
+                assert_eq!(
+                    store.verify_at(&session.token, now).is_some(),
+                    case["expectedSessionValid"].as_bool().unwrap(),
+                    "lifecycleCase {name}"
+                );
+            } else {
+                panic!("unhandled lifecycleCase {name}");
+            }
+        }
+
+        // 4. Session / runtime binding vectors (F2)
+        for case in doc["bindingCases"].as_array().expect("bindingCases array") {
+            let name = case["name"].as_str().unwrap_or("?");
+            let scope_val = &case["scope"];
+            let scope = AttachCapabilityScope {
+                session: scope_val["session"].as_str().unwrap().to_string(),
+                grant_id: scope_val["grant_id"].as_str().unwrap().to_string(),
+                profile: scope_val["profile"].as_str().unwrap().to_string(),
+                runtime: scope_val["runtime"].as_str().unwrap().to_string(),
+            };
+            let presented_session = case["presentedSession"].as_str().unwrap();
+            let presented_runtime = case["presentedRuntime"].as_str().unwrap();
+            let expected = case["expectedMatch"].as_bool().unwrap();
+            assert_eq!(
+                scope.matches_binding(presented_session, presented_runtime),
+                expected,
+                "bindingCase {name}"
+            );
+        }
     }
 }

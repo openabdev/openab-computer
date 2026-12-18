@@ -191,6 +191,7 @@ fn dial_loop_against_refusing_runtime(
             last_connected_at: None,
             redial_in_secs: None,
             secret: secret.to_string(),
+            capability_store: None,
         },
     );
     dial_loop(DialGrant {
@@ -393,6 +394,7 @@ fn wss_tls_failure_in_dial_loop_redials_and_ends_at_deadline() {
             last_connected_at: None,
             redial_in_secs: None,
             secret: "s3cret".to_string(),
+            capability_store: None,
         },
     );
     let grant = DialGrant {
