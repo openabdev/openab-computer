@@ -55,6 +55,8 @@ mod proc;
 mod procnet;
 #[cfg(test)]
 mod profile_conformance;
+#[cfg(test)]
+mod property_tests;
 mod run_record;
 mod schema_shape;
 mod signin;
