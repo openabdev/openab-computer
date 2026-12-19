@@ -81,8 +81,8 @@ final class PropertyTests: XCTestCase {
                 "100.128.0.0",
                 "126.255.255.255",
                 "128.0.0.1",
-                "10.0.0.1",
-                "192.168.1.1",
+                "198.51.100.1",
+                "203.0.113.1",
                 "192.0.2.1",
                 "8.8.8.8",
                 "0.0.0.0",
@@ -297,7 +297,7 @@ final class PropertyTests: XCTestCase {
 
     func testSessionTokenStoreRevocationStateMachineProperties() throws {
         let grantIds = ["g0", "g1", "g2", "g3", "g4"]
-        let principals = ["alice@example.test", "bob@example.test"]
+        let principals = ["alice@example.com", "bob@example.com"]
 
         for run in 0..<20 {
             let seed = Self.baseSeed ^ 0x3000 ^ UInt64(run)
@@ -411,17 +411,33 @@ final class PropertyTests: XCTestCase {
                             XCTFail("seed=0x\(String(seed, radix: 16)) step=\(step): live token idx=\(idx) grant=\(String(describing: t.grantId)) returned nil!\ntrace:\n\(trace.joined(separator: "\n"))")
                             return
                         }
-                        XCTAssertEqual(verified.principal, t.principal)
-                        XCTAssertEqual(verified.generation, t.generation)
+                        XCTAssertEqual(
+                            verified.principal,
+                            t.principal,
+                            "seed=0x\(String(seed, radix: 16)) step=\(step): principal mismatch on idx=\(idx)\ntrace:\n\(trace.joined(separator: "\n"))"
+                        )
+                        XCTAssertEqual(
+                            verified.generation,
+                            t.generation,
+                            "seed=0x\(String(seed, radix: 16)) step=\(step): generation mismatch on idx=\(idx)\ntrace:\n\(trace.joined(separator: "\n"))"
+                        )
                         if let gid = t.grantId {
-                            XCTAssertEqual(verified.scope, .attachCapability(AttachCapabilityScope(
-                                session: "prop-session",
-                                grantId: gid,
-                                profile: .observe,
-                                runtime: "wss://127.0.0.1:9"
-                            )))
+                            XCTAssertEqual(
+                                verified.scope,
+                                .attachCapability(AttachCapabilityScope(
+                                    session: "prop-session",
+                                    grantId: gid,
+                                    profile: .observe,
+                                    runtime: "wss://127.0.0.1:9"
+                                )),
+                                "seed=0x\(String(seed, radix: 16)) step=\(step): scope mismatch on idx=\(idx) want_grant=\(gid)\ntrace:\n\(trace.joined(separator: "\n"))"
+                            )
                         } else {
-                            XCTAssertEqual(verified.scope, .session)
+                            XCTAssertEqual(
+                                verified.scope,
+                                .session,
+                                "seed=0x\(String(seed, radix: 16)) step=\(step): scope mismatch on idx=\(idx) want=session\ntrace:\n\(trace.joined(separator: "\n"))"
+                            )
                         }
                     } else {
                         XCTAssertNil(

@@ -103,17 +103,14 @@ fn gen_host(rng: &mut SplitMix64) -> (String, HostKind) {
                 "100.128.0.0",
                 "126.255.255.255",
                 "128.0.0.1",
-                "10.0.0.1",
-                "192.168.1.1",
+                "198.51.100.1",
+                "203.0.113.1",
                 "192.0.2.1",
                 "8.8.8.8",
                 "0.0.0.0",
             ];
             if rng.gen_bool(1, 2) {
-                (
-                    (*rng.pick(&presets)).to_string(),
-                    HostKind::NonCgnatIpv4,
-                )
+                ((*rng.pick(&presets)).to_string(), HostKind::NonCgnatIpv4)
             } else {
                 let ip;
                 loop {
@@ -153,7 +150,9 @@ fn gen_host(rng: &mut SplitMix64) -> (String, HostKind) {
 fn owner_runtime_policy_url_properties() {
     let seed = BASE_SEED ^ 0x1;
     let mut rng = SplitMix64::new(seed);
-    let schemes = ["ws", "wss", "http", "https", "WSS", "WS", "HTTP", "HTTPS", "ftp"];
+    let schemes = [
+        "ws", "wss", "http", "https", "WSS", "WS", "HTTP", "HTTPS", "ftp",
+    ];
     let userinfos = ["", "user@", "user:pass@", "@"];
     let valid_ports = ["", ":443", ":8443", ":1", ":65535", ":0"];
     let invalid_ports = [":65536", ":99999", ":abc", ":123456"];
@@ -224,8 +223,7 @@ fn owner_runtime_policy_url_properties() {
         }
 
         // Structural failures and non-CGNAT IPs / disallowed IPv6 must still be rejected even with status JSON.
-        if !structural_ok
-            || matches!(host_kind, HostKind::NonCgnatIpv4 | HostKind::DisallowedIpv6)
+        if !structural_ok || matches!(host_kind, HostKind::NonCgnatIpv4 | HostKind::DisallowedIpv6)
         {
             let got_verify_some =
                 verify_owner_runtime_with(&url, || Some(VERIFIED_STATUS_JSON.to_string()));
@@ -404,7 +402,7 @@ fn make_grant(id: &str, store: Arc<SessionTokenStore>) -> GrantInfo {
         profile: "observe".to_string(),
         requested_profile: "observe".to_string(),
         warning: None,
-        principal: "owner@example.test".to_string(),
+        principal: "owner@example.com".to_string(),
         state: "attached".to_string(),
         ended: None,
         expires_at_epoch_secs: u64::MAX,
@@ -420,7 +418,7 @@ fn make_grant(id: &str, store: Arc<SessionTokenStore>) -> GrantInfo {
 #[test]
 fn session_token_store_revocation_state_machine_properties() {
     let grant_ids = ["g0", "g1", "g2", "g3", "g4"];
-    let principals = ["alice@example.test", "bob@example.test"];
+    let principals = ["alice@example.com", "bob@example.com"];
 
     for run in 0..20u64 {
         let seed = BASE_SEED ^ 0x3000 ^ run;
@@ -460,9 +458,18 @@ fn session_token_store_revocation_state_machine_properties() {
                         runtime: "wss://127.0.0.1:9".to_string(),
                     };
                     let minted = store
-                        .mint_attach_capability_at(scope, principal, expires_at, now, Some(current_gen))
+                        .mint_attach_capability_at(
+                            scope,
+                            principal,
+                            expires_at,
+                            now,
+                            Some(current_gen),
+                        )
                         .unwrap_or_else(|e| {
-                            panic!("seed={seed:#x} step={step} mint failed: {e:?}\ntrace:\n{}", trace.join("\n"))
+                            panic!(
+                                "seed={seed:#x} step={step} mint failed: {e:?}\ntrace:\n{}",
+                                trace.join("\n")
+                            )
                         });
                     trace.push(format!(
                         "step {step}: mint_cap idx={} grant={gid} exp={expires_at} gen={current_gen}",
