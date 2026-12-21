@@ -76,6 +76,7 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
     var onDrainWait: (@Sendable () -> Void)?
     var onNilChromeBeforeRevalidate: (@Sendable () -> Void)?
     var onBeforeRegistryPlacement: (@Sendable () -> Void)?
+    var onRegistryLockBusy: (@Sendable () -> Void)?
 
     /// One token per `launchGate(for:)` call; assumes a 1:1 pairing with a single `ManagedPlaywrightTransport`
     /// whose `ensureRunning()` serializes `start()`. Sharing one gate across concurrent transports would under-count `inFlightLaunches`.
@@ -128,6 +129,7 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
                 break
             }
             if lstat(registryURL.path, &st) == 0 { return true }
+            onRegistryLockBusy?()
             if attempt < 99 { usleep(5_000) }
         }
         guard let lockFD = acquiredFD else {

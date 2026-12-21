@@ -790,12 +790,20 @@ final class PlaywrightInstallerTests: InstallerTestCase {
         try fm.removeItem(at: regDir)
 
         let paused = DispatchSemaphore(value: 0)
+        let bSawBusy = DispatchSemaphore(value: 0)
         let releaseA = DispatchSemaphore(value: 0)
+        let busyCount = MutableBox(0)
         let locatorA = ManagedPlaywrightLocator(root: root)
         let locatorB = ManagedPlaywrightLocator(root: root)
         locatorA.onBeforeRegistryPlacement = {
             paused.signal()
             releaseA.wait()
+        }
+        locatorB.onRegistryLockBusy = {
+            busyCount.value += 1
+            if busyCount.value == 1 {
+                bSawBusy.signal()
+            }
         }
 
         let resA = MutableBox<Result<ManagedLaunchSpec, PlaywrightTransportError>?>(nil)
@@ -814,10 +822,11 @@ final class PlaywrightInstallerTests: InstallerTestCase {
             resB.value = locatorB.locate()
             done.leave()
         }
-        // Let B enter its bounded retry loop while A still holds .install.lock.
-        usleep(30_000)
+        // Deterministically wait until B observes `.install.lock` busy before releasing A.
+        XCTAssertEqual(bSawBusy.wait(timeout: .now() + 2), .success, "locator B should enter the lock-busy retry loop")
         releaseA.signal()
         XCTAssertEqual(done.wait(timeout: .now() + 5), .success)
+        XCTAssertGreaterThanOrEqual(busyCount.value, 1, "locator B must have observed at least one lock-busy retry")
 
         guard case .success = resA.value else {
             return XCTFail("locator A failed: \(String(describing: resA.value))")
