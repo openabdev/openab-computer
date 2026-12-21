@@ -611,8 +611,9 @@ final class DirectBindTests: XCTestCase {
         let renewal = DirectBindRenewal(cli: "/fake/tailscale", runner: runner, directory: dir, cliStaging: cliStage, log: { _ in },
                                         onIdentity: { _ in }, onTick: { ticks.bump() }, addressEvery: 0.02)
         renewal.start()
-        try await Task.sleep(nanoseconds: 300_000_000)
+        let progressed = await waitUntil(10) { statusCalls.value >= 1 && ticks.value >= 5 }
         renewal.stop()
+        XCTAssertTrue(progressed, "expected at least 5 address-read ticks while the certificate step fails (statusCalls=\(statusCalls.value), ticks=\(ticks.value))")
         XCTAssertGreaterThanOrEqual(ticks.value, 5)
         XCTAssertEqual(statusCalls.value, 1, "the certificate step runs once; its retry is ten minutes away")
     }
