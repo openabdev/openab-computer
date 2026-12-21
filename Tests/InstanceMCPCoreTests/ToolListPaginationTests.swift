@@ -231,6 +231,7 @@ final class ExternalListToolsPaginationTests: XCTestCase {
         return try StubHTTPServer { [self] req in
             let m = methodName(req)
             let n = m == "tools/list" ? lock.withLock { lists += 1; return lists } : 0
+            if m == "tools/list" && n == 2 && retryListDelay != nil { events.add("list-retry") }
             if m == "initialize" || m == "tools/list" {
                 Thread.sleep(forTimeInterval: (m == "tools/list" && n == 2 ? retryListDelay : nil) ?? delay)
             }
@@ -274,7 +275,11 @@ final class ExternalListToolsPaginationTests: XCTestCase {
         XCTAssertEqual(k, "playwright_timeout")
         XCTAssertLessThan(elapsed, .seconds(4.2), "the retry was cut at the overall budget, not given its own timeout")
         let seen = events.all
-        XCTAssertEqual(Array(seen.prefix(3)), ["initialize", "list-404", "initialize"], "the reset path ran")
+        XCTAssertEqual(Array(seen.prefix(4)), ["initialize", "list-404", "initialize", "list-retry"],
+                       "the reset path ran and issued the retried tools/list")
+        XCTAssertFalse(seen.contains("list"), "the retried tools/list was cut off by the overall budget before replying")
+        XCTAssertEqual(s.requests.filter { methodName($0) == "tools/list" }.count, 2,
+                       "exactly two tools/list requests were sent (404 + retried)")
     }
 
     func testToolCapIsEnforcedOnTheHTTPPath() async throws {
