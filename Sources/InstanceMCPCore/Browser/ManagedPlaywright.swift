@@ -355,8 +355,9 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
         }
         let profile = root.appendingPathComponent("profile").path
         let output = root.appendingPathComponent("output").path
+        let registry = root.appendingPathComponent("registry").path
         if createDirectories {
-            for d in [profile, output] {
+            for d in [profile, output, registry] {
                 do { try fm.createDirectory(atPath: d, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
                 catch { return .failure(.init(errorClass: "playwright_install_invalid")) }
             }
@@ -374,10 +375,14 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
                                   chromeAppPath: String? = nil,
                                   locatorGeneration: UInt64? = nil) -> ManagedLaunchSpec {
         let nodeDir = (node as NSString).deletingLastPathComponent
+        let registry = (workingDirectory as NSString).appendingPathComponent("registry")
         let env: [String: String] = [
             "HOME": NSHomeDirectory(), "TMPDIR": NSTemporaryDirectory(),
             "LANG": ProcessInfo.processInfo.environment["LANG"] ?? "en_US.UTF-8",
             "PATH": "\(nodeDir):/usr/bin:/bin",
+            // Keep Playwright's server registry inside our managed directory so a symlinked or
+            // TCC-blocked ~/Library/Caches/ms-playwright cannot hang startServer() under launchd.
+            "PWTEST_SERVER_REGISTRY": registry,
         ]
         var args = [cli, "--user-data-dir", profile, "--output-dir", output, "--idle-timeout", "1800000",
                     "--browser", "chromium", "--executable-path", chromium, "--shared-browser-context",
