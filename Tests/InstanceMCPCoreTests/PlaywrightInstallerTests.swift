@@ -743,6 +743,38 @@ final class PlaywrightInstallerTests: InstallerTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(foreignStaging).path), "remove keeps an unmarked staging-shaped directory")
     }
 
+    /// Regression test for #465 Round 1 (B11 F1): `ensureRegistryDirectory` holds `.install.lock`
+    /// while staging and renaming `.registry-init-<UUID>`, so a concurrent `sweepStaging()` cannot
+    /// delete the live staging dir before `renamex_np(..., RENAME_EXCL)` publishes `registry/`.
+    func testSweepDuringLocateRegistryPlacementDoesNotDeleteLiveTempDir() async throws {
+        let fm = FileManager.default
+        let fx = try FakeInstallFixture()
+        let logs = MutableBox<[String]>([])
+        let inst = fx.installer(root: root, logs: logs)
+        guard case .success(.installed) = await inst.install(progress: { _ in }) else {
+            return XCTFail("install failed")
+        }
+        let regDir = root.appendingPathComponent("registry")
+        let marker = regDir.appendingPathComponent(PlaywrightInstaller.dataMarker)
+        try fm.removeItem(at: regDir)
+
+        let sweptRan = MutableBox(false)
+        let locator = ManagedPlaywrightLocator(root: root)
+        locator.onBeforeRegistryPlacement = {
+            sweptRan.value = true
+            inst.sweepStaging()
+        }
+        guard case .success = locator.locate() else {
+            return XCTFail("locate must succeed when sweepStaging() runs mid-flight")
+        }
+        XCTAssertTrue(sweptRan.value)
+        XCTAssertTrue(fm.fileExists(atPath: regDir.path))
+        XCTAssertEqual(try Data(contentsOf: marker), PlaywrightInstaller.dataMarkerContent)
+        let leftover = try fm.contentsOfDirectory(atPath: root.path).filter { $0.hasPrefix(PlaywrightInstaller.registryInitPrefix) }
+        XCTAssertTrue(leftover.isEmpty, "no .registry-init-* leftover should remain: \(leftover)")
+        XCTAssertFalse(logs.value.contains(where: { $0.contains("playwright_swept") }), "sweepStaging must skip while lock is held")
+    }
+
     func testSweepAndRemoveCleanOnlyExactOrphanRegistryInitDirs() async throws {
         let fm = FileManager.default
         let fx = try FakeInstallFixture(id: "mcpfixture-1")
@@ -750,47 +782,71 @@ final class PlaywrightInstallerTests: InstallerTestCase {
         let i = fx.installer(root: root, logs: logs)
         _ = await installOK(i)
 
-        // Exact-shape orphaned dirs that must be swept: marker-only and empty.
+        // Exact-shape orphaned dirs (canonical uppercase UUID, mode 0700) that must be swept: marker-only and empty.
         let orphanMarked = ".registry-init-\(UUID().uuidString)"
         let orphanMarkedURL = root.appendingPathComponent(orphanMarked)
-        try fm.createDirectory(at: orphanMarkedURL, withIntermediateDirectories: true)
+        try fm.createDirectory(at: orphanMarkedURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try PlaywrightInstaller.dataMarkerContent.write(to: orphanMarkedURL.appendingPathComponent(PlaywrightInstaller.dataMarker))
 
         let orphanEmpty = ".registry-init-\(UUID().uuidString)"
-        try fm.createDirectory(at: root.appendingPathComponent(orphanEmpty), withIntermediateDirectories: true)
+        try fm.createDirectory(at: root.appendingPathComponent(orphanEmpty), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 
         // Foreign / unexpected shapes that must survive both sweepStaging() and remove().
         let wrongContent = ".registry-init-\(UUID().uuidString)"
         let wrongContentURL = root.appendingPathComponent(wrongContent)
-        try fm.createDirectory(at: wrongContentURL, withIntermediateDirectories: true)
+        try fm.createDirectory(at: wrongContentURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try Data("not our marker\n".utf8).write(to: wrongContentURL.appendingPathComponent(PlaywrightInstaller.dataMarker))
+
+        let sameLenWrongContent = ".registry-init-\(UUID().uuidString)"
+        let sameLenWrongContentURL = root.appendingPathComponent(sameLenWrongContent)
+        try fm.createDirectory(at: sameLenWrongContentURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var badMarkerBytes = Array(PlaywrightInstaller.dataMarkerContent)
+        badMarkerBytes[0] = UInt8(ascii: "X")
+        XCTAssertEqual(badMarkerBytes.count, PlaywrightInstaller.dataMarkerContent.count)
+        try Data(badMarkerBytes).write(to: sameLenWrongContentURL.appendingPathComponent(PlaywrightInstaller.dataMarker))
+
+        let subdirInside = ".registry-init-\(UUID().uuidString)"
+        let subdirInsideURL = root.appendingPathComponent(subdirInside)
+        try fm.createDirectory(at: subdirInsideURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try fm.createDirectory(at: subdirInsideURL.appendingPathComponent("nested"), withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+
+        let markerIsDir = ".registry-init-\(UUID().uuidString)"
+        let markerIsDirURL = root.appendingPathComponent(markerIsDir)
+        try fm.createDirectory(at: markerIsDirURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try fm.createDirectory(at: markerIsDirURL.appendingPathComponent(PlaywrightInstaller.dataMarker), withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
 
         let extraFile = ".registry-init-\(UUID().uuidString)"
         let extraFileURL = root.appendingPathComponent(extraFile)
-        try fm.createDirectory(at: extraFileURL, withIntermediateDirectories: true)
+        try fm.createDirectory(at: extraFileURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try PlaywrightInstaller.dataMarkerContent.write(to: extraFileURL.appendingPathComponent(PlaywrightInstaller.dataMarker))
         try Data("keep".utf8).write(to: extraFileURL.appendingPathComponent("notes.txt"))
 
         let foreignFileOnly = ".registry-init-\(UUID().uuidString)"
         let foreignFileOnlyURL = root.appendingPathComponent(foreignFileOnly)
-        try fm.createDirectory(at: foreignFileOnlyURL, withIntermediateDirectories: true)
+        try fm.createDirectory(at: foreignFileOnlyURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try Data("keep".utf8).write(to: foreignFileOnlyURL.appendingPathComponent("notes.txt"))
 
         let symlinkedMarkerTarget = work.url.appendingPathComponent("real-marker")
         try PlaywrightInstaller.dataMarkerContent.write(to: symlinkedMarkerTarget)
         let symlinkedMarker = ".registry-init-\(UUID().uuidString)"
         let symlinkedMarkerURL = root.appendingPathComponent(symlinkedMarker)
-        try fm.createDirectory(at: symlinkedMarkerURL, withIntermediateDirectories: true)
+        try fm.createDirectory(at: symlinkedMarkerURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try fm.createSymbolicLink(at: symlinkedMarkerURL.appendingPathComponent(PlaywrightInstaller.dataMarker), withDestinationURL: symlinkedMarkerTarget)
 
         let symlinkTarget = work.url.appendingPathComponent("registry-init-target")
-        try fm.createDirectory(at: symlinkTarget, withIntermediateDirectories: true)
+        try fm.createDirectory(at: symlinkTarget, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try PlaywrightInstaller.dataMarkerContent.write(to: symlinkTarget.appendingPathComponent(PlaywrightInstaller.dataMarker))
         let symlinkDir = ".registry-init-\(UUID().uuidString)"
         try fm.createSymbolicLink(at: root.appendingPathComponent(symlinkDir), withDestinationURL: symlinkTarget)
 
+        let lowercaseUUID = ".registry-init-\(UUID().uuidString.lowercased())"
+        try fm.createDirectory(at: root.appendingPathComponent(lowercaseUUID), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+        let wrongMode = ".registry-init-\(UUID().uuidString)"
+        try fm.createDirectory(at: root.appendingPathComponent(wrongMode), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+
         let nonUUID = ".registry-init-not-a-uuid"
-        try fm.createDirectory(at: root.appendingPathComponent(nonUUID), withIntermediateDirectories: true)
+        try fm.createDirectory(at: root.appendingPathComponent(nonUUID), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 
         // While install lock is held, sweepStaging() does nothing.
         let fd = try holdLock()
@@ -801,7 +857,11 @@ final class PlaywrightInstallerTests: InstallerTestCase {
 
         // After lock is released, sweepStaging() removes only the two exact-shape orphans.
         i.sweepStaging()
-        let keepSet: Set<String> = [wrongContent, extraFile, foreignFileOnly, symlinkedMarker, symlinkDir, nonUUID]
+        let keepSet: Set<String> = [
+            wrongContent, sameLenWrongContent, subdirInside, markerIsDir,
+            extraFile, foreignFileOnly, symlinkedMarker, symlinkDir,
+            lowercaseUUID, wrongMode, nonUUID
+        ]
         XCTAssertEqual(Set(children()), keepSet.union(["install.json", "mcpfixture-1", "profile", "output", "registry"]))
         XCTAssertTrue(logs.value.contains("browser: playwright_swept count=2"))
         XCTAssertTrue(fm.fileExists(atPath: symlinkTarget.appendingPathComponent(PlaywrightInstaller.dataMarker).path))
@@ -809,11 +869,11 @@ final class PlaywrightInstallerTests: InstallerTestCase {
         // remove() also cleans newly-orphaned exact-shape dirs while keeping all foreign shapes.
         let removeMarked = ".registry-init-\(UUID().uuidString)"
         let removeMarkedURL = root.appendingPathComponent(removeMarked)
-        try fm.createDirectory(at: removeMarkedURL, withIntermediateDirectories: true)
+        try fm.createDirectory(at: removeMarkedURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try PlaywrightInstaller.dataMarkerContent.write(to: removeMarkedURL.appendingPathComponent(PlaywrightInstaller.dataMarker))
 
         let removeEmpty = ".registry-init-\(UUID().uuidString)"
-        try fm.createDirectory(at: root.appendingPathComponent(removeEmpty), withIntermediateDirectories: true)
+        try fm.createDirectory(at: root.appendingPathComponent(removeEmpty), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 
         let r = await i.remove()
         XCTAssertEqual(describe(r), "ok")
@@ -828,11 +888,11 @@ final class PlaywrightInstallerTests: InstallerTestCase {
         _ = await installOK(i)
 
         let orphanMarked = root.appendingPathComponent(".registry-init-\(UUID().uuidString)")
-        try fm.createDirectory(at: orphanMarked, withIntermediateDirectories: true)
+        try fm.createDirectory(at: orphanMarked, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try PlaywrightInstaller.dataMarkerContent.write(to: orphanMarked.appendingPathComponent(PlaywrightInstaller.dataMarker))
 
         let orphanEmpty = root.appendingPathComponent(".registry-init-\(UUID().uuidString)")
-        try fm.createDirectory(at: orphanEmpty, withIntermediateDirectories: true)
+        try fm.createDirectory(at: orphanEmpty, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 
         let r = await i.remove()
         XCTAssertEqual(describe(r), "ok")

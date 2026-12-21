@@ -108,8 +108,10 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
     }
 
     /// Creates `<root>/registry` with mode `0700`. When `installerOwned` is true and no entry exists,
+    /// acquires `.install.lock` (non-blocking) to serialize with `sweepStaging()` and `remove()`,
     /// stages a pre-stamped temp directory and publishes it via `renamex_np(..., RENAME_EXCL)` so a
-    /// racing foreign directory is never stamped and no crash can leave an unmarked registry behind.
+    /// racing foreign directory is never stamped, a live temp dir is never swept, and no crash can
+    /// leave an unmarked registry behind.
     private func ensureRegistryDirectory(at registryURL: URL, installerOwned: Bool, fileManager fm: FileManager) -> Bool {
         guard installerOwned else {
             do {
@@ -118,6 +120,13 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
             } catch { return false }
         }
         var st = stat()
+        if lstat(registryURL.path, &st) == 0 { return true }
+        guard let lockFD = (try? PlaywrightInstaller.tryLock(root: root)) ?? nil else {
+            // Lock is held (e.g. concurrent install/remove/sweep): never create an unlocked staging dir
+            // and never deadlock. Succeed if the lock holder already created `registry/`.
+            return lstat(registryURL.path, &st) == 0
+        }
+        defer { PlaywrightInstaller.releaseLock(lockFD, root: root) }
         if lstat(registryURL.path, &st) == 0 { return true }
         let tmp = root.appendingPathComponent("\(PlaywrightInstaller.registryInitPrefix)\(UUID().uuidString)", isDirectory: true)
         do {

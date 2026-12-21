@@ -198,7 +198,11 @@ public final class PlaywrightInstaller: @unchecked Sendable {
         await stopManaged()
         let names = (try? fm.contentsOfDirectory(atPath: root.path)) ?? []
         for n in names where n != ".install.lock" && isOurs(n, ownsRoot: ownsRoot) {
-            do { try fm.removeItem(at: root.appendingPathComponent(n)) }
+            let url = root.appendingPathComponent(n)
+            if n.hasPrefix(Self.registryInitPrefix) {
+                guard let id = orphanRegistryInitIdentity(n), Self.sameDirectory(url, id) else { continue }
+            }
+            do { try fm.removeItem(at: url) }
             catch { releaseLock(lockFD); emit(.installFailed("remove_failed")); return .failure(.other("remove_failed")) }
         }
         releaseLock(lockFD)
@@ -220,10 +224,14 @@ public final class PlaywrightInstaller: @unchecked Sendable {
         let keep = readRecord()?.version
         var n = 0
         for name in (try? fm.contentsOfDirectory(atPath: root.path)) ?? [] {
+            let url = root.appendingPathComponent(name)
             let isStaging = hasStagingMarker(name)
             let isOrphan = name != keep && hasOwnershipMarker(name)
-            let isRegistryInit = isOrphanRegistryInit(name)
-            if isStaging || isOrphan || isRegistryInit, (try? fm.removeItem(at: root.appendingPathComponent(name))) != nil { n += 1 }
+            if isStaging || isOrphan {
+                if (try? fm.removeItem(at: url)) != nil { n += 1 }
+            } else if let id = orphanRegistryInitIdentity(name), Self.sameDirectory(url, id) {
+                if (try? fm.removeItem(at: url)) != nil { n += 1 }
+            }
         }
         if n > 0 { emit(.swept(n)) }
     }
@@ -270,23 +278,40 @@ public final class PlaywrightInstaller: @unchecked Sendable {
     }
 
     /// An orphaned `.registry-init-<UUID>` temp directory left by a crash before atomic `renamex_np`
-    /// publish of `registry/`. Matches only an exact-shape plain directory that is empty or contains
-    /// solely the exact regular `.oab-owned-data` marker file.
-    func isOrphanRegistryInit(_ name: String) -> Bool {
-        guard Self.hasUUIDSuffix(name, prefix: Self.registryInitPrefix) else { return false }
+    /// publish of `registry/`. Matches only the exact producer shape: canonical uppercase UUID suffix,
+    /// plain directory owned by `geteuid()` with mode `0700`, whose contents are either empty or solely
+    /// a regular `.oab-owned-data` marker file with the exact expected size and bytes.
+    /// Returns the verified `(st_dev, st_ino)` so callers can re-verify immediately before deletion.
+    func orphanRegistryInitIdentity(_ name: String) -> (dev_t, ino_t)? {
+        guard name.hasPrefix(Self.registryInitPrefix) else { return nil }
+        let suffix = String(name.dropFirst(Self.registryInitPrefix.count))
+        guard UUID(uuidString: suffix)?.uuidString == suffix else { return nil }
         var st = stat()
         let dir = root.appendingPathComponent(name)
-        guard lstat(dir.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return false }
-        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return false }
-        if entries.isEmpty { return true }
-        guard entries == [Self.dataMarker] else { return false }
+        guard lstat(dir.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFDIR,
+              st.st_uid == geteuid(),
+              (st.st_mode & 0o777) == 0o700 else { return nil }
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return nil }
+        if entries.isEmpty { return (st.st_dev, st.st_ino) }
+        guard entries == [Self.dataMarker] else { return nil }
         let markerURL = dir.appendingPathComponent(Self.dataMarker)
         var markerSt = stat()
         guard lstat(markerURL.path, &markerSt) == 0,
               (markerSt.st_mode & S_IFMT) == S_IFREG,
               markerSt.st_size == off_t(Self.dataMarkerContent.count),
-              let data = try? Data(contentsOf: markerURL) else { return false }
-        return data == Self.dataMarkerContent
+              let data = try? Data(contentsOf: markerURL),
+              data == Self.dataMarkerContent else { return nil }
+        return (st.st_dev, st.st_ino)
+    }
+
+    func isOrphanRegistryInit(_ name: String) -> Bool {
+        orphanRegistryInitIdentity(name) != nil
+    }
+
+    private static func sameDirectory(_ url: URL, _ id: (dev_t, ino_t)) -> Bool {
+        var s = stat()
+        return lstat(url.path, &s) == 0 && (s.st_mode & S_IFMT) == S_IFDIR && s.st_dev == id.0 && s.st_ino == id.1
     }
 
     /// A leftover temp file is ours only if it is a regular file holding a record this installer would write.
@@ -422,8 +447,9 @@ public final class PlaywrightInstaller: @unchecked Sendable {
     /// One non-waiting attempt at the kernel lock: `flock(2)` on a regular file, held through the open
     /// descriptor. The kernel drops it when the process exits, so there is no stale owner to judge.
     /// Returns the descriptor, or nil if another holder has it.
-    private func tryLock() throws -> Int32? {
-        let fd = open(lockURL.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    static func tryLock(root: URL) throws -> Int32? {
+        let lockPath = root.appendingPathComponent(".install.lock").path
+        let fd = open(lockPath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw PlaywrightInstallFailure.other("lock") }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
             let busy = errno == EWOULDBLOCK
@@ -433,12 +459,23 @@ public final class PlaywrightInstaller: @unchecked Sendable {
         }
         // The previous holder unlinks the file on release: a lock taken on an unlinked inode is no lock.
         var a = stat(), b = stat()
-        guard fstat(fd, &a) == 0, lstat(lockURL.path, &b) == 0, a.st_ino == b.st_ino, a.st_dev == b.st_dev,
+        guard fstat(fd, &a) == 0, lstat(lockPath, &b) == 0, a.st_ino == b.st_ino, a.st_dev == b.st_dev,
               (b.st_mode & S_IFMT) == S_IFREG else {
             close(fd)
             return nil
         }
         return fd
+    }
+
+    private func tryLock() throws -> Int32? {
+        try Self.tryLock(root: root)
+    }
+
+    /// Unlinks while still holding the lock, then closes: a waiter that opened the old file sees the
+    /// mismatch in `tryLock` and starts over.
+    static func releaseLock(_ fd: Int32, root: URL) {
+        unlink(root.appendingPathComponent(".install.lock").path)
+        close(fd)
     }
 
     private func acquireLock() async throws -> Int32 {
@@ -457,9 +494,7 @@ public final class PlaywrightInstaller: @unchecked Sendable {
         throw PlaywrightInstallFailure.lockHeld
     }
 
-    /// Unlinks while still holding the lock, then closes: a waiter that opened the old file sees the
-    /// mismatch in `tryLock` and starts over.
-    private func releaseLock(_ fd: Int32) { unlink(lockURL.path); close(fd) }
+    private func releaseLock(_ fd: Int32) { Self.releaseLock(fd, root: root) }
 
     // MARK: the flow
 
