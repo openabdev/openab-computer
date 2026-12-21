@@ -98,6 +98,7 @@ final class PlaywrightInstallerTests: InstallerTestCase {
         XCTAssertEqual(perms(root.appendingPathComponent("install.json")), 0o600)
         XCTAssertEqual(perms(root.appendingPathComponent("profile")), 0o700)
         XCTAssertEqual(perms(root.appendingPathComponent("output")), 0o700)
+        XCTAssertEqual(perms(root.appendingPathComponent("registry")), 0o700)
         let rec = try JSONDecoder().decode(PlaywrightInstaller.Record.self, from: Data(contentsOf: root.appendingPathComponent("install.json")))
         XCTAssertEqual(rec.version, fx.manifest.id)
         XCTAssertEqual(rec.chromiumExecutable, "chromium/" + fx.crExe)
@@ -470,7 +471,7 @@ final class PlaywrightInstallerTests: InstallerTestCase {
     }
 
     func testPreExistingUnmarkedProfileOrOutputStopsTheInstallAndStaysUntouched() async throws {
-        for d in ["profile", "output"] {
+        for d in ["profile", "output", "registry"] {
             try? FileManager.default.removeItem(at: root)
             try FileManager.default.createDirectory(at: root.appendingPathComponent(d), withIntermediateDirectories: true)
             try Data("mine".utf8).write(to: root.appendingPathComponent(d).appendingPathComponent("keep"))
@@ -492,6 +493,31 @@ final class PlaywrightInstallerTests: InstallerTestCase {
         let rr = await i.remove()
         XCTAssertEqual(describe(rr), "ok")
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+    }
+
+    /// Regression test for #460 / #461 Round 1: `install()` -> `locate()` -> `remove()` must remove
+    /// the root completely (including `registry`), and `healthCheck` staging must leave no `registry`
+    /// directory inside the installed version directory.
+    func testInstallLocateRemoveDeletesRootAndHealthCheckLeavesNoRegistryResidue() async throws {
+        let fx = try FakeInstallFixture()
+        let i = fx.installer(root: root)
+        guard case .success(.installed(let id, _, _)) = await i.install(progress: { _ in }) else {
+            return XCTFail("install failed")
+        }
+        let versionDir = root.appendingPathComponent(id)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: versionDir.appendingPathComponent("registry").path),
+            "healthCheck staging must not leave a registry directory inside the installed version dir"
+        )
+        let locator = ManagedPlaywrightLocator(root: root)
+        guard case .success(let spec) = locator.locate() else {
+            return XCTFail("locate failed after install")
+        }
+        XCTAssertEqual(spec.environment["PWTEST_SERVER_REGISTRY"], root.appendingPathComponent("registry").path)
+        XCTAssertEqual(perms(root.appendingPathComponent("registry")), 0o700)
+        let rr = await i.remove()
+        XCTAssertEqual(describe(rr), "ok")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path), "remove() must delete the entire root after locate()")
     }
 
     func testASymlinkedProfileIsRefusedAndNothingBehindItIsTouched() async throws {
@@ -549,7 +575,7 @@ final class PlaywrightInstallerTests: InstallerTestCase {
         try FileManager.default.removeItem(at: root.appendingPathComponent("install.json"))
         let rr = await i.remove()
         XCTAssertEqual(describe(rr), "ok")
-        XCTAssertEqual(children(), ["output", "profile"])
+        XCTAssertEqual(children(), ["output", "profile", "registry"])
         XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("profile/Cookies")), "cookie")
     }
 
@@ -575,7 +601,7 @@ final class PlaywrightInstallerTests: InstallerTestCase {
         XCTAssertEqual(i.state(), .installed(id: "mcpfixture-1", updateAvailable: false, stale: false))
         i.sweepStaging()
         let c = Set(children())
-        XCTAssertEqual(c, ["install.json", "mcpfixture-1", "profile", "output", "notes.txt", "mcp-handmade", foreignStaging])
+        XCTAssertEqual(c, ["install.json", "mcpfixture-1", "profile", "output", "registry", "notes.txt", "mcp-handmade", foreignStaging])
         XCTAssertTrue(logs.value.contains("browser: playwright_swept count=2"))
         let r = await i.remove()
         XCTAssertNotNil(try? r.get())
