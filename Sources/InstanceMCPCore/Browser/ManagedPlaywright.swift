@@ -92,7 +92,22 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
             .appendingPathComponent("Library/Application Support/oab-computer/playwright", isDirectory: true)
     }
 
-    private struct Manifest: Decodable { let version: String; let chromiumExecutable: String; let systemChrome: SystemChromeRecord? }
+    private struct Manifest: Decodable {
+        let version: String
+        let chromiumExecutable: String
+        let manifestId: String?
+        let systemChrome: SystemChromeRecord?
+    }
+
+    /// Mirrors `PlaywrightInstaller.recordIsOurs(_:)` without touching anything outside `base`:
+    /// `manifestId` must match `version`, and the version directory must carry a regular `.oab-owned` marker.
+    private static func isInstallerOwnedInstall(_ m: Manifest, versionBase: URL) -> Bool {
+        guard let id = m.manifestId, id == m.version else { return false }
+        var st = stat()
+        guard lstat(versionBase.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return false }
+        let marker = versionBase.appendingPathComponent(PlaywrightInstaller.ownershipMarker).path
+        return lstat(marker, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
+    }
 
     /// `chrome: system` with the live bundle version when `install.json` records the user's Chrome; nil otherwise.
     /// Reads the record and the bundle's Info.plist only; the signature is checked by `locate()`.
@@ -357,8 +372,19 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
         let output = root.appendingPathComponent("output").path
         let registry = root.appendingPathComponent("registry").path
         if createDirectories {
+            var regStat = stat()
+            let registryExisted = lstat(registry, &regStat) == 0
             for d in [profile, output, registry] {
                 do { try fm.createDirectory(atPath: d, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
+                catch { return .failure(.init(errorClass: "playwright_install_invalid")) }
+            }
+            // Existing pre-registry installs (<= 0.15.5) have no `registry/` directory. Stamp the
+            // newly created directory only when `install.json` + `.oab-owned` prove this root belongs
+            // to the installer so subsequent `install()` updates and `remove()` treat it as ours (#460).
+            if !registryExisted, Self.isInstallerOwnedInstall(m, versionBase: base) {
+                let markerURL = URL(fileURLWithPath: registry, isDirectory: true)
+                    .appendingPathComponent(PlaywrightInstaller.dataMarker)
+                do { try Data("oab-computer playwright install\n".utf8).write(to: markerURL) }
                 catch { return .failure(.init(errorClass: "playwright_install_invalid")) }
             }
         }
