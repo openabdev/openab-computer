@@ -72,9 +72,10 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
     /// Number of launches currently inside the `.before` -> `launcher.launch` critical section (#208).
     private var inFlightLaunches = 0
     private var drainWaiters: [CheckedContinuation<Void, Never>] = []
-    /// Test-only hooks for deterministic interleaving regression tests (#208).
+    /// Test-only hooks for deterministic interleaving regression tests (#208, #460).
     var onDrainWait: (@Sendable () -> Void)?
     var onNilChromeBeforeRevalidate: (@Sendable () -> Void)?
+    var onBeforeRegistryPlacement: (@Sendable () -> Void)?
 
     /// One token per `launchGate(for:)` call; assumes a 1:1 pairing with a single `ManagedPlaywrightTransport`
     /// whose `ensureRunning()` serializes `start()`. Sharing one gate across concurrent transports would under-count `inFlightLaunches`.
@@ -99,14 +100,41 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
         let systemChrome: SystemChromeRecord?
     }
 
-    /// Mirrors `PlaywrightInstaller.recordIsOurs(_:)` without touching anything outside `base`:
-    /// `manifestId` must match `version`, and the version directory must carry a regular `.oab-owned` marker.
-    private static func isInstallerOwnedInstall(_ m: Manifest, versionBase: URL) -> Bool {
-        guard let id = m.manifestId, id == m.version else { return false }
+    /// Mirrors `PlaywrightInstaller.recordIsOurs(_:)` by checking `manifestId == version`,
+    /// `safeVersion`, and `hasOwnershipMarker(root:name:)` on the unresolved `<root>/<version>` entry.
+    private static func isInstallerOwnedInstall(_ m: Manifest, root: URL) -> Bool {
+        guard let id = m.manifestId, id == m.version, PlaywrightInstaller.safeVersion(m.version) else { return false }
+        return PlaywrightInstaller.hasOwnershipMarker(root: root, name: m.version)
+    }
+
+    /// Creates `<root>/registry` with mode `0700`. When `installerOwned` is true and no entry exists,
+    /// stages a pre-stamped temp directory and publishes it via `renamex_np(..., RENAME_EXCL)` so a
+    /// racing foreign directory is never stamped and no crash can leave an unmarked registry behind.
+    private func ensureRegistryDirectory(at registryURL: URL, installerOwned: Bool, fileManager fm: FileManager) -> Bool {
+        guard installerOwned else {
+            do {
+                try fm.createDirectory(atPath: registryURL.path, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                return true
+            } catch { return false }
+        }
         var st = stat()
-        guard lstat(versionBase.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return false }
-        let marker = versionBase.appendingPathComponent(PlaywrightInstaller.ownershipMarker).path
-        return lstat(marker, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
+        if lstat(registryURL.path, &st) == 0 { return true }
+        let tmp = root.appendingPathComponent(".registry-init-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            let markerURL = tmp.appendingPathComponent(PlaywrightInstaller.dataMarker)
+            try Data("oab-computer playwright install\n".utf8).write(to: markerURL)
+        } catch {
+            try? fm.removeItem(at: tmp)
+            return false
+        }
+        onBeforeRegistryPlacement?()
+        if renamex_np(tmp.path, registryURL.path, UInt32(RENAME_EXCL)) == 0 {
+            return true
+        }
+        let err = errno
+        try? fm.removeItem(at: tmp)
+        return err == EEXIST
     }
 
     /// `chrome: system` with the live bundle version when `install.json` records the user's Chrome; nil otherwise.
@@ -370,22 +398,19 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
         }
         let profile = root.appendingPathComponent("profile").path
         let output = root.appendingPathComponent("output").path
-        let registry = root.appendingPathComponent("registry").path
+        let registryURL = root.appendingPathComponent("registry", isDirectory: true)
         if createDirectories {
-            var regStat = stat()
-            let registryExisted = lstat(registry, &regStat) == 0
-            for d in [profile, output, registry] {
+            for d in [profile, output] {
                 do { try fm.createDirectory(atPath: d, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
                 catch { return .failure(.init(errorClass: "playwright_install_invalid")) }
             }
-            // Existing pre-registry installs (<= 0.15.5) have no `registry/` directory. Stamp the
-            // newly created directory only when `install.json` + `.oab-owned` prove this root belongs
-            // to the installer so subsequent `install()` updates and `remove()` treat it as ours (#460).
-            if !registryExisted, Self.isInstallerOwnedInstall(m, versionBase: base) {
-                let markerURL = URL(fileURLWithPath: registry, isDirectory: true)
-                    .appendingPathComponent(PlaywrightInstaller.dataMarker)
-                do { try Data("oab-computer playwright install\n".utf8).write(to: markerURL) }
-                catch { return .failure(.init(errorClass: "playwright_install_invalid")) }
+            // Existing pre-registry installs (<= 0.15.5) have no `registry/` directory. Atomically
+            // publish a pre-stamped directory only when `install.json` + `.oab-owned` prove this root
+            // belongs to the installer so updates and `remove()` treat it as ours (#460).
+            guard ensureRegistryDirectory(at: registryURL,
+                                          installerOwned: Self.isInstallerOwnedInstall(m, root: root),
+                                          fileManager: fm) else {
+                return .failure(.init(errorClass: "playwright_install_invalid"))
             }
         }
         return .success(Self.launchSpec(node: node, cli: cli, chromium: chromium, profile: profile, output: output,

@@ -282,12 +282,16 @@ public final class PlaywrightInstaller: @unchecked Sendable {
     }
 
     /// A version directory this installer created carries a regular marker file written before the rename.
-    func hasOwnershipMarker(_ name: String) -> Bool {
+    static func hasOwnershipMarker(root: URL, name: String) -> Bool {
         guard PlaywrightManifest.isSafeID(name) else { return false }
         var st = stat()
         let dir = root.appendingPathComponent(name)
         guard lstat(dir.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return false }
-        return lstat(dir.appendingPathComponent(Self.ownershipMarker).path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
+        return lstat(dir.appendingPathComponent(ownershipMarker).path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
+    }
+
+    func hasOwnershipMarker(_ name: String) -> Bool {
+        Self.hasOwnershipMarker(root: root, name: name)
     }
 
     /// Entries the installer creates; `remove` deletes only these.
