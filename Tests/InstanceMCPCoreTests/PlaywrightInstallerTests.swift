@@ -743,6 +743,102 @@ final class PlaywrightInstallerTests: InstallerTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(foreignStaging).path), "remove keeps an unmarked staging-shaped directory")
     }
 
+    func testSweepAndRemoveCleanOnlyExactOrphanRegistryInitDirs() async throws {
+        let fm = FileManager.default
+        let fx = try FakeInstallFixture(id: "mcpfixture-1")
+        let logs = MutableBox<[String]>([])
+        let i = fx.installer(root: root, logs: logs)
+        _ = await installOK(i)
+
+        // Exact-shape orphaned dirs that must be swept: marker-only and empty.
+        let orphanMarked = ".registry-init-\(UUID().uuidString)"
+        let orphanMarkedURL = root.appendingPathComponent(orphanMarked)
+        try fm.createDirectory(at: orphanMarkedURL, withIntermediateDirectories: true)
+        try PlaywrightInstaller.dataMarkerContent.write(to: orphanMarkedURL.appendingPathComponent(PlaywrightInstaller.dataMarker))
+
+        let orphanEmpty = ".registry-init-\(UUID().uuidString)"
+        try fm.createDirectory(at: root.appendingPathComponent(orphanEmpty), withIntermediateDirectories: true)
+
+        // Foreign / unexpected shapes that must survive both sweepStaging() and remove().
+        let wrongContent = ".registry-init-\(UUID().uuidString)"
+        let wrongContentURL = root.appendingPathComponent(wrongContent)
+        try fm.createDirectory(at: wrongContentURL, withIntermediateDirectories: true)
+        try Data("not our marker\n".utf8).write(to: wrongContentURL.appendingPathComponent(PlaywrightInstaller.dataMarker))
+
+        let extraFile = ".registry-init-\(UUID().uuidString)"
+        let extraFileURL = root.appendingPathComponent(extraFile)
+        try fm.createDirectory(at: extraFileURL, withIntermediateDirectories: true)
+        try PlaywrightInstaller.dataMarkerContent.write(to: extraFileURL.appendingPathComponent(PlaywrightInstaller.dataMarker))
+        try Data("keep".utf8).write(to: extraFileURL.appendingPathComponent("notes.txt"))
+
+        let foreignFileOnly = ".registry-init-\(UUID().uuidString)"
+        let foreignFileOnlyURL = root.appendingPathComponent(foreignFileOnly)
+        try fm.createDirectory(at: foreignFileOnlyURL, withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: foreignFileOnlyURL.appendingPathComponent("notes.txt"))
+
+        let symlinkedMarkerTarget = work.url.appendingPathComponent("real-marker")
+        try PlaywrightInstaller.dataMarkerContent.write(to: symlinkedMarkerTarget)
+        let symlinkedMarker = ".registry-init-\(UUID().uuidString)"
+        let symlinkedMarkerURL = root.appendingPathComponent(symlinkedMarker)
+        try fm.createDirectory(at: symlinkedMarkerURL, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: symlinkedMarkerURL.appendingPathComponent(PlaywrightInstaller.dataMarker), withDestinationURL: symlinkedMarkerTarget)
+
+        let symlinkTarget = work.url.appendingPathComponent("registry-init-target")
+        try fm.createDirectory(at: symlinkTarget, withIntermediateDirectories: true)
+        try PlaywrightInstaller.dataMarkerContent.write(to: symlinkTarget.appendingPathComponent(PlaywrightInstaller.dataMarker))
+        let symlinkDir = ".registry-init-\(UUID().uuidString)"
+        try fm.createSymbolicLink(at: root.appendingPathComponent(symlinkDir), withDestinationURL: symlinkTarget)
+
+        let nonUUID = ".registry-init-not-a-uuid"
+        try fm.createDirectory(at: root.appendingPathComponent(nonUUID), withIntermediateDirectories: true)
+
+        // While install lock is held, sweepStaging() does nothing.
+        let fd = try holdLock()
+        i.sweepStaging()
+        close(fd)
+        XCTAssertTrue(fm.fileExists(atPath: orphanMarkedURL.path))
+        XCTAssertTrue(fm.fileExists(atPath: root.appendingPathComponent(orphanEmpty).path))
+
+        // After lock is released, sweepStaging() removes only the two exact-shape orphans.
+        i.sweepStaging()
+        let keepSet: Set<String> = [wrongContent, extraFile, foreignFileOnly, symlinkedMarker, symlinkDir, nonUUID]
+        XCTAssertEqual(Set(children()), keepSet.union(["install.json", "mcpfixture-1", "profile", "output", "registry"]))
+        XCTAssertTrue(logs.value.contains("browser: playwright_swept count=2"))
+        XCTAssertTrue(fm.fileExists(atPath: symlinkTarget.appendingPathComponent(PlaywrightInstaller.dataMarker).path))
+
+        // remove() also cleans newly-orphaned exact-shape dirs while keeping all foreign shapes.
+        let removeMarked = ".registry-init-\(UUID().uuidString)"
+        let removeMarkedURL = root.appendingPathComponent(removeMarked)
+        try fm.createDirectory(at: removeMarkedURL, withIntermediateDirectories: true)
+        try PlaywrightInstaller.dataMarkerContent.write(to: removeMarkedURL.appendingPathComponent(PlaywrightInstaller.dataMarker))
+
+        let removeEmpty = ".registry-init-\(UUID().uuidString)"
+        try fm.createDirectory(at: root.appendingPathComponent(removeEmpty), withIntermediateDirectories: true)
+
+        let r = await i.remove()
+        XCTAssertEqual(describe(r), "ok")
+        XCTAssertEqual(Set(children()), keepSet)
+        XCTAssertTrue(fm.fileExists(atPath: symlinkTarget.appendingPathComponent(PlaywrightInstaller.dataMarker).path))
+    }
+
+    func testRemoveFullyDeletesRootWithOnlyOrphanRegistryInitLeftover() async throws {
+        let fm = FileManager.default
+        let fx = try FakeInstallFixture(id: "mcpfixture-1")
+        let i = fx.installer(root: root)
+        _ = await installOK(i)
+
+        let orphanMarked = root.appendingPathComponent(".registry-init-\(UUID().uuidString)")
+        try fm.createDirectory(at: orphanMarked, withIntermediateDirectories: true)
+        try PlaywrightInstaller.dataMarkerContent.write(to: orphanMarked.appendingPathComponent(PlaywrightInstaller.dataMarker))
+
+        let orphanEmpty = root.appendingPathComponent(".registry-init-\(UUID().uuidString)")
+        try fm.createDirectory(at: orphanEmpty, withIntermediateDirectories: true)
+
+        let r = await i.remove()
+        XCTAssertEqual(describe(r), "ok")
+        XCTAssertFalse(fm.fileExists(atPath: root.path))
+    }
+
     // MARK: state
 
     func testStateReadsOnlyInstallJson() throws {

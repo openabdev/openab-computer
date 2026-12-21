@@ -222,7 +222,8 @@ public final class PlaywrightInstaller: @unchecked Sendable {
         for name in (try? fm.contentsOfDirectory(atPath: root.path)) ?? [] {
             let isStaging = hasStagingMarker(name)
             let isOrphan = name != keep && hasOwnershipMarker(name)
-            if isStaging || isOrphan, (try? fm.removeItem(at: root.appendingPathComponent(name))) != nil { n += 1 }
+            let isRegistryInit = isOrphanRegistryInit(name)
+            if isStaging || isOrphan || isRegistryInit, (try? fm.removeItem(at: root.appendingPathComponent(name))) != nil { n += 1 }
         }
         if n > 0 { emit(.swept(n)) }
     }
@@ -237,6 +238,8 @@ public final class PlaywrightInstaller: @unchecked Sendable {
     /// Marks the profile and output directories this installer created (kept apart from the version marker,
     /// so the orphan sweep never mistakes them for version directories).
     static let dataMarker = ".oab-owned-data"
+    static let dataMarkerContent = Data("oab-computer playwright install\n".utf8)
+    static let registryInitPrefix = ".registry-init-"
 
     func hasDataMarker(_ name: String) -> Bool {
         var st = stat()
@@ -264,6 +267,26 @@ public final class PlaywrightInstaller: @unchecked Sendable {
         let dir = root.appendingPathComponent(name)
         guard lstat(dir.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return false }
         return lstat(dir.appendingPathComponent(Self.stagingMarker).path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
+    }
+
+    /// An orphaned `.registry-init-<UUID>` temp directory left by a crash before atomic `renamex_np`
+    /// publish of `registry/`. Matches only an exact-shape plain directory that is empty or contains
+    /// solely the exact regular `.oab-owned-data` marker file.
+    func isOrphanRegistryInit(_ name: String) -> Bool {
+        guard Self.hasUUIDSuffix(name, prefix: Self.registryInitPrefix) else { return false }
+        var st = stat()
+        let dir = root.appendingPathComponent(name)
+        guard lstat(dir.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return false }
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return false }
+        if entries.isEmpty { return true }
+        guard entries == [Self.dataMarker] else { return false }
+        let markerURL = dir.appendingPathComponent(Self.dataMarker)
+        var markerSt = stat()
+        guard lstat(markerURL.path, &markerSt) == 0,
+              (markerSt.st_mode & S_IFMT) == S_IFREG,
+              markerSt.st_size == off_t(Self.dataMarkerContent.count),
+              let data = try? Data(contentsOf: markerURL) else { return false }
+        return data == Self.dataMarkerContent
     }
 
     /// A leftover temp file is ours only if it is a regular file holding a record this installer would write.
@@ -296,7 +319,7 @@ public final class PlaywrightInstaller: @unchecked Sendable {
 
     /// Entries the installer creates; `remove` deletes only these.
     func isOurs(_ name: String, ownsRoot: Bool) -> Bool {
-        if hasStagingMarker(name) || isOwnTempRecord(name) { return true }
+        if hasStagingMarker(name) || isOwnTempRecord(name) || isOrphanRegistryInit(name) { return true }
         if ownsRoot, name == "install.json" { return true }
         // profile, output and registry are ours only if this installer created them (they carry its marker).
         if ownsRoot, ["profile", "output", "registry"].contains(name), hasDataMarker(name) { return true }
@@ -626,7 +649,7 @@ public final class PlaywrightInstaller: @unchecked Sendable {
             }
             createdDirs.append(d)
             try fm.createDirectory(at: u, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            do { try Data("oab-computer playwright install\n".utf8).write(to: u.appendingPathComponent(Self.dataMarker)) }
+            do { try Self.dataMarkerContent.write(to: u.appendingPathComponent(Self.dataMarker)) }
             catch { throw PlaywrightInstallFailure.other("commit") }
         }
         let target = root.appendingPathComponent(manifest.id, isDirectory: true)

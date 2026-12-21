@@ -119,11 +119,11 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
         }
         var st = stat()
         if lstat(registryURL.path, &st) == 0 { return true }
-        let tmp = root.appendingPathComponent(".registry-init-\(UUID().uuidString)", isDirectory: true)
+        let tmp = root.appendingPathComponent("\(PlaywrightInstaller.registryInitPrefix)\(UUID().uuidString)", isDirectory: true)
         do {
             try fm.createDirectory(at: tmp, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             let markerURL = tmp.appendingPathComponent(PlaywrightInstaller.dataMarker)
-            try Data("oab-computer playwright install\n".utf8).write(to: markerURL)
+            try PlaywrightInstaller.dataMarkerContent.write(to: markerURL)
         } catch {
             try? fm.removeItem(at: tmp)
             return false
