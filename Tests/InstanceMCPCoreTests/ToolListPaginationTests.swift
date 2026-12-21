@@ -231,6 +231,7 @@ final class ExternalListToolsPaginationTests: XCTestCase {
         return try StubHTTPServer { [self] req in
             let m = methodName(req)
             let n = m == "tools/list" ? lock.withLock { lists += 1; return lists } : 0
+            if m == "tools/list" && n == 2 && retryListDelay != nil { events.add("list-retry") }
             if m == "initialize" || m == "tools/list" {
                 Thread.sleep(forTimeInterval: (m == "tools/list" && n == 2 ? retryListDelay : nil) ?? delay)
             }
@@ -259,21 +260,26 @@ final class ExternalListToolsPaginationTests: XCTestCase {
     }
 
     func testSessionResetMidListingStillHonorsTheOverallBudget() async throws {
-        // initialize 0.4 s, the first tools/list 404s after 0.4 s (0.8 s in), the re-initialize ends at 1.2 s and the
-        // retried tools/list takes 2 s, so it would end at 3.2 s. Under one overall 1.5 s budget the call ends at about
-        // 1.5 s. Without the budget the retry gets a fresh 1.5 s request timeout and ends at about 2.7 s with a
-        // different class, so the bound below and the class both tell the two apart.
+        // initialize 0.6 s, the first tools/list 404s after 0.6 s (1.2 s in), the re-initialize ends at 1.8 s and the
+        // retried tools/list takes 5 s, so it would end at 6.8 s. Under one overall 3.0 s budget (1.2 s of headroom
+        // past the 1.8 s re-initialize so CI CPU load does not starve the reset path) the call ends at about 3.0 s.
+        // Without the budget the retry gets a fresh 3.0 s request timeout and ends at about 4.8 s with a different
+        // class, so the bound below and the class both tell the two apart.
         let events = EventLog()
-        let s = try slowServer(delay: 0.4, resetFirstList: true, retryListDelay: 2, events: events)
+        let s = try slowServer(delay: 0.6, resetFirstList: true, retryListDelay: 5, events: events)
         defer { s.stop() }
-        let c = ExternalPlaywrightClient(url: URL(string: "http://127.0.0.1:\(s.port)/mcp")!, timeout: 1.5)
+        let c = ExternalPlaywrightClient(url: URL(string: "http://127.0.0.1:\(s.port)/mcp")!, timeout: 3.0)
         let t0 = ContinuousClock.now
         let k = await errClass { try await c.listTools() }
         let elapsed = t0.duration(to: .now)
         XCTAssertEqual(k, "playwright_timeout")
-        XCTAssertLessThan(elapsed, .seconds(2.5), "the retry was cut at the overall budget, not given its own timeout")
+        XCTAssertLessThan(elapsed, .seconds(4.2), "the retry was cut at the overall budget, not given its own timeout")
         let seen = events.all
-        XCTAssertEqual(Array(seen.prefix(3)), ["initialize", "list-404", "initialize"], "the reset path ran")
+        XCTAssertEqual(Array(seen.prefix(4)), ["initialize", "list-404", "initialize", "list-retry"],
+                       "the reset path ran and issued the retried tools/list")
+        XCTAssertFalse(seen.contains("list"), "the retried tools/list was cut off by the overall budget before replying")
+        XCTAssertEqual(s.requests.filter { methodName($0) == "tools/list" }.count, 2,
+                       "exactly two tools/list requests were sent (404 + retried)")
     }
 
     func testToolCapIsEnforcedOnTheHTTPPath() async throws {
