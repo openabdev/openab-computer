@@ -98,6 +98,7 @@ final class PlaywrightInstallerTests: InstallerTestCase {
         XCTAssertEqual(perms(root.appendingPathComponent("install.json")), 0o600)
         XCTAssertEqual(perms(root.appendingPathComponent("profile")), 0o700)
         XCTAssertEqual(perms(root.appendingPathComponent("output")), 0o700)
+        XCTAssertEqual(perms(root.appendingPathComponent("registry")), 0o700)
         let rec = try JSONDecoder().decode(PlaywrightInstaller.Record.self, from: Data(contentsOf: root.appendingPathComponent("install.json")))
         XCTAssertEqual(rec.version, fx.manifest.id)
         XCTAssertEqual(rec.chromiumExecutable, "chromium/" + fx.crExe)
@@ -470,7 +471,7 @@ final class PlaywrightInstallerTests: InstallerTestCase {
     }
 
     func testPreExistingUnmarkedProfileOrOutputStopsTheInstallAndStaysUntouched() async throws {
-        for d in ["profile", "output"] {
+        for d in ["profile", "output", "registry"] {
             try? FileManager.default.removeItem(at: root)
             try FileManager.default.createDirectory(at: root.appendingPathComponent(d), withIntermediateDirectories: true)
             try Data("mine".utf8).write(to: root.appendingPathComponent(d).appendingPathComponent("keep"))
@@ -492,6 +493,166 @@ final class PlaywrightInstallerTests: InstallerTestCase {
         let rr = await i.remove()
         XCTAssertEqual(describe(rr), "ok")
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+    }
+
+    /// Regression test for #460 / #461 Round 1: `install()` -> `locate()` -> `remove()` must remove
+    /// the root completely (including `registry`), and `healthCheck` staging must leave no `registry`
+    /// directory inside the installed version directory.
+    func testInstallLocateRemoveDeletesRootAndHealthCheckLeavesNoRegistryResidue() async throws {
+        let fx = try FakeInstallFixture()
+        let i = fx.installer(root: root)
+        guard case .success(.installed(let id, _, _)) = await i.install(progress: { _ in }) else {
+            return XCTFail("install failed")
+        }
+        let versionDir = root.appendingPathComponent(id)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: versionDir.appendingPathComponent("registry").path),
+            "healthCheck staging must not leave a registry directory inside the installed version dir"
+        )
+        let locator = ManagedPlaywrightLocator(root: root)
+        guard case .success(let spec) = locator.locate() else {
+            return XCTFail("locate failed after install")
+        }
+        XCTAssertEqual(spec.environment["PWTEST_SERVER_REGISTRY"], root.appendingPathComponent("registry").path)
+        XCTAssertEqual(perms(root.appendingPathComponent("registry")), 0o700)
+        let rr = await i.remove()
+        XCTAssertEqual(describe(rr), "ok")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path), "remove() must delete the entire root after locate()")
+    }
+
+    /// Regression test for #461 Round 2: simulate a pre-registry install (<= 0.15.5) that has
+    /// `install.json` and `.oab-owned` but no `registry/` directory. First launch calls `locate()`,
+    /// which creates and stamps `registry/` as installer-owned so subsequent `install()` upgrades
+    /// succeed and `remove()` deletes `root` completely.
+    func testPreRegistryInstallUpgradePathAfterLocateSucceedsAndRemovesCleanly() async throws {
+        let v1 = try FakeInstallFixture(id: "mcpfixture-1")
+        let i1 = v1.installer(root: root)
+        guard case .success(.installed) = await i1.install(progress: { _ in }) else {
+            return XCTFail("initial install failed")
+        }
+        let registryDir = root.appendingPathComponent("registry")
+        try FileManager.default.removeItem(at: registryDir)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: registryDir.path))
+
+        let locator = ManagedPlaywrightLocator(root: root)
+        guard case .success(let spec) = locator.locate() else {
+            return XCTFail("locate failed on pre-registry install")
+        }
+        XCTAssertEqual(spec.environment["PWTEST_SERVER_REGISTRY"], registryDir.path)
+        XCTAssertEqual(perms(registryDir), 0o700)
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: registryDir.appendingPathComponent(PlaywrightInstaller.dataMarker).path),
+            "locate() must stamp newly created registry/ when root is strictly installer-owned"
+        )
+
+        let v2 = try FakeInstallFixture(id: "mcpfixture-2")
+        let i2 = v2.installer(root: root)
+        guard case .success(.installed(let newID, let update, _)) = await i2.install(progress: { _ in }) else {
+            return XCTFail("upgrade install must not fail with foreign_data after locate()")
+        }
+        XCTAssertEqual(newID, "mcpfixture-2")
+        XCTAssertFalse(update)
+
+        let rr = await i2.remove()
+        XCTAssertEqual(describe(rr), "ok")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path), "remove() must delete root after upgrade")
+    }
+
+    /// Negative guard for #461 Round 2: `locate()` must NOT stamp `.oab-owned-data` onto a `registry/`
+    /// directory it creates inside a foreign (non-installer-owned) root, nor onto a pre-existing
+    /// unmarked `registry/` inside an installer-owned root.
+    func testLocateDoesNotStampRegistryInForeignRootOrPreExistingUnmarkedRegistry() async throws {
+        // Case 1: foreign root (no manifestId / no .oab-owned).
+        let foreignRoot = work.url.appendingPathComponent("foreign-root")
+        let vDir = foreignRoot.appendingPathComponent("handmade")
+        try FileManager.default.createDirectory(at: vDir.appendingPathComponent("node/bin"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: vDir.appendingPathComponent("pkg/node_modules/@playwright/mcp"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: vDir.appendingPathComponent("chromium"), withIntermediateDirectories: true)
+        let node = vDir.appendingPathComponent("node/bin/node")
+        let chrome = vDir.appendingPathComponent("chromium/chrome")
+        try Data("#!/bin/sh\n".utf8).write(to: node)
+        try Data("#!/bin/sh\n".utf8).write(to: chrome)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: node.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: chrome.path)
+        try Data("".utf8).write(to: vDir.appendingPathComponent("pkg/node_modules/@playwright/mcp/cli.js"))
+        try Data("{\"version\":\"handmade\",\"chromiumExecutable\":\"chromium/chrome\"}".utf8)
+            .write(to: foreignRoot.appendingPathComponent("install.json"))
+
+        guard case .success = ManagedPlaywrightLocator(root: foreignRoot).locate() else {
+            return XCTFail("locate should succeed on valid hand-made install")
+        }
+        let foreignMarker = foreignRoot.appendingPathComponent("registry").appendingPathComponent(PlaywrightInstaller.dataMarker)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: foreignMarker.path), "foreign root registry must never be stamped")
+
+        // Case 2: installer-owned root with a pre-existing unmarked registry/.
+        let fx = try FakeInstallFixture()
+        let inst = fx.installer(root: root)
+        guard case .success(.installed) = await inst.install(progress: { _ in }) else {
+            return XCTFail("install failed")
+        }
+        let regDir = root.appendingPathComponent("registry")
+        let marker = regDir.appendingPathComponent(PlaywrightInstaller.dataMarker)
+        try FileManager.default.removeItem(at: marker)
+        guard case .success = ManagedPlaywrightLocator(root: root).locate() else {
+            return XCTFail("locate failed")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path), "pre-existing unmarked registry must never be stamped")
+    }
+
+    /// Regression test for #461 Round 3 (F1): if a foreign `registry/` directory appears between the
+    /// initial absence check and exclusive placement, `renamex_np(..., RENAME_EXCL)` fails with EEXIST,
+    /// the temp dir is discarded, and the foreign directory remains unstamped and intact.
+    func testLocateRaceWithForeignRegistryNeverStampsOrClobbersIt() async throws {
+        let fx = try FakeInstallFixture()
+        let inst = fx.installer(root: root)
+        guard case .success(.installed) = await inst.install(progress: { _ in }) else {
+            return XCTFail("install failed")
+        }
+        let regDir = root.appendingPathComponent("registry")
+        let sentinel = regDir.appendingPathComponent("foreign-keep.txt")
+        let marker = regDir.appendingPathComponent(PlaywrightInstaller.dataMarker)
+        try FileManager.default.removeItem(at: regDir)
+
+        let locator = ManagedPlaywrightLocator(root: root)
+        locator.onBeforeRegistryPlacement = {
+            try? FileManager.default.createDirectory(at: regDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            try? Data("foreign".utf8).write(to: sentinel)
+        }
+        guard case .success = locator.locate() else {
+            return XCTFail("locate should succeed when foreign registry wins the race")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path), "racing foreign registry must never be stamped")
+        XCTAssertEqual(try String(contentsOf: sentinel), "foreign")
+        let leftover = try FileManager.default.contentsOfDirectory(atPath: root.path).filter { $0.hasPrefix(".registry-init-") }
+        XCTAssertTrue(leftover.isEmpty, "temp staging dir must be removed on EEXIST: \(leftover)")
+    }
+
+    /// Regression test for #461 Round 3 (F2): `isInstallerOwnedInstall` must mirror `recordIsOurs`
+    /// and reject a `<root>/<version>` symlink even if the target directory carries `.oab-owned`.
+    func testLocateDoesNotStampRegistryWhenVersionEntryIsSymlink() async throws {
+        let symlinkRoot = work.url.appendingPathComponent("symlink-root")
+        let targetDir = work.url.appendingPathComponent("symlink-target")
+        try FileManager.default.createDirectory(at: symlinkRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: targetDir.appendingPathComponent("node/bin"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: targetDir.appendingPathComponent("pkg/node_modules/@playwright/mcp"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: targetDir.appendingPathComponent("chromium"), withIntermediateDirectories: true)
+        let node = targetDir.appendingPathComponent("node/bin/node")
+        let chrome = targetDir.appendingPathComponent("chromium/chrome")
+        try Data("#!/bin/sh\n".utf8).write(to: node)
+        try Data("#!/bin/sh\n".utf8).write(to: chrome)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: node.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: chrome.path)
+        try Data("".utf8).write(to: targetDir.appendingPathComponent("pkg/node_modules/@playwright/mcp/cli.js"))
+        try Data().write(to: targetDir.appendingPathComponent(PlaywrightInstaller.ownershipMarker))
+        try FileManager.default.createSymbolicLink(at: symlinkRoot.appendingPathComponent("mcpfixture-sym"), withDestinationURL: targetDir)
+        let rec = "{\"version\":\"mcpfixture-sym\",\"manifestId\":\"mcpfixture-sym\",\"chromiumExecutable\":\"chromium/chrome\"}"
+        try Data(rec.utf8).write(to: symlinkRoot.appendingPathComponent("install.json"))
+
+        guard case .success = ManagedPlaywrightLocator(root: symlinkRoot).locate() else {
+            return XCTFail("locate should return a spec for the symlinked install")
+        }
+        let marker = symlinkRoot.appendingPathComponent("registry").appendingPathComponent(PlaywrightInstaller.dataMarker)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path), "symlinked version dir must not cause registry to be stamped")
     }
 
     func testASymlinkedProfileIsRefusedAndNothingBehindItIsTouched() async throws {
@@ -549,7 +710,7 @@ final class PlaywrightInstallerTests: InstallerTestCase {
         try FileManager.default.removeItem(at: root.appendingPathComponent("install.json"))
         let rr = await i.remove()
         XCTAssertEqual(describe(rr), "ok")
-        XCTAssertEqual(children(), ["output", "profile"])
+        XCTAssertEqual(children(), ["output", "profile", "registry"])
         XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("profile/Cookies")), "cookie")
     }
 
@@ -575,7 +736,7 @@ final class PlaywrightInstallerTests: InstallerTestCase {
         XCTAssertEqual(i.state(), .installed(id: "mcpfixture-1", updateAvailable: false, stale: false))
         i.sweepStaging()
         let c = Set(children())
-        XCTAssertEqual(c, ["install.json", "mcpfixture-1", "profile", "output", "notes.txt", "mcp-handmade", foreignStaging])
+        XCTAssertEqual(c, ["install.json", "mcpfixture-1", "profile", "output", "registry", "notes.txt", "mcp-handmade", foreignStaging])
         XCTAssertTrue(logs.value.contains("browser: playwright_swept count=2"))
         let r = await i.remove()
         XCTAssertNotNil(try? r.get())

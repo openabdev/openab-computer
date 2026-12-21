@@ -72,9 +72,10 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
     /// Number of launches currently inside the `.before` -> `launcher.launch` critical section (#208).
     private var inFlightLaunches = 0
     private var drainWaiters: [CheckedContinuation<Void, Never>] = []
-    /// Test-only hooks for deterministic interleaving regression tests (#208).
+    /// Test-only hooks for deterministic interleaving regression tests (#208, #460).
     var onDrainWait: (@Sendable () -> Void)?
     var onNilChromeBeforeRevalidate: (@Sendable () -> Void)?
+    var onBeforeRegistryPlacement: (@Sendable () -> Void)?
 
     /// One token per `launchGate(for:)` call; assumes a 1:1 pairing with a single `ManagedPlaywrightTransport`
     /// whose `ensureRunning()` serializes `start()`. Sharing one gate across concurrent transports would under-count `inFlightLaunches`.
@@ -92,7 +93,49 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
             .appendingPathComponent("Library/Application Support/oab-computer/playwright", isDirectory: true)
     }
 
-    private struct Manifest: Decodable { let version: String; let chromiumExecutable: String; let systemChrome: SystemChromeRecord? }
+    private struct Manifest: Decodable {
+        let version: String
+        let chromiumExecutable: String
+        let manifestId: String?
+        let systemChrome: SystemChromeRecord?
+    }
+
+    /// Mirrors `PlaywrightInstaller.recordIsOurs(_:)` by checking `manifestId == version`,
+    /// `safeVersion`, and `hasOwnershipMarker(root:name:)` on the unresolved `<root>/<version>` entry.
+    private static func isInstallerOwnedInstall(_ m: Manifest, root: URL) -> Bool {
+        guard let id = m.manifestId, id == m.version, PlaywrightInstaller.safeVersion(m.version) else { return false }
+        return PlaywrightInstaller.hasOwnershipMarker(root: root, name: m.version)
+    }
+
+    /// Creates `<root>/registry` with mode `0700`. When `installerOwned` is true and no entry exists,
+    /// stages a pre-stamped temp directory and publishes it via `renamex_np(..., RENAME_EXCL)` so a
+    /// racing foreign directory is never stamped and no crash can leave an unmarked registry behind.
+    private func ensureRegistryDirectory(at registryURL: URL, installerOwned: Bool, fileManager fm: FileManager) -> Bool {
+        guard installerOwned else {
+            do {
+                try fm.createDirectory(atPath: registryURL.path, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                return true
+            } catch { return false }
+        }
+        var st = stat()
+        if lstat(registryURL.path, &st) == 0 { return true }
+        let tmp = root.appendingPathComponent(".registry-init-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            let markerURL = tmp.appendingPathComponent(PlaywrightInstaller.dataMarker)
+            try Data("oab-computer playwright install\n".utf8).write(to: markerURL)
+        } catch {
+            try? fm.removeItem(at: tmp)
+            return false
+        }
+        onBeforeRegistryPlacement?()
+        if renamex_np(tmp.path, registryURL.path, UInt32(RENAME_EXCL)) == 0 {
+            return true
+        }
+        let err = errno
+        try? fm.removeItem(at: tmp)
+        return err == EEXIST
+    }
 
     /// `chrome: system` with the live bundle version when `install.json` records the user's Chrome; nil otherwise.
     /// Reads the record and the bundle's Info.plist only; the signature is checked by `locate()`.
@@ -355,10 +398,19 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
         }
         let profile = root.appendingPathComponent("profile").path
         let output = root.appendingPathComponent("output").path
+        let registryURL = root.appendingPathComponent("registry", isDirectory: true)
         if createDirectories {
             for d in [profile, output] {
                 do { try fm.createDirectory(atPath: d, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
                 catch { return .failure(.init(errorClass: "playwright_install_invalid")) }
+            }
+            // Existing pre-registry installs (<= 0.15.5) have no `registry/` directory. Atomically
+            // publish a pre-stamped directory only when `install.json` + `.oab-owned` prove this root
+            // belongs to the installer so updates and `remove()` treat it as ours (#460).
+            guard ensureRegistryDirectory(at: registryURL,
+                                          installerOwned: Self.isInstallerOwnedInstall(m, root: root),
+                                          fileManager: fm) else {
+                return .failure(.init(errorClass: "playwright_install_invalid"))
             }
         }
         return .success(Self.launchSpec(node: node, cli: cli, chromium: chromium, profile: profile, output: output,
@@ -374,10 +426,14 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
                                   chromeAppPath: String? = nil,
                                   locatorGeneration: UInt64? = nil) -> ManagedLaunchSpec {
         let nodeDir = (node as NSString).deletingLastPathComponent
+        let registry = (workingDirectory as NSString).appendingPathComponent("registry")
         let env: [String: String] = [
             "HOME": NSHomeDirectory(), "TMPDIR": NSTemporaryDirectory(),
             "LANG": ProcessInfo.processInfo.environment["LANG"] ?? "en_US.UTF-8",
             "PATH": "\(nodeDir):/usr/bin:/bin",
+            // Keep Playwright's server registry inside our managed directory so a symlinked or
+            // TCC-blocked ~/Library/Caches/ms-playwright cannot hang startServer() under launchd.
+            "PWTEST_SERVER_REGISTRY": registry,
         ]
         var args = [cli, "--user-data-dir", profile, "--output-dir", output, "--idle-timeout", "1800000",
                     "--browser", "chromium", "--executable-path", chromium, "--shared-browser-context",

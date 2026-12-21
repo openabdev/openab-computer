@@ -361,10 +361,73 @@ final class ManagedPlaywrightLocatorTests: XCTestCase {
                         "--shared-browser-context", "--caps"])
         XCTAssertEqual(a[a.firstIndex(of: "--idle-timeout")! + 1], "1800000")
         XCTAssertEqual(a[a.firstIndex(of: "--caps")! + 1], "vision,pdf")
-        XCTAssertEqual(Set(spec.environment.keys), ["HOME", "TMPDIR", "LANG", "PATH"])
+        XCTAssertEqual(Set(spec.environment.keys), ["HOME", "TMPDIR", "LANG", "PATH", "PWTEST_SERVER_REGISTRY"])
         XCTAssertTrue(spec.environment["PATH"]!.hasSuffix(":/usr/bin:/bin"))
+        let expectedRegistry = t.root.appendingPathComponent("registry").path
+        XCTAssertEqual(spec.environment["PWTEST_SERVER_REGISTRY"], expectedRegistry)
         let attrs = try FileManager.default.attributesOfItem(atPath: t.root.appendingPathComponent("profile").path)
         XCTAssertEqual((attrs[.posixPermissions] as? Int ?? 0) & 0o777, 0o700)
+        let regAttrs = try FileManager.default.attributesOfItem(atPath: expectedRegistry)
+        XCTAssertEqual((regAttrs[.posixPermissions] as? Int ?? 0) & 0o777, 0o700)
+    }
+
+    /// Regression test for #460: when `PWTEST_SERVER_REGISTRY` is unset, `@playwright/mcp` writes
+    /// its server descriptor to `~/Library/Caches/ms-playwright/b/<guid>`, which hangs indefinitely
+    /// under `launchd` when that path points to a TCC-blocked external volume. `launchSpec` must
+    /// pin `PWTEST_SERVER_REGISTRY` inside `workingDirectory` so `tools/call` completes promptly.
+    func testManagedChildReceivesIsolatedServerRegistryAndDoesNotHangOnFirstToolCall() async throws {
+        let t = try InstallTree()
+        let script = t.root.appendingPathComponent("fake-registry-check.sh")
+        try """
+        #!/bin/sh
+        while IFS= read -r line; do
+          case "$line" in
+            *'"method":"initialize"'*)
+              printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"fake","version":"0"}}}\\n'
+              ;;
+            *'"method":"tools/list"'*)
+              printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"browser_tabs","description":"tabs","inputSchema":{"type":"object"}}]}}\\n'
+              ;;
+            *'"method":"tools/call"'*)
+              if [ -z "$PWTEST_SERVER_REGISTRY" ] || [ ! -d "$PWTEST_SERVER_REGISTRY" ]; then
+                # Simulate serverRegistry.create() stalling indefinitely when unisolated.
+                sleep 30
+              fi
+              printf '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"registry-ok"}]}}\\n'
+              ;;
+          esac
+        done
+        """.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+
+        guard case .success(let baseSpec) = t.locator.locate() else { return XCTFail() }
+        let spec = ManagedPlaywrightLocator.launchSpec(
+            node: "/bin/sh",
+            cli: script.path,
+            chromium: "/usr/bin/true",
+            profile: t.root.appendingPathComponent("profile").path,
+            output: t.root.appendingPathComponent("output").path,
+            workingDirectory: baseSpec.workingDirectory
+        )
+        let proc = try ManagedProcess.spawn(
+            executable: "/bin/sh",
+            arguments: [script.path],
+            environment: spec.environment,
+            workingDirectory: spec.workingDirectory
+        )
+        let client = StdioMCPClient(channel: proc)
+        do {
+            _ = try await client.initialize(timeout: 3)
+            _ = try await client.listTools(timeout: 3)
+            let res = try await client.callTool("browser_tabs", arguments: ["action": "list"], timeout: 3)
+            XCTAssertEqual(res["content"]?.arrayValue?.first?["text"]?.stringValue, "registry-ok")
+        } catch {
+            await client.close()
+            await proc.terminate()
+            throw error
+        }
+        await client.close()
+        await proc.terminate()
     }
 }
 

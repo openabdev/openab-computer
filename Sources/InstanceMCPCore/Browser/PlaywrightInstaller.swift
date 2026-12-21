@@ -282,20 +282,24 @@ public final class PlaywrightInstaller: @unchecked Sendable {
     }
 
     /// A version directory this installer created carries a regular marker file written before the rename.
-    func hasOwnershipMarker(_ name: String) -> Bool {
+    static func hasOwnershipMarker(root: URL, name: String) -> Bool {
         guard PlaywrightManifest.isSafeID(name) else { return false }
         var st = stat()
         let dir = root.appendingPathComponent(name)
         guard lstat(dir.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return false }
-        return lstat(dir.appendingPathComponent(Self.ownershipMarker).path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
+        return lstat(dir.appendingPathComponent(ownershipMarker).path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
+    }
+
+    func hasOwnershipMarker(_ name: String) -> Bool {
+        Self.hasOwnershipMarker(root: root, name: name)
     }
 
     /// Entries the installer creates; `remove` deletes only these.
     func isOurs(_ name: String, ownsRoot: Bool) -> Bool {
         if hasStagingMarker(name) || isOwnTempRecord(name) { return true }
         if ownsRoot, name == "install.json" { return true }
-        // profile and output are ours only if this installer created them (they carry its marker).
-        if ownsRoot, ["profile", "output"].contains(name), hasDataMarker(name) { return true }
+        // profile, output and registry are ours only if this installer created them (they carry its marker).
+        if ownsRoot, ["profile", "output", "registry"].contains(name), hasDataMarker(name) { return true }
         return hasOwnershipMarker(name)
     }
 
@@ -488,8 +492,8 @@ public final class PlaywrightInstaller: @unchecked Sendable {
         }
         let lockFD = try await acquireLock()
         defer { releaseLock(lockFD) }
-        // Before any download: foreign profile/output data stops the install now.
-        for d in ["profile", "output"] { try checkDataDir(d) }
+        // Before any download: foreign profile/output/registry data stops the install now.
+        for d in ["profile", "output", "registry"] { try checkDataDir(d) }
 
         // An install.json this installer did not write (no `manifestId`, or unreadable) is the user's
         // configuration: it is never replaced, and nothing it points at is touched.
@@ -606,14 +610,14 @@ public final class PlaywrightInstaller: @unchecked Sendable {
             guard Self.isRegularExecutable(launchBin.path) else { throw PlaywrightInstallFailure.healthCheckFailed }
         }
         try await healthCheck(staging: staging, node: nodeBin.path, cli: cli.path, chromium: launchBin.path)
-        for n in ["hc-profile", "hc-output", "npm-cache", "home", "tmp", "user.npmrc", "global.npmrc"] {
+        for n in ["hc-profile", "hc-output", "registry", "npm-cache", "home", "tmp", "user.npmrc", "global.npmrc"] {
             try? fm.removeItem(at: staging.appendingPathComponent(n))
         }
 
         // Commit: mark the directory as ours, rename staging to <root>/<id>, then write install.json by write then rename.
         try step(.commit, nil, progress)
         var createdDirs: [String] = []
-        for d in ["profile", "output"] {
+        for d in ["profile", "output", "registry"] {
             let u = root.appendingPathComponent(d)
             var dst = stat()
             if lstat(u.path, &dst) == 0 {
@@ -731,7 +735,7 @@ public final class PlaywrightInstaller: @unchecked Sendable {
             node: node, cli: cli, chromium: chromium,
             profile: staging.appendingPathComponent("hc-profile").path, output: staging.appendingPathComponent("hc-output").path,
             workingDirectory: staging.path, headless: true)
-        for d in ["hc-profile", "hc-output"] {
+        for d in ["hc-profile", "hc-output", "registry"] {
             try FileManager.default.createDirectory(at: staging.appendingPathComponent(d), withIntermediateDirectories: false,
                                                     attributes: [.posixPermissions: 0o700])
         }
