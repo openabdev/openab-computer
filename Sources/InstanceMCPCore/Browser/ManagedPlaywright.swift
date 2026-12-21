@@ -121,8 +121,17 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
         }
         var st = stat()
         if lstat(registryURL.path, &st) == 0 { return true }
-        guard let lockFD = (try? PlaywrightInstaller.tryLock(root: root)) ?? nil else {
-            // Lock is held (e.g. concurrent install/remove/sweep): never create an unlocked staging dir
+        var acquiredFD: Int32?
+        for attempt in 0..<100 {
+            if let fd = (try? PlaywrightInstaller.tryLock(root: root)) ?? nil {
+                acquiredFD = fd
+                break
+            }
+            if lstat(registryURL.path, &st) == 0 { return true }
+            if attempt < 99 { usleep(5_000) }
+        }
+        guard let lockFD = acquiredFD else {
+            // Lock stayed held past the bounded retry window: never create an unlocked staging dir
             // and never deadlock. Succeed if the lock holder already created `registry/`.
             return lstat(registryURL.path, &st) == 0
         }

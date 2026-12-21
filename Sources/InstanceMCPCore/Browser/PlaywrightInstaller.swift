@@ -291,7 +291,7 @@ public final class PlaywrightInstaller: @unchecked Sendable {
         guard lstat(dir.path, &st) == 0,
               (st.st_mode & S_IFMT) == S_IFDIR,
               st.st_uid == geteuid(),
-              (st.st_mode & 0o777) == 0o700 else { return nil }
+              (st.st_mode & 0o7777) == 0o700 else { return nil }
         guard let entries = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return nil }
         if entries.isEmpty { return (st.st_dev, st.st_ino) }
         guard entries == [Self.dataMarker] else { return nil }

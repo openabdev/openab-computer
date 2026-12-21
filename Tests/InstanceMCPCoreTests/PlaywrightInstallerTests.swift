@@ -775,6 +775,59 @@ final class PlaywrightInstallerTests: InstallerTestCase {
         XCTAssertFalse(logs.value.contains(where: { $0.contains("playwright_swept") }), "sweepStaging must skip while lock is held")
     }
 
+    /// Regression test for #465 Round 2 (B11 F1): if locator A holds `.install.lock` mid-publish,
+    /// concurrent locator B retries briefly instead of immediately failing with `playwright_install_invalid`
+    /// and succeeds once A publishes `registry/`.
+    func testConcurrentLocateWaitsForInFlightRegistryPublish() async throws {
+        let fm = FileManager.default
+        let fx = try FakeInstallFixture()
+        let inst = fx.installer(root: root)
+        guard case .success(.installed) = await inst.install(progress: { _ in }) else {
+            return XCTFail("install failed")
+        }
+        let regDir = root.appendingPathComponent("registry")
+        let marker = regDir.appendingPathComponent(PlaywrightInstaller.dataMarker)
+        try fm.removeItem(at: regDir)
+
+        let paused = DispatchSemaphore(value: 0)
+        let releaseA = DispatchSemaphore(value: 0)
+        let locatorA = ManagedPlaywrightLocator(root: root)
+        let locatorB = ManagedPlaywrightLocator(root: root)
+        locatorA.onBeforeRegistryPlacement = {
+            paused.signal()
+            releaseA.wait()
+        }
+
+        let resA = MutableBox<Result<ManagedLaunchSpec, PlaywrightTransportError>?>(nil)
+        let resB = MutableBox<Result<ManagedLaunchSpec, PlaywrightTransportError>?>(nil)
+        let done = DispatchGroup()
+
+        done.enter()
+        DispatchQueue.global().async {
+            resA.value = locatorA.locate()
+            done.leave()
+        }
+        XCTAssertEqual(paused.wait(timeout: .now() + 2), .success, "locator A should pause holding .install.lock")
+
+        done.enter()
+        DispatchQueue.global().async {
+            resB.value = locatorB.locate()
+            done.leave()
+        }
+        // Let B enter its bounded retry loop while A still holds .install.lock.
+        usleep(30_000)
+        releaseA.signal()
+        XCTAssertEqual(done.wait(timeout: .now() + 5), .success)
+
+        guard case .success = resA.value else {
+            return XCTFail("locator A failed: \(String(describing: resA.value))")
+        }
+        guard case .success = resB.value else {
+            return XCTFail("locator B should succeed instead of failing as playwright_install_invalid: \(String(describing: resB.value))")
+        }
+        XCTAssertEqual(try Data(contentsOf: marker), PlaywrightInstaller.dataMarkerContent)
+    }
+
     func testSweepAndRemoveCleanOnlyExactOrphanRegistryInitDirs() async throws {
         let fm = FileManager.default
         let fx = try FakeInstallFixture(id: "mcpfixture-1")
@@ -845,6 +898,16 @@ final class PlaywrightInstallerTests: InstallerTestCase {
         let wrongMode = ".registry-init-\(UUID().uuidString)"
         try fm.createDirectory(at: root.appendingPathComponent(wrongMode), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
 
+        let stickyMode = ".registry-init-\(UUID().uuidString)"
+        let stickyURL = root.appendingPathComponent(stickyMode)
+        try fm.createDirectory(at: stickyURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        XCTAssertEqual(chmod(stickyURL.path, 0o1700), 0)
+
+        let setgidMode = ".registry-init-\(UUID().uuidString)"
+        let setgidURL = root.appendingPathComponent(setgidMode)
+        try fm.createDirectory(at: setgidURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        XCTAssertEqual(chmod(setgidURL.path, 0o2700), 0)
+
         let nonUUID = ".registry-init-not-a-uuid"
         try fm.createDirectory(at: root.appendingPathComponent(nonUUID), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 
@@ -860,7 +923,7 @@ final class PlaywrightInstallerTests: InstallerTestCase {
         let keepSet: Set<String> = [
             wrongContent, sameLenWrongContent, subdirInside, markerIsDir,
             extraFile, foreignFileOnly, symlinkedMarker, symlinkDir,
-            lowercaseUUID, wrongMode, nonUUID
+            lowercaseUUID, wrongMode, stickyMode, setgidMode, nonUUID
         ]
         XCTAssertEqual(Set(children()), keepSet.union(["install.json", "mcpfixture-1", "profile", "output", "registry"]))
         XCTAssertTrue(logs.value.contains("browser: playwright_swept count=2"))
