@@ -76,6 +76,7 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
     var onDrainWait: (@Sendable () -> Void)?
     var onNilChromeBeforeRevalidate: (@Sendable () -> Void)?
     var onBeforeRegistryPlacement: (@Sendable () -> Void)?
+    var onRegistryLockBusy: (@Sendable () -> Void)?
 
     /// One token per `launchGate(for:)` call; assumes a 1:1 pairing with a single `ManagedPlaywrightTransport`
     /// whose `ensureRunning()` serializes `start()`. Sharing one gate across concurrent transports would under-count `inFlightLaunches`.
@@ -108,8 +109,10 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
     }
 
     /// Creates `<root>/registry` with mode `0700`. When `installerOwned` is true and no entry exists,
+    /// acquires `.install.lock` (non-blocking) to serialize with `sweepStaging()` and `remove()`,
     /// stages a pre-stamped temp directory and publishes it via `renamex_np(..., RENAME_EXCL)` so a
-    /// racing foreign directory is never stamped and no crash can leave an unmarked registry behind.
+    /// racing foreign directory is never stamped, a live temp dir is never swept, and no crash can
+    /// leave an unmarked registry behind.
     private func ensureRegistryDirectory(at registryURL: URL, installerOwned: Bool, fileManager fm: FileManager) -> Bool {
         guard installerOwned else {
             do {
@@ -119,11 +122,28 @@ public final class ManagedPlaywrightLocator: @unchecked Sendable {
         }
         var st = stat()
         if lstat(registryURL.path, &st) == 0 { return true }
-        let tmp = root.appendingPathComponent(".registry-init-\(UUID().uuidString)", isDirectory: true)
+        var acquiredFD: Int32?
+        for attempt in 0..<100 {
+            if let fd = (try? PlaywrightInstaller.tryLock(root: root)) ?? nil {
+                acquiredFD = fd
+                break
+            }
+            if lstat(registryURL.path, &st) == 0 { return true }
+            onRegistryLockBusy?()
+            if attempt < 99 { usleep(5_000) }
+        }
+        guard let lockFD = acquiredFD else {
+            // Lock stayed held past the bounded retry window: never create an unlocked staging dir
+            // and never deadlock. Succeed if the lock holder already created `registry/`.
+            return lstat(registryURL.path, &st) == 0
+        }
+        defer { PlaywrightInstaller.releaseLock(lockFD, root: root) }
+        if lstat(registryURL.path, &st) == 0 { return true }
+        let tmp = root.appendingPathComponent("\(PlaywrightInstaller.registryInitPrefix)\(UUID().uuidString)", isDirectory: true)
         do {
             try fm.createDirectory(at: tmp, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             let markerURL = tmp.appendingPathComponent(PlaywrightInstaller.dataMarker)
-            try Data("oab-computer playwright install\n".utf8).write(to: markerURL)
+            try PlaywrightInstaller.dataMarkerContent.write(to: markerURL)
         } catch {
             try? fm.removeItem(at: tmp)
             return false
