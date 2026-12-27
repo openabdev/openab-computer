@@ -162,8 +162,8 @@ pub(crate) struct Config {
     pub(crate) mode: WhoIsMode,
     /// Lowercased logins allowed by first-hand WhoIs (`MCP_REQUIRE_USER`).
     pub(crate) require_users: Vec<String>,
-    /// Tags (optionally node-bound as `tag:name@node`) allowed by first-hand WhoIs (`MCP_REQUIRE_TAG`).
-    pub(crate) require_tags: Vec<String>,
+    /// Pre-parsed tag rules (unbound `tag:name` or node-bound `tag:name@node`) allowed by first-hand WhoIs (`MCP_REQUIRE_TAG`).
+    pub(crate) require_tags: Vec<TagRule>,
 }
 
 impl Config {
@@ -207,9 +207,9 @@ impl Config {
             }
         };
         let require_users = comma_list(users, true);
-        let require_tags: Vec<String> = comma_list(tags, false)
+        let require_tags: Vec<TagRule> = comma_list(tags, false)
             .into_iter()
-            .map(|raw| TagRule::parse(&raw).map(|r| r.normalized()))
+            .map(|raw| TagRule::parse(&raw))
             .collect::<Result<Vec<_>, _>>()?;
         if mode == WhoIsMode::Enforce && require_users.is_empty() && require_tags.is_empty() {
             return Err(
@@ -732,11 +732,12 @@ pub(crate) fn parse_whois(text: &str) -> Option<Identity> {
     let node_id = v
         .pointer("/Node/StableID")
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let tags: Vec<String> = v
-        .pointer("/Node/Tags")
-        .and_then(Value::as_array)
+    let raw_tags = v.pointer("/Node/Tags").and_then(Value::as_array);
+    let has_raw_tags = raw_tags.is_some_and(|a| !a.is_empty());
+    let tags: Vec<String> = raw_tags
         .map(|tags| {
             tags.iter()
                 .filter_map(|t| t.as_str().map(|s| s.to_lowercase()))
@@ -744,7 +745,7 @@ pub(crate) fn parse_whois(text: &str) -> Option<Identity> {
         })
         .unwrap_or_default();
     // A tagged machine is a machine principal, not the user profile Tailscale may still expose.
-    let user = if tags.is_empty() {
+    let user = if !has_raw_tags && tags.is_empty() {
         v.pointer("/UserProfile/LoginName")
             .and_then(Value::as_str)
             .map(|s| s.trim().to_lowercase())
@@ -761,9 +762,9 @@ pub(crate) fn parse_whois(text: &str) -> Option<Identity> {
 }
 
 /// Detailed first-hand binding evaluation. With no user/tag binding configured there is nothing to
-/// enforce; the bearer token remains the door. Otherwise matching either a user login OR a tag
-/// rule (unbound `tag:name` or node-bound `tag:name@node`) allows the caller. For any tag that has
-/// node-bound entries, those node-bound entries take precedence over an overlapping unbound entry.
+/// enforce; the bearer token remains the door. Pure either-match: matching ANY user login OR ANY
+/// tag rule (bound or unbound) allows the caller. When both a bound and an unbound entry match the
+/// same caller tag, the more specific `tag+node` match is reported.
 pub(crate) fn evaluate_binding(id: Option<&Identity>, cfg: &Config) -> BindingEvaluation {
     if cfg.require_users.is_empty() && cfg.require_tags.is_empty() {
         return BindingEvaluation::allow("no-binding", None, None, None);
@@ -777,29 +778,24 @@ pub(crate) fn evaluate_binding(id: Option<&Identity>, cfg: &Config) -> BindingEv
         }
     }
     if !id.tags.is_empty() && !cfg.require_tags.is_empty() {
-        let rules: Vec<TagRule> = cfg
-            .require_tags
-            .iter()
-            .filter_map(|raw| TagRule::parse(raw).ok())
-            .collect();
         let mut saw_bound_mismatch = false;
         for raw_tag in &id.tags {
             let caller_tag = raw_tag.to_lowercase();
-            let bound: Vec<&TagRule> = rules
+            let bound: Vec<&TagRule> = cfg
+                .require_tags
                 .iter()
                 .filter(|r| r.tag == caller_tag && r.node.is_some())
                 .collect();
-            if !bound.is_empty() {
-                if let Some(hit) = bound.iter().find(|r| r.matches_node(id)) {
-                    return BindingEvaluation::allow(
-                        "tag-node-matched",
-                        Some("tag+node"),
-                        Some(hit.tag.clone()),
-                        hit.node.clone(),
-                    );
-                }
-                saw_bound_mismatch = true;
-            } else if rules
+            if let Some(hit) = bound.iter().find(|r| r.matches_node(id)) {
+                return BindingEvaluation::allow(
+                    "tag-node-matched",
+                    Some("tag+node"),
+                    Some(hit.tag.clone()),
+                    hit.node.clone(),
+                );
+            }
+            if cfg
+                .require_tags
                 .iter()
                 .any(|r| r.tag == caller_tag && r.node.is_none())
             {
@@ -809,6 +805,9 @@ pub(crate) fn evaluate_binding(id: Option<&Identity>, cfg: &Config) -> BindingEv
                     Some(caller_tag),
                     None,
                 );
+            }
+            if !bound.is_empty() {
+                saw_bound_mismatch = true;
             }
         }
         if saw_bound_mismatch {
@@ -1161,7 +1160,10 @@ mod tests {
             port: DEFAULT_PORT,
             mode,
             require_users: users.iter().map(|s| s.to_string()).collect(),
-            require_tags: tags.iter().map(|s| s.to_string()).collect(),
+            require_tags: tags
+                .iter()
+                .map(|s| TagRule::parse(s).expect("valid tag rule in test"))
+                .collect(),
         }
     }
 
@@ -1224,7 +1226,7 @@ mod tests {
         assert_eq!(enforced_tag.mode, WhoIsMode::Enforce);
         assert_eq!(WHOIS_TTL, Duration::from_secs(5));
         assert_eq!(c.require_users, ["user@example.com"]);
-        assert_eq!(c.require_tags, ["tag:example"]);
+        assert_eq!(c.require_tags, [TagRule::parse("tag:example").unwrap()]);
         assert!(
             Config::from_values(Some("1"), Some("0"), None, Some("user@example.com"), None)
                 .is_err()
@@ -1351,7 +1353,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             c.require_tags,
-            ["tag:computer", "tag:agent@nExampleNode123"]
+            [
+                TagRule::parse("tag:computer").unwrap(),
+                TagRule::parse("tag:agent@nExampleNode123").unwrap(),
+            ]
         );
     }
 
@@ -1369,6 +1374,28 @@ mod tests {
             r#"{"Node":{"Name":"other-box.example.ts.net.","StableID":"nOtherNode456","Tags":["tag:computer"]},"UserProfile":{"LoginName":"tagged-devices"}}"#,
         )
         .unwrap();
+        let computer_c = parse_whois(
+            r#"{"Node":{"Name":"third-box.example.ts.net.","StableID":"nThirdNode789","Tags":["tag:computer"]},"UserProfile":{"LoginName":"tagged-devices"}}"#,
+        )
+        .unwrap();
+        let multi_tag = parse_whois(
+            r#"{"Node":{"Name":"multi.example.ts.net.","StableID":"nMulti1","Tags":["tag:computer","tag:agent"]},"UserProfile":{"LoginName":"tagged-devices"}}"#,
+        )
+        .unwrap();
+        let mixed_types = parse_whois(
+            r#"{"Node":{"Name":"box.example.ts.net.","StableID":" nMixed1 ","Tags":["tag:computer",123]},"UserProfile":{"LoginName":"alice@example.com"}}"#,
+        )
+        .unwrap();
+        assert_eq!(mixed_types.node_id.as_deref(), Some("nMixed1"));
+        assert_eq!(mixed_types.user, None);
+        assert_eq!(mixed_types.tags, ["tag:computer"]);
+        let all_malformed = parse_whois(
+            r#"{"Node":{"Name":"box.example.ts.net.","Tags":[123]},"UserProfile":{"LoginName":"alice@example.com"}}"#,
+        )
+        .unwrap();
+        assert_eq!(all_malformed.user, None);
+        assert!(all_malformed.tags.is_empty());
+
         let unrelated_tag = parse_whois(
             r#"{"Node":{"Name":"bot.example.ts.net.","StableID":"nBot789","Tags":["tag:other"]},"UserProfile":{"LoginName":"tagged-devices"}}"#,
         )
@@ -1395,9 +1422,22 @@ mod tests {
             &["tag:computer@Workstation"],
             WhoIsMode::Enforce,
         );
+        let two_bindings = cfg(
+            &["alice@example.com"],
+            &[
+                "tag:computer@nExampleNode123",
+                "tag:computer@nOtherNode456",
+            ],
+            WhoIsMode::Enforce,
+        );
         let overlap = cfg(
             &["alice@example.com"],
             &["tag:computer", "tag:computer@nExampleNode123"],
+            WhoIsMode::Enforce,
+        );
+        let mixed_multi_tag = cfg(
+            &["alice@example.com"],
+            &["tag:computer@nExampleNode123", "tag:agent"],
             WhoIsMode::Enforce,
         );
         let login_only = cfg(&["alice@example.com"], &[], WhoIsMode::Enforce);
@@ -1462,16 +1502,57 @@ mod tests {
             (e.allowed, e.reason, e.match_kind),
             (false, "tag-node-mismatch", None)
         );
-        // Overlap: bound entry takes precedence over unbound entry for the same tag
-        let e = evaluate_binding(Some(&computer_b), &overlap);
+        // Two bindings for the same tag: nodeB allowed, nodeC tag-node-mismatch
+        let e = evaluate_binding(Some(&computer_b), &two_bindings);
+        assert_eq!(
+            (
+                e.allowed,
+                e.reason,
+                e.match_kind,
+                e.matched_tag.as_deref(),
+                e.matched_node.as_deref()
+            ),
+            (
+                true,
+                "tag-node-matched",
+                Some("tag+node"),
+                Some("tag:computer"),
+                Some("nOtherNode456")
+            )
+        );
+        let e = evaluate_binding(Some(&computer_c), &two_bindings);
         assert_eq!(
             (e.allowed, e.reason, e.match_kind),
             (false, "tag-node-mismatch", None)
+        );
+        // Pure either-match overlap: nodeB matches unbound tag:computer -> allowed; nodeA reports more-specific tag+node
+        let e = evaluate_binding(Some(&computer_b), &overlap);
+        assert_eq!(
+            (
+                e.allowed,
+                e.reason,
+                e.match_kind,
+                e.matched_tag.as_deref(),
+                e.matched_node.as_deref()
+            ),
+            (true, "tag-matched", Some("tag"), Some("tag:computer"), None)
         );
         let e = evaluate_binding(Some(&computer_a), &overlap);
         assert_eq!(
             (e.allowed, e.reason, e.match_kind),
             (true, "tag-node-matched", Some("tag+node"))
+        );
+        // Multi-tag caller: tag:computer bound-mismatches, tag:agent matches unbound -> allowed under either-match
+        let e = evaluate_binding(Some(&multi_tag), &mixed_multi_tag);
+        assert_eq!(
+            (
+                e.allowed,
+                e.reason,
+                e.match_kind,
+                e.matched_tag.as_deref(),
+                e.matched_node.as_deref()
+            ),
+            (true, "tag-matched", Some("tag"), Some("tag:agent"), None)
         );
         // Unrelated tag deny
         let e = evaluate_binding(Some(&unrelated_tag), &mixed_unbound);
@@ -1497,9 +1578,9 @@ mod tests {
             (false, "tagged-node-no-user", None)
         );
 
-        // Audit records distinguish login vs tag vs tag+node and deny paths
+        // Audit records distinguish login vs tag vs tag+node and all deny paths
         let (line_login, rec_login) = audit_record(
-            "100.64.0.10:1111",
+            "100.64.0.1:1111",
             Some(&user),
             &mixed_unbound,
             true,
@@ -1511,7 +1592,7 @@ mod tests {
         assert!(rec_login["matched_tag"].is_null());
 
         let (line_tag, rec_tag) = audit_record(
-            "100.64.0.11:2222",
+            "100.64.0.2:2222",
             Some(&computer_a),
             &mixed_unbound,
             true,
@@ -1525,7 +1606,7 @@ mod tests {
         assert!(rec_tag["matched_node"].is_null());
 
         let (line_tag_node, rec_tag_node) = audit_record(
-            "100.64.0.12:3333",
+            "100.64.0.3:3333",
             Some(&computer_a),
             &mixed_bound_id,
             true,
@@ -1540,7 +1621,7 @@ mod tests {
         assert_eq!(rec_tag_node["matched_node"], "nExampleNode123");
 
         let (line_deny, rec_deny) = audit_record(
-            "100.64.0.13:4444",
+            "100.64.0.4:4444",
             Some(&computer_b),
             &mixed_bound_id,
             false,
@@ -1551,6 +1632,36 @@ mod tests {
         assert!(!line_deny.contains("match_kind="));
         assert_eq!(rec_deny["reason"], "tag-node-mismatch");
         assert!(rec_deny["match_kind"].is_null());
+
+        let (line_unrelated, rec_unrelated) = audit_record(
+            "100.64.0.5:5555",
+            Some(&unrelated_tag),
+            &mixed_unbound,
+            false,
+            "deny",
+            5,
+        );
+        assert!(line_unrelated.contains("reason=tag-not-in-allow-list"));
+        assert_eq!(rec_unrelated["reason"], "tag-not-in-allow-list");
+        assert!(rec_unrelated["match_kind"].is_null());
+
+        let (line_no_user, rec_no_user) = audit_record(
+            "100.64.0.6:6666",
+            Some(&no_user_no_tags),
+            &mixed_unbound,
+            false,
+            "deny",
+            6,
+        );
+        assert!(line_no_user.contains("reason=tagged-node-no-user"));
+        assert_eq!(rec_no_user["reason"], "tagged-node-no-user");
+        assert!(rec_no_user["match_kind"].is_null());
+
+        let (line_no_whois, rec_no_whois) =
+            audit_record("100.64.0.7:7777", None, &mixed_unbound, false, "deny", 7);
+        assert!(line_no_whois.contains("reason=no-whois"));
+        assert_eq!(rec_no_whois["reason"], "no-whois");
+        assert!(rec_no_whois["match_kind"].is_null());
     }
 
     #[test]

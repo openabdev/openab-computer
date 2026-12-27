@@ -4653,6 +4653,68 @@ mod direct_tests {
     }
 
     #[test]
+    fn direct_tag_allow_list_http_returns_200_and_403() {
+        let make_ctx = |addr: std::net::SocketAddr,
+                        whois_json: &'static str,
+                        require_tags: Vec<direct_bind::TagRule>| {
+            let cli: Arc<direct_bind::CliFn> = Arc::new(move |args: &[&str], _: Duration| {
+                assert_eq!(args[0], "whois");
+                Ok(whois_json.to_string())
+            });
+            Arc::new(DirectCtx {
+                peer: addr,
+                cfg: direct_bind::Config {
+                    port: direct_bind::DEFAULT_PORT,
+                    mode: WhoIsMode::Enforce,
+                    require_users: vec!["alice@example.com".to_string()],
+                    require_tags,
+                },
+                whois: Arc::new(WhoIs::new(cli)),
+                audit_path: None,
+                audit_limiter: Arc::new(direct_bind::PreAuthAuditLimiter::new()),
+                audit_max_bytes: direct_bind::DIRECT_AUDIT_MAX_BYTES,
+                allowed_hosts: None,
+            })
+        };
+
+        let send_mint = |whois_json: &'static str, require_tags: Vec<direct_bind::TagRule>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let peer_addr = listener.local_addr().unwrap();
+            let ctx = make_ctx(peer_addr, whois_json, require_tags);
+            let handle = thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                serve_one(s, ctx).join().unwrap();
+            });
+            let mut client = TcpStream::connect(peer_addr).unwrap();
+            client
+                .write_all(
+                    b"POST /auth/token HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer token\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .unwrap();
+            let mut raw = String::new();
+            client.read_to_string(&mut raw).unwrap();
+            handle.join().unwrap();
+            raw
+        };
+
+        let bound_rule = vec![direct_bind::TagRule::parse("tag:computer@nExampleNode123").unwrap()];
+        let allowed_raw = send_mint(
+            r#"{"Node":{"Name":"workstation.example.ts.net.","StableID":"nExampleNode123","Tags":["tag:computer"]},"UserProfile":{"LoginName":"tagged-devices"}}"#,
+            bound_rule.clone(),
+        );
+        assert!(allowed_raw.starts_with("HTTP/1.1 200 OK"), "{allowed_raw}");
+
+        let denied_raw = send_mint(
+            r#"{"Node":{"Name":"other-box.example.ts.net.","StableID":"nOtherNode456","Tags":["tag:computer"]},"UserProfile":{"LoginName":"tagged-devices"}}"#,
+            bound_rule,
+        );
+        assert!(
+            denied_raw.starts_with("HTTP/1.1 403 Forbidden"),
+            "{denied_raw}"
+        );
+    }
+
+    #[test]
     fn direct_conn_gate_caps_concurrent_connections_and_releases_on_drop() {
         let gate = DirectConnGate::new(DIRECT_MAX_CONCURRENT_CONNS);
         assert_eq!(gate.active_count(), 0);

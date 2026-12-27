@@ -297,12 +297,13 @@ Configured checks are **AND**-combined: a request must pass every check that is 
   any client-supplied identity headers and resolves the peer's login first-hand via `tailscale whois`
   with a Tailscale WhoIs check against the caller's tailnet identity.
 - `--allow-tag <tag[@node]>` — repeatable tag-based allow-list entry that coexists with
-  `--allow-login` (matching **either** a login entry **or** a tag entry allows the caller).
+  `--allow-login` (pure either-match: matching **any** login entry **or** **any** tag entry,
+  bound or unbound, allows the caller).
   - Unbound form: `--allow-tag tag:computer` allows any caller carrying `tag:computer`.
   - Node-bound form: `--allow-tag tag:computer@nExampleNode123` (or `--allow-tag tag:computer@workstation`)
     allows only that specific node ID (exact match) or first DNS label (case-insensitive) carrying
-    `tag:computer`. For any tag that has node-bound entries, those bound entries take precedence over
-    an overlapping unbound entry for the same tag.
+    `tag:computer`. When both a bound and an unbound entry match the same caller tag, the more
+    specific `tag+node` match is reported in audit output.
   - On Linux direct-bind, the same syntax is accepted as a comma-separated list in `MCP_REQUIRE_TAG`
     (e.g. `MCP_REQUIRE_TAG=tag:computer` or `MCP_REQUIRE_TAG=tag:computer@nExampleNode123,tag:agent@worker-1`).
   - Audit records record `match_kind` (`login`, `tag`, or `tag+node`) plus `matched_tag` and

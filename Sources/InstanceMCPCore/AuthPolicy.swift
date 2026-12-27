@@ -50,6 +50,10 @@ public struct AuthPolicy: Sendable, Equatable {
             throw ValidationError(description:
                 "refusing to start with no auth: set --allow-login / --allow-tag and --token (or --token-file)")
         }
+        for entry in allowedTags where !entry.isValid {
+            throw ValidationError(description:
+                "invalid --allow-tag entry '\(entry.tag)': expected tag:<name> or tag:<name>@<node>")
+        }
         if bearerToken == "" {
             throw ValidationError(description: "--token is empty")
         }
@@ -71,7 +75,7 @@ public struct AuthPolicy: Sendable, Equatable {
                        isPairingRedemption: Bool = false) -> Decision {
         let login = headers["tailscale-user-login"]?.lowercased()
         let viaTailscale = login != nil || headers["x-forwarded-for"] != nil
-        let effectivePeerNode = peerIdentity?.node ?? peerNode
+        let effectivePeerNode = (peerIdentity?.node.isEmpty == false ? peerIdentity?.node : nil) ?? peerNode
 
         if isPairingRedemption {
             // Pairing-code redemption is strictly direct-bind + WhoIs-verified peer only (#332, #336);
@@ -168,7 +172,7 @@ public struct AuthPolicy: Sendable, Equatable {
         verifiedPrincipal: String
     ) -> Decision {
         let expected = verifiedPrincipal.lowercased()
-        let effectivePeerNode = peerIdentity?.node ?? peerNode
+        let effectivePeerNode = (peerIdentity?.node.isEmpty == false ? peerIdentity?.node : nil) ?? peerNode
         if allowedLogins.isEmpty && allowedTags.isEmpty {
             if let login = headers["tailscale-user-login"]?.lowercased() {
                 guard login == expected else {

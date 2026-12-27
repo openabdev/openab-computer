@@ -35,7 +35,7 @@ public struct TagAllowEntry: Equatable, Hashable, Sendable {
     /// Parses `<tag>` or `<tag>@<node>`. Rejects blank tags, missing `tag:` prefix or empty suffix,
     /// whitespace in either part, empty node after `@`, or multiple `@`.
     public static func parse(_ raw: String) -> TagAllowEntry? {
-        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
             return nil
         }
@@ -49,6 +49,20 @@ public struct TagAllowEntry: Equatable, Hashable, Sendable {
             return TagAllowEntry(tag: tag, node: node)
         }
         return TagAllowEntry(tag: tag, node: nil)
+    }
+
+    public var isValid: Bool {
+        guard tag.hasPrefix("tag:"), tag.count > 4,
+              tag.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              !tag.contains("@") else {
+            return false
+        }
+        if let node {
+            return !node.isEmpty
+                && node.rangeOfCharacter(from: .whitespacesAndNewlines) == nil
+                && !node.contains("@")
+        }
+        return true
     }
 
     public func matchesNode(_ identity: WhoIsIdentity) -> Bool {
@@ -104,20 +118,22 @@ public enum DirectBindWhoIs {
         let label = name.trimmingCharacters(in: CharacterSet(charactersIn: "."))
             .split(separator: ".", omittingEmptySubsequences: false).first.map(String.init) ?? ""
         guard !label.isEmpty else { return nil }
-        let rawNodeID = (node["StableID"] as? String)?.trimmingCharacters(in: .whitespaces)
+        let rawNodeID = (node["StableID"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let nodeID = (rawNodeID?.isEmpty == false) ? rawNodeID : nil
-        let tags = ((node["Tags"] as? [String]) ?? []).map { $0.lowercased() }
+        let rawTags = node["Tags"] as? [Any]
+        let hasRawTags = rawTags.map { !$0.isEmpty } ?? false
+        let tags = (rawTags ?? []).compactMap { ($0 as? String)?.lowercased() }
         // A tagged node reports the shared `tagged-devices` profile, which is not a person, so only an untagged node has
-        // a user.
+        // a user. A non-empty `Node.Tags` array (even with malformed elements) must never degrade to a user login.
         let login = ((root["UserProfile"] as? [String: Any])?["LoginName"] as? String)?
             .trimmingCharacters(in: .whitespaces).lowercased()
-        let user = (tags.isEmpty && login?.isEmpty == false) ? login : nil
+        let user = (!hasRawTags && tags.isEmpty && login?.isEmpty == false) ? login : nil
         return WhoIsIdentity(node: label, nodeID: nodeID, user: user, tags: tags)
     }
 
     /// Detailed allow-list decision for login and tag (optionally node-bound) entries.
-    /// Matching either a login entry OR a tag entry allows the caller. For any tag that has node-bound entries,
-    /// those node-bound entries take precedence over an overlapping unbound entry for the same tag.
+    /// Pure either-match: matching ANY login entry OR ANY tag entry (bound or unbound) allows the caller.
+    /// When both a bound and an unbound entry match the same caller tag, the more specific `tag+node` match is reported.
     public static func evaluate(_ id: WhoIsIdentity?, allowLogins: Set<String>,
                                 allowTags: [TagAllowEntry] = []) -> Evaluation {
         if allowLogins.isEmpty && allowTags.isEmpty {
@@ -134,15 +150,16 @@ public enum DirectBindWhoIs {
             for rawTag in id.tags {
                 let callerTag = rawTag.lowercased()
                 let boundEntries = allowTags.filter { $0.tag == callerTag && $0.node != nil }
-                if !boundEntries.isEmpty {
-                    if let hit = boundEntries.first(where: { $0.matchesNode(id) }) {
-                        return Evaluation(decision: "allow", reason: Reason.tagNodeMatched,
-                                          matchKind: "tag+node", matchedTag: hit.tag, matchedNode: hit.node)
-                    }
-                    sawBoundMismatch = true
-                } else if allowTags.contains(where: { $0.tag == callerTag && $0.node == nil }) {
+                if let hit = boundEntries.first(where: { $0.matchesNode(id) }) {
+                    return Evaluation(decision: "allow", reason: Reason.tagNodeMatched,
+                                      matchKind: "tag+node", matchedTag: hit.tag, matchedNode: hit.node)
+                }
+                if allowTags.contains(where: { $0.tag == callerTag && $0.node == nil }) {
                     return Evaluation(decision: "allow", reason: Reason.tagMatched,
                                       matchKind: "tag", matchedTag: callerTag)
+                }
+                if !boundEntries.isEmpty {
+                    sawBoundMismatch = true
                 }
             }
             if sawBoundMismatch {
