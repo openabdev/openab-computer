@@ -98,13 +98,6 @@ impl TagRule {
         Ok(TagRule { tag, node })
     }
 
-    pub(crate) fn normalized(&self) -> String {
-        match &self.node {
-            Some(n) => format!("{}@{n}", self.tag),
-            None => self.tag.clone(),
-        }
-    }
-
     pub(crate) fn matches_node(&self, id: &Identity) -> bool {
         let Some(bound) = &self.node else {
             return true;
@@ -1424,10 +1417,7 @@ mod tests {
         );
         let two_bindings = cfg(
             &["alice@example.com"],
-            &[
-                "tag:computer@nExampleNode123",
-                "tag:computer@nOtherNode456",
-            ],
+            &["tag:computer@nExampleNode123", "tag:computer@nOtherNode456"],
             WhoIsMode::Enforce,
         );
         let overlap = cfg(
