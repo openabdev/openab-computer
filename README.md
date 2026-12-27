@@ -296,6 +296,27 @@ Configured checks are **AND**-combined: a request must pass every check that is 
   lowercased; the principal logged is the lowercased login). On macOS direct-bind, the daemon strips
   any client-supplied identity headers and resolves the peer's login first-hand via `tailscale whois`
   with a Tailscale WhoIs check against the caller's tailnet identity.
+- `--allow-tag <tag[@node]>` — repeatable tag-based allow-list entry that coexists with
+  `--allow-login` (matching **either** a login entry **or** a tag entry allows the caller).
+  - Unbound form: `--allow-tag tag:computer` allows any caller carrying `tag:computer`.
+  - Node-bound form: `--allow-tag tag:computer@nExampleNode123` (or `--allow-tag tag:computer@workstation`)
+    allows only that specific node ID (exact match) or first DNS label (case-insensitive) carrying
+    `tag:computer`. For any tag that has node-bound entries, those bound entries take precedence over
+    an overlapping unbound entry for the same tag.
+  - On Linux direct-bind, the same syntax is accepted as a comma-separated list in `MCP_REQUIRE_TAG`
+    (e.g. `MCP_REQUIRE_TAG=tag:computer` or `MCP_REQUIRE_TAG=tag:computer@nExampleNode123,tag:agent@worker-1`).
+  - Audit records record `match_kind` (`login`, `tag`, or `tag+node`) plus `matched_tag` and
+    `matched_node` when applicable, and emit distinct deny reasons (`tag-node-mismatch`,
+    `tag-not-in-allow-list`, `tagged-node-no-user`, `no-whois`, `login-not-in-allow-list` /
+    `binding-not-matched`).
+  - Worked example (macOS, allow both a user login and any `tag:computer` peer):
+    ```bash
+    oab-computer --allow-login alice@example.com --allow-tag tag:computer --token-file ~/.config/oab-computer/token
+    ```
+  - Worked example (Linux, allow a login and a node-bound `tag:computer` peer):
+    ```bash
+    MCP_WHOIS_MODE=enforce MCP_REQUIRE_USER=alice@example.com MCP_REQUIRE_TAG=tag:computer@nExampleNode123
+    ```
 - `--token <s>` / `--token-file <p>` — configures the **bootstrap** bearer credential, required with `Authorization: Bearer` (constant-time compared; mandatory on macOS direct-bind). The token after the `Bearer` scheme (case-insensitive) must match byte for byte; whitespace around the whole header value is stripped by the HTTP parser, nothing inside it is.
   **Bootstrap vs. session tokens:** the static file token is a **bootstrap credential only** — it is accepted **only** at `POST /auth/token` (together with `tailscale whois` / `--allow-login`) to mint a short-lived session token (900s default TTL, 3600s max). Data-plane endpoints (`/mcp`, `/attach`, `/connect-room`) **reject** the raw bootstrap token with `401 Unauthorized` and require a minted session token.
   **The installer (`install-prebuilt.sh`, which the `.pkg` and `deploy.sh` both run) generates the bootstrap token at

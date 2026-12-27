@@ -83,7 +83,10 @@ bash smoke.sh                  # RESULT: 55 passed, 0 failed
 The same binary serves MCP Streamable-HTTP (JSON mode) on `POST /mcp` over direct tailnet TLS
 (`MCP_DIRECT_BIND_PORT`, default `8444`), gated by `MCP_TOKEN` / `MCP_TOKEN_FILE` (bearer,
 constant-time) and first-hand `tailscale whois` (`MCP_WHOIS_MODE=audit|enforce`, `MCP_REQUIRE_USER`,
-`MCP_REQUIRE_TAG`). *(Historical note: prior to direct-only Linux, `MCP_ALLOW_LOGIN`,
+`MCP_REQUIRE_TAG`). `MCP_REQUIRE_TAG` accepts unbound tags (e.g. `tag:computer`) and node-bound
+entries (e.g. `tag:computer@nExampleNode123` or `tag:computer@workstation`) as a comma-separated list,
+coexisting with `MCP_REQUIRE_USER`. For any tag with node-bound entries, bound entries take
+precedence over an overlapping unbound entry. *(Historical note: prior to direct-only Linux, `MCP_ALLOW_LOGIN`,
 `MCP_INSECURE_LOCAL=1`, `BIND 127.0.0.1:8795`, and `tailscale serve --https=8444` were used; those
 have been removed.)* `/healthz` is open (and returns `X-OAB-Computer: 1`). HTTP behaviour after auth matches Swift `MCPHTTPEndpoint`
 (`conformance/mcp_http_vectors.json`, #78): `Content-Type` must be `application/json` (else 415), a

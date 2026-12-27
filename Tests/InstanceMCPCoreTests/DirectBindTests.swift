@@ -508,14 +508,105 @@ final class DirectBindTests: XCTestCase {
         let request = HTTPRequest(method: "POST", path: "/mcp", query: "", headers: [:], body: Data())
         let id = DirectBindWhoIs.parse(Self.whoisJSON)
         let line = audit.record(peerIP: "100.64.0.9", peerPort: 5555, request: request, auth: "deny", identity: id)
-        XCTAssertEqual(line, "direct-bind audit: peer=100.64.0.9:5555 node=box user=user@example.com tags=- path=/mcp would=allow reason=matched auth=deny enforced=true")
+        XCTAssertEqual(line, "direct-bind audit: peer=100.64.0.9:5555 node=box user=user@example.com tags=- path=/mcp would=allow reason=matched match_kind=login auth=deny enforced=true")
         XCTAssertEqual(log.entries.first?["event"], .string("direct_bind_whois"))
         XCTAssertEqual(log.entries.first?["path"], .string("/mcp"))
+        XCTAssertEqual(log.entries.first?["match_kind"], .string("login"))
         XCTAssertEqual(log.entries.first?["enforced"], .bool(true))
         let health = HTTPRequest(method: "GET", path: "/healthz", query: "", headers: [:], body: Data())
         let none = audit.record(peerIP: "100.64.0.9", peerPort: 5555, request: health, auth: "allow", identity: id)
         XCTAssertNil(none)
         XCTAssertEqual(log.entries.count, 1)
+    }
+
+    func testTagAllowEntryParsing() {
+        XCTAssertEqual(TagAllowEntry.parse("tag:computer"), TagAllowEntry(tag: "tag:computer", node: nil))
+        XCTAssertEqual(TagAllowEntry.parse("TAG:Computer@nExampleNode123"), TagAllowEntry(tag: "tag:computer", node: "nExampleNode123"))
+        XCTAssertEqual(TagAllowEntry.parse("tag:computer@workstation"), TagAllowEntry(tag: "tag:computer", node: "workstation"))
+        for bad in ["", "computer", "tag:", "tag:computer@", "tag:computer@a@b", "tag:bad name", "tag:computer@bad node"] {
+            XCTAssertNil(TagAllowEntry.parse(bad), "expected nil for \(bad)")
+        }
+    }
+
+    func testTagAllowListMatchMatrixAndAuditFields() {
+        let user = DirectBindWhoIs.parse(Data(#"{"Node":{"Name":"laptop.example.ts.net.","StableID":"nUser1","Tags":[]},"UserProfile":{"LoginName":"alice@example.com"}}"#.utf8))!
+        let computerA = DirectBindWhoIs.parse(Data(#"{"Node":{"Name":"workstation.example.ts.net.","StableID":"nExampleNode123","Tags":["tag:computer"]},"UserProfile":{"LoginName":"tagged-devices"}}"#.utf8))!
+        let computerB = DirectBindWhoIs.parse(Data(#"{"Node":{"Name":"other-box.example.ts.net.","StableID":"nOtherNode456","Tags":["tag:computer"]},"UserProfile":{"LoginName":"tagged-devices"}}"#.utf8))!
+        let unrelatedTag = DirectBindWhoIs.parse(Data(#"{"Node":{"Name":"bot.example.ts.net.","StableID":"nBot789","Tags":["tag:other"]},"UserProfile":{"LoginName":"tagged-devices"}}"#.utf8))!
+        let noUserNoTags = WhoIsIdentity(node: "anon", nodeID: "nAnon", user: nil, tags: [])
+
+        let allowLogins: Set<String> = ["alice@example.com"]
+        let unboundTag = [TagAllowEntry(tag: "tag:computer")]
+        let boundByID = [TagAllowEntry(tag: "tag:computer", node: "nExampleNode123")]
+        let boundByName = [TagAllowEntry(tag: "tag:computer", node: "Workstation")]
+        let overlap = [TagAllowEntry(tag: "tag:computer"), TagAllowEntry(tag: "tag:computer", node: "nExampleNode123")]
+
+        // Login entry match
+        XCTAssertEqual(DirectBindWhoIs.evaluate(user, allowLogins: allowLogins, allowTags: unboundTag),
+                       .init(decision: "allow", reason: "matched", matchKind: "login"))
+        // Unbound tag match (tagged-node-no-user must NOT fire)
+        XCTAssertEqual(DirectBindWhoIs.evaluate(computerA, allowLogins: allowLogins, allowTags: unboundTag),
+                       .init(decision: "allow", reason: "tag-matched", matchKind: "tag", matchedTag: "tag:computer"))
+        // Node-bound tag match by node ID
+        XCTAssertEqual(DirectBindWhoIs.evaluate(computerA, allowLogins: allowLogins, allowTags: boundByID),
+                       .init(decision: "allow", reason: "tag-node-matched", matchKind: "tag+node", matchedTag: "tag:computer", matchedNode: "nExampleNode123"))
+        // Node-bound tag match by node name (case-insensitive)
+        XCTAssertEqual(DirectBindWhoIs.evaluate(computerA, allowLogins: allowLogins, allowTags: boundByName),
+                       .init(decision: "allow", reason: "tag-node-matched", matchKind: "tag+node", matchedTag: "tag:computer", matchedNode: "Workstation"))
+        // Node-bound mismatch
+        XCTAssertEqual(DirectBindWhoIs.evaluate(computerB, allowLogins: allowLogins, allowTags: boundByID),
+                       .init(decision: "deny", reason: "tag-node-mismatch"))
+        // Overlap: bound entry takes precedence over unbound entry for same tag
+        XCTAssertEqual(DirectBindWhoIs.evaluate(computerB, allowLogins: allowLogins, allowTags: overlap),
+                       .init(decision: "deny", reason: "tag-node-mismatch"))
+        XCTAssertEqual(DirectBindWhoIs.evaluate(computerA, allowLogins: allowLogins, allowTags: overlap),
+                       .init(decision: "allow", reason: "tag-node-matched", matchKind: "tag+node", matchedTag: "tag:computer", matchedNode: "nExampleNode123"))
+        // Unrelated tag deny
+        XCTAssertEqual(DirectBindWhoIs.evaluate(unrelatedTag, allowLogins: allowLogins, allowTags: unboundTag),
+                       .init(decision: "deny", reason: "tag-not-in-allow-list"))
+        // No identity (nil) deny
+        XCTAssertEqual(DirectBindWhoIs.evaluate(nil, allowLogins: allowLogins, allowTags: unboundTag),
+                       .init(decision: "deny", reason: "no-whois"))
+        // Legacy no-user / no-tag-rules deny
+        XCTAssertEqual(DirectBindWhoIs.evaluate(noUserNoTags, allowLogins: allowLogins, allowTags: unboundTag),
+                       .init(decision: "deny", reason: "tagged-node-no-user"))
+        XCTAssertEqual(DirectBindWhoIs.evaluate(computerA, allowLogins: allowLogins, allowTags: []),
+                       .init(decision: "deny", reason: "tagged-node-no-user"))
+
+        // AuthPolicy direct-bind integration
+        let policy = AuthPolicy(allowedLogins: allowLogins, allowedTags: boundByID, bearerToken: "secret")
+        let headers = ["authorization": "Bearer secret"]
+        XCTAssertEqual(policy.decide(headers: headers, remoteIsLoopback: false, direct: true, peerIdentity: user),
+                       .allow(principal: "alice@example.com"))
+        XCTAssertEqual(policy.decide(headers: headers, remoteIsLoopback: false, direct: true, peerIdentity: computerA),
+                       .allow(principal: "tailnet-node:workstation"))
+        XCTAssertEqual(policy.decide(headers: headers, remoteIsLoopback: false, direct: true, peerIdentity: computerB),
+                       .forbidden(reason: "tag-node-mismatch"))
+        XCTAssertEqual(policy.decide(headers: headers, remoteIsLoopback: false, direct: true, peerIdentity: unrelatedTag),
+                       .forbidden(reason: "tag-not-in-allow-list"))
+
+        // Audit record fields on allow (tag / tag+node) and deny paths
+        let log = InMemoryAuditLog()
+        let req = HTTPRequest(method: "POST", path: "/auth/token", query: "", headers: [:], body: Data())
+        let auditUnbound = DirectBindAudit(allowLogins: allowLogins, allowTags: unboundTag, auditLog: log)
+        let lineTag = auditUnbound.record(peerIP: "100.64.0.11", peerPort: 2222, request: req, auth: "allow", identity: computerA)
+        XCTAssertTrue(lineTag?.contains("reason=tag-matched match_kind=tag matched_tag=tag:computer") == true)
+        XCTAssertEqual(log.entries[0]["match_kind"], .string("tag"))
+        XCTAssertEqual(log.entries[0]["matched_tag"], .string("tag:computer"))
+        XCTAssertEqual(log.entries[0]["matched_node"], .null)
+
+        let auditBound = DirectBindAudit(allowLogins: allowLogins, allowTags: boundByID, auditLog: log)
+        let lineTagNode = auditBound.record(peerIP: "100.64.0.12", peerPort: 3333, request: req, auth: "allow", identity: computerA)
+        XCTAssertTrue(lineTagNode?.contains("reason=tag-node-matched match_kind=tag+node matched_tag=tag:computer matched_node=nExampleNode123") == true)
+        XCTAssertEqual(log.entries[1]["match_kind"], .string("tag+node"))
+        XCTAssertEqual(log.entries[1]["matched_tag"], .string("tag:computer"))
+        XCTAssertEqual(log.entries[1]["matched_node"], .string("nExampleNode123"))
+
+        let lineDeny = auditBound.record(peerIP: "100.64.0.13", peerPort: 4444, request: req, auth: "deny", identity: computerB)
+        XCTAssertTrue(lineDeny?.contains("reason=tag-node-mismatch") == true)
+        XCTAssertFalse(lineDeny?.contains("match_kind=") == true)
+        XCTAssertEqual(log.entries[2]["reason"], .string("tag-node-mismatch"))
+        XCTAssertEqual(log.entries[2]["match_kind"], .null)
     }
 
     /// Each drop that reaches a power of two (1, 2, 4, 8) writes one drop record with the running total. Other totals

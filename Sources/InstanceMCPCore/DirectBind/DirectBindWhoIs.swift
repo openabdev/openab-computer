@@ -4,19 +4,62 @@ import Foundation
 public struct WhoIsIdentity: Equatable, Sendable {
     /// The first DNS label of the node name.
     public let node: String
+    /// Stable node ID (`Node.StableID`), when Tailscale reports one.
+    public let nodeID: String?
     /// `UserProfile.LoginName`, lowercased. Nil for tagged nodes that have no user.
     public let user: String?
     public let tags: [String]
 
-    public init(node: String, user: String?, tags: [String]) {
+    public init(node: String, nodeID: String? = nil, user: String?, tags: [String]) {
         self.node = node
+        self.nodeID = nodeID
         self.user = user
         self.tags = tags
     }
 }
 
-/// WhoIs for direct requests. The listener takes the login from `tailscale whois` and checks it against the allow
-/// list. `decide` names that decision for the audit line.
+/// A tag-based allow-list entry: unbound (`tag:computer`) or bound to a specific node ID or node name
+/// (`tag:computer@nExampleNode123` or `tag:computer@workstation`).
+public struct TagAllowEntry: Equatable, Hashable, Sendable {
+    /// Lowercased Tailscale tag, always starting with `"tag:"`.
+    public let tag: String
+    /// Optional bound node identifier (node ID matched exactly after trim, or first DNS label matched case-insensitively).
+    public let node: String?
+
+    public init(tag: String, node: String? = nil) {
+        self.tag = tag.trimmingCharacters(in: .whitespaces).lowercased()
+        let trimmedNode = node?.trimmingCharacters(in: .whitespaces)
+        self.node = (trimmedNode?.isEmpty == false) ? trimmedNode : nil
+    }
+
+    /// Parses `<tag>` or `<tag>@<node>`. Rejects blank tags, missing `tag:` prefix or empty suffix,
+    /// whitespace in either part, empty node after `@`, or multiple `@`.
+    public static func parse(_ raw: String) -> TagAllowEntry? {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+            return nil
+        }
+        let parts = trimmed.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 1 || parts.count == 2 else { return nil }
+        let tag = String(parts[0]).lowercased()
+        guard tag.hasPrefix("tag:"), tag.count > 4 else { return nil }
+        if parts.count == 2 {
+            let node = String(parts[1])
+            guard !node.isEmpty else { return nil }
+            return TagAllowEntry(tag: tag, node: node)
+        }
+        return TagAllowEntry(tag: tag, node: nil)
+    }
+
+    public func matchesNode(_ identity: WhoIsIdentity) -> Bool {
+        guard let bound = node else { return true }
+        if let nodeID = identity.nodeID, nodeID == bound { return true }
+        return identity.node.lowercased() == bound.lowercased()
+    }
+}
+
+/// WhoIs for direct requests. The listener takes the identity from `tailscale whois` and checks it against the allow
+/// list (`--allow-login` and/or `--allow-tag`). `decide` / `evaluate` names that decision for the audit line.
 public enum DirectBindWhoIs {
     /// Canonical WhoIs / direct-bind refusal and allow reasons shared by `AuthPolicy`, daemon logs, and `DirectBindAudit`.
     public enum Reason {
@@ -25,10 +68,35 @@ public enum DirectBindWhoIs {
         public static let taggedNodeNoUser = "tagged-node-no-user"
         public static let matched = "matched"
         public static let loginNotInAllowList = "login-not-in-allow-list"
+        public static let tagMatched = "tag-matched"
+        public static let tagNodeMatched = "tag-node-matched"
+        public static let tagNotInAllowList = "tag-not-in-allow-list"
+        public static let tagNodeMismatch = "tag-node-mismatch"
     }
 
-    /// `Node.Name` gives the node, `UserProfile.LoginName` the user and `Node.Tags` the tags. Nil when `Node.Name`
-    /// is missing.
+    /// Detailed evaluation result carrying which kind of allow-list entry matched.
+    public struct Evaluation: Equatable, Sendable {
+        public let decision: String
+        public let reason: String
+        /// `"login"`, `"tag"`, `"tag+node"`, or nil when denied / identity not required.
+        public let matchKind: String?
+        /// Matched tag when `matchKind` is `"tag"` or `"tag+node"`.
+        public let matchedTag: String?
+        /// Configured bound node when `matchKind` is `"tag+node"`.
+        public let matchedNode: String?
+
+        public init(decision: String, reason: String, matchKind: String? = nil,
+                    matchedTag: String? = nil, matchedNode: String? = nil) {
+            self.decision = decision
+            self.reason = reason
+            self.matchKind = matchKind
+            self.matchedTag = matchedTag
+            self.matchedNode = matchedNode
+        }
+    }
+
+    /// `Node.Name` gives the node, `Node.StableID` the stable node ID, `UserProfile.LoginName` the user and
+    /// `Node.Tags` the tags (lowercased). Nil when `Node.Name` is missing.
     public static func parse(_ json: Data) -> WhoIsIdentity? {
         guard let root = (try? JSONSerialization.jsonObject(with: json)) as? [String: Any],
               let node = root["Node"] as? [String: Any],
@@ -36,22 +104,65 @@ public enum DirectBindWhoIs {
         let label = name.trimmingCharacters(in: CharacterSet(charactersIn: "."))
             .split(separator: ".", omittingEmptySubsequences: false).first.map(String.init) ?? ""
         guard !label.isEmpty else { return nil }
-        let tags = (node["Tags"] as? [String]) ?? []
+        let rawNodeID = (node["StableID"] as? String)?.trimmingCharacters(in: .whitespaces)
+        let nodeID = (rawNodeID?.isEmpty == false) ? rawNodeID : nil
+        let tags = ((node["Tags"] as? [String]) ?? []).map { $0.lowercased() }
         // A tagged node reports the shared `tagged-devices` profile, which is not a person, so only an untagged node has
         // a user.
         let login = ((root["UserProfile"] as? [String: Any])?["LoginName"] as? String)?
             .trimmingCharacters(in: .whitespaces).lowercased()
         let user = (tags.isEmpty && login?.isEmpty == false) ? login : nil
-        return WhoIsIdentity(node: label, user: user, tags: tags)
+        return WhoIsIdentity(node: label, nodeID: nodeID, user: user, tags: tags)
+    }
+
+    /// Detailed allow-list decision for login and tag (optionally node-bound) entries.
+    /// Matching either a login entry OR a tag entry allows the caller. For any tag that has node-bound entries,
+    /// those node-bound entries take precedence over an overlapping unbound entry for the same tag.
+    public static func evaluate(_ id: WhoIsIdentity?, allowLogins: Set<String>,
+                                allowTags: [TagAllowEntry] = []) -> Evaluation {
+        if allowLogins.isEmpty && allowTags.isEmpty {
+            return Evaluation(decision: "allow", reason: Reason.identityNotRequired)
+        }
+        guard let id else {
+            return Evaluation(decision: "deny", reason: Reason.noWhoIs)
+        }
+        if let user = id.user, allowLogins.contains(user) {
+            return Evaluation(decision: "allow", reason: Reason.matched, matchKind: "login")
+        }
+        if !id.tags.isEmpty && !allowTags.isEmpty {
+            var sawBoundMismatch = false
+            for rawTag in id.tags {
+                let callerTag = rawTag.lowercased()
+                let boundEntries = allowTags.filter { $0.tag == callerTag && $0.node != nil }
+                if !boundEntries.isEmpty {
+                    if let hit = boundEntries.first(where: { $0.matchesNode(id) }) {
+                        return Evaluation(decision: "allow", reason: Reason.tagNodeMatched,
+                                          matchKind: "tag+node", matchedTag: hit.tag, matchedNode: hit.node)
+                    }
+                    sawBoundMismatch = true
+                } else if allowTags.contains(where: { $0.tag == callerTag && $0.node == nil }) {
+                    return Evaluation(decision: "allow", reason: Reason.tagMatched,
+                                      matchKind: "tag", matchedTag: callerTag)
+                }
+            }
+            if sawBoundMismatch {
+                return Evaluation(decision: "deny", reason: Reason.tagNodeMismatch)
+            }
+            if id.user == nil {
+                return Evaluation(decision: "deny", reason: Reason.tagNotInAllowList)
+            }
+        }
+        guard id.user != nil else {
+            return Evaluation(decision: "deny", reason: Reason.taggedNodeNoUser)
+        }
+        return Evaluation(decision: "deny", reason: Reason.loginNotInAllowList)
     }
 
     /// The decision the allow list would give: `(decision, reason)`. The same table as the Rust daemon.
-    public static func decide(_ id: WhoIsIdentity?, allowLogins: Set<String>) -> (decision: String, reason: String) {
-        // An empty allow list means the policy does not check identity, so nothing would be denied.
-        if allowLogins.isEmpty { return ("allow", Reason.identityNotRequired) }
-        guard let id else { return ("deny", Reason.noWhoIs) }
-        guard let user = id.user else { return ("deny", Reason.taggedNodeNoUser) }
-        return allowLogins.contains(user) ? ("allow", Reason.matched) : ("deny", Reason.loginNotInAllowList)
+    public static func decide(_ id: WhoIsIdentity?, allowLogins: Set<String>,
+                              allowTags: [TagAllowEntry] = []) -> (decision: String, reason: String) {
+        let eval = evaluate(id, allowLogins: allowLogins, allowTags: allowTags)
+        return (eval.decision, eval.reason)
     }
 }
 
@@ -179,12 +290,14 @@ final class DirectBindAuditQueue: @unchecked Sendable {
 /// the daemon logs; the record goes to the audit log. `auth` is the auth policy result for the same request.
 public final class DirectBindAudit: @unchecked Sendable {
     private let allowLogins: Set<String>
+    private let allowTags: [TagAllowEntry]
     private let auditLog: AuditLog?
     private let log: @Sendable (String) -> Void
 
-    public init(allowLogins: Set<String>, auditLog: AuditLog?,
+    public init(allowLogins: Set<String>, allowTags: [TagAllowEntry] = [], auditLog: AuditLog?,
                 log: @escaping @Sendable (String) -> Void = { _ in }) {
         self.allowLogins = Set(allowLogins.map { $0.lowercased() })
+        self.allowTags = allowTags
         self.auditLog = auditLog
         self.log = log
     }
@@ -199,20 +312,28 @@ public final class DirectBindAudit: @unchecked Sendable {
     public func record(peerIP: String, peerPort: UInt16, request: HTTPRequest, auth: String,
                        identity id: WhoIsIdentity?, now: Date = Date()) -> String? {
         guard request.path != "/healthz" else { return nil }
-        let (would, reason) = DirectBindWhoIs.decide(id, allowLogins: allowLogins)
+        let eval = DirectBindWhoIs.evaluate(id, allowLogins: allowLogins, allowTags: allowTags)
+        let enforced = !allowLogins.isEmpty || !allowTags.isEmpty
         let tags = (id?.tags ?? []).isEmpty ? "-" : (id?.tags ?? []).joined(separator: ",")
-        let line = "direct-bind audit: peer=\(peerIP):\(peerPort) node=\(id?.node ?? "-") user=\(id?.user ?? "-") tags=\(tags) path=\(request.path) would=\(would) reason=\(reason) auth=\(auth) enforced=\(allowLogins.isEmpty ? "false" : "true")"
+        let matchKindPart = eval.matchKind.map { " match_kind=\($0)" } ?? ""
+        let matchedTagPart = eval.matchedTag.map { " matched_tag=\($0)" } ?? ""
+        let matchedNodePart = eval.matchedNode.map { " matched_node=\($0)" } ?? ""
+        let line = "direct-bind audit: peer=\(peerIP):\(peerPort) node=\(id?.node ?? "-") user=\(id?.user ?? "-") tags=\(tags) path=\(request.path) would=\(eval.decision) reason=\(eval.reason)\(matchKindPart)\(matchedTagPart)\(matchedNodePart) auth=\(auth) enforced=\(enforced ? "true" : "false")"
         auditLog?.append(.object([
             "event": .string("direct_bind_whois"),
             "peer": .string("\(peerIP):\(peerPort)"),
             "node": id.map { .string($0.node) } ?? .null,
+            "node_id": id?.nodeID.map { .string($0) } ?? .null,
             "user": id?.user.map { .string($0) } ?? .null,
             "tags": .array((id?.tags ?? []).map { .string($0) }),
             "path": .string(request.path),
-            "would": .string(would),
-            "reason": .string(reason),
+            "would": .string(eval.decision),
+            "reason": .string(eval.reason),
+            "match_kind": eval.matchKind.map { .string($0) } ?? .null,
+            "matched_tag": eval.matchedTag.map { .string($0) } ?? .null,
+            "matched_node": eval.matchedNode.map { .string($0) } ?? .null,
             "auth": .string(auth),
-            "enforced": .bool(!allowLogins.isEmpty),
+            "enforced": .bool(enforced),
             "ts_epoch_secs": .number(now.timeIntervalSince1970.rounded(.down)),
         ]))
         return line

@@ -7,16 +7,20 @@ import Foundation
 /// refuses to start — see `validate()` — because a loopback listener behind
 /// `tailscale serve` is reachable by every node on the tailnet.
 public struct AuthPolicy: Sendable, Equatable {
-    /// Lowercased logins, e.g. `you@example.com`. Empty ⇒ identity not checked.
+    /// Lowercased logins, e.g. `you@example.com`. Empty ⇒ login not checked (unless `allowedTags` is non-empty).
     public var allowedLogins: Set<String>
+    /// Tag-based allow-list entries (unbound `tag:computer` or node-bound `tag:computer@node`).
+    public var allowedTags: [TagAllowEntry]
     /// Constant-time compared. nil ⇒ token not checked.
     public var bearerToken: String?
     /// Requests from loopback *without* Tailscale headers (local debugging) are
     /// allowed only if this is set. Off by default.
     public var allowLocalUnauthenticated: Bool
 
-    public init(allowedLogins: Set<String> = [], bearerToken: String? = nil, allowLocalUnauthenticated: Bool = false) {
+    public init(allowedLogins: Set<String> = [], allowedTags: [TagAllowEntry] = [],
+                bearerToken: String? = nil, allowLocalUnauthenticated: Bool = false) {
         self.allowedLogins = Set(allowedLogins.map { $0.lowercased() })
+        self.allowedTags = allowedTags
         self.bearerToken = bearerToken
         self.allowLocalUnauthenticated = allowLocalUnauthenticated
     }
@@ -42,9 +46,9 @@ public struct AuthPolicy: Sendable, Equatable {
     }
 
     public func validate() throws {
-        if allowedLogins.isEmpty && bearerToken == nil && !allowLocalUnauthenticated {
+        if allowedLogins.isEmpty && allowedTags.isEmpty && bearerToken == nil && !allowLocalUnauthenticated {
             throw ValidationError(description:
-                "refusing to start with no auth: set --allow-login and --token (or --token-file)")
+                "refusing to start with no auth: set --allow-login / --allow-tag and --token (or --token-file)")
         }
         if bearerToken == "" {
             throw ValidationError(description: "--token is empty")
@@ -63,17 +67,19 @@ public struct AuthPolicy: Sendable, Equatable {
     /// a WhoIs-verified `peerNode`, because the one-time pairing code + local owner presence gate is the credential (#332, #336).
     public func decide(headers: [String: String], remoteIsLoopback: Bool,
                        direct: Bool = false, peerNode: String? = nil,
+                       peerIdentity: WhoIsIdentity? = nil,
                        isPairingRedemption: Bool = false) -> Decision {
         let login = headers["tailscale-user-login"]?.lowercased()
         let viaTailscale = login != nil || headers["x-forwarded-for"] != nil
+        let effectivePeerNode = peerIdentity?.node ?? peerNode
 
         if isPairingRedemption {
             // Pairing-code redemption is strictly direct-bind + WhoIs-verified peer only (#332, #336);
             // the one-time pairing code itself is the credential rather than a bearer token or login allowlist.
-            guard direct, let peerNode, !peerNode.isEmpty else {
+            guard direct, let effectivePeerNode, !effectivePeerNode.isEmpty else {
                 return .forbidden(reason: "pairing code redemption requires a verified direct tailnet connection")
             }
-            return .allow(principal: login ?? "tailnet-node:\(peerNode.lowercased())")
+            return .allow(principal: login ?? "tailnet-node:\(effectivePeerNode.lowercased())")
         }
 
         // Bearer check first: a wrong token is a deny even for an allowlisted login.
@@ -92,24 +98,35 @@ public struct AuthPolicy: Sendable, Equatable {
         }
 
         // Loopback has no trusted identity source of its own. A bearer alone never passes an allow list: with
-        // --allow-login, a loopback request needs a login header (stamped by `tailscale serve`) or it is refused.
-        // On the direct listener, a peer with no resolvable login returns 403 with the canonical WhoIs reason:
-        // `no-whois` when WhoIs lookup failed, or `tagged-node-no-user` when WhoIs resolved a node without a user.
-        if !allowedLogins.isEmpty {
-            guard let login else {
-                if direct {
-                    let hasPeerNode = peerNode.map { !$0.isEmpty } ?? false
-                    let reason = hasPeerNode ? DirectBindWhoIs.Reason.taggedNodeNoUser : DirectBindWhoIs.Reason.noWhoIs
-                    return .forbidden(reason: reason)
+        // --allow-login / --allow-tag, a loopback request needs a login header (stamped by `tailscale serve`) or it is refused.
+        // On the direct listener, login and tag entries coexist: matching either allows the caller, with distinct deny reasons.
+        if !allowedLogins.isEmpty || !allowedTags.isEmpty {
+            if direct {
+                let resolvedID: WhoIsIdentity? = peerIdentity ?? {
+                    if let node = peerNode, !node.isEmpty {
+                        return WhoIsIdentity(node: node, user: login, tags: [])
+                    }
+                    return nil
+                }()
+                let eval = DirectBindWhoIs.evaluate(resolvedID, allowLogins: allowedLogins, allowTags: allowedTags)
+                if eval.decision == "allow" {
+                    if eval.matchKind == "login", let user = resolvedID?.user {
+                        return .allow(principal: user)
+                    }
+                    if let node = resolvedID?.node, !node.isEmpty {
+                        return .allow(principal: "tailnet-node:\(node.lowercased())")
+                    }
                 }
+                return .forbidden(reason: eval.reason)
+            }
+            guard let login else {
                 if remoteIsLoopback && !viaTailscale && allowLocalUnauthenticated {
                     return .allow(principal: "local")
                 }
                 return .deny(reason: "no Tailscale identity on request")
             }
             guard allowedLogins.contains(login) else {
-                let reason = direct ? DirectBindWhoIs.Reason.loginNotInAllowList : "login \(login) not allowed"
-                return .forbidden(reason: reason)
+                return .forbidden(reason: "login \(login) not allowed")
             }
             return .allow(principal: login)
         }
@@ -117,8 +134,8 @@ public struct AuthPolicy: Sendable, Equatable {
         if let login { return .allow(principal: login) }
         if bearerToken != nil {
             if direct {
-                if let peerNode, !peerNode.isEmpty {
-                    return .allow(principal: "tailnet-node:\(peerNode.lowercased())")
+                if let effectivePeerNode, !effectivePeerNode.isEmpty {
+                    return .allow(principal: "tailnet-node:\(effectivePeerNode.lowercased())")
                 }
                 return .forbidden(reason: DirectBindWhoIs.Reason.noWhoIs)
             }
@@ -147,10 +164,12 @@ public struct AuthPolicy: Sendable, Equatable {
         remoteIsLoopback: Bool,
         direct: Bool = false,
         peerNode: String? = nil,
+        peerIdentity: WhoIsIdentity? = nil,
         verifiedPrincipal: String
     ) -> Decision {
         let expected = verifiedPrincipal.lowercased()
-        if allowedLogins.isEmpty {
+        let effectivePeerNode = peerIdentity?.node ?? peerNode
+        if allowedLogins.isEmpty && allowedTags.isEmpty {
             if let login = headers["tailscale-user-login"]?.lowercased() {
                 guard login == expected else {
                     return .forbidden(reason: "token principal mismatch")
@@ -158,7 +177,7 @@ public struct AuthPolicy: Sendable, Equatable {
                 return .allow(principal: verifiedPrincipal)
             }
             if direct {
-                if let node = peerNode?.lowercased(), !node.isEmpty {
+                if let node = effectivePeerNode?.lowercased(), !node.isEmpty {
                     guard expected == node || expected == "tailnet-node:\(node)" else {
                         return .forbidden(reason: "token principal mismatch")
                     }
@@ -170,7 +189,8 @@ public struct AuthPolicy: Sendable, Equatable {
         }
         var identityOnly = self
         identityOnly.bearerToken = nil
-        let decision = identityOnly.decide(headers: headers, remoteIsLoopback: remoteIsLoopback, direct: direct, peerNode: peerNode)
+        let decision = identityOnly.decide(headers: headers, remoteIsLoopback: remoteIsLoopback,
+                                           direct: direct, peerNode: peerNode, peerIdentity: peerIdentity)
         switch decision {
         case .allow(let principal):
             guard principal.lowercased() == expected else {
