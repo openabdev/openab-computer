@@ -799,8 +799,16 @@ pub(crate) fn evaluate_binding(id: Option<&Identity>, cfg: &Config) -> BindingEv
                     );
                 }
                 saw_bound_mismatch = true;
-            } else if rules.iter().any(|r| r.tag == caller_tag && r.node.is_none()) {
-                return BindingEvaluation::allow("tag-matched", Some("tag"), Some(caller_tag), None);
+            } else if rules
+                .iter()
+                .any(|r| r.tag == caller_tag && r.node.is_none())
+            {
+                return BindingEvaluation::allow(
+                    "tag-matched",
+                    Some("tag"),
+                    Some(caller_tag),
+                    None,
+                );
             }
         }
         if saw_bound_mismatch {
@@ -1372,7 +1380,11 @@ mod tests {
             tags: vec![],
         };
 
-        let mixed_unbound = cfg(&["alice@example.com"], &["tag:computer"], WhoIsMode::Enforce);
+        let mixed_unbound = cfg(
+            &["alice@example.com"],
+            &["tag:computer"],
+            WhoIsMode::Enforce,
+        );
         let mixed_bound_id = cfg(
             &["alice@example.com"],
             &["tag:computer@nExampleNode123"],
@@ -1392,72 +1404,149 @@ mod tests {
 
         // Login entry match
         let e = evaluate_binding(Some(&user), &mixed_unbound);
-        assert_eq!((e.allowed, e.reason, e.match_kind), (true, "user-matched", Some("login")));
+        assert_eq!(
+            (e.allowed, e.reason, e.match_kind),
+            (true, "user-matched", Some("login"))
+        );
         // Unbound tag match (even when require_users is also configured: tagged-node-no-user must NOT fire)
         let e = evaluate_binding(Some(&computer_a), &mixed_unbound);
         assert_eq!(
-            (e.allowed, e.reason, e.match_kind, e.matched_tag.as_deref(), e.matched_node.as_deref()),
+            (
+                e.allowed,
+                e.reason,
+                e.match_kind,
+                e.matched_tag.as_deref(),
+                e.matched_node.as_deref()
+            ),
             (true, "tag-matched", Some("tag"), Some("tag:computer"), None)
         );
         // Node-bound tag match by node ID
         let e = evaluate_binding(Some(&computer_a), &mixed_bound_id);
         assert_eq!(
-            (e.allowed, e.reason, e.match_kind, e.matched_tag.as_deref(), e.matched_node.as_deref()),
-            (true, "tag-node-matched", Some("tag+node"), Some("tag:computer"), Some("nExampleNode123"))
+            (
+                e.allowed,
+                e.reason,
+                e.match_kind,
+                e.matched_tag.as_deref(),
+                e.matched_node.as_deref()
+            ),
+            (
+                true,
+                "tag-node-matched",
+                Some("tag+node"),
+                Some("tag:computer"),
+                Some("nExampleNode123")
+            )
         );
         // Node-bound tag match by node name (case-insensitive)
         let e = evaluate_binding(Some(&computer_a), &mixed_bound_name);
         assert_eq!(
-            (e.allowed, e.reason, e.match_kind, e.matched_tag.as_deref(), e.matched_node.as_deref()),
-            (true, "tag-node-matched", Some("tag+node"), Some("tag:computer"), Some("Workstation"))
+            (
+                e.allowed,
+                e.reason,
+                e.match_kind,
+                e.matched_tag.as_deref(),
+                e.matched_node.as_deref()
+            ),
+            (
+                true,
+                "tag-node-matched",
+                Some("tag+node"),
+                Some("tag:computer"),
+                Some("Workstation")
+            )
         );
         // Node-bound tag mismatch
         let e = evaluate_binding(Some(&computer_b), &mixed_bound_id);
-        assert_eq!((e.allowed, e.reason, e.match_kind), (false, "tag-node-mismatch", None));
+        assert_eq!(
+            (e.allowed, e.reason, e.match_kind),
+            (false, "tag-node-mismatch", None)
+        );
         // Overlap: bound entry takes precedence over unbound entry for the same tag
         let e = evaluate_binding(Some(&computer_b), &overlap);
-        assert_eq!((e.allowed, e.reason, e.match_kind), (false, "tag-node-mismatch", None));
+        assert_eq!(
+            (e.allowed, e.reason, e.match_kind),
+            (false, "tag-node-mismatch", None)
+        );
         let e = evaluate_binding(Some(&computer_a), &overlap);
-        assert_eq!((e.allowed, e.reason, e.match_kind), (true, "tag-node-matched", Some("tag+node")));
+        assert_eq!(
+            (e.allowed, e.reason, e.match_kind),
+            (true, "tag-node-matched", Some("tag+node"))
+        );
         // Unrelated tag deny
         let e = evaluate_binding(Some(&unrelated_tag), &mixed_unbound);
-        assert_eq!((e.allowed, e.reason, e.match_kind), (false, "tag-not-in-allow-list", None));
+        assert_eq!(
+            (e.allowed, e.reason, e.match_kind),
+            (false, "tag-not-in-allow-list", None)
+        );
         // No identity (None) deny
         let e = evaluate_binding(None, &mixed_unbound);
-        assert_eq!((e.allowed, e.reason, e.match_kind), (false, "no-whois", None));
+        assert_eq!(
+            (e.allowed, e.reason, e.match_kind),
+            (false, "no-whois", None)
+        );
         // Legacy no-user / no-matching-tag-rule deny
         let e = evaluate_binding(Some(&no_user_no_tags), &mixed_unbound);
-        assert_eq!((e.allowed, e.reason, e.match_kind), (false, "tagged-node-no-user", None));
+        assert_eq!(
+            (e.allowed, e.reason, e.match_kind),
+            (false, "tagged-node-no-user", None)
+        );
         let e = evaluate_binding(Some(&computer_a), &login_only);
-        assert_eq!((e.allowed, e.reason, e.match_kind), (false, "tagged-node-no-user", None));
+        assert_eq!(
+            (e.allowed, e.reason, e.match_kind),
+            (false, "tagged-node-no-user", None)
+        );
 
         // Audit records distinguish login vs tag vs tag+node and deny paths
-        let (line_login, rec_login) =
-            audit_record("100.64.0.10:1111", Some(&user), &mixed_unbound, true, "allow", 1);
+        let (line_login, rec_login) = audit_record(
+            "100.64.0.10:1111",
+            Some(&user),
+            &mixed_unbound,
+            true,
+            "allow",
+            1,
+        );
         assert!(line_login.contains("match_kind=login"));
         assert_eq!(rec_login["match_kind"], "login");
         assert!(rec_login["matched_tag"].is_null());
 
-        let (line_tag, rec_tag) =
-            audit_record("100.64.0.11:2222", Some(&computer_a), &mixed_unbound, true, "allow", 2);
+        let (line_tag, rec_tag) = audit_record(
+            "100.64.0.11:2222",
+            Some(&computer_a),
+            &mixed_unbound,
+            true,
+            "allow",
+            2,
+        );
         assert!(line_tag.contains("match_kind=tag matched_tag=tag:computer"));
         assert_eq!(rec_tag["reason"], "tag-matched");
         assert_eq!(rec_tag["match_kind"], "tag");
         assert_eq!(rec_tag["matched_tag"], "tag:computer");
         assert!(rec_tag["matched_node"].is_null());
 
-        let (line_tag_node, rec_tag_node) =
-            audit_record("100.64.0.12:3333", Some(&computer_a), &mixed_bound_id, true, "allow", 3);
-        assert!(line_tag_node.contains(
-            "match_kind=tag+node matched_tag=tag:computer matched_node=nExampleNode123"
-        ));
+        let (line_tag_node, rec_tag_node) = audit_record(
+            "100.64.0.12:3333",
+            Some(&computer_a),
+            &mixed_bound_id,
+            true,
+            "allow",
+            3,
+        );
+        assert!(line_tag_node
+            .contains("match_kind=tag+node matched_tag=tag:computer matched_node=nExampleNode123"));
         assert_eq!(rec_tag_node["reason"], "tag-node-matched");
         assert_eq!(rec_tag_node["match_kind"], "tag+node");
         assert_eq!(rec_tag_node["matched_tag"], "tag:computer");
         assert_eq!(rec_tag_node["matched_node"], "nExampleNode123");
 
-        let (line_deny, rec_deny) =
-            audit_record("100.64.0.13:4444", Some(&computer_b), &mixed_bound_id, false, "deny", 4);
+        let (line_deny, rec_deny) = audit_record(
+            "100.64.0.13:4444",
+            Some(&computer_b),
+            &mixed_bound_id,
+            false,
+            "deny",
+            4,
+        );
         assert!(line_deny.contains("reason=tag-node-mismatch"));
         assert!(!line_deny.contains("match_kind="));
         assert_eq!(rec_deny["reason"], "tag-node-mismatch");
