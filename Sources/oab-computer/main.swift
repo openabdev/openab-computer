@@ -47,6 +47,7 @@ if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "rotate-token
 struct Options {
     var path = "/mcp"
     var allowLogins: Set<String> = []
+    var allowTags: [TagAllowEntry] = []
     var token: String? = nil
     var tokenFile: String? = nil
     var quiet = false
@@ -78,7 +79,7 @@ func usage() -> Never {
     oab-computer \(version) — MCP server exposing this Mac (exec / screenshot / ui_snapshot / ui_action / mouse / key / osascript / sys_info)
 
     USAGE: oab-computer [--path /mcp] [--direct-bind-port 8444]
-                        [--allow-login <email>]... (--token <str> | --token-file <path>)
+                        [--allow-login <email>]... [--allow-tag <tag[@node]>]... (--token <str> | --token-file <path>)
                         [--quiet] [--menu-bar] [--public-url <https://…/mcp>]
            oab-computer rotate-token [--token-file <path>]
 
@@ -90,6 +91,8 @@ func usage() -> Never {
 
     Auth (--token or --token-file is required):
       --allow-login   Tailscale login (verified via `tailscale whois`). Repeatable.
+      --allow-tag     Tailscale tag, optionally node-bound as `tag:name@node` (node ID or name;
+                      verified via `tailscale whois`). Repeatable. Coexists with --allow-login.
       --token         Shared bearer token; clients send `Authorization: Bearer <token>`.
       --token-file    Read the token from a file (trailing newline stripped).
 
@@ -158,6 +161,13 @@ while !args.isEmpty {
     switch a {
     case "--path": opts.path = next(a)
     case "--allow-login": opts.allowLogins.insert(next(a))
+    case "--allow-tag":
+        let raw = next(a)
+        guard let entry = TagAllowEntry.parse(raw) else {
+            fputs("bad --allow-tag \(raw): expected tag:<name> or tag:<name>@<node>\n", stderr)
+            usage()
+        }
+        opts.allowTags.append(entry)
     case "--token":
         let t = next(a)
         guard !t.isEmpty else { fputs("--token is empty\n", stderr); usage() }
@@ -314,7 +324,8 @@ if let raw = opts.switchboard {
     fputs("--switchboard-allow-secure-set-value needs --switchboard or --menu-bar\n", stderr); exit(64)
 }
 
-let auth = AuthPolicy(allowedLogins: opts.allowLogins, bearerToken: opts.token, allowLocalUnauthenticated: false)
+let auth = AuthPolicy(allowedLogins: opts.allowLogins, allowedTags: opts.allowTags,
+                      bearerToken: opts.token, allowLocalUnauthenticated: false)
 do { try auth.validate() } catch { fputs("\(error)\n", stderr); exit(64) }
 if let refusal = auth.directBindRefusal(directBind: true) {
     fputs("\(refusal)\n", stderr); exit(64)
@@ -444,7 +455,7 @@ if !tailnetDisabledForTests {
         log("direct-bind: needs macOS 15 or later; no network listener started")
     } else if let cli = FirstRunSetup.tailscaleCandidates().first {
         let whoisCache = DirectBindWhoIsCache(cli: cli, runner: FirstRunSetup.systemTailscaleCommandRunner)
-        let audit = DirectBindAudit(allowLogins: opts.allowLogins, auditLog: auditLog, log: log)
+        let audit = DirectBindAudit(allowLogins: opts.allowLogins, allowTags: opts.allowTags, auditLog: auditLog, log: log)
         var initialAllowedHosts: Set<String> = []
         if let pub = opts.publicURL, let host = URL(string: pub)?.host?.lowercased() {
             initialAllowedHosts.insert(host)
