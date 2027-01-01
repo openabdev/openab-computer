@@ -11,7 +11,7 @@ permissions:
 jobs:
   retry-after-soak:
     name: 60s Retry-After TIME_WAIT soak (Tart)
-    runs-on: [self-hosted, macOS, ARM64, ci-selfhosted]
+    runs-on: [self-hosted, macOS, ARM64, macmini, openab-computer]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
