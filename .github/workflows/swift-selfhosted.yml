@@ -65,7 +65,7 @@ jobs:
   swift-selfhosted:
     name: Swift build & test (Tart)
     needs: gate
-    runs-on: [self-hosted, macOS, ARM64, ci-selfhosted]
+    runs-on: [self-hosted, macOS, ARM64, macmini, openab-computer]
     timeout-minutes: 30
     permissions:
       contents: read
