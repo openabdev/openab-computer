@@ -1860,11 +1860,26 @@ extension DirectBindTests {
         XCTAssertEqual(allowed.reason, "tag-node-matched")
         XCTAssertEqual(allowed.matchedNode, "id:nTrusted123")
 
+        // Fail-closed: missing StableID (nodeID == nil) must deny on strict id: even if node name matches.
+        let missingID = WhoIsIdentity(node: "nTrusted123", nodeID: nil, user: nil, tags: ["tag:computer"])
+        XCTAssertFalse(byID.matchesNode(missingID))
+        let deniedMissingID = DirectBindWhoIs.evaluate(missingID, allowLogins: [], allowTags: [byID])
+        XCTAssertEqual(deniedMissingID.decision, "deny")
+        XCTAssertEqual(deniedMissingID.reason, "tag-node-mismatch")
+
         // Strict name: prefix matches first DNS label case-insensitively only.
         let byName = try XCTUnwrap(TagAllowEntry.parse("tag:computer@name:Workstation"))
         XCTAssertTrue(byName.matchesNode(real))
         XCTAssertFalse(byName.matchesNode(impostor))
         let wrongName = WhoIsIdentity(node: "other", nodeID: "Workstation", user: nil, tags: ["tag:computer"])
         XCTAssertFalse(byName.matchesNode(wrongName))
+
+        // Uppercase ID: / NAME: prefixes are NOT recognized as strict prefixes; they are treated as legacy unprefixed strings.
+        let upperID = try XCTUnwrap(TagAllowEntry.parse("tag:computer@ID:nTrusted123"))
+        XCTAssertEqual(upperID.node, "ID:nTrusted123")
+        XCTAssertFalse(upperID.matchesNode(real))
+        let upperName = try XCTUnwrap(TagAllowEntry.parse("tag:computer@NAME:Workstation"))
+        XCTAssertEqual(upperName.node, "NAME:Workstation")
+        XCTAssertFalse(upperName.matchesNode(real))
     }
 }

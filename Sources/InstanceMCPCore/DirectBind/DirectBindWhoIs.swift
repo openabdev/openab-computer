@@ -33,6 +33,9 @@ public struct TagAllowEntry: Equatable, Hashable, Sendable {
     }
 
     /// Parses `<tag>`, `<tag>@<node>`, `<tag>@id:<node-id>`, or `<tag>@name:<node-name>`.
+    /// Prefixes `id:` and `name:` are matched in lowercase only (uppercase `ID:` / `NAME:` are treated
+    /// as legacy unprefixed values). Name matching uses Swift Unicode `lowercased()`; Rust uses
+    /// ASCII-only folding (`eq_ignore_ascii_case`), so outcomes agree for ASCII DNS labels.
     /// Rejects blank tags, missing `tag:` prefix or empty suffix, whitespace in either part,
     /// empty node after `@` / `id:` / `name:`, or multiple `@`.
     public static func parse(_ raw: String) -> TagAllowEntry? {

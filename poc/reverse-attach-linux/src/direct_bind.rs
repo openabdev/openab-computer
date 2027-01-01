@@ -65,6 +65,9 @@ pub(crate) struct TagRule {
 
 impl TagRule {
     /// Parses `<tag>`, `<tag>@<node>`, `<tag>@id:<node-id>`, or `<tag>@name:<node-name>`.
+    /// Prefixes `id:` and `name:` are matched in lowercase only (uppercase `ID:` / `NAME:` are treated
+    /// as legacy unprefixed values). Name matching uses ASCII case-insensitive folding
+    /// (`eq_ignore_ascii_case`); Swift uses Unicode `lowercased()`, so outcomes agree for ASCII DNS labels.
     /// Rejects blank tags, missing `tag:` prefix or empty suffix, whitespace in either part,
     /// empty node after `@` / `id:` / `name:`, or multiple `@`.
     pub(crate) fn parse(raw: &str) -> Result<TagRule, String> {
@@ -1765,6 +1768,23 @@ mod tests {
             (true, "tag-node-matched", Some("id:nTrusted123"))
         );
 
+        // Fail-closed: missing StableID (node_id == None) must deny on strict id: even if node name matches.
+        let missing_id = Identity {
+            node: "nTrusted123".into(),
+            node_id: None,
+            user: None,
+            tags: vec!["tag:computer".into()],
+        };
+        assert!(!by_id.matches_node(&missing_id));
+        let e_missing = evaluate_binding(
+            Some(&missing_id),
+            &cfg(&[], &["tag:computer@id:nTrusted123"], WhoIsMode::Enforce),
+        );
+        assert_eq!(
+            (e_missing.allowed, e_missing.reason),
+            (false, "tag-node-mismatch")
+        );
+
         // Strict name: prefix matches first DNS label case-insensitively only.
         let by_name = TagRule::parse("tag:computer@name:Workstation").unwrap();
         assert!(by_name.matches_node(&real));
@@ -1776,6 +1796,14 @@ mod tests {
             tags: vec!["tag:computer".into()],
         };
         assert!(!by_name.matches_node(&wrong_name));
+
+        // Uppercase ID: / NAME: prefixes are NOT recognized as strict prefixes; they are treated as legacy unprefixed strings.
+        let upper_id = TagRule::parse("tag:computer@ID:nTrusted123").unwrap();
+        assert_eq!(upper_id.node.as_deref(), Some("ID:nTrusted123"));
+        assert!(!upper_id.matches_node(&real));
+        let upper_name = TagRule::parse("tag:computer@NAME:Workstation").unwrap();
+        assert_eq!(upper_name.node.as_deref(), Some("NAME:Workstation"));
+        assert!(!upper_name.matches_node(&real));
     }
 
     fn write_pem_cli(

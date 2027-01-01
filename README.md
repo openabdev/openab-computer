@@ -304,7 +304,10 @@ Configured checks are **AND**-combined: a request must pass every check that is 
     allows only that specific node ID (exact match) or first DNS label (case-insensitive) carrying
     `tag:computer`. Optional `id:` / `name:` prefixes remove the fallback ambiguity:
     `--allow-tag tag:computer@id:nExampleNode123` matches only `Node.StableID` (exact), and
-    `--allow-tag tag:computer@name:workstation` matches only the first DNS label (case-insensitive).
+    `--allow-tag tag:computer@name:workstation` matches only the first DNS label (case-insensitive;
+    prefixes must be lowercase `id:` / `name:` — uppercase `ID:` / `NAME:` are treated as legacy
+    unprefixed values. Name matching uses ASCII folding on Linux/Rust and Unicode `lowercased()` on
+    macOS/Swift, which agree for ASCII DNS labels).
     When both a bound and an unbound entry match the same caller tag, the more specific `tag+node`
     match is reported in audit output.
   - On Linux direct-bind, the same syntax is accepted as a comma-separated list in `MCP_REQUIRE_TAG`
