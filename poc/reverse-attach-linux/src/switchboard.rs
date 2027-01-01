@@ -906,7 +906,7 @@ mod tests {
             let mut ws = tungstenite::accept(stream).unwrap();
             // Exact 2 MiB frame (valid text, not a JSON-RPC request -> ignored by serve_socket, no Redial).
             let exact = "x".repeat(2 * 1024 * 1024);
-            ws.send(Message::Text(exact.into())).unwrap();
+            ws.send(Message::Text(exact)).unwrap();
             ws.flush().unwrap();
             let _ = ws.close(Some(CloseFrame {
                 code: CloseCode::from(4002),
@@ -940,7 +940,7 @@ mod tests {
             let (stream, _) = listener.accept().unwrap();
             let mut ws = tungstenite::accept(stream).unwrap();
             let oversized = "x".repeat(2 * 1024 * 1024 + 1);
-            let _ = ws.send(Message::Text(oversized.into()));
+            let _ = ws.send(Message::Text(oversized));
             let _ = ws.flush();
         });
         let req = build_ws_request(&format!("ws://127.0.0.1:{port}/vm/attach"), "sec").unwrap();

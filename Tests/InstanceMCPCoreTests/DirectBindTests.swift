@@ -304,10 +304,10 @@ final class DirectBindTests: XCTestCase {
 
         let allow: Set<String> = ["user@example.com"]
         XCTAssertTrue(DirectBindWhoIs.decide(nil, allowLogins: allow) == ("deny", "no-whois"))
-        XCTAssertTrue(DirectBindWhoIs.decide(id, allowLogins: []) == ("allow", "identity-not-required"))
-        XCTAssertTrue(DirectBindWhoIs.decide(nil, allowLogins: []) == ("allow", "identity-not-required"))
+        XCTAssertTrue(DirectBindWhoIs.decide(id, allowLogins: []) == ("allow", "no-binding"))
+        XCTAssertTrue(DirectBindWhoIs.decide(nil, allowLogins: []) == ("allow", "no-binding"))
         XCTAssertTrue(DirectBindWhoIs.decide(tagged, allowLogins: allow) == ("deny", "tagged-node-no-user"))
-        XCTAssertTrue(DirectBindWhoIs.decide(id, allowLogins: allow) == ("allow", "matched"))
+        XCTAssertTrue(DirectBindWhoIs.decide(id, allowLogins: allow) == ("allow", "user-matched"))
         XCTAssertTrue(DirectBindWhoIs.decide(id, allowLogins: ["other@example.org"]) == ("deny", "login-not-in-allow-list"))
         XCTAssertTrue(DirectBindWhoIs.decide(tagged, allowLogins: ["tagged-devices"]) == ("deny", "tagged-node-no-user"))
     }
@@ -508,7 +508,7 @@ final class DirectBindTests: XCTestCase {
         let request = HTTPRequest(method: "POST", path: "/mcp", query: "", headers: [:], body: Data())
         let id = DirectBindWhoIs.parse(Self.whoisJSON)
         let line = audit.record(peerIP: "100.64.0.9", peerPort: 5555, request: request, auth: "deny", identity: id)
-        XCTAssertEqual(line, "direct-bind audit: peer=100.64.0.9:5555 node=box user=user@example.com tags=- path=/mcp would=allow reason=matched match_kind=login auth=deny enforced=true")
+        XCTAssertEqual(line, "direct-bind audit: peer=100.64.0.9:5555 node=box user=user@example.com tags=- path=/mcp would=allow reason=user-matched match_kind=login auth=deny enforced=true")
         XCTAssertEqual(log.entries.first?["event"], .string("direct_bind_whois"))
         XCTAssertEqual(log.entries.first?["path"], .string("/mcp"))
         XCTAssertEqual(log.entries.first?["match_kind"], .string("login"))
@@ -581,7 +581,7 @@ final class DirectBindTests: XCTestCase {
 
         // Login entry match
         XCTAssertEqual(DirectBindWhoIs.evaluate(user, allowLogins: allowLogins, allowTags: unboundTag),
-                       .init(decision: "allow", reason: "matched", matchKind: "login"))
+                       .init(decision: "allow", reason: "user-matched", matchKind: "login"))
         // Unbound tag match (tagged-node-no-user must NOT fire)
         XCTAssertEqual(DirectBindWhoIs.evaluate(computerA, allowLogins: allowLogins, allowTags: unboundTag),
                        .init(decision: "allow", reason: "tag-matched", matchKind: "tag", matchedTag: "tag:computer"))
@@ -1813,4 +1813,73 @@ private final class LogLines: @unchecked Sendable {
     var all: [String] { lock.lock(); defer { lock.unlock() }; return lines }
     func contains(_ fragment: String) -> Bool { all.contains { $0.contains(fragment) } }
     func count(of fragment: String) -> Int { all.filter { $0.contains(fragment) }.count }
+}
+
+extension DirectBindTests {
+    func testFollowUp473TrimAlignmentAndNewlines() throws {
+        // Programmatic TagAllowEntry.init trims newlines just like parse.
+        let built = TagAllowEntry(tag: " TAG:Computer\n", node: " nTrusted123\n")
+        XCTAssertEqual(built.tag, "tag:computer")
+        XCTAssertEqual(built.node, "nTrusted123")
+        XCTAssertTrue(built.isValid)
+        XCTAssertNoThrow(try AuthPolicy(allowedTags: [built], bearerToken: "t").validate())
+
+        // DirectBindWhoIs.parse trims newlines from both StableID and LoginName.
+        let json = #"{"Node":{"Name":"box.ts.net.","StableID":" nUser1\n"},"UserProfile":{"LoginName":" user@example.com\n"}}"#
+        let id = try XCTUnwrap(DirectBindWhoIs.parse(Data(json.utf8)))
+        XCTAssertEqual(id.nodeID, "nUser1")
+        XCTAssertEqual(id.user, "user@example.com")
+        let eval = DirectBindWhoIs.evaluate(id, allowLogins: ["user@example.com"])
+        XCTAssertEqual(eval.decision, "allow")
+        XCTAssertEqual(eval.reason, "user-matched")
+    }
+
+    func testFollowUp473TagBindingPrefixes() throws {
+        XCTAssertNil(TagAllowEntry.parse("tag:computer@id:"))
+        XCTAssertNil(TagAllowEntry.parse("tag:computer@name:"))
+        XCTAssertFalse(TagAllowEntry(tag: "tag:computer", node: "id:").isValid)
+        XCTAssertFalse(TagAllowEntry(tag: "tag:computer", node: "name:").isValid)
+
+        let impostor = WhoIsIdentity(node: "nTrusted123", nodeID: "nOther999", user: nil, tags: ["tag:computer"])
+        let real = WhoIsIdentity(node: "workstation", nodeID: "nTrusted123", user: nil, tags: ["tag:computer"])
+
+        // Unprefixed legacy form still matches either.
+        let legacy = try XCTUnwrap(TagAllowEntry.parse("tag:computer@nTrusted123"))
+        XCTAssertTrue(legacy.matchesNode(real))
+        XCTAssertTrue(legacy.matchesNode(impostor))
+
+        // Strict id: prefix matches StableID only.
+        let byID = try XCTUnwrap(TagAllowEntry.parse("tag:computer@id:nTrusted123"))
+        XCTAssertTrue(byID.matchesNode(real))
+        XCTAssertFalse(byID.matchesNode(impostor))
+        let denied = DirectBindWhoIs.evaluate(impostor, allowLogins: [], allowTags: [byID])
+        XCTAssertEqual(denied.decision, "deny")
+        XCTAssertEqual(denied.reason, "tag-node-mismatch")
+        let allowed = DirectBindWhoIs.evaluate(real, allowLogins: [], allowTags: [byID])
+        XCTAssertEqual(allowed.decision, "allow")
+        XCTAssertEqual(allowed.reason, "tag-node-matched")
+        XCTAssertEqual(allowed.matchedNode, "id:nTrusted123")
+
+        // Fail-closed: missing StableID (nodeID == nil) must deny on strict id: even if node name matches.
+        let missingID = WhoIsIdentity(node: "nTrusted123", nodeID: nil, user: nil, tags: ["tag:computer"])
+        XCTAssertFalse(byID.matchesNode(missingID))
+        let deniedMissingID = DirectBindWhoIs.evaluate(missingID, allowLogins: [], allowTags: [byID])
+        XCTAssertEqual(deniedMissingID.decision, "deny")
+        XCTAssertEqual(deniedMissingID.reason, "tag-node-mismatch")
+
+        // Strict name: prefix matches first DNS label case-insensitively only.
+        let byName = try XCTUnwrap(TagAllowEntry.parse("tag:computer@name:Workstation"))
+        XCTAssertTrue(byName.matchesNode(real))
+        XCTAssertFalse(byName.matchesNode(impostor))
+        let wrongName = WhoIsIdentity(node: "other", nodeID: "Workstation", user: nil, tags: ["tag:computer"])
+        XCTAssertFalse(byName.matchesNode(wrongName))
+
+        // Uppercase ID: / NAME: prefixes are NOT recognized as strict prefixes; they are treated as legacy unprefixed strings.
+        let upperID = try XCTUnwrap(TagAllowEntry.parse("tag:computer@ID:nTrusted123"))
+        XCTAssertEqual(upperID.node, "ID:nTrusted123")
+        XCTAssertFalse(upperID.matchesNode(real))
+        let upperName = try XCTUnwrap(TagAllowEntry.parse("tag:computer@NAME:Workstation"))
+        XCTAssertEqual(upperName.node, "NAME:Workstation")
+        XCTAssertFalse(upperName.matchesNode(real))
+    }
 }

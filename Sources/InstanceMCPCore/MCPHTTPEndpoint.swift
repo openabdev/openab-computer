@@ -64,7 +64,6 @@ public actor MCPHTTPEndpoint {
     /// step 3 in #257.
     /// `direct` is true on the direct TLS listener. There a login outside the allow list gets 403; loopback keeps 401.
     public func handle(_ req: HTTPRequest, remoteIsLoopback: Bool, direct: Bool = false,
-                       peerNode: String? = nil,
                        peerIdentity: WhoIsIdentity? = nil,
                        auditLabel: (@Sendable (String) -> Void)? = nil) async -> HTTPResponse {
         if req.path == "/healthz" { return .text(200, "ok\n") }
@@ -75,7 +74,7 @@ public actor MCPHTTPEndpoint {
         guard req.path == path || isAuthToken || isAttach || isConnectRoom else {
             if let auditLabel {
                 switch effectiveAuth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback,
-                                            direct: direct, peerNode: peerNode, peerIdentity: peerIdentity) {
+                                            direct: direct, peerIdentity: peerIdentity) {
                 case .allow: auditLabel("allow")
                 case .deny, .forbidden: auditLabel("deny")
                 }
@@ -85,7 +84,7 @@ public actor MCPHTTPEndpoint {
 
         if isAuthToken {
             return authTokenRoute(req, effectiveAuth: effectiveAuth, remoteIsLoopback: remoteIsLoopback,
-                                  direct: direct, peerNode: peerNode, peerIdentity: peerIdentity, auditLabel: auditLabel)
+                                  direct: direct, peerIdentity: peerIdentity, auditLabel: auditLabel)
         }
 
         let pairingRequest: (attach: AttachManager, code: String, body: JSONValue)?
@@ -118,11 +117,11 @@ public actor MCPHTTPEndpoint {
             authGeneration = verified.generation
             dataDecision = effectiveAuth.decideIdentityOnly(
                 headers: req.headers, remoteIsLoopback: remoteIsLoopback,
-                direct: direct, peerNode: peerNode, peerIdentity: peerIdentity, verifiedPrincipal: verified.principal)
+                direct: direct, peerIdentity: peerIdentity, verifiedPrincipal: verified.principal)
         } else {
             verifiedScope = nil
             dataDecision = effectiveAuth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback,
-                                                direct: direct, peerNode: peerNode, peerIdentity: peerIdentity,
+                                                direct: direct, peerIdentity: peerIdentity,
                                                 isPairingRedemption: pairingRequest != nil)
         }
 
@@ -663,7 +662,7 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
                             }
                         }
                         resp = await self.endpoint.handle(req, remoteIsLoopback: peer.isLoopback, direct: self.isTLS,
-                                                          peerNode: identity?.node, peerIdentity: identity, auditLabel: auditLabel)
+                                                          peerIdentity: identity, auditLabel: auditLabel)
                     }
                     // A refused request closes its connection: nothing after it on the socket is trusted.
                     let keepOpen = guardDenied == nil && keepAlive
@@ -709,7 +708,6 @@ extension MCPHTTPEndpoint {
         effectiveAuth: AuthPolicy,
         remoteIsLoopback: Bool,
         direct: Bool,
-        peerNode: String?,
         peerIdentity: WhoIsIdentity?,
         auditLabel: (@Sendable (String) -> Void)?
     ) -> HTTPResponse {
@@ -724,7 +722,7 @@ extension MCPHTTPEndpoint {
         }
 
         switch effectiveAuth.decide(headers: req.headers, remoteIsLoopback: remoteIsLoopback,
-                                    direct: direct, peerNode: peerNode, peerIdentity: peerIdentity) {
+                                    direct: direct, peerIdentity: peerIdentity) {
         case .deny(let why):
             auditLabel?("deny")
             log("deny \(req.method) \(req.path) from \(req.headers["x-forwarded-for"] ?? "local"): \(why)")

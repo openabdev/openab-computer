@@ -4646,7 +4646,7 @@ mod direct_tests {
                 Some("n1"),
                 Some("user@example.com"),
                 Some("deny"),
-                Some("binding-not-matched"),
+                Some("login-not-in-allow-list"),
             )
         );
         let _ = fs::remove_dir_all(&dir);

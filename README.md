@@ -302,14 +302,20 @@ Configured checks are **AND**-combined: a request must pass every check that is 
   - Unbound form: `--allow-tag tag:computer` allows any caller carrying `tag:computer`.
   - Node-bound form: `--allow-tag tag:computer@nExampleNode123` (or `--allow-tag tag:computer@workstation`)
     allows only that specific node ID (exact match) or first DNS label (case-insensitive) carrying
-    `tag:computer`. When both a bound and an unbound entry match the same caller tag, the more
-    specific `tag+node` match is reported in audit output.
+    `tag:computer`. Optional `id:` / `name:` prefixes remove the fallback ambiguity:
+    `--allow-tag tag:computer@id:nExampleNode123` matches only `Node.StableID` (exact), and
+    `--allow-tag tag:computer@name:workstation` matches only the first DNS label (case-insensitive;
+    prefixes must be lowercase `id:` / `name:` — uppercase `ID:` / `NAME:` are treated as legacy
+    unprefixed values. Name matching uses ASCII folding on Linux/Rust and Unicode `lowercased()` on
+    macOS/Swift, which agree for ASCII DNS labels).
+    When both a bound and an unbound entry match the same caller tag, the more specific `tag+node`
+    match is reported in audit output.
   - On Linux direct-bind, the same syntax is accepted as a comma-separated list in `MCP_REQUIRE_TAG`
     (e.g. `MCP_REQUIRE_TAG=tag:computer` or `MCP_REQUIRE_TAG=tag:computer@nExampleNode123,tag:agent@worker-1`).
   - Audit records record `match_kind` (`login`, `tag`, or `tag+node`) plus `matched_tag` and
     `matched_node` when applicable, and emit distinct deny reasons (`tag-node-mismatch`,
-    `tag-not-in-allow-list`, `tagged-node-no-user`, `no-whois`, `login-not-in-allow-list` /
-    `binding-not-matched`).
+    `tag-not-in-allow-list`, `tagged-node-no-user`, `no-whois`, `login-not-in-allow-list`;
+    allow reasons: `user-matched`, `tag-matched`, `tag-node-matched`, `no-binding`).
   - Worked example (macOS, allow both a user login and any `tag:computer` peer):
     ```bash
     oab-computer --allow-login alice@example.com --allow-tag tag:computer --token-file ~/.config/oab-computer/token
