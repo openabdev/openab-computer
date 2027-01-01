@@ -64,8 +64,9 @@ pub(crate) struct TagRule {
 }
 
 impl TagRule {
-    /// Parses `<tag>` or `<tag>@<node>`. Rejects blank tags, missing `tag:` prefix or empty suffix,
-    /// whitespace in either part, empty node after `@`, or multiple `@`.
+    /// Parses `<tag>`, `<tag>@<node>`, `<tag>@id:<node-id>`, or `<tag>@name:<node-name>`.
+    /// Rejects blank tags, missing `tag:` prefix or empty suffix, whitespace in either part,
+    /// empty node after `@` / `id:` / `name:`, or multiple `@`.
     pub(crate) fn parse(raw: &str) -> Result<TagRule, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
@@ -93,7 +94,22 @@ impl TagRule {
                     "invalid MCP_REQUIRE_TAG entry {raw:?}: node binding after '@' cannot be empty"
                 ))
             }
-            Some(n) => Some(n.to_string()),
+            Some(n) => {
+                if let Some(id_val) = n.strip_prefix("id:") {
+                    if id_val.is_empty() {
+                        return Err(format!(
+                            "invalid MCP_REQUIRE_TAG entry {raw:?}: node ID after 'id:' cannot be empty"
+                        ));
+                    }
+                } else if let Some(name_val) = n.strip_prefix("name:") {
+                    if name_val.is_empty() {
+                        return Err(format!(
+                            "invalid MCP_REQUIRE_TAG entry {raw:?}: node name after 'name:' cannot be empty"
+                        ));
+                    }
+                }
+                Some(n.to_string())
+            }
         };
         Ok(TagRule { tag, node })
     }
@@ -102,6 +118,12 @@ impl TagRule {
         let Some(bound) = &self.node else {
             return true;
         };
+        if let Some(target) = bound.strip_prefix("id:") {
+            return !target.is_empty() && id.node_id.as_deref() == Some(target);
+        }
+        if let Some(target) = bound.strip_prefix("name:") {
+            return !target.is_empty() && id.node.eq_ignore_ascii_case(target);
+        }
         if id.node_id.as_deref() == Some(bound.as_str()) {
             return true;
         }
@@ -813,7 +835,7 @@ pub(crate) fn evaluate_binding(id: Option<&Identity>, cfg: &Config) -> BindingEv
     if id.user.is_none() {
         return BindingEvaluation::deny("tagged-node-no-user");
     }
-    BindingEvaluation::deny("binding-not-matched")
+    BindingEvaluation::deny("login-not-in-allow-list")
 }
 
 /// The first-hand binding decision `(allowed, reason)`.
@@ -1336,6 +1358,26 @@ mod tests {
                 "expected config error for {bad:?}"
             );
         }
+        assert_eq!(
+            TagRule::parse("tag:computer@id:nExampleNode123").unwrap(),
+            TagRule {
+                tag: "tag:computer".into(),
+                node: Some("id:nExampleNode123".into()),
+            }
+        );
+        assert_eq!(
+            TagRule::parse("tag:computer@name:Workstation").unwrap(),
+            TagRule {
+                tag: "tag:computer".into(),
+                node: Some("name:Workstation".into()),
+            }
+        );
+        for bad_prefix in ["tag:computer@id:", "tag:computer@name:"] {
+            assert!(
+                TagRule::parse(bad_prefix).is_err(),
+                "expected error for {bad_prefix:?}"
+            );
+        }
         let c = Config::from_values(
             Some("1"),
             None,
@@ -1670,6 +1712,70 @@ mod tests {
         assert_eq!(record["enforced"], true);
         assert_eq!(record["served"], "allow");
         assert_eq!(record["ts_epoch_secs"], 42);
+    }
+
+    #[test]
+    fn whois_trims_newlines_in_stable_id_and_login_name() {
+        let user_json = r#"{"Node":{"Name":"box.ts.net.","StableID":" nUser1\n"},"UserProfile":{"LoginName":" user@example.com\n"}}"#;
+        let id = parse_whois(user_json).unwrap();
+        assert_eq!(id.node_id.as_deref(), Some("nUser1"));
+        assert_eq!(id.user.as_deref(), Some("user@example.com"));
+        let e = evaluate_binding(
+            Some(&id),
+            &cfg(&["user@example.com"], &[], WhoIsMode::Enforce),
+        );
+        assert_eq!((e.allowed, e.reason), (true, "user-matched"));
+    }
+
+    #[test]
+    fn tag_rule_id_and_name_prefixes_prevent_fallback_ambiguity() {
+        // Node renamed to another node's StableID string.
+        let impostor = Identity {
+            node: "nTrusted123".into(),
+            node_id: Some("nOther999".into()),
+            user: None,
+            tags: vec!["tag:computer".into()],
+        };
+        let real = Identity {
+            node: "workstation".into(),
+            node_id: Some("nTrusted123".into()),
+            user: None,
+            tags: vec!["tag:computer".into()],
+        };
+        // Unprefixed legacy form still matches either.
+        let legacy = TagRule::parse("tag:computer@nTrusted123").unwrap();
+        assert!(legacy.matches_node(&real));
+        assert!(legacy.matches_node(&impostor));
+
+        // Strict id: prefix matches StableID only.
+        let by_id = TagRule::parse("tag:computer@id:nTrusted123").unwrap();
+        assert!(by_id.matches_node(&real));
+        assert!(!by_id.matches_node(&impostor));
+        let e = evaluate_binding(
+            Some(&impostor),
+            &cfg(&[], &["tag:computer@id:nTrusted123"], WhoIsMode::Enforce),
+        );
+        assert_eq!((e.allowed, e.reason), (false, "tag-node-mismatch"));
+        let e_ok = evaluate_binding(
+            Some(&real),
+            &cfg(&[], &["tag:computer@id:nTrusted123"], WhoIsMode::Enforce),
+        );
+        assert_eq!(
+            (e_ok.allowed, e_ok.reason, e_ok.matched_node.as_deref()),
+            (true, "tag-node-matched", Some("id:nTrusted123"))
+        );
+
+        // Strict name: prefix matches first DNS label case-insensitively only.
+        let by_name = TagRule::parse("tag:computer@name:Workstation").unwrap();
+        assert!(by_name.matches_node(&real));
+        assert!(!by_name.matches_node(&impostor));
+        let wrong_name = Identity {
+            node: "other".into(),
+            node_id: Some("Workstation".into()),
+            user: None,
+            tags: vec!["tag:computer".into()],
+        };
+        assert!(!by_name.matches_node(&wrong_name));
     }
 
     fn write_pem_cli(

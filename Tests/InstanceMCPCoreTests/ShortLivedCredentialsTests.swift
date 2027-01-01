@@ -59,7 +59,7 @@ final class ShortLivedCredentialsTests: XCTestCase {
             headers: ["authorization": "Bearer boot-secret", "tailscale-user-login": "mallory@example.com"],
             body: Data()
         )
-        let rBad = await ep.handle(badWhoisMint, remoteIsLoopback: false, direct: true, peerNode: "mallory-box")
+        let rBad = await ep.handle(badWhoisMint, remoteIsLoopback: false, direct: true, peerIdentity: WhoIsIdentity(node: "mallory-box", user: "mallory@example.com", tags: []))
         XCTAssertEqual(rBad.status, 403)
 
         // 3. Valid bootstrap + WhoIs mints a short-lived session token.
@@ -68,7 +68,7 @@ final class ShortLivedCredentialsTests: XCTestCase {
             headers: ["authorization": "Bearer boot-secret", "tailscale-user-login": "alice@example.com"],
             body: Data("{\"ttl_secs\":600}".utf8)
         )
-        let rMint = await ep.handle(mintReq, remoteIsLoopback: false, direct: true, peerNode: "alice-box")
+        let rMint = await ep.handle(mintReq, remoteIsLoopback: false, direct: true, peerIdentity: WhoIsIdentity(node: "alice-box", user: "alice@example.com", tags: []))
         XCTAssertEqual(rMint.status, 200)
         let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: rMint.body) as? [String: Any])
         let sessionToken = try XCTUnwrap(obj["token"] as? String)
@@ -82,7 +82,7 @@ final class ShortLivedCredentialsTests: XCTestCase {
             headers: ["authorization": "Bearer \(sessionToken)", "tailscale-user-login": "alice@example.com"],
             body: Data()
         )
-        let rRemint = await ep.handle(remint, remoteIsLoopback: false, direct: true, peerNode: "alice-box")
+        let rRemint = await ep.handle(remint, remoteIsLoopback: false, direct: true, peerIdentity: WhoIsIdentity(node: "alice-box", user: "alice@example.com", tags: []))
         XCTAssertEqual(rRemint.status, 401)
 
         // 5. Minted session token succeeds on /mcp.
@@ -93,7 +93,7 @@ final class ShortLivedCredentialsTests: XCTestCase {
                       "content-type": "application/json"],
             body: Data("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}".utf8)
         )
-        let rOk = await ep.handle(mcpSession, remoteIsLoopback: false, direct: true, peerNode: "alice-box")
+        let rOk = await ep.handle(mcpSession, remoteIsLoopback: false, direct: true, peerIdentity: WhoIsIdentity(node: "alice-box", user: "alice@example.com", tags: []))
         XCTAssertEqual(rOk.status, 200)
 
         // 6. DELETE /auth/token revokes the session token immediately.
@@ -104,7 +104,7 @@ final class ShortLivedCredentialsTests: XCTestCase {
         )
         let rRevoke = await ep.handle(revokeReq, remoteIsLoopback: true)
         XCTAssertEqual(rRevoke.status, 204)
-        let rAfterRevoke = await ep.handle(mcpSession, remoteIsLoopback: false, direct: true, peerNode: "alice-box")
+        let rAfterRevoke = await ep.handle(mcpSession, remoteIsLoopback: false, direct: true, peerIdentity: WhoIsIdentity(node: "alice-box", user: "alice@example.com", tags: []))
         XCTAssertEqual(rAfterRevoke.status, 401)
     }
 
@@ -159,7 +159,7 @@ final class ShortLivedCredentialsTests: XCTestCase {
             headers: ["authorization": "Bearer boot-secret", "tailscale-user-login": "alice@example.com"],
             body: Data()
         )
-        let rMint = await ep.handle(mintReq, remoteIsLoopback: false, direct: true, peerNode: "alice-box")
+        let rMint = await ep.handle(mintReq, remoteIsLoopback: false, direct: true, peerIdentity: WhoIsIdentity(node: "alice-box", user: "alice@example.com", tags: []))
         XCTAssertEqual(rMint.status, 200)
         let aliceTok = try XCTUnwrap((try JSONSerialization.jsonObject(with: rMint.body) as? [String: Any])?["token"] as? String)
 
@@ -171,7 +171,7 @@ final class ShortLivedCredentialsTests: XCTestCase {
                       "content-type": "application/json"],
             body: Data("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}".utf8)
         )
-        let rBobDirect = await ep.handle(bobDirect, remoteIsLoopback: false, direct: true, peerNode: "bob-box")
+        let rBobDirect = await ep.handle(bobDirect, remoteIsLoopback: false, direct: true, peerIdentity: WhoIsIdentity(node: "bob-box", user: "bob@example.com", tags: []))
         XCTAssertEqual(rBobDirect.status, 403)
         let rBobLoop = await ep.handle(bobDirect, remoteIsLoopback: true)
         XCTAssertEqual(rBobLoop.status, 401)
@@ -184,7 +184,7 @@ final class ShortLivedCredentialsTests: XCTestCase {
                       "content-type": "application/json"],
             body: Data("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}".utf8)
         )
-        let rAlice = await ep.handle(aliceDirect, remoteIsLoopback: false, direct: true, peerNode: "alice-box")
+        let rAlice = await ep.handle(aliceDirect, remoteIsLoopback: false, direct: true, peerIdentity: WhoIsIdentity(node: "alice-box", user: "alice@example.com", tags: []))
         XCTAssertEqual(rAlice.status, 200)
 
         // No-allowlist header path must not rebind a token to another principal.
@@ -289,7 +289,7 @@ final class ShortLivedCredentialsTests: XCTestCase {
             headers: ["authorization": "Bearer boot-secret"],
             body: Data()
         )
-        let rMint = await ep.handle(mintReq, remoteIsLoopback: false, direct: true, peerNode: nil)
+        let rMint = await ep.handle(mintReq, remoteIsLoopback: false, direct: true, peerIdentity: nil)
         XCTAssertEqual(rMint.status, 403, "direct mint must fail closed when WhoIs is unavailable")
 
         // 2. Even if a generic "token" or "local" principal session token exists (e.g. from loopback),
@@ -301,7 +301,7 @@ final class ShortLivedCredentialsTests: XCTestCase {
                 headers: ["authorization": "Bearer \(minted.token)", "content-type": "application/json"],
                 body: Data("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}".utf8)
             )
-            let rMcp = await ep.handle(mcpReq, remoteIsLoopback: false, direct: true, peerNode: nil)
+            let rMcp = await ep.handle(mcpReq, remoteIsLoopback: false, direct: true, peerIdentity: nil)
             XCTAssertEqual(rMcp.status, 403, "anonymous direct peer must not spend '\(genericPrincipal)' token")
         }
     }
@@ -316,7 +316,7 @@ final class ShortLivedCredentialsTests: XCTestCase {
             headers: ["authorization": "Bearer boot-secret"],
             body: Data()
         )
-        let rMint = await ep.handle(mintReq, remoteIsLoopback: false, direct: true, peerNode: "Tag-Node-1")
+        let rMint = await ep.handle(mintReq, remoteIsLoopback: false, direct: true, peerIdentity: WhoIsIdentity(node: "Tag-Node-1", user: nil, tags: []))
         XCTAssertEqual(rMint.status, 200)
         let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: rMint.body) as? [String: Any])
         XCTAssertEqual(obj["principal"] as? String, "tailnet-node:tag-node-1")
@@ -327,9 +327,9 @@ final class ShortLivedCredentialsTests: XCTestCase {
             headers: ["authorization": "Bearer \(tok)", "content-type": "application/json"],
             body: Data("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}".utf8)
         )
-        let rSame = await ep.handle(mcpReq, remoteIsLoopback: false, direct: true, peerNode: "tag-node-1")
+        let rSame = await ep.handle(mcpReq, remoteIsLoopback: false, direct: true, peerIdentity: WhoIsIdentity(node: "tag-node-1", user: nil, tags: []))
         XCTAssertEqual(rSame.status, 200)
-        let rOther = await ep.handle(mcpReq, remoteIsLoopback: false, direct: true, peerNode: "tag-node-2")
+        let rOther = await ep.handle(mcpReq, remoteIsLoopback: false, direct: true, peerIdentity: WhoIsIdentity(node: "tag-node-2", user: nil, tags: []))
         XCTAssertEqual(rOther.status, 403)
     }
 

@@ -27,13 +27,14 @@ public struct TagAllowEntry: Equatable, Hashable, Sendable {
     public let node: String?
 
     public init(tag: String, node: String? = nil) {
-        self.tag = tag.trimmingCharacters(in: .whitespaces).lowercased()
-        let trimmedNode = node?.trimmingCharacters(in: .whitespaces)
+        self.tag = tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmedNode = node?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.node = (trimmedNode?.isEmpty == false) ? trimmedNode : nil
     }
 
-    /// Parses `<tag>` or `<tag>@<node>`. Rejects blank tags, missing `tag:` prefix or empty suffix,
-    /// whitespace in either part, empty node after `@`, or multiple `@`.
+    /// Parses `<tag>`, `<tag>@<node>`, `<tag>@id:<node-id>`, or `<tag>@name:<node-name>`.
+    /// Rejects blank tags, missing `tag:` prefix or empty suffix, whitespace in either part,
+    /// empty node after `@` / `id:` / `name:`, or multiple `@`.
     public static func parse(_ raw: String) -> TagAllowEntry? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
@@ -46,7 +47,9 @@ public struct TagAllowEntry: Equatable, Hashable, Sendable {
         if parts.count == 2 {
             let node = String(parts[1])
             guard !node.isEmpty else { return nil }
-            return TagAllowEntry(tag: tag, node: node)
+            let entry = TagAllowEntry(tag: tag, node: node)
+            guard entry.isValid else { return nil }
+            return entry
         }
         return TagAllowEntry(tag: tag, node: nil)
     }
@@ -58,15 +61,27 @@ public struct TagAllowEntry: Equatable, Hashable, Sendable {
             return false
         }
         if let node {
-            return !node.isEmpty
-                && node.rangeOfCharacter(from: .whitespacesAndNewlines) == nil
-                && !node.contains("@")
+            guard !node.isEmpty,
+                  node.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+                  !node.contains("@") else {
+                return false
+            }
+            if node.hasPrefix("id:") { return node.count > 3 }
+            if node.hasPrefix("name:") { return node.count > 5 }
         }
         return true
     }
 
     public func matchesNode(_ identity: WhoIsIdentity) -> Bool {
         guard let bound = node else { return true }
+        if bound.hasPrefix("id:") {
+            let target = String(bound.dropFirst(3))
+            return !target.isEmpty && identity.nodeID == target
+        }
+        if bound.hasPrefix("name:") {
+            let target = String(bound.dropFirst(5))
+            return !target.isEmpty && identity.node.lowercased() == target.lowercased()
+        }
         if let nodeID = identity.nodeID, nodeID == bound { return true }
         return identity.node.lowercased() == bound.lowercased()
     }
@@ -77,10 +92,10 @@ public struct TagAllowEntry: Equatable, Hashable, Sendable {
 public enum DirectBindWhoIs {
     /// Canonical WhoIs / direct-bind refusal and allow reasons shared by `AuthPolicy`, daemon logs, and `DirectBindAudit`.
     public enum Reason {
-        public static let identityNotRequired = "identity-not-required"
+        public static let noBinding = "no-binding"
         public static let noWhoIs = "no-whois"
         public static let taggedNodeNoUser = "tagged-node-no-user"
-        public static let matched = "matched"
+        public static let userMatched = "user-matched"
         public static let loginNotInAllowList = "login-not-in-allow-list"
         public static let tagMatched = "tag-matched"
         public static let tagNodeMatched = "tag-node-matched"
@@ -126,7 +141,7 @@ public enum DirectBindWhoIs {
         // A tagged node reports the shared `tagged-devices` profile, which is not a person, so only an untagged node has
         // a user. A non-empty `Node.Tags` array (even with malformed elements) must never degrade to a user login.
         let login = ((root["UserProfile"] as? [String: Any])?["LoginName"] as? String)?
-            .trimmingCharacters(in: .whitespaces).lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let user = (!hasRawTags && tags.isEmpty && login?.isEmpty == false) ? login : nil
         return WhoIsIdentity(node: label, nodeID: nodeID, user: user, tags: tags)
     }
@@ -137,13 +152,13 @@ public enum DirectBindWhoIs {
     public static func evaluate(_ id: WhoIsIdentity?, allowLogins: Set<String>,
                                 allowTags: [TagAllowEntry] = []) -> Evaluation {
         if allowLogins.isEmpty && allowTags.isEmpty {
-            return Evaluation(decision: "allow", reason: Reason.identityNotRequired)
+            return Evaluation(decision: "allow", reason: Reason.noBinding)
         }
         guard let id else {
             return Evaluation(decision: "deny", reason: Reason.noWhoIs)
         }
         if let user = id.user, allowLogins.contains(user) {
-            return Evaluation(decision: "allow", reason: Reason.matched, matchKind: "login")
+            return Evaluation(decision: "allow", reason: Reason.userMatched, matchKind: "login")
         }
         if !id.tags.isEmpty && !allowTags.isEmpty {
             var sawBoundMismatch = false

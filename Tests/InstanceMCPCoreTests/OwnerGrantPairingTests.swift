@@ -106,13 +106,13 @@ final class OwnerGrantPairingTests: XCTestCase {
                                   headers: ["content-type": "application/json"], body: body)
 
         // Non-direct or missing peerNode must fail closed with 403.
-        let nonDirect = await endpoint.handle(httpReq, remoteIsLoopback: false, direct: false, peerNode: nil)
+        let nonDirect = await endpoint.handle(httpReq, remoteIsLoopback: false, direct: false, peerIdentity: nil)
         XCTAssertEqual(nonDirect.status, 403)
-        let noWhoIs = await endpoint.handle(httpReq, remoteIsLoopback: false, direct: true, peerNode: nil)
+        let noWhoIs = await endpoint.handle(httpReq, remoteIsLoopback: false, direct: true, peerIdentity: nil)
         XCTAssertEqual(noWhoIs.status, 403)
 
         // Direct listener with verified peerNode succeeds without bearer token.
-        let ok = await endpoint.handle(httpReq, remoteIsLoopback: false, direct: true, peerNode: "b5-agy")
+        let ok = await endpoint.handle(httpReq, remoteIsLoopback: false, direct: true, peerIdentity: WhoIsIdentity(node: "b5-agy", user: nil, tags: []))
         XCTAssertEqual(ok.status, 202)
         if let id = (try? JSONSerialization.jsonObject(with: ok.body) as? [String: Any])?["id"] as? String {
             await mgr.revoke(id)
@@ -218,11 +218,11 @@ final class OwnerGrantPairingTests: XCTestCase {
         }
 
         let mismatchResp = await endpoint.handle(try makeAttachRequest(session: "e2e-338"),
-                                                 remoteIsLoopback: false, direct: true, peerNode: "b5-agy")
+                                                 remoteIsLoopback: false, direct: true, peerIdentity: WhoIsIdentity(node: "b5-agy", user: nil, tags: []))
         XCTAssertEqual(mismatchResp.status, 400)
 
         let matchResp = await endpoint.handle(try makeAttachRequest(session: "b5-agy"),
-                                              remoteIsLoopback: false, direct: true, peerNode: "b5-agy")
+                                              remoteIsLoopback: false, direct: true, peerIdentity: WhoIsIdentity(node: "b5-agy", user: nil, tags: []))
         XCTAssertEqual(matchResp.status, 202)
         let matchJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: matchResp.body) as? [String: Any])
         let id = try XCTUnwrap(matchJSON["id"] as? String)
@@ -233,7 +233,7 @@ final class OwnerGrantPairingTests: XCTestCase {
         await mgr.revoke(id)
 
         let replayResp = await endpoint.handle(try makeAttachRequest(session: "b5-agy"),
-                                               remoteIsLoopback: false, direct: true, peerNode: "b5-agy")
+                                               remoteIsLoopback: false, direct: true, peerIdentity: WhoIsIdentity(node: "b5-agy", user: nil, tags: []))
         XCTAssertEqual(replayResp.status, 403)
     }
 
@@ -357,7 +357,7 @@ final class OwnerGrantPairingTests: XCTestCase {
             headers: ["content-type": "application/json"],
             body: body
         )
-        let resp = await endpoint.handle(httpReq, remoteIsLoopback: false, direct: true, peerNode: "b5-agy")
+        let resp = await endpoint.handle(httpReq, remoteIsLoopback: false, direct: true, peerIdentity: WhoIsIdentity(node: "b5-agy", user: nil, tags: []))
         XCTAssertEqual(resp.status, 202)
         let live = await mgr.liveGrants()
         XCTAssertEqual(live.count, 1)
@@ -396,7 +396,7 @@ final class OwnerGrantPairingTests: XCTestCase {
         // Verified direct peer succeeds even when allowedLogins is set and no tailscale-user-login header is present.
         let ok = await endpoint.handle(
             HTTPRequest(method: "POST", path: "/attach", headers: ["content-type": "application/json"], body: body),
-            remoteIsLoopback: false, direct: true, peerNode: "b5-agy"
+            remoteIsLoopback: false, direct: true, peerIdentity: WhoIsIdentity(node: "b5-agy", user: nil, tags: [])
         )
         XCTAssertEqual(ok.status, 202)
         if let id = (try? JSONSerialization.jsonObject(with: ok.body) as? [String: Any])?["id"] as? String {
@@ -511,7 +511,7 @@ final class OwnerGrantPairingTests: XCTestCase {
             ],
             body: evilBody
         )
-        let evilResp = await endpoint.handle(evilReq, remoteIsLoopback: false, direct: true, peerNode: "peer-evil")
+        let evilResp = await endpoint.handle(evilReq, remoteIsLoopback: false, direct: true, peerIdentity: WhoIsIdentity(node: "peer-evil", user: nil, tags: []))
         XCTAssertEqual(evilResp.status, 403)
         let evilGrants = await mgr.list()
         XCTAssertTrue(evilGrants.isEmpty)
@@ -535,7 +535,7 @@ final class OwnerGrantPairingTests: XCTestCase {
             ],
             body: goodBody
         )
-        let goodResp = await endpoint.handle(goodReq, remoteIsLoopback: false, direct: true, peerNode: "peer-b5")
+        let goodResp = await endpoint.handle(goodReq, remoteIsLoopback: false, direct: true, peerIdentity: WhoIsIdentity(node: "peer-b5", user: nil, tags: []))
         XCTAssertEqual(goodResp.status, 202)
         let goodGrants = await mgr.list()
         XCTAssertEqual(goodGrants.count, 1)
@@ -591,7 +591,7 @@ final class OwnerGrantPairingTests: XCTestCase {
             "ttl_secs": 3600,
         ])
         let bearerReq = HTTPRequest(method: "POST", path: "/attach", headers: ["content-type": "application/json"], body: bearerBody)
-        let bearerRedeem = await endpoint.handle(bearerReq, remoteIsLoopback: false, direct: true, peerNode: "anyone@example.com")
+        let bearerRedeem = await endpoint.handle(bearerReq, remoteIsLoopback: false, direct: true, peerIdentity: WhoIsIdentity(node: "anyone@example.com", user: nil, tags: []))
         XCTAssertEqual(bearerRedeem.status, 202)
         if let id = (try? JSONSerialization.jsonObject(with: bearerRedeem.body) as? [String: Any])?["id"] as? String {
             await mgr.revoke(id)
@@ -631,10 +631,10 @@ final class OwnerGrantPairingTests: XCTestCase {
             "ttl_secs": 3600,
         ])
         let boundReq = HTTPRequest(method: "POST", path: "/attach", headers: ["content-type": "application/json"], body: boundBody)
-        let mismatch = await endpoint.handle(boundReq, remoteIsLoopback: false, direct: true, peerNode: "bob")
+        let mismatch = await endpoint.handle(boundReq, remoteIsLoopback: false, direct: true, peerIdentity: WhoIsIdentity(node: "bob", user: nil, tags: []))
         XCTAssertEqual(mismatch.status, 403)
 
-        let matched = await endpoint.handle(boundReq, remoteIsLoopback: false, direct: true, peerNode: "alice")
+        let matched = await endpoint.handle(boundReq, remoteIsLoopback: false, direct: true, peerIdentity: WhoIsIdentity(node: "alice", user: nil, tags: []))
         XCTAssertEqual(matched.status, 202)
         if let id = (try? JSONSerialization.jsonObject(with: matched.body) as? [String: Any])?["id"] as? String {
             await mgr.revoke(id)
