@@ -4,10 +4,8 @@
 //! multi-threaded test runner, opening a fixture for writing in the parent process allows another
 //! thread's concurrent `fork()`/`clone()` to inherit the write descriptor. `write_exec` avoids
 //! this by writing and `chmod`ing the executable inside a single-threaded child process and waiting
-//! for it to exit, so no parent write descriptor ever exists. The legacy `settle()` `/proc` scan
-//! cannot prove no inherited writer remains and is retained only for `extract_tests.rs` (tracked as
-//! a known residual flake in #442). Only the test helpers retry (`spawn_retry`), and only on
-//! `ETXTBSY`; production code never retries.
+//! for it to exit, so no parent write descriptor ever exists. Only the test helpers retry
+//! (`spawn_retry`), and only on `ETXTBSY`; production code never retries.
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -53,61 +51,6 @@ pub(crate) fn copy_exec(src: &Path, dst: &Path) {
     write_exec(dst, &bytes);
 }
 
-/// Waits until no process holds `path` open for writing. Panics after 20 s, naming the file.
-pub(crate) fn settle(path: &Path) {
-    let target = std::fs::canonicalize(path).unwrap();
-    let end = Instant::now() + Duration::from_secs(20);
-    while writer_open(&target) {
-        assert!(
-            Instant::now() < end,
-            "{} is still open for writing after 20 s",
-            target.display()
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// True when any process visible in `/proc` has `target` open with a write access mode.
-fn writer_open(target: &Path) -> bool {
-    let Ok(procs) = std::fs::read_dir("/proc") else {
-        return false;
-    };
-    for p in procs.flatten() {
-        let name = p.file_name();
-        let Some(pid) = name
-            .to_str()
-            .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
-        else {
-            continue;
-        };
-        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-            continue;
-        };
-        for fd in fds.flatten() {
-            if std::fs::read_link(fd.path()).is_ok_and(|l| l == target) {
-                let info = format!("/proc/{pid}/fdinfo/{}", fd.file_name().to_string_lossy());
-                if opened_for_writing(&info) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Reads the octal `flags:` line of an fdinfo file; the low two bits are the access mode
-/// (0 = read only).
-fn opened_for_writing(fdinfo: &str) -> bool {
-    std::fs::read_to_string(fdinfo)
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("flags:"))
-                .and_then(|v| u32::from_str_radix(v.trim(), 8).ok())
-        })
-        .is_some_and(|flags| flags & 3 != 0)
-}
-
 /// `spawn`, retried on `ETXTBSY` only, for at most 10 s.
 pub(crate) fn spawn_retry(c: &mut Command) -> io::Result<Child> {
     retry_busy(Duration::from_secs(10), || c.spawn())
@@ -134,44 +77,6 @@ mod tests {
     use super::*;
     use crate::state::tests::TempDir;
     use std::cell::Cell;
-    use std::sync::mpsc;
-
-    #[test]
-    fn settle_returns_at_once_for_a_closed_file() {
-        let t = TempDir::new();
-        let p = t.path.join("f");
-        write_exec(&p, b"#!/bin/sh\n");
-        let start = Instant::now();
-        settle(&p);
-        assert!(start.elapsed() < Duration::from_secs(2));
-    }
-
-    #[test]
-    fn settle_blocks_while_a_writer_is_open_and_returns_after_it_closes() {
-        let t = TempDir::new();
-        let p = t.path.join("f");
-        let f = std::fs::File::create(&p).unwrap();
-        let (tx, rx) = mpsc::channel();
-        let q = p.clone();
-        let h = std::thread::spawn(move || {
-            settle(&q);
-            tx.send(()).unwrap();
-        });
-        // The writer is open, so settle must not have returned.
-        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
-        drop(f);
-        rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        h.join().unwrap();
-    }
-
-    #[test]
-    fn a_read_only_holder_does_not_block_settle() {
-        let t = TempDir::new();
-        let p = t.path.join("f");
-        std::fs::write(&p, b"x").unwrap();
-        let _r = std::fs::File::open(&p).unwrap();
-        settle(&p);
-    }
 
     #[test]
     fn retry_busy_retries_etxtbsy_only() {

@@ -1515,9 +1515,57 @@ fn a_zip_symlink_with_a_wrong_crc_is_refused() {
     );
 }
 
-/// #147: an extracted script must be runnable the moment `extract` returns. `end_file` closes the
-/// writer before the next entry, so after the other threads' forks have let go of their copies of
-/// the descriptor (`settle`), `exec` cannot hit ETXTBSY. Forks run continuously while it happens.
+const EXTRACT_CHILD_HELPER: &str = "extract::tests::extract_child_helper";
+
+/// Isolated child process used by
+/// `an_extracted_script_runs_right_after_extract_while_other_threads_fork` so the extracted script
+/// is never opened for writing inside the multi-threaded test runner.
+#[test]
+#[ignore = "helper process of extract ETXTBSY test"]
+fn extract_child_helper() {
+    let Some(archive) = std::env::var_os("OAB_EXTRACT_ARCHIVE") else {
+        return;
+    };
+    let stage = std::env::var_os("OAB_EXTRACT_STAGE").expect("OAB_EXTRACT_STAGE");
+    let format = match std::env::var("OAB_EXTRACT_FORMAT")
+        .expect("OAB_EXTRACT_FORMAT")
+        .as_str()
+    {
+        "tar.gz" => Format::TarGz,
+        "zip" => Format::Zip,
+        other => panic!("unexpected OAB_EXTRACT_FORMAT: {other}"),
+    };
+    let art = VerifiedArtifact::unchecked_for_tests(&PathBuf::from(archive));
+    let plan = validate(&art, format, &lim()).expect("valid");
+    extract(&plan, &art, &PathBuf::from(stage)).expect("extracts");
+}
+
+fn extract_in_child(format: Format, fx: &Fx) {
+    use std::process::Command;
+    let fmt = match format {
+        Format::TarGz => "tar.gz",
+        Format::Zip => "zip",
+    };
+    let st = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            EXTRACT_CHILD_HELPER,
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("OAB_EXTRACT_FORMAT", fmt)
+        .env("OAB_EXTRACT_ARCHIVE", &fx.archive)
+        .env("OAB_EXTRACT_STAGE", &fx.stage)
+        .status()
+        .expect("spawn extract child");
+    assert!(st.success(), "extract child failed for {format:?}: {st}");
+}
+
+/// #147, #442: an extracted script must be runnable the moment extraction finishes without hitting
+/// ETXTBSY while other threads fork continuously. Extracting inside a single-threaded child process
+/// ensures the multi-threaded test runner never opens the script for writing, so no concurrent
+/// `fork`/`clone` can inherit a write descriptor to it (matching `test_exec::write_exec`).
 #[test]
 fn an_extracted_script_runs_right_after_extract_while_other_threads_fork() {
     use std::process::Command;
@@ -1541,9 +1589,11 @@ fn an_extracted_script_runs_right_after_extract_while_other_threads_fork() {
     ];
     for (format, bytes) in both(&ents) {
         for _ in 0..10 {
-            let (fx, _) = extract_ok(format, &bytes, &lim());
+            let fx = Fx::new(&bytes);
+            extract_in_child(format, &fx);
+            assert!(fx.outside_untouched());
             let script = fx.stage.join("bin/run.sh");
-            crate::test_exec::settle(&script);
+            // No settle() or retry: the child exited with all write descriptors closed.
             let st = Command::new(&script).status().expect("first exec");
             assert!(st.success(), "{format:?}");
         }

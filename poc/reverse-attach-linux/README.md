@@ -386,10 +386,10 @@ Design: `docs/adr/linux-browser-tier.md` ("Process containment", V4, V11) and
   write; otherwise `/tmp/oab-<euid>` (0700, ours), never `/tmp` itself.
 - `src/elf.rs`: every offset read from a file goes through a checked add, and a table larger than
   its cap is refused instead of read short.
-- `src/test_exec.rs` (tests only): write, `fsync`, close, then wait until no process holds the file
-  open for writing (`settle`), because another test thread's `fork` can hold a copy of the writer's
-  descriptor until its own `exec` and make `exec` of the new file fail with `ETXTBSY` (#147). A
-  bounded retry on `ETXTBSY` exists in test helpers only; production code never retries.
+- `src/test_exec.rs` (tests only): `write_exec` writes and `chmod`s executables inside a
+  single-threaded child process and waits for it to exit, so another test thread's `fork` cannot
+  inherit a write descriptor and make `exec` of the new file fail with `ETXTBSY` (#147, #254, #442).
+  A bounded retry on `ETXTBSY` exists in test helpers only; production code never retries.
 
 Real-systemd tests are `#[ignore]`d and run on a host with a user manager with
 `OAB_L2_SYSTEMD=1 cargo test --release -- --ignored --test-threads=1 containment`; every unit they
